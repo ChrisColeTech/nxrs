@@ -47,6 +47,65 @@ Rules (owner, 2026-11-28):
 | S4 | MKW-SHRUB2 on other sparse titles (Shadow, Sonic) | suspected (regression risk) | parked: no run | - |
 | L1 | Launcher dialogs (footer buttons, icons, titles) | owner | fixed, not verified by owner | DIALOGS |
 
+## Web and 3DS issue list (2026-11-28): the 3DS/web lead's list, same rules as the Switch list above
+
+Sources: **owner**, **seen** (a run or picture showed it), **suspected** (code reading only). Closed only when the
+symptom is shown gone the way it was reported; until then "fixed, not verified". Wave rows below and the wave docs
+hold the detail.
+
+### Web (Switch games in the browser, docs/35)
+
+| # | Issue | Source | Status | Wave / evidence |
+|---|---|---|---|---|
+| W1 | MK8D: A on Single Player does nothing | seen (W10c) | fixed, not verified by owner: not input, the title's background H.264 movie never decoded; Single Player, kart select and the race follow (`build/WEB/W10d/mk8d/run5`) | WEB-W10d merged |
+| W2 | MK8D movies (H.264) don't play on the web | seen | fixed, not verified by owner: WebCodecs `VideoDecoder` in `media-worker.js`, 318/319 and 127/128 units out as pictures; AAC still refused (MK8D's movies carry none) | WEB-W10d merged |
+| W3 | MK8D race frozen on its loading screen | seen | fixed: storage buffers at offsets not a multiple of 256 bound from the rounded offset; the race runs (W10d run5, W10e run5) | WEB-W10d merged |
+| W4 | MK8D WebGPU errors from 229 s (comparison sampler), frames lost | seen | fixed: sampler twins; 0 errors after the shadow binding at 212 s (W10e run1) and to 300 s (run5) | WEB-W10e merged |
+| W5 | MK8D shadow lookups on a non-compare sampler read as lit (`compare always` twin), the hardware returns the texel | suspected (W10e) | open: no picture compared | WEB-W10e |
+| W6 | MK8D race FPS to 60 | owner (goal) | open: 25.8–43.7 (W10e run5; was 10.4–13.6), native 59.9; GPU 18% busy, threads wait on each other | next web wave |
+| W7 | MK8D red lines: vertex stride 1/2, B5G6R5, occlusion queries, more than 8 vertex buffers, a uniform bank in no pool at boot | seen (logs) | open, no visible effect named | WEB-W10d/W10e |
+| W8 | One texture as two colour targets: the higher slot's writes are lost | suspected | parked: nothing visible | WEB-W10d |
+| W9 | 2D-array views of 3D textures fail to create | seen (log) | parked: harmless while only render targets | WEB-W10d |
+| W10 | Storage aliasing in graphics stages unhandled (compute only) | suspected | parked | WEB-W10d |
+| W11 | NSMBU Deluxe web build dies at 0.7 s (`the modules do not define _init_libc0`): only main/sdk modules, 631 functions, 0 relocations | seen (W10d) | open: never built natively; a native build tells the package reader from the dump | queued (native check) |
+| W12 | Anime Girls web FPS ~52 of 60 (game main thread ~3x slower as wasm) | seen (W8b–W8e) | open: re-measure after W10e's mimalloc | queued |
+| W13 | Native/Web dialog says "runs in Chrome" | owner ("in chrome isn't important") | open | queued (small web fixes) |
+| W14 | The browser's data cache empties on every rebuild (data.json version churn) | seen | open | queued (small web fixes) |
+| W15 | Launcher test `input::touch_tests::touch_press_latch_and_release` failed once, passed 5/5 on rerun | seen (once) | open: flaky | queued (small web fixes) |
+| W16 | Pad bridge: Bluetooth DualSense not supported (USB Sony only) | seen | open | not started |
+
+### 3DS (docs/36, docs/37)
+
+| # | Issue | Source | Status | Wave / evidence |
+|---|---|---|---|---|
+| D1 | Sonic: no picture at all (black frames) | seen (W4/W5) | fixed: logos, title, menu, Green Hill drawn (`build/play/20261128-143756-sonic3ds`) | W5b, W5c merged |
+| D2 | Sonic: Green Hill's 3D stage black | seen (3DS-RUN) | fixed: a downscaling transfer wrote 4x its output over the stage textures; GS + fragment lighting built; stage drawn on the same route | 3DS-W5c merged |
+| D3 | Sonic: sky black in Green Hill | seen (W5c sheets) | open | 3DS-W5d running |
+| D4 | Sonic FPS to 60 | owner (goal) | open: 17.9 / 14.9 (was 7.0); per-pass colour upload + synchronous read-back | 3DS-W5d running |
+| D5 | Sonic: every guest thread waits after multi-second GPU stalls | seen (`20261128-140346`, `-140813`) | open | 3DS-W5d running |
+| D6 | Sonic: first-run pipeline stutter, 1.3–1.5 s for the 467-word skinning program | seen | open | 3DS-W5d running |
+| D7 | Sonic: Green Hill loading card washes to ~85% white | seen (W5b run41) | fixed, not verified: not reproduced since W5c; likely the transfer overrun of D2 | 3DS-W5c |
+| D8 | Sonic: near ground looks thin in some shots | seen (W5c sheets) | open, unchecked against the real game | 3DS-W5c |
+| D9 | Sonic library entry titled from the file ("Sonic Generations (USA) Decrypted"), no art | seen (launcher capture) | open: CIAFIX titles/art new entries; this one corrects on its next rebuild or re-add | 3DS-CIAFIX |
+| D10 | Split top/bottom screens into separate windows (owner asked for a hotkey) | owner | designed (F9, `ds_layout`, popup on the web); not built | 3DS-SPLIT merged; W6b, W7b |
+| D11 | 3DS exe creates an idle Switch Vulkan device on `NXGFX_GPU` | seen (3DS-RUN) | open | 3DS-W5d (in scope) |
+| D12 | Moon: boot loops in a string formatter on an unmapped pointer (C-26) | seen (`build/play/20261128-163355-moon3ds`) | open | 3DS-MOON2 running |
+| D13 | Hinted function starts stay interpreted after a hints rebuild (C-21; Moon and Sonic) | seen | open | 3DS-MOON2 running |
+| D14 | A hints rebuild recompiles all units (Moon 337–441 s) (C-18) | seen | open | 3DS-MOON2 running |
+| D15 | Moon: no frame drawn (one black present) | seen | open, behind D12 | 3DS-MOON2 running |
+| D16 | LoadCRO on a real CRO unproven (Moon never reached one) | suspected | open | 3DS-MOON2 |
+| D17 | `.cia` kinds unproven on real files: seed crypto, New 3DS slots, title-key CBC, ECDSA-signed | suspected (fixtures only) | open: no such dumps here | 3DS-CIAFIX |
+| D18 | Service gaps the titles survive: AppletUtility 0x4/0x7 (no applet manager), `cecd:u`, fs archive 0x2345678A | seen (gap lines) | open, low | 3DS-W5b |
+| D19 | gpu3ds not built: shadowed lighting, gas, procedural / cube / shadow textures | suspected | parked until a title hits one | 3DS-W5c |
+| D20 | An interpreter defect that corrupted CRILAYLA decompression across slices; avoided by ending the slice, not isolated | seen (W5b) | parked | 3DS-W5b |
+
+### Release
+
+| # | Issue | Source | Status | Wave / evidence |
+|---|---|---|---|---|
+| R1 | Ship only the gnu (llvm-mingw) Windows engine? | lead | open: Beach Bounce gnu 60.0 vs MSVC 59.9; a heavy title's comparison owed by the lead | queued |
+| R2 | Repo social preview image | owner action | open: `docs/images/readme/social-preview.png`, upload in repo Settings (no API) | - |
+
 ## 3DS port — 2026-11-27, opened (plan `docs/36-3DS-PORT-PLAN.md`, branch `gameplay-harness`)
 
 The owner directed a 3DS port plan: `.3ds`/`.cia` in, native + wasm out. The plan was written by wave 3DS-PLAN
