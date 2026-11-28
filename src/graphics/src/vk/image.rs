@@ -917,7 +917,9 @@ pub mod texlife {
     use std::sync::Mutex;
 
     pub static PLACEHOLDER_STAND_IN: AtomicU64 = AtomicU64::new(0);
-    pub static PLACEHOLDER_REMADE: AtomicU64 = AtomicU64::new(0);
+    /// pool slots pointed at the zero stand-in because the image they name went (`scrub_slots`): what a shader that
+    /// indexes the pool itself would read there, unseen by the bound-use count
+    pub static SCRUBBED: AtomicU64 = AtomicU64::new(0);
     static GPU_DESTROYED: AtomicU64 = AtomicU64::new(0);
     static MADE_OVER_GPU: AtomicU64 = AtomicU64::new(0);
     /// Frames a destroyed GPU-written image's identity is remembered.
@@ -955,10 +957,9 @@ pub mod texlife {
 
     pub fn line() -> String {
         format!(
-            "texture lifetime: placeholder binds {} (stand-in {}, made again {}), GPU-written images destroyed {}, made new over a GPU-written image destroyed within {GONE_WINDOW} frames {}",
-            PLACEHOLDER_STAND_IN.load(Relaxed) + PLACEHOLDER_REMADE.load(Relaxed),
+            "texture lifetime: placeholder binds {} (zero stand-in), pool slots scrubbed {}, GPU-written images destroyed {}, made new over a GPU-written image destroyed within {GONE_WINDOW} frames {}",
             PLACEHOLDER_STAND_IN.load(Relaxed),
-            PLACEHOLDER_REMADE.load(Relaxed),
+            SCRUBBED.load(Relaxed),
             GPU_DESTROYED.load(Relaxed),
             MADE_OVER_GPU.load(Relaxed)
         )
@@ -2491,8 +2492,11 @@ impl Gpu {
         if imgs.released.contains_key(&t.serial) {
             how_inc(9);
         }
-        if how.get() == "made new" && !t.mem.is_null() {
-            texlife::made_new(key, super::present::frames());
+        if how.get() == "made new" && !t.mem.is_null() && texlife::made_new(key, super::present::frames()) {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                crate::vklog!("texture ser{} {}x{}x{} format {:#x} flags {:#x} at {:#x}: made new over a GPU-written image of the same storage and description destroyed {} frames ago or less (its drawn content lost)", t.serial, t.d.width, t.d.height, t.d.depth, t.d.format, t.d.flags, t.mem as u64, texlife::GONE_WINDOW);
+            }
         }
         how_inc(match how.get() {
             "made new" => 0,
@@ -4150,6 +4154,7 @@ impl Gpu {
             self.tables.write_image(&self.d, id, view, sview, false);
             n += 1;
         }
+        texlife::SCRUBBED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
             crate::vklog!("texture pool: {n} slot(s) of an image that goes now name the zero stand-in (NXGFX_SCRUB_SLOTS=0 off)");
