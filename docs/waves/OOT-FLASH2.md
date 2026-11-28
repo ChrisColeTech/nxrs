@@ -39,6 +39,45 @@ of Zelda Ocarina of Time" only, GPU 0 (`--env NXGFX_GPU=0` on every run). Deadli
 What would disprove the plan's direction: the first blown pass's inputs are identical to its neighbours' (then the
 cause is on the GPU side of an identical input: ordering between submissions, a barrier, an image).
 
+## Diagnosis (as it lands)
+
+**Baseline** `build/play/20261128-101823-base-faults` (this worktree; `c534656`'s code, OoT relinked from this dist,
+`oot-saved --faults`, `NXGFX_DRAW_RING=1`, GPU 0): completed, on route (5/5), standing [80, 155] 56.0 / 5 % low 50.1.
+**5 one-frame white flashes** (presents 7783, 8958, 10399, 10811, 10904; 179-240 s, all during the walks; none in the
+standing window), each "100 % of the white area gone again" at the next present. Sheets 1-3 read: correct pictures.
+
+**What the pictures say.** Every Fault A capture (`fault-99-p7783`, `fault-101-p10399`; the older
+`r2-house/fault-134/136`) is white only on **upward-facing** surfaces (floor, shelf and table tops, grass, pots' tops),
+the walls stay right, and the floor **right around Link stays dark in the shape of his own shadow**. Normal frames show
+a sun shaft through the house's opening lighting one patch of floor. So the flash is the sun lighting the whole interior:
+for one frame the sun's shadow map holds Link (a dynamic caster, drawn late) but not the house's static geometry. Not
+per-object constants: the sun's shadow map lost what was drawn into it before some point of the frame.
+
+**How a shadow map loses its static casters: a second conditional clear.** agl wraps each clear of a target in
+`SetRenderEnableConditional` on a "needs a clear" record: the CPU sets it to 1, each clear is followed by a
+`ReportCounter(TIMESTAMP_TOP)` there (counter 0), so a later conditional clear of the same target in the frame is
+skipped (`vk/counters.rs`, the MK8D note: a second clear "wiped the lit scene"). The replay decides the condition on the
+CPU (`counters::rc_value`): 0 while the report is replayed and not landed, else **guest memory at replay time**. The
+replay runs a frame or more behind the game (OoT: 11 submissions a frame, a queue of ops). When the report of the first
+clear has landed (memory 0, pending gone) and the game, already building its next frame, has set the record to 1 again
+before the replay reaches the second condition (a later submission of the same frame), memory says "needs a clear":
+the clear runs again after the static casters were drawn and before Link was. The rate depends on how far the replay
+lags and when landings run, which is what OOT-REPLAY2's D (landings moved relative to syncs) changed: 33 flashes.
+
+**Correction (`2478d79`, `NXGFX_RC_QUEUED`, default on).** On the game's thread, as nvnQueueSubmitCommands copies a
+conditional render record (mode 0/1, an address) into the stream, the record carries the two counters as the game
+leaves them then and how many timestamp reports had been replayed at each address (plus whether one was still pending)
+(`queue::render_cond_queued`, `counters::rc_snapshot`). The replay decides from that: 0 when a timestamp report there
+was pending at queue time or has been replayed since (both run on the GPU before the condition), else the value the
+game had left; samples-passed addresses stay unknown (drawn), as before. This is what the GPU would see: the game's
+CPU writes up to the submit, then the GPU's own reports in order. `NXGFX_RC_QUEUED=log`: decided by the old rule, each
+disagreement logged and noted as a fault (a capture at that present). Test
+`counters::tests::a_condition_sees_the_record_as_queued_not_the_next_frames_write` replays OoT's order (the old rule
+reads 1, "clear again", the asserted failure mode; the queued counters read 0).
+
+Diagnostic kept: `NXGFX_PASS_RING=1` (a 16x9 texel grid of every pass's colour and depth targets and every texture
+copy's destination, written per fault capture to `fault-NN-passes.txt`).
+
 ## Files expected
 
 `src/graphics/src/vk/exec.rs` (the pass texel ring beside `passdump`, the set ring), `src/graphics/src/vk/shot/fault.rs`
