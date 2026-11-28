@@ -35,6 +35,9 @@ fn main() {
             "--window" => {
                 window = true;
                 gpu = true;
+                // the owner's run lasts until the window closes (a later --seconds/--ticks wins)
+                seconds = 24 * 3600;
+                ticks = u64::MAX;
             }
             other => {
                 eprintln!("unknown argument {other}");
