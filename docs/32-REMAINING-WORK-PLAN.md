@@ -305,6 +305,17 @@ Open: GAR-5 raw-writeback producer delta (DKB/MKW), indirect mesh count validati
       (`-102947-s2-fix1-mkw`, GPU 1, OoT wave running alongside); route checks on route; lead compared `63-pop`
       before/after (black -> green bushes, cactus). Open: peak memory 17.7 -> 18.5 GB (not attributed); no other
       sparse title run. mkw-recomp's `vk_sparse.c` has the same 341 stride.
+- [~] **MKW-AUDIT + MKW-TEXLIFE** (2026-11-28; `docs/waves/MKW-AUDIT.md` against upstream mkw-recomp `0c1732a`,
+      `docs/waves/MKW-TEXLIFE.md`, merged). Owner still sees pop-in. P1 (released slot -> zero stand-in after 8
+      frames) and P2 (GPU-drawn textures dropped) measured 0 in the race: ruled out (placeholder binds now logged as
+      stand-ins; texture-lifetime counters in the image census). P3 fixed: seven compute programs reset a counter
+      from the first invocation while other groups add to it (mkw-recomp `00ae28b`); `spvfix::first_store` splits
+      the reset into its own one-group dispatch before the rest (`NXGFX_FIRST_STORE`). Kept as a correctness fix,
+      visible share unproven. A one-frame pop remains: objects drawn in exactly one present
+      (`20261128-112438-base-span` pond shrubs, `-120448-fix-span3` ridge cacti); next step pass-dump presents k-1/k
+      and the indirect draw counts. `mkw` 55.3 / 40.9 -> 52.8 / 42.5 (GPU and replay ms unchanged, machine shared).
+      Audit's other items (next wave): FSWZADD codes 1/2 swapped in the translator (mkw-recomp `1bd32ff`, 37 MKW
+      programs), shadow sampler on a colour texture, early exit before a barrier, `commit_rw` vs lazy write-back.
 - [ ] **MKW-RECORD steps 4-6** (2026-11-25 late, branch `mkw-record` up to `2d02e3b`, report in the worktree's
       `docs/waves/MKW-RECORD.md`): 6 translation lanes by default, in-pass cuts, walker walks count as scans. MKW
       30.1 FPS (5% low 28.0) of 60, was 26.9/22.0; replay thread 23.4 ms (was 30.3). Smash 59.8/59.0 unchanged.
