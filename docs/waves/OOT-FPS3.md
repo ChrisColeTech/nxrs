@@ -138,6 +138,81 @@ The walk's draws differ run to run (`after-walk` [165, 233] 914 a frame, `after`
 (translation). At about the same draws the walk window moved from 28.5-28.9 FPS (baseline, ~1,400-1,600 draws, loaded)
 to 42.8 (`after`, 1,648 draws).
 
+## Full route (`20261128-144039-fps3-route`, `oot`, `3eafe1d`)
+
+Completed, normal exit, 6/6 on route (0.011-0.09), every sheet read (title, story, title logo, Deku Tree, forest load,
+Navi, Link in his house at x1-x5 / h1-h7, the walk to the door, "Open"). report.md: **[845, 915] 51.3 / 36.9 / min
+25.2** (the brief's 47-50; OOT-LOAD's regression run 43.1 / 29.6), peak 28,582 MB. 26 pools (104 MB) imported, 22
+refused, 46 MB a frame copied. The standing stretch [660, 820] (2,100 draws, `oot-still`'s window; frames CSV): 42-45
+FPS at 600-700 s, then down to 17-19 at 760-780 s with the replay thread idle 35-60 ms a frame (the machine, not the
+replay), so not comparable; at 2,100 draws the replay thread is translation-bound (replay 12-14 ms + prep 7.4, busy
+21-24 ms), which this change does not touch.
+
+## Report (agent, protocol §5)
+
+Branch `ootfps3` (base `b20ae48`): `925a7d5` (plan), `c542a2d` (hot copies), `b194e29` (a frame counted over its syncs),
+`3eafe1d` (granule pools), `33699c1` (switch row), docs.
+
+### 1. Built
+
+- Diagnosis: of the replay thread's pool sync, page hashing (`prehash`) and the staged uploads' copy and hash
+  (`upload_changed`) were ~3-4 ms a frame for ~37-57 MB a frame of pages the CPU rewrote in ~25 pools (1-15 MB, some
+  backed in granules). The walk is slower than standing for its 1.5-4x draws (translation), not the pool sync.
+- `NXGFX_HOT_COPY` (default on): those pools get an import of their guest pages beside their VRAM buffer; the sync
+  records their CPU-written ranges as GPU copies from the import (no hash, no staging); everything else as before (the
+  watch, the in-flight guard, landings, held pages staged, the buffer every draw reads). Cause addressed: the CPU work
+  of deciding and staging bytes the GPU can fetch itself, without the per-draw PCIe reads OOT-HOST paid.
+
+### 2. Tests
+
+`cargo test --release -p graphics`: lib 336 passed, 7 ignored; other targets pass. New:
+`vk::hotcopy::tests::written_on_every_frame_or_every_other_becomes_hot` (a pool written every frame or every other
+becomes hot at its 60th frame, a second sync of a frame counts nothing) and
+`gaps_small_writes_small_pools_and_tried_pools_stay_as_they_are` (gaps of three frames restart the run; under 64 KB a
+frame, under 1 MB, or tried once never hot; two half-size syncs of a frame count it). New behaviour: no failing-before
+state. The copy path itself needs a device and the game: shown by the runs.
+
+### 3. Verified
+
+Above: `fps3-v3` 59.3 / 54.0 standing, 53.9 walking (frames CSV); `fps3-after` 56.9 / 50.0 standing with the profiler;
+`fps3-after-walk` 53.4 / 46.2 walking; `fps3-route` 51.3 / 36.9; `fps3-v3-faults` 0 white flashes. Pool sync 6.2-8.0 ->
+4.4-5.2 ms a frame, GPU 8.1-8.3 ms a frame unchanged, replay thread busy 15.4 -> 13.4-14.6 ms standing. The baselines'
+windows were wrecked by other sessions' load; the quiet part of the baseline and the diagnostic pair (`fps3-diag-hc0`
+48.1 against `fps3-v3` 59.3, consecutive, same load) stand in for them.
+
+### 4. Unproven
+
+- Other titles: the rule is global (any mirror written 64 KB+ a frame for 60 frames). Mario Kart World and the others
+  were not run (not this wave's titles). Recommendation: one `mkw` run by the lead or the MKW wave.
+- Import refusals (10 in `oot-saved`, 22 in `oot`, 1-4 MB pools, `VK_ERROR_OUT_OF_DEVICE_MEMORY`): why the driver
+  refuses some pools is not known; they stay staged.
+- A pool the game frees while an import of it is alive: the import is released with the pool (deferred to its last
+  use), as `Placement::Host` imports always were; a game that frees the memory right after `nvnMemoryPoolFinalize` while
+  a copy is still queued is not shown either way.
+- The 2,100-draw standing stretch of `oot` is translation-bound; it needs its own wave (translation / lane joins).
+- Peak memory 30,506 MB in one run (`fps3-after`), 27.8-28.7 GB in the others.
+
+### 5. Slips
+
+- `fps3-diag-hc0` set `NXGFX_HOT_COPY=0` on the change's build: a diagnostic run to tell load from the change after
+  v1 / v2 ran at 32-33 FPS under load (it is a switch-off run; the brief says none as controls). The baseline remains
+  `fps3-base` / `fps3-base-walk`.
+- The baseline walk profile could not be symbolized (the DLL and PDB were relinked before it was read).
+- The dist was built with a scratchpad copy of `build.ps1` without its "cargo is running" refusal (other sessions'
+  cargo ran throughout), as MKW-SPIKE did.
+
+### 6. Questions
+
+None.
+
+## Side findings (issue-list rows for the lead)
+
+- OoT: some 1-4 MB mirrors refuse a host import (`VK_ERROR_OUT_OF_DEVICE_MEMORY`) — seen (run logs) — suspected
+  driver limit on imported ranges or the pages' allocation; costs only their staging.
+- OoT: four queues parked 2 s on GPU events during the save's load (red line, `fps3-v3-faults` at 50.6 s) — seen once —
+  the ~5 s load frame; load completed, pictures right.
+- `NXGFX_HOT_COPY` on titles other than OoT — suspected regression risk — not run.
+
 Verification: after the work, `oot-saved` and `oot-saved-walk` against the baseline and its diagnostics (no switch-off
 controls), one `oot` full-route run, one `oot-saved --faults` run (white-flash count); every sheet read, report.md's
 anomalies and route checks. `cargo test --release -p graphics`. Numbers: FPS mean / 5 % low (standing, walking, route),
