@@ -54,7 +54,32 @@ const FORMAT_FILE: &str = ".nxrs-format";
 /// the other archives that live under the save data root here, kept by a format
 const SAVE_ROOT_KEEPS: [&str; 3] = [FORMAT_FILE, "extdata", "sysdata"];
 
-/// the save data's format info: the format file's words, else (a save written before the format file
+/// FS:CreateExtSaveData (0x08510242: the ExtSaveDataInfo (media type word, save id u64, a word),
+/// directories, files, size limit u64, SMDH size, the SMDH) and FS:DeleteExtSaveData (0x08520100: the
+/// ExtSaveDataInfo). The ExtData archive is one folder here (`<save>\extdata`), so its format file says
+/// whether the title created it (Azahar keeps a metadata file per ExtData the same way)
+pub const CREATE_EXT_SAVEDATA: u32 = 0x0851;
+pub const DELETE_EXT_SAVEDATA: u32 = 0x0852;
+
+/// writes an archive's format file (the format info words)
+fn write_format(root: &Path, words: [u32; 4]) -> std::io::Result<()> {
+    std::fs::create_dir_all(root)?;
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(root.join(FORMAT_FILE), bytes)
+}
+
+/// empties an archive folder but for the names it keeps
+fn empty_archive(root: &Path, keeps: &[&str]) {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if keeps.contains(&entry.file_name().to_string_lossy().as_ref()) {
+            continue;
+        }
+        let path = entry.path();
+        let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+    }
+}
+
+/// an archive's format info: the format file's words, else (one written before the format file
 /// existed) the files' own count as formatted, else None (never formatted)
 fn save_format(root: &Path) -> Option<[u32; 4]> {
     if let Ok(bytes) = std::fs::read(root.join(FORMAT_FILE)) {
@@ -481,20 +506,38 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
         IS_SDMC_DETECTED | IS_SDMC_WRITABLE => Reply::new(vec![R_OK, 1], 0),
         GET_FORMAT_INFO => {
             let kind = request.word(0);
-            if kind != ARCHIVE_SAVEDATA {
+            if kind != ARCHIVE_SAVEDATA && kind != ARCHIVE_EXTDATA {
                 host.gap(format!("fs: GetFormatInfo of archive {kind:#x} not implemented"));
                 return Reply::new(vec![R_INVALID_CMD, 0, 0, 0, 0], 0);
             }
-            match save_format(&host.save_dir) {
+            let root = archive_root(host, kind).unwrap_or_default();
+            match save_format(&root) {
                 Some([size, dirs, files, duplicate]) => {
-                    host.say(format!("fs: GetFormatInfo save data: {size:#x} bytes, {dirs} dirs, {files} files"));
+                    host.say(format!("fs: GetFormatInfo {kind:#x}: {size:#x} bytes, {dirs} dirs, {files} files"));
                     Reply::new(vec![R_OK, size, dirs, files, (duplicate != 0) as u32], 0)
                 }
                 None => {
-                    host.say("fs: GetFormatInfo save data: not formatted".to_string());
+                    host.say(format!("fs: GetFormatInfo {kind:#x}: not formatted"));
                     Reply::new(vec![R_NOT_FORMATTED, 0, 0, 0, 0], 0)
                 }
             }
+        }
+        CREATE_EXT_SAVEDATA => {
+            let (media, id) = (request.word(0) & 0xFF, (request.word(1) as u64) | (request.word(2) as u64) << 32);
+            let (dirs, files) = (request.word(4), request.word(5));
+            let root = host.save_dir.join("extdata");
+            host.say(format!("fs: CreateExtSaveData media {media} id {id:#x}: {dirs} dirs, {files} files"));
+            empty_archive(&root, &[]);
+            match write_format(&root, [0, dirs, files, 0]) {
+                Ok(()) => Reply::ok(),
+                Err(_) => Reply::err(R_WRITE_DENIED),
+            }
+        }
+        DELETE_EXT_SAVEDATA => {
+            let root = host.save_dir.join("extdata");
+            host.say(format!("fs: DeleteExtSaveData id {:#x}", (request.word(1) as u64) | (request.word(2) as u64) << 32));
+            empty_archive(&root, &[]);
+            Reply::ok()
         }
         FORMAT_SAVEDATA => {
             let (kind, path_type) = (request.word(0), request.word(1));
@@ -504,20 +547,10 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             }
             let (blocks, dirs, files, duplicate) =
                 (request.word(3), request.word(4), request.word(5), request.word(8) & 0xFF);
-            let root = &host.save_dir;
             // a format empties the save data (not the other archives kept under its folder here)
-            for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-                if SAVE_ROOT_KEEPS.contains(&entry.file_name().to_string_lossy().as_ref()) {
-                    continue;
-                }
-                let path = entry.path();
-                let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-            }
-            let _ = std::fs::create_dir_all(root);
-            let words = [blocks.wrapping_mul(512), dirs, files, duplicate];
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            empty_archive(&host.save_dir, &SAVE_ROOT_KEEPS);
             host.say(format!("fs: FormatSaveData {blocks} blocks, {dirs} dirs, {files} files"));
-            match std::fs::write(root.join(FORMAT_FILE), bytes) {
+            match write_format(&host.save_dir, [blocks.wrapping_mul(512), dirs, files, duplicate]) {
                 Ok(()) => Reply::ok(),
                 Err(_) => Reply::err(R_WRITE_DENIED),
             }

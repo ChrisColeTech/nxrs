@@ -157,6 +157,13 @@ fn save_data_formats_and_tells_its_format() {
     std::fs::remove_file(host.save_dir.join(".nxrs-format")).unwrap();
     std::fs::write(host.save_dir.join("main"), b"save").unwrap();
     assert_eq!(info(&call)[0], R_OK);
+    // ExtData: not formatted until CreateExtSaveData (media 1, id 0x1648, 8 dirs, 16 files) made it
+    let ext = |call: &dyn Fn(u32, Vec<u32>) -> Vec<u32>| call(fs::GET_FORMAT_INFO, vec![fs::ARCHIVE_EXTDATA, 2, 12]);
+    assert_eq!(ext(&call)[0], fs::R_NOT_FORMATTED);
+    assert_eq!(call(fs::CREATE_EXT_SAVEDATA, vec![1, 0x1648, 0, 0, 8, 16, 0, 0, 0x36C0]), vec![R_OK]);
+    assert_eq!(ext(&call), vec![R_OK, 0, 8, 16, 0]);
+    assert_eq!(call(fs::DELETE_EXT_SAVEDATA, vec![1, 0x1648, 0, 0]), vec![R_OK]);
+    assert_eq!(ext(&call)[0], fs::R_NOT_FORMATTED);
     assert!(host.gaps().is_empty(), "nothing refused");
     let _ = std::fs::remove_dir_all(dir);
 }
