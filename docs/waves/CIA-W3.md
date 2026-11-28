@@ -140,10 +140,11 @@ Landed and verified against the owner's Moon dump.
 --release -p nxrs-cli` (50), `cargo test --workspace --exclude renhdrum --locked` all green.
 The new/changed tests: the ExHeader-hash probe (a dump decrypted with its flags left alone
 still loads, a broken ExeFS is told straight), an encrypted `.cxi` with the synthetic keys vs.
-the built-in/wrong key bags, an encrypted `.3ds` through partition 0, an encrypted `.cia`
-(including the CBC/ticket layer) vs. the built-in set, `write_data` on an encrypted `.cia` with
-the override key bag (the `DumpFiles` regression: the old re-open would have used the built-in
-set) with the `keys` row, and the CLI key helper (override label, marker-less file ignored).
+the built-in/wrong key bags, an encrypted `.3ds` through partition 0 (opened and staged), an
+encrypted `.cia` (including the CBC/ticket layer) vs. the built-in set, `write_data` on an
+encrypted `.cia` with the override key bag (the `DumpFiles` regression: the old re-open would
+have used the built-in set) with the `keys` row, and the CLI key helper (override label,
+marker-less file ignored).
 
 **Verified (evidence `build/DS/CIA/W3/`, not committed):**
 
