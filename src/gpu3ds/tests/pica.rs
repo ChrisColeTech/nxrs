@@ -307,6 +307,23 @@ fn lit_and_fogged_fragments_compile_for_every_lut_input_and_bump_mode() {
 }
 
 #[test]
+fn only_reachable_instructions_are_translated_and_keyed() {
+    // program A at 0: IFU b0 -> [1] else [2], END at 3; program B at 10 (another entry): MOV, END
+    let ifu = (0x27 << 26) | (2 << 10) | 1;
+    let mut code = vec![ifu, mov(0, 0), mov(0, 1), 0x22 << 26, 0xDEAD_BEEF, 0, 0, 0, 0, 0, mov(1, 2), 0x22 << 26];
+    let live = pica::reachable(&code, 0);
+    assert_eq!(&live[..5], &[true, true, true, true, false]);
+    assert!(!live[10]);
+    let a = pica::trim(&code, 0);
+    assert_eq!(a.len(), 4, "trailing unreachable words cut");
+    code[10] = mov(2, 3);
+    assert_eq!(pica::trim(&code, 0), a, "a change outside the reachable code keeps the key");
+    assert_eq!(pica::trim(&code, 10)[10], mov(2, 3));
+    let glsl = pica::vertex_glsl(&key(code.clone()));
+    assert!(glsl.contains("case 3:") && !glsl.contains("case 4:") && !glsl.contains("case 10:"), "{glsl}");
+}
+
+#[test]
 fn the_geometry_passthrough_program_compiles() {
     let key = gpu3ds::gs::passthrough_key(7, [0x0302_0100, 0x0B0A_0908, 0x0D0C_1F1F, 0x1F1F_1F1F, 0, 0, 0]);
     let glsl = pica::vertex_glsl(&key);

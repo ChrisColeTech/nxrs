@@ -45,6 +45,21 @@ impl Irq {
 
 /// at most this many notes a run
 const NOTES: usize = 4000;
+
+/// the diagnostic notes, on their own lock so the feed reads them while a command list runs
+#[derive(Default)]
+pub struct Notes(Mutex<Vec<String>>);
+
+impl Notes {
+    pub fn push(&self, line: String) {
+        let mut notes = self.0.lock().unwrap();
+        if notes.len() < NOTES {
+            notes.push(line);
+        }
+    }
+}
+/// a command list this slow is noted
+const SLOW_LIST_NOTE_MS: u128 = 250;
 /// a draw shape is noted again with other constants this many times
 const SHAPE_REPEATS: u32 = 6;
 
@@ -106,7 +121,7 @@ struct Inner {
     log: Vec<String>,
     /// diagnostic notes (3DS-W5c): one line per new draw shape and per new geometry set-up, read
     /// by the front end's feed (`notes_since`)
-    notes: Vec<String>,
+    notes: std::sync::Arc<Notes>,
     /// draw shapes already noted (structure key -> times noted with other constants)
     shapes: std::collections::HashMap<u64, u32>,
     /// the GPU external registers written through WriteHWRegs (offset -> value)
@@ -118,6 +133,7 @@ struct Inner {
 
 pub struct Gpu {
     inner: Mutex<Inner>,
+    notes: std::sync::Arc<Notes>,
     pub device: String,
 }
 
@@ -132,9 +148,7 @@ impl Inner {
         self.gaps.push((line, 1));
     }
     fn note(&mut self, line: String) {
-        if self.notes.len() < NOTES {
-            self.notes.push(line);
-        }
+        self.notes.push(line);
     }
 
     /// notes a draw whose shape (target, stages, blend, textures' formats, geometry, lighting) was
@@ -187,12 +201,15 @@ impl Gpu {
         } else {
             (None, "none".to_owned(), Some("gpu3ds: no Vulkan executor in this run: draws not executed".to_owned()))
         };
+        let notes: std::sync::Arc<Notes> = Default::default();
+        let mut pica = gx::Pica::default();
+        pica.notes = Some(notes.clone());
         let mut inner = Inner {
-            pica: gx::Pica::default(),
+            pica,
             vk,
             gaps: Vec::new(),
             log: Vec::new(),
-            notes: Vec::new(),
+            notes: notes.clone(),
             shapes: Default::default(),
             hw: Default::default(),
             screens: Default::default(),
@@ -202,7 +219,7 @@ impl Gpu {
         if let Some(gap) = gap {
             inner.gap(gap);
         }
-        Gpu { inner: Mutex::new(inner), device }
+        Gpu { inner: Mutex::new(inner), notes, device }
     }
 
     /// GX command 1: runs a command list; returns the interrupts it raised (P3D per `0x010`)
@@ -233,6 +250,9 @@ impl Gpu {
             for e in vk.shader_errors.drain(..) {
                 inner.gaps.push((format!("gpu3ds: {e}"), 1));
             }
+            for line in vk.slow_pipelines.drain(..) {
+                inner.notes.push(line);
+            }
             let slow: Vec<String> = vk.slow.drain(..).collect();
             for line in slow {
                 inner.say(line);
@@ -242,12 +262,16 @@ impl Gpu {
         // 3DS-W5b: where a slow list's time went (the list holds the calling guest thread)
         let total = began.elapsed();
         if total.as_millis() >= 10 {
-            inner.say(format!(
-                "command list {address:#x}: {} ms (parse + vertex/texture decode {} ms, Vulkan {} ms)",
+            let line = format!(
+                "command list {address:#x}: {} ms, {count} draws (parse + vertex/texture decode + geometry {} ms, Vulkan {} ms)",
                 total.as_millis(),
                 parsed.as_millis(),
                 (total - parsed).as_millis()
-            ));
+            );
+            if total.as_millis() >= SLOW_LIST_NOTE_MS {
+                inner.note(line.clone());
+            }
+            inner.say(line);
         }
         irqs
     }
@@ -337,9 +361,9 @@ impl Gpu {
 
     /// the notes from `from` on, and the index to ask from next
     pub fn notes_since(&self, from: usize) -> (Vec<String>, usize) {
-        let inner = self.inner.lock().unwrap();
-        let from = from.min(inner.notes.len());
-        (inner.notes[from..].to_vec(), inner.notes.len())
+        let notes = self.notes.0.lock().unwrap();
+        let from = from.min(notes.len());
+        (notes[from..].to_vec(), notes.len())
     }
 
     pub fn log(&self) -> Vec<String> {

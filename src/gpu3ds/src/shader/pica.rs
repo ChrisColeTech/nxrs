@@ -239,6 +239,44 @@ pub fn instruction(pc: u32, word: u32, descs: &[u32]) -> String {
     out
 }
 
+/// the instructions control can reach from `entry` (3DS-W5c: titles upload the whole 512-word
+/// program memory with several programs in it; translating every word made the driver spend ~2 s
+/// on each pipeline). Branch targets, both sides of IF/CALL/JMP, loop bodies and the words after
+/// them are followed; END stops a path.
+pub fn reachable(code: &[u32], entry: u32) -> Vec<bool> {
+    let mut seen = vec![false; code.len()];
+    let mut work = vec![entry as usize];
+    while let Some(pc) = work.pop() {
+        if pc >= code.len() || seen[pc] {
+            continue;
+        }
+        seen[pc] = true;
+        let word = code[pc];
+        let opcode = word >> 26;
+        let flow_dst = ((word >> 10) & 0xFFF) as usize;
+        let num = (word & 0xFF) as usize;
+        match opcode {
+            0x22 => {}
+            0x24..=0x26 => work.extend([flow_dst, pc + 1]),
+            0x27 | 0x28 => work.extend([pc + 1, flow_dst, flow_dst + num]),
+            0x29 => work.extend([pc + 1, flow_dst + 1]),
+            0x2C | 0x2D => work.extend([flow_dst, pc + 1]),
+            _ => work.push(pc + 1),
+        }
+    }
+    seen
+}
+
+/// the program with the words control cannot reach cleared and the trailing ones cut (the shader
+/// key: two programs in the same memory with the same reachable code share a translation)
+pub fn trim(code: &[u32], entry: u32) -> Vec<u32> {
+    let live = reachable(code, entry);
+    let mut out: Vec<u32> = code.iter().zip(&live).map(|(&w, &l)| if l { w } else { 0 }).collect();
+    let end = live.iter().rposition(|&l| l).map_or(0, |i| i + 1);
+    out.truncate(end.max(1));
+    out
+}
+
 /// the semantic slots a key routes: (semantic id, output register, component)
 pub fn semantic_routes(key: &VsKey) -> Vec<(u32, u32, usize)> {
     let mut routes = Vec::new();
@@ -288,8 +326,11 @@ void main() {{
 ",
         key.entry
     );
+    let live = reachable(&key.code, key.entry);
     for (pc, &word) in key.code.iter().enumerate() {
-        let _ = writeln!(out, "        case {pc}: {{ {} break; }}", instruction(pc as u32, word, &key.desc));
+        if live[pc] {
+            let _ = writeln!(out, "        case {pc}: {{ {} break; }}", instruction(pc as u32, word, &key.desc));
+        }
     }
     out.push_str("        default: { pc = -1; break; }\n        }\n    }\n");
     // route the outputs to their semantics

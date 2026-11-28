@@ -1,0 +1,18 @@
+# Sonic Generations (3DS), Green Hill ACT 1: run right (circle pad), jump (A), stop, spin dash (hold Down,
+# press A three times, release Down), boost right (Y), run on. Switch bits as the 3DS front end maps them.
+# ms buttons(hex: A=1 B=2 X=4 Y=8 Down=8000) lx ly rx ry
+0 0 32767 0 0 0
+3000 1 32767 0 0 0
+3300 0 32767 0 0 0
+6000 0 0 0 0 0
+6500 8000 0 0 0 0
+7000 8001 0 0 0 0
+7200 8000 0 0 0 0
+7500 8001 0 0 0 0
+7700 8000 0 0 0 0
+8000 8001 0 0 0 0
+8200 8000 0 0 0 0
+8800 0 0 0 0 0
+11000 8 32767 0 0 0
+14000 0 32767 0 0 0
+16000 0 0 0 0 0

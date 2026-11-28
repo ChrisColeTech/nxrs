@@ -18,6 +18,10 @@ const STAGING_BYTES: u64 = 64 << 20;
 const READBACK_BYTES: u64 = 8 << 20;
 const COLOR: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
+/// texture images kept across passes before the idle ones are dropped
+const TEXTURE_IMAGES: usize = 768;
+/// a texture image no pass used for this many passes is idle
+const TEXTURE_IDLE_PASSES: u64 = 240;
 
 struct Buffer {
     buffer: vk::Buffer,
@@ -57,6 +61,9 @@ pub struct Vk {
     samplers: HashMap<u32, vk::Sampler>,
     dummy: Image,
     depths: HashMap<(u32, u32, u32), DepthTarget>,
+    /// sampled textures by (address, format, width, height, content hash), with the pass that
+    /// last used each
+    images: HashMap<(u32, u32, u32, u32, u64), (Image, u64)>,
     /// memory fills seen before their depth target existed: (start, end, value)
     fills: Vec<(u32, u32, u32)>,
     pass: Vec<Draw>,
@@ -66,6 +73,8 @@ pub struct Vk {
     pub shader_errors: Vec<String>,
     /// slow passes, named (3DS-W5b)
     pub slow: Vec<String>,
+    /// pipelines that took long to build, named (3DS-W5c)
+    pub slow_pipelines: Vec<String>,
 }
 
 // SAFETY: the executor is only used behind the Gpu's mutex; the raw mapped pointers belong to
@@ -203,6 +212,7 @@ impl Vk {
             samplers: HashMap::new(),
             dummy,
             depths: HashMap::new(),
+            images: HashMap::new(),
             fills: Vec::new(),
             pass: Vec::new(),
             name,
@@ -210,6 +220,7 @@ impl Vk {
             draws: 0,
             shader_errors: Vec::new(),
             slow: Vec::new(),
+            slow_pipelines: Vec::new(),
         };
         // the dummy texture: one transparent black texel, shader-readable
         vk.begin()?;
@@ -311,12 +322,24 @@ impl Vk {
         if let Some(&p) = self.pipelines.get(&key) {
             return (p != vk::Pipeline::null()).then_some(p);
         }
+        let began = std::time::Instant::now();
         let vs = self.module(vs_key, || pica::vertex_glsl(&draw.vs), naga::ShaderStage::Vertex);
+        let vs_ms = began.elapsed().as_millis();
         let fsm = self.module(fs_key, || tev::fragment_glsl(&draw.fs), naga::ShaderStage::Fragment);
+        let fs_ms = began.elapsed().as_millis() - vs_ms;
         let pipeline = match (vs, fsm) {
             (Some(vs), Some(fsm)) => unsafe { self.create_pipeline(vs, fsm, draw) },
             _ => None,
         };
+        let total = began.elapsed().as_millis();
+        if total >= 50 && self.slow_pipelines.len() < 200 {
+            self.slow_pipelines.push(format!(
+                "pipeline {key:016x}: {total} ms (vertex GLSL->SPIR-V {vs_ms} ms for {} words, fragment {fs_ms} ms{}, driver {} ms)",
+                draw.vs.code.len(),
+                if draw.fs.lighting.is_some() { " lit" } else { "" },
+                total - vs_ms - fs_ms
+            ));
+        }
         self.pipelines.insert(key, pipeline.unwrap_or(vk::Pipeline::null()));
         pipeline
     }
@@ -433,7 +456,18 @@ impl Vk {
                 for unit in 0..3 {
                     s[unit] = match &d.textures[unit] {
                         Some(t) => self.sampler(t),
-                        None => self.sampler(&Texture { address: 0, format: 0, width: 1, height: 1, rgba: vec![], mag_linear: false, min_linear: false, wrap_s: 0, wrap_t: 0 }),
+                        None => self.sampler(&Texture {
+                            address: 0,
+                            format: 0,
+                            width: 1,
+                            height: 1,
+                            hash: 0,
+                            rgba: Default::default(),
+                            mag_linear: false,
+                            min_linear: false,
+                            wrap_s: 0,
+                            wrap_t: 0,
+                        }),
                     };
                 }
                 s
@@ -469,17 +503,19 @@ impl Vk {
             barrier(&device, cmd, depth.image.image, ds, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             depth.initialized = true;
         }
-        // textures: decoded RGBA -> staging -> images
-        let mut transient: Vec<Image> = Vec::new();
+        // textures: decoded RGBA -> staging -> images, kept across passes per content (3DS-W5c:
+        // every pass re-created and re-uploaded every texture it sampled)
+        let transient: Vec<Image> = Vec::new();
         let mut views: Vec<[vk::ImageView; 3]> = Vec::new();
-        let mut cache: HashMap<(u32, u32, u32, u32), vk::ImageView> = HashMap::new();
+        let pass_number = self.passes;
         for d in draws {
             let mut v = [self.dummy.view; 3];
             for unit in 0..3 {
                 let Some(t) = &d.textures[unit] else { continue };
-                let key = (t.address, t.format, t.width, t.height);
-                if let Some(&view) = cache.get(&key) {
-                    v[unit] = view;
+                let key = (t.address, t.format, t.width, t.height, t.hash);
+                if let Some((image, used)) = self.images.get_mut(&key) {
+                    *used = pass_number;
+                    v[unit] = image.view;
                     continue;
                 }
                 let bytes = t.rgba.len() as u64;
@@ -492,9 +528,8 @@ impl Vk {
                 copy_to_image(&device, cmd, self.staging.buffer, staging_used, image.image, t.width, t.height, vk::ImageAspectFlags::COLOR);
                 barrier(&device, cmd, image.image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                 staging_used = (staging_used + bytes).next_multiple_of(16);
-                cache.insert(key, image.view);
                 v[unit] = image.view;
-                transient.push(image);
+                self.images.insert(key, (image, pass_number));
             }
             views.push(v);
         }
@@ -680,6 +715,17 @@ impl Vk {
         for image in transient {
             destroy_image(&device, image);
         }
+        // the texture images no pass used for a while go when there are many (the pass waited, so
+        // none is in flight)
+        if self.images.len() > TEXTURE_IMAGES {
+            let keep_from = pass_number.saturating_sub(TEXTURE_IDLE_PASSES);
+            let stale: Vec<_> = self.images.iter().filter(|(_, (_, used))| *used < keep_from).map(|(k, _)| *k).collect();
+            for key in stale {
+                if let Some((image, _)) = self.images.remove(&key) {
+                    destroy_image(&device, image);
+                }
+            }
+        }
         result
     }
 }
@@ -690,6 +736,9 @@ impl Drop for Vk {
             let _ = self.device.device_wait_idle();
             for (_, d) in self.depths.drain() {
                 destroy_image(&self.device, d.image);
+            }
+            for (_, (image, _)) in self.images.drain() {
+                destroy_image(&self.device, image);
             }
             for (_, p) in self.pipelines.drain() {
                 self.device.destroy_pipeline(p, None);

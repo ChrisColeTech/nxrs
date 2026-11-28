@@ -50,7 +50,10 @@ pub struct Texture {
     pub format: u32,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    /// the guest bytes' content hash (`content_hash`): with the address, format and size, the
+    /// identity of the decoded image (`Pica::decoded`, the executor's image cache)
+    pub hash: u64,
+    pub rgba: Arc<Vec<u8>>,
     pub mag_linear: bool,
     pub min_linear: bool,
     pub wrap_s: u32,
@@ -125,8 +128,12 @@ pub struct Pica {
     pub fog_lut: [u32; 128],
     /// the tables converted for the shaders, rebuilt after a write (`light::TABLES` ids)
     tables: Vec<Option<Table>>,
+    /// decoded textures: (address, format, width, height) -> (content hash, RGBA)
+    decoded: std::collections::HashMap<(u32, u32, u32, u32), (u64, Arc<Vec<u8>>)>,
     pub draws: u64,
     pub lists: u64,
+    /// the GPU's diagnostic notes (slow geometry draws)
+    pub notes: Option<Arc<crate::Notes>>,
 }
 
 impl Default for Pica {
@@ -141,8 +148,10 @@ impl Default for Pica {
             luts: vec![[0; 256]; 24],
             fog_lut: [0; 128],
             tables: vec![None; light::TABLES],
+            decoded: Default::default(),
             draws: 0,
             lists: 0,
+            notes: None,
         }
     }
 }
@@ -353,7 +362,7 @@ impl Pica {
         }
         let code_len = self.vs.code_len.max(1);
         let mut vs = VsKey {
-            code: self.vs.code[..code_len].to_vec(),
+            code: crate::shader::pica::trim(&self.vs.code[..code_len], self.unit_reg(regs::SH_ENTRY) & 0xFFFF),
             desc: self.vs.desc.clone(),
             entry: self.unit_reg(regs::SH_ENTRY) & 0xFFFF,
             output_mask: self.unit_reg(regs::SH_OUTPUT_MASK) & 0xFFFF,
@@ -365,7 +374,25 @@ impl Pica {
             // the geometry shader: the vertex and geometry programs on the CPU (`gs.rs`)
             let mut setup = self.gs_setup();
             let unit = interp::Unit { code: &vs.code, desc: &vs.desc, entry: vs.entry, uniforms: &uniforms };
+            let began = std::time::Instant::now();
+            if let (Some(notes), true) = (&self.notes, per_index.len() >= 4096) {
+                notes.push(format!("gs draw of {} vertices (mode {}) starting", per_index.len(), setup.mode));
+            }
             let (vertices, stats) = gs::run(&unit, vs.output_mask, &mut setup, &per_index, &indices, topology);
+            let spent = began.elapsed();
+            if let (Some(notes), true) = (&self.notes, spent.as_millis() >= 20) {
+                notes.push(format!(
+                    "gs draw: {} vertices, mode {}, {} ms ({} runs, {} emits, {} triangles; vs {} words, gs {} words)",
+                    per_index.len(),
+                    setup.mode,
+                    spent.as_millis(),
+                    stats.invocations,
+                    stats.emitted,
+                    stats.triangles,
+                    vs.code.len(),
+                    setup.code.len()
+                ));
+            }
             // b15 stays set after the draw's invocations, as the unit's uniform does
             if stats.invocations > 0 {
                 self.regs[(regs::GS_BASE + regs::SH_BOOL) as usize] |= 0x8000;
@@ -406,12 +433,27 @@ impl Pica {
             }
             let mut data = vec![0u8; tex::texture_size(format, width, height)];
             guest.read(address, &mut data);
+            // decoded once per content: the same address, format, size and bytes reuse the image
+            let hash = content_hash(&data);
+            let key = (address, format, width, height);
+            let rgba = match self.decoded.get(&key) {
+                Some((h, rgba)) if *h == hash => rgba.clone(),
+                _ => {
+                    let rgba = Arc::new(tex::decode_texture(format, width, height, &data));
+                    if self.decoded.len() >= DECODED_TEXTURES {
+                        self.decoded.clear();
+                    }
+                    self.decoded.insert(key, (hash, rgba.clone()));
+                    rgba
+                }
+            };
             textures[unit] = Some(Texture {
                 address,
                 format,
                 width,
                 height,
-                rgba: tex::decode_texture(format, width, height, &data),
+                hash,
+                rgba,
                 mag_linear: params & 2 != 0,
                 min_linear: params & 4 != 0,
                 wrap_s: (params >> 12) & 7,
@@ -534,6 +576,23 @@ impl Pica {
         let tables = ids.into_iter().map(|id| (id, self.table(id))).collect();
         Draw { vertices, vs, uniforms, fs, frag, textures, raster, target, missing, tables, topology, gs: gs_ran, gs_line }
     }
+}
+
+/// at most this many decoded textures are kept (all dropped when full)
+const DECODED_TEXTURES: usize = 2048;
+
+/// a 64-bit hash of a texture's guest bytes (8 bytes a step, multiply-rotate mixing)
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x51_7CC1_B727_220A_95);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7CC1_B727_220A_95);
+    }
+    h
 }
 
 /// an RGBA byte word (r in bits 0-7) as floats
