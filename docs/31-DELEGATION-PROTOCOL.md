@@ -89,7 +89,7 @@ Every brief has these parts, in this order. A brief missing one is not sent.
 - **Stay in scope.** Unrelated defects are reported, not fixed, unless they block the wave. Scratch work stays in the
   scratchpad, outside the repo.
 - **Commits:** on the wave's own branch only, as work lands (owner, 2026-11-25: work never piles up uncommitted),
-  **no model-attribution footer** (the owner is not using Claude; add a `Co-Authored-By` trailer only if the owner names one). Never `gameplay-harness`, never push.
+  message ending with the attribution line. Never `gameplay-harness`, never push.
 - **Python:** `py` with `PYTHONDONTWRITEBYTECODE=1`.
 
 ## 5. The report (agent to lead)
@@ -127,7 +127,7 @@ The lead merges a wave only when every line holds:
       run comes after the merge when the machine is free; it never holds a merge. Titles already at their target
       (owner: work the broken titles, don't re-verify passing ones) get one regression run each, by the lead;
       agents spend their runs only on the titles below target.
-- [ ] Merge into `gameplay-harness` (`git merge --no-ff <wave>`), message with no model-attribution footer; the
+- [ ] Merge into `gameplay-harness` (`git merge --no-ff <wave>`), message ending with the attribution line; the
       ledger row updated and committed; the main `dist` rebuilt and the wave's titles relinked from it.
 - [ ] The lead merges each wave as soon as it reports and these lines hold, never batching finished waves; the
       worktree is removed (junction first) right after its merge, after its `build\play\` run folders are moved

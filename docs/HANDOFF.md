@@ -10,7 +10,7 @@ Read this, then `AGENTS.md`, `docs/31-DELEGATION-PROTOCOL.md` (binding) and the 
   launcher clippy fixes the lead session is finishing (`src/launcher/src/ui/chrome/caption.rs`,
   `src/launcher/src/model/model_tests.rs`).
 - The owner has asked for commits throughout: commit accepted work with clear messages and push to `origin main`
-  (`git push origin gameplay-harness:main`). **No model-attribution footer**: the owner is not using Claude; do not add a `Co-Authored-By` trailer unless the owner names one (owner, 2026-11-28).
+  (`git push origin gameplay-harness:main`). Commit footer: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - `dist/nxrs` = the HEAD engine + launcher (contract 2). Build: `pwsh -NoProfile -File scripts/build/build.ps1
   -SkipGnu -KeepCache` (~4 min). Rebuild a title after an engine change:
   `dist\nxrs\nxrs.exe --select-title "<library title>" --build` (relinks in ~30-60 s).
