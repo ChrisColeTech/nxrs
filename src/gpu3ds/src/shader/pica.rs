@@ -294,7 +294,7 @@ pub fn semantic_routes(key: &VsKey) -> Vec<(u32, u32, usize)> {
 }
 
 /// how many nested CALLs the structured translation inlines
-const CALL_DEPTH: u32 = 8;
+const CALL_DEPTH: u32 = 32;
 
 /// the flow condition of a jump/call/if word as GLSL (`None`: not a conditional form)
 fn flow_test(opcode: u32, word: u32) -> String {
@@ -411,9 +411,10 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
                     // out of the region: the code from the target runs to END (an escape)
                     // the PICA compares the pc with the top frame's end only (Azahar
                     // `shader_interpreter.cpp`): the frame just left is the one that matters
-                    let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
-                    region(out, key, dst, usize::MAX, 0, depth, budget, &mut vec![end])?;
-                    out.push_str("} ");
+                    // The tail is one function a target, called from every escape to it (inlined,
+                    // Sonic's skinning program blew past any size bound)
+                    let name = escape_function(key, dst, end, budget)?;
+                    let _ = write!(out, "if ({}) {{ {name}(); return; }} ", flow_test(opcode, word));
                     pc += 1;
                 }
             }
@@ -436,12 +437,65 @@ pub fn structured(key: &VsKey) -> Option<String> {
     structure(key).ok()
 }
 
-/// the structured body, or why the program does not nest (the notes say it)
+/// the escape tails of the program being translated: finished (address, body) in the order they
+/// were finished (callees first), and the ones being emitted (a tail that escapes to itself is
+/// recursion GLSL cannot express)
+#[derive(Default)]
+struct Escapes {
+    done: Vec<(usize, String)>,
+    open: Vec<usize>,
+}
+
+thread_local! {
+    static ESCAPES: std::cell::RefCell<Escapes> = Default::default();
+}
+
+/// the function running the code from `dst` to END (made once a program)
+fn escape_function(key: &VsKey, dst: usize, left: usize, budget: &mut usize) -> Result<String, String> {
+    let name = format!("esc_{dst}");
+    let state = ESCAPES.with(|e| {
+        let e = e.borrow();
+        if e.done.iter().any(|(a, _)| *a == dst) {
+            Some(true)
+        } else if e.open.contains(&dst) {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    match state {
+        Some(true) => return Ok(name),
+        Some(false) => return Err(format!("an escape to {dst} inside its own tail")),
+        None => {}
+    }
+    ESCAPES.with(|e| e.borrow_mut().open.push(dst));
+    let mut body = String::new();
+    let r = region(&mut body, key, dst, usize::MAX, 0, 0, budget, &mut vec![left]);
+    ESCAPES.with(|e| {
+        let mut e = e.borrow_mut();
+        e.open.retain(|&a| a != dst);
+        if r.is_ok() {
+            e.done.push((dst, body));
+        }
+    });
+    r.map(|_| name)
+}
+
+/// the structured program text (the escape tails' functions, then `prog`), or why the program
+/// does not nest (the notes say it)
 pub fn structure(key: &VsKey) -> Result<String, String> {
+    ESCAPES.with(|e| *e.borrow_mut() = Escapes::default());
     let mut out = String::new();
     let mut budget = key.code.len() * 8 + 1024;
-    region(&mut out, key, key.entry as usize, usize::MAX, 0, 0, &mut budget, &mut Vec::new())?;
-    Ok(out)
+    let r = region(&mut out, key, key.entry as usize, usize::MAX, 0, 0, &mut budget, &mut Vec::new());
+    let escapes = ESCAPES.with(|e| std::mem::take(&mut *e.borrow_mut()));
+    r?;
+    let mut text = String::new();
+    for (address, body) in escapes.done {
+        let _ = writeln!(text, "void esc_{address}() {{ {body}}}");
+    }
+    let _ = write!(text, "void prog() {{ {out}}}");
+    Ok(text)
 }
 
 const HELPERS: &str = "float sm(float a, float b) { float p = a * b; return (isnan(p) && !isnan(a) && !isnan(b)) ? 0.0 : p; }
@@ -480,7 +534,7 @@ pub fn structured_glsl(key: &VsKey) -> Option<String> {
         let _ = write!(
             out,
             "vec4 v[16]; vec4 r[16]; vec4 o[16]; ivec2 a0; int aL; bvec2 cond;
-void prog() {{ {body}}}
+{body}
 void main() {{
     for (int i = 0; i < 16; i++) {{ v[i] = data[pc_.vbase + uint(gl_VertexIndex) * 16u + uint(i)]; r[i] = vec4(0.0); o[i] = vec4(0.0, 0.0, 0.0, 1.0); }}
     a0 = ivec2(0); aL = 0; cond = bvec2(false);

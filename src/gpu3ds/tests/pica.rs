@@ -226,7 +226,7 @@ fn control_flow_and_every_alu_opcode_compile() {
     assert!(body.contains("for (int it = 0; it < 256; it++) {") && body.contains("if (it >= li.x) { break; } aL += li.z;"), "LOOP: {body}");
     assert!(body.contains("{ break; }"), "BREAKC inside the loop: {body}");
     assert!(body.contains("if (!((ub(0) == true))) {"), "JMPU forward as a skipped block: {body}");
-    assert!(body.ends_with("return; "), "END: {body}");
+    assert!(body.ends_with("return; }"), "END: {body}");
     let switch = pica::switch_glsl(&k);
     gpu3ds::shader::compile(&switch, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{switch}"));
 }
@@ -246,18 +246,20 @@ fn a_program_that_does_not_nest_keeps_the_switch() {
     let jmpu_out = |to: u32| (0x2D << 26) | (to << 10);
     let tail = key(vec![(0x24 << 26) | (3 << 10) | 3, mov(2, 2), END, mov(0, 0), jmpu_out(7), mov(1, 1), END, mov(2, 0), END]);
     let body = pica::structured(&tail).unwrap_or_else(|| panic!("{:?}", pica::structure(&tail)));
-    assert!(body.starts_with("if (true) { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } if ((ub(0) == true)) { "), "{body}");
-    assert!(body.contains("o[2].xyzw = t_.xyzw; } return; } "), "the escape runs the tail to END: {body}");
+    assert!(body.contains("void prog() { if (true) { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } if ((ub(0) == true)) { esc_7(); return; } "), "{body}");
+    assert!(body.starts_with("void esc_7() { { vec4 t_ = (v[0].xyzw); o[2].xyzw = t_.xyzw; } return; }"), "the escape runs the tail to END, once: {body}");
     gpu3ds::shader::compile(&pica::vertex_glsl(&tail), naga::ShaderStage::Vertex).unwrap();
     // an escape from a subroutine called inside a loop runs past the loop's end to END: the PICA
     // compares the pc only with the top frame (the call), so the loop frame never pops
     let in_loop = key(vec![(0x29 << 26) | (6 << 10), (0x24 << 26) | (4 << 10) | 1, mov(2, 2), mov(1, 1), jmpu_out(6), mov(0, 0), mov(1, 1), END]);
     let body = pica::structured(&in_loop).unwrap_or_else(|| panic!("{:?}", pica::structure(&in_loop)));
-    assert!(body.contains("if ((ub(0) == true)) { { vec4 t_ = (v[1].xyzw); o[1].xyzw = t_.xyzw; } return; }"), "{body}");
+    assert!(body.contains("if ((ub(0) == true)) { esc_6(); return; }"), "{body}");
+    assert!(body.contains("void esc_6() { { vec4 t_ = (v[1].xyzw); o[1].xyzw = t_.xyzw; } return; }"), "{body}");
+    gpu3ds::shader::compile(&pica::vertex_glsl(&in_loop), naga::ShaderStage::Vertex).unwrap();
     // a CALL to a subroutine: inlined at the call
     let call = key(vec![(0x24 << 26) | (3 << 10) | 1, mov(1, 1), END, mov(0, 0)]);
     let body = pica::structured(&call).unwrap();
-    assert!(body.starts_with("if (true) { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } } "), "{body}");
+    assert!(body.starts_with("void prog() { if (true) { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } } "), "{body}");
     let glsl = pica::vertex_glsl(&call);
     gpu3ds::shader::compile(&glsl, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
 }

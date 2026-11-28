@@ -181,9 +181,20 @@ fn debug_stall() {
 /// are drawn solid magenta with no depth test, culling or blending, to see where their triangles
 /// land (3DS-W5d: is the sky's geometry rasterised at all)
 fn debug_mark(shape: u64, draw: &mut gx::Draw) {
-    static MARK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let mark = MARK.get_or_init(|| u64::from_str_radix(std::env::var("GPU3DS_DEBUG_MARK").ok()?.trim(), 16).ok());
-    if *mark != Some(shape) {
+    static MARK: std::sync::OnceLock<Option<(u64, bool)>> = std::sync::OnceLock::new();
+    let mark = MARK.get_or_init(|| {
+        let v = std::env::var("GPU3DS_DEBUG_MARK").ok()?;
+        let (hash, mode) = v.trim().split_once(':').unwrap_or((v.trim(), ""));
+        Some((u64::from_str_radix(hash, 16).ok()?, mode == "nodepth"))
+    });
+    let Some((hash, nodepth)) = *mark else { return };
+    if hash != shape {
+        return;
+    }
+    // `<hash>:nodepth`: the draw as the title set it, only without the depth test
+    if nodepth {
+        draw.raster.depth_test = None;
+        draw.raster.depth_write = false;
         return;
     }
     let constant = shader::tev::Stage { sources: 0x0EEE_0EEE, operands: 0, ops: 0, scale: 0 };
