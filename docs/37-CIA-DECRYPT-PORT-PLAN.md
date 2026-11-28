@@ -1,7 +1,7 @@
 # 37 - 3DS CIA decrypt port plan (encrypted `.cia`/`.3ds` read + decrypt inside nxrs)
 
 **Status: plan, owner-directed 2026-11-28 (wave CIA-PLAN); independently reviewed 2026-11-28 and corrected; waves
-CIA-W0..W3 merged (2026-11-28), CIA-W4 (verification) next.** The
+CIA-W0..W4 merged (2026-11-28) - the decrypt track is closed.** The
 3DS port (`docs/36`) reads **decrypted** dumps only; its D2 decision ("decrypted dumps only, no key lane") is
 **superseded by this owner directive**: nxrs must read a retail `.cia` (and an encrypted `.3ds`/`.cxi`), decrypt
 it with the 3DS key set, and hand the decrypted NCCH to the existing `translator3ds` pipeline exactly as a
