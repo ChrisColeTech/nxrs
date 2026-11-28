@@ -137,6 +137,10 @@ pub struct Pica {
     /// microseconds in draw assembly (3DS-W5d profile): all of it, vertex gather, textures
     /// (read + hash + decode), the geometry stage on the CPU
     pub prof: [u64; 4],
+    /// textures already read and hashed in this command list (the guest's CPU cannot run while
+    /// a list is processed, so its bytes only change through `Guest::generation`) (3DS-W5d)
+    list_textures: std::collections::HashMap<(u32, u32, u32, u32), (u64, Arc<Vec<u8>>)>,
+    list_generation: u64,
 }
 
 impl Default for Pica {
@@ -156,6 +160,8 @@ impl Default for Pica {
             lists: 0,
             notes: None,
             prof: [0; 4],
+            list_textures: Default::default(),
+            list_generation: 0,
         }
     }
 }
@@ -171,6 +177,8 @@ impl Pica {
     /// runs a command list (physical address, byte size), following command-buffer jumps
     pub fn run_list(&mut self, guest: &dyn Guest, address: u32, bytes: u32, sink: &mut dyn FnMut(Event)) {
         self.lists += 1;
+        self.list_textures.clear();
+        self.list_generation = guest.generation();
         let mut words = read_words(guest, address, bytes);
         let mut at = 0usize;
         let mut jumps = 0;
@@ -441,20 +449,32 @@ impl Pica {
                 missing.push("texture with an invalid size");
                 continue;
             }
-            let mut data = vec![0u8; tex::texture_size(format, width, height)];
-            guest.read(address, &mut data);
-            // decoded once per content: the same address, format, size and bytes reuse the image
-            let hash = content_hash(&data);
             let key = (address, format, width, height);
-            let rgba = match self.decoded.get(&key) {
-                Some((h, rgba)) if *h == hash => rgba.clone(),
-                _ => {
-                    let rgba = Arc::new(tex::decode_texture(format, width, height, &data));
-                    if self.decoded.len() >= DECODED_TEXTURES {
-                        self.decoded.clear();
-                    }
-                    self.decoded.insert(key, (hash, rgba.clone()));
-                    rgba
+            let generation = guest.generation();
+            if generation != self.list_generation {
+                self.list_textures.clear();
+                self.list_generation = generation;
+            }
+            let (hash, rgba) = match self.list_textures.get(&key) {
+                Some((h, rgba)) => (*h, rgba.clone()),
+                None => {
+                    let mut data = vec![0u8; tex::texture_size(format, width, height)];
+                    guest.read(address, &mut data);
+                    // decoded once per content: the same address, format, size and bytes reuse the image
+                    let hash = content_hash(&data);
+                    let rgba = match self.decoded.get(&key) {
+                        Some((h, rgba)) if *h == hash => rgba.clone(),
+                        _ => {
+                            let rgba = Arc::new(tex::decode_texture(format, width, height, &data));
+                            if self.decoded.len() >= DECODED_TEXTURES {
+                                self.decoded.clear();
+                            }
+                            self.decoded.insert(key, (hash, rgba.clone()));
+                            rgba
+                        }
+                    };
+                    self.list_textures.insert(key, (hash, rgba.clone()));
+                    (hash, rgba)
                 }
             };
             textures[unit] = Some(Texture {

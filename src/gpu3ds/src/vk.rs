@@ -575,6 +575,7 @@ impl Vk {
             return (p != vk::Pipeline::null()).then_some(p);
         }
         let began = Instant::now();
+        let new_vs = !self.modules.contains_key(&vs_key);
         let vs = self.module(vs_key, || pica::vertex_glsl(&draw.vs), naga::ShaderStage::Vertex);
         let vs_ms = began.elapsed().as_millis();
         let fsm = self.module(fs_key, || tev::fragment_glsl(&draw.fs), naga::ShaderStage::Fragment);
@@ -585,6 +586,14 @@ impl Vk {
         };
         let total = began.elapsed().as_millis();
         self.profile.pipeline_us += us(began);
+        // 3DS-W5d: every new vertex program's form and its first pipeline's time (the stutter)
+        if new_vs && self.slow_pipelines.len() < 200 {
+            self.slow_pipelines.push(format!(
+                "vertex program {vs_key:016x}: {} words, {}, first pipeline {total} ms",
+                draw.vs.code.len(),
+                if pica::structured(&draw.vs).is_some() { "structured" } else { "switch" }
+            ));
+        }
         if total >= 50 && self.slow_pipelines.len() < 200 {
             self.slow_pipelines.push(format!(
                 "pipeline {key:016x}: {total} ms (vertex GLSL->SPIR-V {vs_ms} ms for {} words{}, fragment {fs_ms} ms{}, driver {} ms)",

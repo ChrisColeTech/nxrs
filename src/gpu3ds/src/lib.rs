@@ -22,6 +22,11 @@ use std::sync::Mutex;
 pub trait Guest {
     fn read(&self, address: u32, out: &mut [u8]);
     fn write(&self, address: u32, bytes: &[u8]);
+    /// changes whenever host-side work (a resident target's read-back) changed guest memory, so a
+    /// command list's per-list caches of guest bytes know to start over (3DS-W5d)
+    fn generation(&self) -> u64 {
+        0
+    }
 }
 
 /// the interrupts the GPU raises (GSP ids: PSC0 0, PSC1 1, PPF 4, P3D 5)
@@ -178,6 +183,7 @@ fn debug_stall() {
 struct Coherent<'a, 'b> {
     guest: &'a dyn Guest,
     vk: &'a std::cell::RefCell<&'b mut vk::Vk>,
+    writes: std::cell::Cell<u64>,
 }
 
 impl Guest for Coherent<'_, '_> {
@@ -189,6 +195,10 @@ impl Guest for Coherent<'_, '_> {
     fn write(&self, address: u32, bytes: &[u8]) {
         self.guest.write(address, bytes);
         self.vk.borrow_mut().written(address, address.saturating_add(bytes.len() as u32));
+        self.writes.set(self.writes.get() + 1);
+    }
+    fn generation(&self) -> u64 {
+        self.vk.borrow().profile.readbacks + self.writes.get()
     }
 }
 
@@ -418,7 +428,7 @@ impl Gpu {
             Some(vk) => {
                 vk.list += 1;
                 let cell = std::cell::RefCell::new(vk);
-                let coherent = Coherent { guest, vk: &cell };
+                let coherent = Coherent { guest, vk: &cell, writes: Default::default() };
                 inner.pica.run_list(&coherent, address, bytes, &mut |event| match event {
                     gx::Event::Draw(d) => {
                         count += 1;
