@@ -62,3 +62,47 @@ drawn, 3 route checks on route). Issue rows: D4, D6, D21, D22 (`32-REMAINING-WOR
   lands Sonic at a place that depends on the FPS.
 - The replay (`NXRS_INPUT_REPLAY`) is the shared `os` input module's (`src/os/src/input/script.rs`),
   wall-clock, used by every Switch scenario; it is out of this wave's scope.
+- The relink: `dist\nxrs\nxrs.exe --select-title "Sonic Generations (USA) Decrypted" --build` with
+  `NXRS_BUILD` = this worktree's `target\release\nxrs-build.exe`, `NXRS_TOOLCHAIN=msvc` and
+  `NXRS_ENGINE3DS_LIB` = its `target\release\nxfront3ds.lib` (environment only; the main dist has
+  no 3DS engine library, and without `msvc` nxrs-build looks for a gnu `libnxfront3ds.a`).
+
+## Outcome
+
+### Built
+
+1. **D21, the lost lives: the script, not a defect.** Diagnosis above (pinned facts): the deaths
+   are at one game position in every run after the speed-up, Sonic with no rings meeting the first
+   Motobug; the title's clock advances per rendered frame, so a wall-clock replay puts Sonic
+   elsewhere at each FPS. No missing draw (the Motobug, the Buzz Bomber and the block are drawn in
+   the shots before each death). Correction (`scripts/inputs/sonic3ds_run.txt`, the scenario's shots):
+   a route that does not depend on the speed. Every move is an attack (a spin dash first destroys
+   the Motobug wherever it walks; then a jump / homing attack every 0.8 s) and the run ends where it
+   began: right to 10 s, then left for 14 s (a boost on the way) over the stretch just cleared, to
+   the wall at the act's start, where Sonic stood 100 s unharmed in every run. Two intermediate
+   routes are evidence for that shape: stopping mid-level (`181935`) cost a life to a Crabmeat in
+   the idle tail; running on to the end (`182847`) met spikes with no rings.
+2. **D4, the PPF copy engine on the GPU** (`shader/transfer.rs`, `vk.rs`, `lib.rs`). A compute
+   shader computes a display transfer's output bytes straight from the resident target (one
+   invocation per output word: the output pixel's scale block of input pixels, read where the CPU
+   path reads them in guest memory, input-format quantised, encoded in the output format), into the
+   read-back buffer; the CPU copies them to the output. It runs when the transfer's input is one
+   dirty resident target it can read exactly (`Params::display_transfer`: input at the target's
+   address and inside it, tiled, in the target's format, output not over the target); the target
+   stays dirty (no read-back). Every remaining read-back (the texture copy of the top target, the
+   LCD, cache invalidates) is encoded by the same shader (`Params::encode`), so the CPU's
+   per-pixel encode is gone (read-back CPU time 42-45 -> 3 ms/s). Sonic: the two LCD transfers per
+   frame (~55/s) run on the GPU.
+3. **D4, vertex gather** (`vertex.rs`): attribute-major, the format a constant per attribute
+   (`fill::<F>`), instead of a per-vertex, per-attribute, per-component `match`: 82 -> 68 ms/s.
+4. **D4, recording** (`vk.rs`): dynamic state (viewport, scissor, cull, depth, stencil, blend
+   constants) set only when it changes within a pass, front face once a pass, push constants
+   without an allocation per draw.
+5. **D6, cold skinning compiles** (`vk.rs`, `pica.rs`). Pipelines of switch-form vertex programs
+   (the four 462-471-word skinning programs) build on a worker thread (`pipeline_worker`: GLSL ->
+   SPIR-V and the driver's build, its own `ash::Device` clone). Until one is done its draws are
+   still drawn: the vertex program runs on the CPU (`interp::run`, the GLSL's semantics) and a
+   stand-in pipeline (the precomputed-outputs vertex shader `pica::precomputed_glsl`, keyed only by
+   the output routing, plus the draw's own fragment shader and blend) draws them. No draw waits
+   for, or skips, the slow build; the guest thread pays only the CPU vertices of those draws until
+   the worker finishes. Structured programs keep the synchronous build (50-120 ms cold).
