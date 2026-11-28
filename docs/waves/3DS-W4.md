@@ -214,6 +214,13 @@ W3, `NXGFX_GPU=1`, 20 s.
   LCD framebuffer at `0x18300000` was never written. No menu pixels exist yet.
 - **Input:** the HID ring was published 1,191 times and all 5 script steps applied, but the title
   stops before any loop that reads the pad: **unproven** (as in W3).
+- **Observed, not diagnosed:** around the DSP calls, thread 3 (the title's GSP interrupt thread,
+  whose P3D/PPF branch `0x46DD30` is not in the recompiled set: 23 new hints in
+  `discovered.tsv`) starts re-entering the interpreter at `0x46DD30` (4.8M misses at that one
+  site in the run, registers unchanged per entry, thread budget 0 at the end). That branch then
+  takes the title's lock at `0x46DD44` (`ldrex`/`strex`); a lock left held by the faulted main
+  thread would explain a spin, but no probe shows it yet. It matters again after W5; the
+  next run should rebuild the DLL with the hints so the branch is recompiled.
 
 ### Gaps (remaining)
 
