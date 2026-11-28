@@ -35,6 +35,31 @@ fn arm_data_processing() {
     assert_eq!(machine.ctx.z, 0);
 }
 
+/// 3DS-W5b: data processing with an immediate whose bits[7:4] look like the multiply/swap
+/// (1001) or extra load/store (1x11, 11x1) patterns; those spaces are bit 25 = 0 only. Sonic's
+/// GSP queue pop at 0x46DCC8 (`bic r1, r1, #0xFF`) was refused before the fix and its thread
+/// re-entered the interpreter at that pc 16M times.
+#[test]
+fn arm_immediates_are_not_the_extra_load_store_space() {
+    let mut machine = setup();
+    run_arm(
+        &mut machine,
+        &[
+            0xE3E0_1000, // mvn r1, #0              ; 0xFFFFFFFF
+            0xE3C1_10FF, // bic r1, r1, #0xFF        ; 0xFFFFFF00
+            0xE3A0_20FF, // mov r2, #0xFF
+            0xE202_3099, // and r3, r2, #0x99        ; bits[7:4] = 1001
+            0xE382_40BB, // orr r4, r2, #0xBB        ; 1011
+            0xE222_50DD, // eor r5, r2, #0xDD        ; 1101
+            0xE12F_FF1E, // bx lr
+        ],
+    );
+    assert_eq!(machine.ctx.r[1], 0xFFFF_FF00);
+    assert_eq!(machine.ctx.r[3], 0x99);
+    assert_eq!(machine.ctx.r[4], 0xFF);
+    assert_eq!(machine.ctx.r[5], 0x22);
+}
+
 /// shifts: immediate forms with carry outs, register-controlled amounts, rrx
 #[test]
 fn arm_shifts_and_carry() {

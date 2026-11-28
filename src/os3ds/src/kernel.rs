@@ -69,6 +69,19 @@ fn signal_probe(process: &Process3ds, ctx: &mut Context, number: u32) -> bool {
                 }
             }
         };
+        // 3DS-W5b diagnostics: NXRS3DS_FIND=<hex handle> names, at the handle's first
+        // signal/clear, every word of the title's data/bss that holds it (where to watch)
+        if first && std::env::var("NXRS3DS_FIND").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()) == Some(handle) {
+            let mut found = Vec::new();
+            let mut address = 0x0040_0000u32;
+            while address < 0x0080_0000 && found.len() < 16 {
+                if process.memory.read32(address) == handle {
+                    found.push(format!("{address:#x}"));
+                }
+                address += 4;
+            }
+            host.say(format!("find {handle:#x}: {}", found.join(" ")));
+        }
         if ok && first {
             host.say(line);
         } else if ok {

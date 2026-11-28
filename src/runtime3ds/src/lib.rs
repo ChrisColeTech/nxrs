@@ -552,16 +552,22 @@ impl Process3ds {
         {
             let mut run = thread.state.lock().unwrap();
             run.waiting = waiting;
+            run.woke_by = None;
         }
+        self.park_set(&thread, ns)
+    }
+
+    /// parks a thread whose wait the caller already recorded (under the kernel lock, so no
+    /// signal can fall between the check and the park); the object that woke it, or `None`
+    fn park_set(&self, thread: &GuestThread, ns: Option<u64>) -> Option<u32> {
         self.scheduler.block_enter();
-        let timeout = ns.map(|ns| {
-            // the guest sleeps in nanoseconds; a slice of host time stands in for them
-            std::time::Duration::from_nanos(ns.min(2_000_000_000) as u64 / 100)
-        });
+        // 3DS-W5b: the guest's nanoseconds are host nanoseconds (W2-W5 waited 1/100 of them,
+        // capped at 2 s: a 16 ms frame wait timed out after 160 us)
+        let timeout = ns.map(std::time::Duration::from_nanos);
         // parked inside a slice: the core goes to the other threads until the wait ends
         self.core.release();
         let woke = thread.park_until(timeout);
-        self.core.acquire();
+        self.core.acquire(thread.priority.load(Ordering::Relaxed));
         self.scheduler.block_leave();
         let mut run = thread.state.lock().unwrap();
         run.waiting = Waiting::None;
@@ -692,37 +698,57 @@ impl Process3ds {
         handle
     }
 
+    /// svc SignalEvent (Azahar `Event::Signal` + `WakeupAllWaitingThreads`): a sticky event
+    /// wakes every waiter and stays signaled; a pulse event wakes every waiter and resets; a
+    /// one-shot event wakes the highest-priority waiter only and is consumed by it, or stays
+    /// signaled for the next wait when nobody waits. Waits are recorded under the kernel lock
+    /// (`park_wait`), so a signal cannot fall between a wait's check and its park.
     pub fn signal_event(&self, handle: u32) -> bool {
-        let index = {
-            let kernel = self.kernel.lock().unwrap();
-            match kernel.handles.get(&handle) {
-                Some(Object::Event(index)) => *index,
-                _ => return false,
-            }
-        };
-        {
-            let mut kernel = self.kernel.lock().unwrap();
-            kernel.events[index].signaled = true;
-        }
-        // wake the waiters; a oneshot resets as exactly one goes through
         let mut kernel = self.kernel.lock().unwrap();
-        let mut woke_any = false;
-        for thread in kernel.threads.iter().flatten() {
+        let index = match kernel.handles.get(&handle) {
+            Some(Object::Event(index)) => *index,
+            _ => return false,
+        };
+        let reset = kernel.events[index].reset;
+        let waiters = Self::waiters_on(&kernel, handle);
+        let wake: Vec<Arc<GuestThread>> = if reset == 0 {
+            waiters.into_iter().take(1).collect()
+        } else {
+            waiters
+        };
+        for thread in &wake {
             let mut run = thread.state.lock().unwrap();
-            if let Waiting::Object { objects, count, .. } = run.waiting {
-                if objects[..count].contains(&handle) {
-                    run.woke_by = Some(handle);
-                    run.waiting = Waiting::None;
-                    drop(run);
-                    thread.wake.notify_all();
-                    woke_any = true;
-                }
-            }
+            run.woke_by = Some(handle);
+            run.waiting = Waiting::None;
+            drop(run);
+            thread.wake.notify_all();
         }
-        if woke_any && kernel.events[index].reset == 0 {
-            kernel.events[index].signaled = false;
-        }
+        kernel.events[index].signaled = match reset {
+            // one-shot: consumed by the waiter it woke
+            0 => wake.is_empty(),
+            // pulse: wakes the current waiters, never stays signaled
+            2 => false,
+            _ => true,
+        };
         true
+    }
+
+    /// the threads waiting on `handle` right now, highest priority (lowest number) first, then
+    /// by thread order
+    fn waiters_on(kernel: &Kernel, handle: u32) -> Vec<Arc<GuestThread>> {
+        let mut waiters: Vec<Arc<GuestThread>> = kernel
+            .threads
+            .iter()
+            .flatten()
+            .filter(|thread| {
+                let run = thread.state.lock().unwrap();
+                matches!(run.waiting, Waiting::Object { objects, count, .. } if objects[..count].contains(&handle))
+                    && run.woke_by.is_none()
+            })
+            .cloned()
+            .collect();
+        waiters.sort_by_key(|thread| thread.priority.load(Ordering::Relaxed));
+        waiters
     }
 
     pub fn clear_event(&self, handle: u32) -> bool {
@@ -765,44 +791,84 @@ impl Process3ds {
         handle
     }
 
-    /// svc ArbitrateAddress SIGNAL: wake `count` threads waiting at the address
+    /// svc ArbitrateAddress SIGNAL (Azahar `AddressArbiter::ResumeAllThreads` /
+    /// `ResumeHighestPriorityThread`): wakes up to `count` threads waiting at the address,
+    /// highest priority first; a negative count wakes them all. Only threads still waiting there
+    /// are in the list (a timed-out waiter takes itself out), so a stale entry never wakes a
+    /// thread that is now waiting on something else.
     pub fn arbitrate_signal(&self, handle: u32, address: u32, count: u32) {
         let mut kernel = self.kernel.lock().unwrap();
         let index = match kernel.handles.get(&handle) {
             Some(Object::Arbiter(index)) => *index,
             _ => return,
         };
-        let Some(waiters) = kernel.arbiters[index].waiters.get_mut(&address) else { return };
-        let wake = waiters.drain(..count.min(waiters.len() as u32) as usize).collect::<Vec<_>>();
-        for thread_index in wake {
-            if let Some(thread) = kernel.threads.get(thread_index).and_then(|t| t.as_ref()) {
-                let mut run = thread.state.lock().unwrap();
-                run.woke_by = Some(handle);
-                run.waiting = Waiting::None;
+        let Some(slots) = kernel.arbiters[index].waiters.get(&address).cloned() else { return };
+        let mut waiting: Vec<(i32, usize, Arc<GuestThread>)> = slots
+            .iter()
+            .filter_map(|&slot| {
+                let thread = kernel.threads.get(slot).and_then(|t| t.as_ref())?.clone();
+                let run = thread.state.lock().unwrap();
+                let here = matches!(run.waiting, Waiting::Object { objects, count: 1, .. } if objects[0] == handle)
+                    && run.woke_by.is_none();
                 drop(run);
-                thread.wake.notify_all();
-            }
+                here.then(|| (thread.priority.load(Ordering::Relaxed), slot, thread))
+            })
+            .collect();
+        waiting.sort_by_key(|&(priority, slot, _)| (priority, slot));
+        let take = if (count as i32) < 0 { waiting.len() } else { (count as usize).min(waiting.len()) };
+        let woken: Vec<usize> = waiting[..take].iter().map(|(_, slot, _)| *slot).collect();
+        for (_, _, thread) in &waiting[..take] {
+            let mut run = thread.state.lock().unwrap();
+            run.woke_by = Some(handle);
+            run.waiting = Waiting::None;
+            drop(run);
+            thread.wake.notify_all();
+        }
+        let live: Vec<usize> = waiting.iter().map(|(_, slot, _)| *slot).collect();
+        if let Some(list) = kernel.arbiters[index].waiters.get_mut(&address) {
+            list.retain(|slot| live.contains(slot) && !woken.contains(slot));
         }
     }
 
-    /// svc ArbitrateAddress wait forms: park at the address while its word is below `value`
-    /// (after the optional decrement); 3dbrew Multi-threading §ArbitrateAddress
-    pub fn park_arbiter(&self, thread: usize, handle: u32, address: u32, value: u32, decrement: bool, timeout: Option<u64>) {
-        let current = self.memory.read32(address);
-        let word = if decrement { current.wrapping_sub(1) } else { current };
-        if decrement {
-            self.memory.write32(address, word);
-        }
-        if (word as i32) >= (value as i32) {
-            return;
-        }
-        {
+    /// svc ArbitrateAddress wait forms (3dbrew `Multi-threading` §ArbitrateAddress, Azahar
+    /// `AddressArbiter::ArbitrateAddress`): WAIT_IF_LESS_THAN parks while the word is below
+    /// `value`; DECREMENT_AND_WAIT_IF_LESS_THAN decrements the word and parks only when it was
+    /// below `value` (the word is left alone otherwise). The check and the wait are one step under
+    /// the kernel lock. Answers `R_OK` (no wait, or woken by a SIGNAL) or `R_TIMEOUT` (the timeout
+    /// forms ran out; the thread leaves the address's list).
+    pub fn park_arbiter(&self, thread: usize, handle: u32, address: u32, value: u32, decrement: bool, timeout: Option<u64>) -> u32 {
+        let Some(guest) = self.thread_of(thread) else { return svc::R_OK };
+        let arbiter = {
             let mut kernel = self.kernel.lock().unwrap();
-            if let Some(Object::Arbiter(index)) = kernel.handles.get(&handle).copied() {
-                kernel.arbiters[index].waiters.entry(address).or_default().push(thread);
+            let Some(Object::Arbiter(index)) = kernel.handles.get(&handle).copied() else {
+                return svc::R_INVALID_HANDLE;
+            };
+            let current = self.memory.read32(address);
+            if (current as i32) >= (value as i32) {
+                return svc::R_OK;
             }
+            if decrement {
+                self.memory.write32(address, current.wrapping_sub(1));
+            }
+            if timeout == Some(0) {
+                return svc::R_TIMEOUT;
+            }
+            kernel.arbiters[index].waiters.entry(address).or_default().push(thread);
+            let mut run = guest.state.lock().unwrap();
+            run.waiting = Waiting::Object { objects: [handle, 0, 0, 0, 0, 0, 0, 0], count: 1, timeout };
+            run.woke_by = None;
+            index
+        };
+        let woke = self.park_set(&guest, timeout);
+        if woke == Some(handle) {
+            return svc::R_OK;
         }
-        self.park_thread(thread, Waiting::Object { objects: [handle, 0, 0, 0, 0, 0, 0, 0], count: 1, timeout }, timeout);
+        // a timeout (or the boot's stop): out of the address's list
+        let mut kernel = self.kernel.lock().unwrap();
+        if let Some(list) = kernel.arbiters[arbiter].waiters.get_mut(&address) {
+            list.retain(|&slot| slot != thread);
+        }
+        svc::R_TIMEOUT
     }
 
     /// svc WaitSynchronization1/N (waitAll = 0), kernel ABI (3dbrew `SVC`, Citra's
@@ -813,23 +879,37 @@ impl Process3ds {
     pub fn park_wait(&self, thread: usize, handles: &[u32], ctx: &mut Context, ns: u64) -> bool {
         let take = handles.len().min(8);
         let mut parked = false;
+        let Some(guest) = self.thread_of(thread) else {
+            ctx.r[0] = svc::R_TIMEOUT;
+            ctx.r[1] = u32::MAX;
+            return false;
+        };
         loop {
-            if let Some(i) = handles[..take].iter().position(|&handle| self.try_acquire(handle, thread)) {
-                ctx.r[0] = svc::R_OK;
-                ctx.r[1] = i as u32;
-                return parked;
+            // the check and the wait's record are one step under the kernel lock: a signal
+            // either finds the object ready here or finds this thread waiting (W3 left a window
+            // between them where a signal was lost)
+            let timeout = ((ns as i64) >= 0).then_some(ns);
+            {
+                let mut kernel = self.kernel.lock().unwrap();
+                if let Some(i) = handles[..take].iter().position(|&handle| acquire_in(&mut kernel, handle, thread)) {
+                    ctx.r[0] = svc::R_OK;
+                    ctx.r[1] = i as u32;
+                    return parked;
+                }
+                if ns == 0 {
+                    // a poll: nothing ready
+                    ctx.r[0] = svc::R_TIMEOUT;
+                    ctx.r[1] = u32::MAX;
+                    return parked;
+                }
+                let mut objects = [0u32; 8];
+                objects[..take].copy_from_slice(&handles[..take]);
+                let mut run = guest.state.lock().unwrap();
+                run.waiting = Waiting::Object { objects, count: take, timeout };
+                run.woke_by = None;
             }
-            if ns == 0 {
-                // a poll: nothing ready
-                ctx.r[0] = svc::R_TIMEOUT;
-                ctx.r[1] = u32::MAX;
-                return parked;
-            }
-            let timeout = (ns != u64::MAX).then_some(ns);
-            let mut objects = [0u32; 8];
-            objects[..take].copy_from_slice(&handles[..take]);
             parked = true;
-            let woke = self.park_thread(thread, Waiting::Object { objects, count: take, timeout }, timeout);
+            let woke = self.park_set(&guest, timeout);
             let Some(object) = woke else {
                 ctx.r[0] = svc::R_TIMEOUT;
                 ctx.r[1] = u32::MAX;
@@ -870,43 +950,7 @@ impl Process3ds {
     /// free-or-own mutex (taken: owner + count), a semaphore with a count (decremented), an
     /// ended thread, a signaled timer
     pub fn try_acquire(&self, handle: u32, thread: usize) -> bool {
-        let mut kernel = self.kernel.lock().unwrap();
-        let Some(object) = kernel.handles.get(&handle).copied() else { return false };
-        match object {
-            Object::Event(index) => {
-                let event = &mut kernel.events[index];
-                if !event.signaled {
-                    return false;
-                }
-                if event.reset != 1 {
-                    // one-shot and pulse events are consumed by the wait they satisfy
-                    event.signaled = false;
-                }
-                true
-            }
-            Object::Mutex(index) => {
-                let mutex = &mut kernel.mutexes[index];
-                if mutex.locked_by.is_some_and(|owner| owner != thread) {
-                    return false;
-                }
-                mutex.locked_by = Some(thread);
-                mutex.count += 1;
-                true
-            }
-            Object::Semaphore(index) => {
-                let semaphore = &mut kernel.semaphores[index];
-                if semaphore.count <= 0 {
-                    return false;
-                }
-                semaphore.count -= 1;
-                true
-            }
-            Object::Thread(index) => {
-                kernel.threads.get(index).and_then(|t| t.as_ref()).is_none_or(|t| t.state.lock().unwrap().exited)
-            }
-            Object::Timer(index) => kernel.events[index].signaled,
-            _ => false,
-        }
+        acquire_in(&mut self.kernel.lock().unwrap(), handle, thread)
     }
 
     pub fn close_handle(&self, handle: u32) -> bool {
@@ -981,6 +1025,46 @@ impl Process3ds {
     }
 }
 
+/// `Process3ds::try_acquire` under a kernel lock the caller holds
+fn acquire_in(kernel: &mut Kernel, handle: u32, thread: usize) -> bool {
+    let Some(object) = kernel.handles.get(&handle).copied() else { return false };
+    match object {
+        Object::Event(index) => {
+            let event = &mut kernel.events[index];
+            if !event.signaled {
+                return false;
+            }
+            if event.reset != 1 {
+                // one-shot and pulse events are consumed by the wait they satisfy
+                event.signaled = false;
+            }
+            true
+        }
+        Object::Mutex(index) => {
+            let mutex = &mut kernel.mutexes[index];
+            if mutex.locked_by.is_some_and(|owner| owner != thread) {
+                return false;
+            }
+            mutex.locked_by = Some(thread);
+            mutex.count += 1;
+            true
+        }
+        Object::Semaphore(index) => {
+            let semaphore = &mut kernel.semaphores[index];
+            if semaphore.count <= 0 {
+                return false;
+            }
+            semaphore.count -= 1;
+            true
+        }
+        Object::Thread(index) => {
+            kernel.threads.get(index).and_then(|t| t.as_ref()).is_none_or(|t| t.state.lock().unwrap().exited)
+        }
+        Object::Timer(index) => kernel.events[index].signaled,
+        _ => false,
+    }
+}
+
 /// the host thread's loop for one guest thread: slices, parks, exits; the boot waits on the
 /// finished count before it reports, so the process outlives every running thread
 fn thread_main(process_ptr: usize, index: usize) {
@@ -1007,48 +1091,66 @@ fn thread_loop(process_ptr: usize, index: usize) {
     state.ctx.host = &run::HOST;
     process.mark_started(index);
     process.say(format!("thread {index} entered at {:#x}", state.ctx.r[15]));
+    let thread = process.thread_of(index);
+    let priority = || thread.as_ref().map_or(0x30, |t| t.priority.load(Ordering::Relaxed));
+    // the thread holds the core while it runs (an svc that parks gives it up inside the svc) and
+    // keeps it between slices until a thread of its priority or a higher one is ready
+    process.core.acquire(priority());
     loop {
         if process.stopped() {
+            process.core.release();
             return;
         }
-        process.core.acquire();
         let outcome = run::run_slice(process, state, process.options.slice);
-        process.core.release();
         match outcome {
             run::SliceOutcome::Continue => {
                 if process.tick_counter.load(Ordering::Relaxed) > process.options.tick_cap {
+                    process.core.release();
                     process.stop_boot("instruction cap reached".to_owned());
                     return;
                 }
                 if process.began.elapsed() > process.options.time_cap {
+                    process.core.release();
                     process.stop_boot("wall clock cap reached".to_owned());
                     return;
                 }
-                std::thread::yield_now();
+                if process.core.contended(priority()) {
+                    process.core.release();
+                    process.core.acquire(priority());
+                }
             }
             run::SliceOutcome::Parked => {
-                // the thread's kernel record says why; park here until it ends
+                // the thread's kernel record says why; park here (off the core) until it ends
                 let waiting = process.waiting_of(index);
+                let Some(thread) = thread.as_ref() else {
+                    process.core.release();
+                    return;
+                };
                 match waiting {
                     Some(Waiting::Sleep { until_signaled }) => {
-                        let thread = process.thread_of(index).unwrap();
+                        process.core.release();
                         thread.park_until(if until_signaled { None } else { Some(std::time::Duration::from_millis(1)) });
+                        process.core.acquire(priority());
                     }
                     Some(Waiting::Object { timeout, .. }) => {
-                        let thread = process.thread_of(index).unwrap();
-                        thread.park_until(
-                            timeout.map(|ns| std::time::Duration::from_nanos(ns.min(2_000_000_000) / 100)),
-                        );
+                        process.core.release();
+                        thread.park_until(timeout.map(std::time::Duration::from_nanos));
+                        process.core.acquire(priority());
                     }
                     Some(Waiting::Exit) | Some(Waiting::None) | None => {
                         // exited or the boot stopped
+                        process.core.release();
                         return;
                     }
                 }
             }
-            run::SliceOutcome::Stopped => return,
+            run::SliceOutcome::Stopped => {
+                process.core.release();
+                return;
+            }
         }
         if process.waiting_of(index).is_none() && process.stopped() {
+            process.core.release();
             return;
         }
     }

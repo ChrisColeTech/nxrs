@@ -32,6 +32,8 @@ static FALLBACK: AtomicUsize = AtomicUsize::new(0);
 
 /// bounded evidence dump for the memory-service calls (RUNTIME3DS_PROBE=1)
 static PROBE_LINES: AtomicUsize = AtomicUsize::new(0);
+/// the multi-object wait answers logged so far (bounded)
+static WAIT_ANSWERS: AtomicUsize = AtomicUsize::new(0);
 
 fn probe_svc() -> bool {
     std::env::var_os("RUNTIME3DS_PROBE").is_some()
@@ -75,6 +77,9 @@ pub(crate) unsafe extern "C" fn svc_callback(ctx: *mut Context, number: u32) {
 /// the svc entry: registry first, then the kernel table, then the gap line
 pub fn dispatch(process: &Process3ds, state: &mut ThreadState, number: u32) {
     process.stats.svcs.fetch_add(1, Ordering::Relaxed);
+    // an svc is an exception: the kernel's return clears the local monitor (CLREX), and a
+    // blocking one lets other threads run, so a reservation never survives it
+    state.ctx.exclusive = 0;
     let slot = HANDLERS.get((number & 0xFF) as usize).map(handler_of).flatten();
     if let Some(f) = slot {
         if f(process, &mut state.ctx, number) {
@@ -333,9 +338,8 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
                 // 3 wait with timeout, 4 decrement+wait with timeout)
                 1..=4 => {
                     let decrement = kind == 2 || kind == 4;
-                    let timeout = (kind >= 3).then_some(ns);
-                    process.park_arbiter(me, handle, address, value, decrement, timeout);
-                    ctx.r[0] = R_OK;
+                    let timeout = (kind >= 3 && (ns as i64) >= 0).then_some(ns);
+                    ctx.r[0] = process.park_arbiter(me, handle, address, value, decrement, timeout);
                     ctx.exit = context::EXIT_UNWIND;
                 }
                 _ => {
@@ -363,10 +367,12 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
                 ctx.exit = context::EXIT_UNWIND;
             }
         }
-        // WaitSynchronizationN: r0 s32* out, r1 handles*, r2 count, r3 waitAll, r4-r5 timeout
+        // WaitSynchronizationN (3dbrew `SVC` 0x25): r0 timeout low, r1 handles*, r2 count,
+        // r3 waitAll, r4 timeout high -> r0 result, r1 index. (W2-W5 read the timeout from
+        // r4/r5: Sonic's infinite APT wait, r0 = r4 = 0xFFFFFFFF, became a 4.3 s one.)
         0x25 => {
             let (handles_at, count, _wait_all) = (ctx.r[1], ctx.r[2], ctx.r[3]);
-            let ns = (ctx.r[4] as u64) | ((ctx.r[5] as u64) << 32);
+            let ns = (ctx.r[0] as u64) | ((ctx.r[4] as u64) << 32);
             let mut handles = [0u32; 8];
             let take = count.min(8) as usize;
             for (i, handle) in handles.iter_mut().take(take).enumerate() {
@@ -380,6 +386,14 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
                 return;
             }
             let parked = process.park_wait(me, &handles[..take], ctx, ns);
+            if take > 1 && WAIT_ANSWERS.fetch_add(1, Ordering::Relaxed) < 400 {
+                // 3DS-W5b: the answer of every multi-object wait (bounded), so a wake can be
+                // matched with the signal that caused it
+                process.say(format!(
+                    "wait answer thread {me}: {:08x?} ns {ns:#x} -> r0 {:#x} index {}",
+                    &handles[..take], ctx.r[0], ctx.r[1] as i32
+                ));
+            }
             if parked {
                 ctx.exit = context::EXIT_UNWIND;
             }

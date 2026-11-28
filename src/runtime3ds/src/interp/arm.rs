@@ -79,13 +79,17 @@ fn unconditional(ctx: &mut Context, address: u32, opcode: u32, log: &mut dyn Mis
 
 /// the groups that decode below the data-processing ones
 fn special_or_data(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32, log: &mut dyn MissLog, _svc: SvcSink) -> Step {
-    if opcode >> 4 & 0xF == 0x9 {
+    // 3DS-W5b: the multiply/swap/exclusive and extra load/store spaces are bit 25 = 0 only
+    // (ARM ARM v6 A3.1); with bit 25 set bits[7:4] are the immediate's, so `BIC r1, r1, #0xFF`
+    // (Sonic's GSP queue pop at 0x46DCC8) was taken for a halfword transfer and refused forever
+    let immediate = opcode >> 25 & 1 != 0;
+    if !immediate && opcode >> 4 & 0xF == 0x9 {
         return exchange_group(ctx, mem, address, opcode, log);
     }
     // the extra load/store forms (halfword, signed byte/halfword, LDRD/STRD) live in this
     // group too: bits[7:4] = 1xx1 below the exchange pattern
     let bits74 = opcode >> 4 & 0xF;
-    if bits74 & 0b1001 == 0b1001 && bits74 & 0b0110 != 0 {
+    if !immediate && bits74 & 0b1001 == 0b1001 && bits74 & 0b0110 != 0 {
         return media_or_extend(ctx, mem, address, opcode, log);
     }
     // MRS rd, cpsr: cond 0001 0000 rd 0000 0000 1111 0000

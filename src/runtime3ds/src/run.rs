@@ -127,6 +127,11 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
         hostfast::open_tick_window(&mut state.ctx, process.tick_claim(slice as u64), slice);
     }
     state.ctx.budget = slice;
+    // 3DS-W5b: a slice boundary is where the core may have gone to another thread (the timer
+    // interrupt on the hardware); the exception return clears the local monitor, so a thread cut
+    // between its LDREX and STREX retries instead of storing over another thread's update
+    // (W5's one core kept the stale reservation: lost lock updates, Sonic's heap list cycle)
+    state.ctx.exclusive = 0;
     loop {
         if process.stopped() {
             return SliceOutcome::Stopped;
@@ -146,6 +151,7 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
             let _returned = unsafe { code(&mut state.ctx) };
             let spent = (before - state.ctx.budget).max(0) as u64;
             process.stats.recompiled.fetch_add(spent, std::sync::atomic::Ordering::Relaxed);
+            pc_probe(process, state, jumped_from, before, "code");
             if probe() {
                 let pc = state.ctx.r[15] & !1;
                 if state.ctx.exit == context::EXIT_BUDGET
@@ -212,6 +218,7 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
                 process.svc_exec(state, number);
             };
             interp::run_block(&mut state.ctx, &process.memory, &lookup, &mut miss_log, &mut sink, 4096);
+            pc_probe(process, state, interp_from, before, "interp");
             let spent = (before - state.ctx.budget).max(0) as u64;
             process.stats.interpreted.fetch_add(spent, std::sync::atomic::Ordering::Relaxed);
             if probe() {
@@ -244,6 +251,28 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
         return SliceOutcome::Stopped;
     }
     SliceOutcome::Continue
+}
+
+/// 3DS-W5b diagnostics: RUNTIME3DS_PC=<hex> names (bounded) every return to the run loop that
+/// lands on that pc: where it came from, the exit, the budget before/after, a few registers
+fn pc_probe(process: &Process3ds, state: &ThreadState, from: u32, before: i32, how: &str) {
+    static WANT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let want = WANT.get_or_init(|| {
+        std::env::var("RUNTIME3DS_PC")
+            .map(|v| v.split(',').filter_map(|p| u32::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok()).collect())
+            .unwrap_or_default()
+    });
+    if want.is_empty() {
+        return;
+    }
+    let ctx = &state.ctx;
+    if want.contains(&(ctx.r[15] & !1)) && LINES.fetch_add(1, Ordering::Relaxed) < 24 {
+        process.say(format!(
+            "pc probe {how}: thread {} from {from:#x} to {:#x} exit {} budget {before} -> {} excl {} r0 {:#x} r1 {:#x} r2 {:#x} r4 {:#x} lr {:#x}",
+            state.thread, ctx.r[15], ctx.exit, ctx.budget, ctx.exclusive, ctx.r[0], ctx.r[1], ctx.r[2], ctx.r[4], ctx.r[14]
+        ));
+    }
 }
 
 /// one interpreter instruction, for a budget that cannot fit a block
