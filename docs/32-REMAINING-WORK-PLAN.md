@@ -83,15 +83,15 @@ hold the detail.
 |---|---|---|---|---|
 | D1 | Sonic: no picture at all (black frames) | seen (W4/W5) | fixed: logos, title, menu, Green Hill drawn (`build/play/20261128-143756-sonic3ds`) | W5b, W5c merged |
 | D2 | Sonic: Green Hill's 3D stage black | seen (3DS-RUN) | fixed: a downscaling transfer wrote 4x its output over the stage textures; GS + fragment lighting built; stage drawn on the same route | 3DS-W5c merged |
-| D3 | Sonic: sky black in Green Hill | seen (W5c sheets) | open | 3DS-W5d running |
-| D4 | Sonic FPS to 60 | owner (goal) | open: 17.9 / 14.9 (was 7.0); per-pass colour upload + synchronous read-back | 3DS-W5d running |
-| D5 | Sonic: every guest thread waits after multi-second GPU stalls | seen (`20261128-140346`, `-140813`) | open | 3DS-W5d running |
-| D6 | Sonic: first-run pipeline stutter, 1.3–1.5 s for the 467-word skinning program | seen | open | 3DS-W5d running |
+| D3 | Sonic: sky black in Green Hill | seen (W5c sheets) | fixed: culling mapped as Azahar's flipped-viewport case (the sky dome and near ground were culled); lead read the same Green Hill shots with sky, clouds, sea, ground (`build/play/20261128-175630-sonic3ds`) | 3DS-W5d merged |
+| D4 | Sonic FPS to 60 | owner (goal) | open: 28.6 / 24.0 (`175630`; was 17.9 / 14.9, 7.0 before W5c); GX calls ~0.55 s of each second (draw assembly, CPU display transfers + their read-backs, recording) | next Sonic wave |
+| D5 | Sonic: every guest thread waits after multi-second GPU stalls | seen (`20261128-140346`, `-140813`) | fixed: VBlanks filled the GSP interrupt queue and the P3D interrupt was dropped; frame-clock queue writes also raced the guest's LDREX/STREX. A forced-stall run (28 stalls of 2.5 s, `180144`) ran to the end; 2 regression tests | 3DS-W5d merged |
+| D6 | Sonic: first-run pipeline stutter, 1.3–1.5 s for the 467-word skinning program | seen | partly fixed: small programs structured (50–120 ms cold); the four 462–471-word skinning programs keep the switch form, 1.2–1.5 s cold (no longer hangs the game) | next Sonic wave |
 | D7 | Sonic: Green Hill loading card washes to ~85% white | seen (W5b run41) | fixed, not verified: not reproduced since W5c; likely the transfer overrun of D2 | 3DS-W5c |
-| D8 | Sonic: near ground looks thin in some shots | seen (W5c sheets) | open, unchecked against the real game | 3DS-W5c |
+| D8 | Sonic: near ground looks thin in some shots | seen (W5c sheets) | fixed: the same culling fault as D3; the near grass draws (`175630`) | 3DS-W5d merged |
 | D9 | Sonic library entry titled from the file ("Sonic Generations (USA) Decrypted"), no art | seen (launcher capture) | open: CIAFIX titles/art new entries; this one corrects on its next rebuild or re-add | 3DS-CIAFIX |
 | D10 | Split top/bottom screens into separate windows (owner asked for a hotkey) | owner | designed (F9, `ds_layout`, popup on the web); not built | 3DS-SPLIT merged; W6b, W7b |
-| D11 | 3DS exe creates an idle Switch Vulkan device on `NXGFX_GPU` | seen (3DS-RUN) | open | 3DS-W5d (in scope) |
+| D11 | 3DS exe creates an idle Switch Vulkan device on `NXGFX_GPU` | seen (3DS-RUN) | fixed: front3ds sets `nxfront::NO_SWITCH_GRAPHICS` (no Switch path sets it; Switch lib tests green) | 3DS-W5d merged |
 | D12 | Moon: boot loops in a string formatter on an unmapped pointer (C-26) | seen (`build/play/20261128-163355-moon3ds`) | open | 3DS-MOON2 running |
 | D13 | Hinted function starts stay interpreted after a hints rebuild (C-21; Moon and Sonic) | seen | open | 3DS-MOON2 running |
 | D14 | A hints rebuild recompiles all units (Moon 337–441 s) (C-18) | seen | open | 3DS-MOON2 running |
@@ -101,6 +101,8 @@ hold the detail.
 | D18 | Service gaps the titles survive: AppletUtility 0x4/0x7 (no applet manager), `cecd:u`, fs archive 0x2345678A | seen (gap lines) | open, low | 3DS-W5b |
 | D19 | gpu3ds not built: shadowed lighting, gas, procedural / cube / shadow textures | suspected | parked until a title hits one | 3DS-W5c |
 | D20 | An interpreter defect that corrupted CRILAYLA decompression across slices; avoided by ending the slice, not isolated | seen (W5b) | parked | 3DS-W5b |
+| D21 | Sonic loses lives on the scripted Green Hill route (02 → 01 → 00, the act restarts at ~185 s) | seen (W5d runs from `172649`, sheets) | open: not in the W5c baseline; maybe the wall-clock replay against the new frame rate, or a gameplay defect | next Sonic wave |
+| D22 | A CPU read of a GPU-resident range that no GSP call announces is not trapped (CPU writes are caught by the per-list hash) | suspected | open | 3DS-W5d |
 
 ### Release
 
