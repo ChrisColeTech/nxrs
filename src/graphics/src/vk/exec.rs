@@ -1767,6 +1767,218 @@ pub mod passdump {
     }
 }
 
+/// `NXGFX_PASS_RING=1` (diagnosis, OOT-FLASH2): a 16 x 9 grid of texels of every pass's colour and depth targets, and of
+/// every texture copy's destination, copied back in every frame (one 1x1 copy region a texel, no full-target read-back)
+/// into a short ring, written out by a fault capture (`shot::fault`) for the frames around its present: the first pass
+/// whose texels go wrong in the faulting frame names the pass (its targets and shaders), against the frames before.
+pub mod pass_ring {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    const GX: u32 = 16;
+    const GY: u32 = 9;
+    /// bytes a texel takes in the read-back buffer (a copy's buffer offset is a multiple of the texel's size and of 4)
+    const SLOT: u64 = 16;
+    const CAP: usize = 6000;
+
+    struct Rec {
+        frame: u64,
+        sub: u64,
+        lane: usize,
+        /// the pass (or copy) ordinal in its submission on its thread
+        pass: u32,
+        /// `t<i>` a colour target, `d` the depth target, `copy<-ser<src>>` a texture copy's destination
+        what: String,
+        serial: u64,
+        w: u32,
+        h: u32,
+        fmt: vk::Format,
+        depth: bool,
+        shaders: String,
+        /// the grid's texels, row by row: RGBA8 (colour) or the depth aspect's raw 32-bit word
+        px: Vec<u8>,
+    }
+    static R: Mutex<VecDeque<Rec>> = Mutex::new(VecDeque::new());
+
+    thread_local! {
+        /// (submission, passes ended in it on this thread)
+        static PASS: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0)) };
+    }
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NXGFX_PASS_RING").as_deref() == Ok("1"))
+    }
+
+    fn next_pass(sub: &Sub) -> u32 {
+        PASS.with(|c| {
+            let (s, n) = c.get();
+            let n = if s == sub.serial { n + 1 } else { 0 };
+            c.set((sub.serial, n));
+            n
+        })
+    }
+
+    /// The level and layer a target view names.
+    fn level_layer(v: Option<view_t>) -> (u32, u32) {
+        let level = v.filter(|v| v.bits & VW_LEVELS != 0).map(|v| v.base_level as u32).unwrap_or(0);
+        let layer = v.filter(|v| v.bits & VW_LAYERS != 0).map(|v| v.min_layer as u32).unwrap_or(0);
+        (level, layer)
+    }
+
+    /// The grid of texture `t`'s image (level, layer) copied back after the work recorded so far, into the ring.
+    #[allow(clippy::too_many_arguments)]
+    fn sample(g: &Gpu, sub: &mut Sub, t: &tex_t, level: u32, layer: u32, pass: u32, what: String, shaders: String) {
+        let Some(tf) = crate::tex::format::tex_format(t.d.format) else {
+            return;
+        };
+        let depth = matches!(tf.kind, Kind::Depth | Kind::DepthStencil);
+        let (bpb, bw, bh) = crate::tex::layout::fmt_bpb(t.d.format);
+        if !depth && (bw != 1 || bh != 1 || !matches!(bpb, 1 | 2 | 4 | 8 | 16)) {
+            return;
+        }
+        let img = g.images.lock().unwrap().by_serial.get(&t.serial).map(|im| (im.image, im.extent));
+        let Some((img, ext)) = img else { return };
+        // the image's own extent (a scaled target is larger than the texture says)
+        let (w, h) = ((ext.width >> level).max(1), (ext.height >> level).max(1));
+        let n = (GX * GY) as u64;
+        let Ok(buf) = g.buffer(n * SLOT, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "pass ring")
+        else {
+            return;
+        };
+        let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        let regions: Vec<vk::BufferImageCopy> = (0..n as u32)
+            .map(|k| vk::BufferImageCopy {
+                buffer_offset: k as u64 * SLOT,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: aspect,
+                    mip_level: level,
+                    base_array_layer: layer,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D {
+                    x: ((k % GX) * 2 + 1) as i32 * w as i32 / (2 * GX) as i32,
+                    y: ((k / GX) * 2 + 1) as i32 * h as i32 / (2 * GY) as i32,
+                    z: 0,
+                },
+                image_extent: vk::Extent3D { width: 1, height: 1, depth: 1 },
+            })
+            .collect();
+        super::super::queue::full_barrier(g, sub.main);
+        unsafe { g.dev().cmd_copy_image_to_buffer(sub.main, img, vk::ImageLayout::GENERAL, buf.buf, &regions) };
+        super::super::queue::full_barrier(g, sub.main);
+        let ptr = buf.ptr as usize;
+        sub.transient.push(buf);
+        let (frame, serial, lane, fmt, tserial) = (sub.frame, sub.serial, sub.lane, tf.vk, t.serial);
+        sub.post.push(Post::Callback(Box::new(move |_g: &Gpu| {
+            let mut px = vec![0u8; n as usize * 4];
+            for k in 0..n as usize {
+                let len = if depth { 4 } else { bpb as usize };
+                // SAFETY: the read-back buffer, kept until after this callback
+                let src = unsafe { core::slice::from_raw_parts((ptr + k * SLOT as usize) as *const u8, len) };
+                if depth {
+                    px[k * 4..k * 4 + 4].copy_from_slice(src);
+                } else {
+                    let _ = super::super::shot::to_rgba8(fmt, src, 1, &mut px[k * 4..k * 4 + 4]);
+                }
+            }
+            let mut r = R.lock().unwrap();
+            if r.len() >= CAP {
+                r.pop_front();
+            }
+            r.push_back(Rec { frame, sub: serial, lane, pass, what, serial: tserial, w, h, fmt, depth, shaders, px });
+        })));
+    }
+
+    pub fn pass_end(g: &Gpu, sub: &mut Sub, qs: &QState) {
+        if !on() {
+            return;
+        }
+        let pass = next_pass(sub);
+        let mut shaders = String::new();
+        for (i, m) in qs.prog.iter().enumerate() {
+            if let Some(m) = m {
+                use std::fmt::Write;
+                let _ = write!(shaders, "{i}:");
+                for b in m.key {
+                    let _ = write!(shaders, "{b:02x}");
+                }
+                shaders.push(' ');
+            }
+        }
+        for i in 0..qs.rt_n {
+            let Some(t) = qs.rt[i].tex else { continue };
+            let (level, layer) = level_layer(qs.rt[i].view);
+            sample(g, sub, &t, level, layer, pass, format!("t{i}"), shaders.clone());
+        }
+        if let Some(t) = qs.rt_depth.tex {
+            let (level, layer) = level_layer(qs.rt_depth.view);
+            sample(g, sub, &t, level, layer, pass, "d".into(), shaders);
+        }
+    }
+
+    /// A texture copy into `d` (level, layer) from `s` was recorded: its destination's grid after it.
+    pub fn copied(g: &Gpu, sub: &mut Sub, s: &tex_t, d: &tex_t, level: u32, layer: u32) {
+        if !on() {
+            return;
+        }
+        let pass = next_pass(sub);
+        let what = format!("copy<-ser{} {}x{} L{level}/{layer}", s.serial, s.d.width, s.d.height);
+        sample(g, sub, d, level, layer, pass, what, String::new());
+    }
+
+    /// The records of the frames `present - 3 ..= present + 1` into `path`, in submission and pass order: per pass
+    /// target, its fully white texels (of 144) and mean luma (colour) or its distinct words (depth), and the texels.
+    pub fn dump(present: u64, path: &std::path::Path) {
+        if !on() {
+            return;
+        }
+        let r = R.lock().unwrap();
+        let mut v: Vec<&Rec> = r.iter().filter(|x| x.frame + 3 >= present && x.frame <= present + 1).collect();
+        v.sort_by(|a, b| (a.frame, a.sub, a.pass, &a.what).cmp(&(b.frame, b.sub, b.pass, &b.what)));
+        let mut s = String::new();
+        for x in v {
+            let summary = if x.depth {
+                let mut w: Vec<&[u8]> = x.px.chunks_exact(4).collect();
+                w.sort();
+                w.dedup();
+                format!("distinct {}", w.len())
+            } else {
+                let (mut white, mut luma) = (0u32, 0u64);
+                for p in x.px.chunks_exact(4) {
+                    white += (p[0] >= 250 && p[1] >= 250 && p[2] >= 250) as u32;
+                    luma += (p[0] as u64 * 3 + p[1] as u64 * 6 + p[2] as u64) / 10;
+                }
+                format!("white {white} luma {}", luma / (x.px.len() as u64 / 4).max(1))
+            };
+            let hex: String = x
+                .px
+                .chunks_exact(4)
+                .map(|p| format!("{:02x}{:02x}{:02x}{:02x} ", p[0], p[1], p[2], p[3]))
+                .collect();
+            s.push_str(&format!(
+                "f{} s{} l{} p{} {} ser{} {}x{} {:?} {summary} [{}] {}\n",
+                x.frame,
+                x.sub,
+                x.lane,
+                x.pass,
+                x.what,
+                x.serial,
+                x.w,
+                x.h,
+                x.fmt,
+                x.shaders.trim_end(),
+                hex
+            ));
+        }
+        drop(r);
+        let _ = std::fs::write(path, s);
+    }
+}
+
 /// NVN2's DrawMeshTasks*: the bound task and mesh shaders through VK_EXT_mesh_shader. Direct: `x` (`y`, `z`)
 /// workgroups. Indirect: the game's records ({count, first}, 3D {x, y, z}) are written by the GPU earlier in the same
 /// submission, so the workgroup counts are copied on the GPU into Vulkan's {x, y, z} records (outside the pass) and
@@ -2526,6 +2738,7 @@ fn end_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
             p.after_init_pass(g, sub);
         }
         passdump::pass_end(g, sub, qs);
+        pass_ring::pass_end(g, sub, qs);
         linear_rt_readback(g, sub, qs);
         // compressed targets drawn through a block alias: the texels become the blocks
         // (through a buffer: an image copy cannot name a level smaller than one block, a buffer copy can)
@@ -11356,6 +11569,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                 }
             }
             barrier(g, sub);
+            pass_ring::copied(g, sub, &s, &d, dsl.mip_level, dsl.base_array_layer);
         }
         op::CLEAR_TEX => {
             end_pass(g, sub, qs);

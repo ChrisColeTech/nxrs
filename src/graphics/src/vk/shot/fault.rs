@@ -300,6 +300,7 @@ fn landed(c: &'static Cfg, rb: &super::Readback, src: &[u8], flip: bool, frame: 
             .unwrap_or_default()
     );
     super::super::exec::draw_ring::dump(frame, &c.dir.join(format!("fault-{n:02}-draws.txt")));
+    super::super::exec::pass_ring::dump(frame, &c.dir.join(format!("fault-{n:02}-passes.txt")));
     std::thread::spawn(move || {
         if ok {
             if flip {
