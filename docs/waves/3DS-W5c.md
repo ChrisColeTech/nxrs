@@ -96,8 +96,89 @@ Expected files: `src/gpu3ds/src/{gx.rs,lib.rs,regs.rs,vertex.rs,vk.rs}`,
   bit 0) and TEV sources 1/2 read 0. Blend factor/equation enums match Vulkan's order. The TEV
   combiner buffer timing matches Citra's generator.
 
-## Not done
+## Not done (first attempt)
 
-No code, no tests, no runs. The GS, fragment lighting, the draw dump and the timestamps are all
-still owed. The first step on restart is to dump the loading screen's one draw per screen (TEV,
-constants, blend, texture address = `0x183ce400`?) while the wash is up.
+No code, no tests, no runs in the first attempt; the restart below did the work.
+
+## Outcome (restart, 2026-11-28)
+
+### Built
+
+- **Geometry shader on the CPU** (`gs.rs`, `shader/interp.rs`): the PICA interpreter (same semantics
+  as the GLSL translation, the GLSL loop's control stack and step bound, EMIT with Azahar's two
+  output banks, SETEMIT), the three modes, the primitive assembler with SETEMIT winding, b15 after
+  each invocation, and the pass-through program the emitted vertices are drawn with. **Sonic uses
+  point mode**: `0x229 = 2`, `0x24A = 7` (8 VS outputs), `0x252 = 0`, GS unit `0x289 = 0x08000007`
+  (8 inputs, GS mode), `0x244 = 1` (exclusive), one invocation per vertex (its dust/smoke and
+  sprite particles: "1 runs, 4 emits, 2 triangles" per quad). Why the CPU: naga has no geometry
+  stage and neither has the web target; the GS draws are small (6-vertex quads), so the
+  interpretation costs below 1 ms a list. Topology 3 without a GS is a list (Azahar), not a gap.
+- **Fragment lighting** (`shader/light.rs`, `tev.rs`): per Azahar's generator (sources, slots,
+  LUT inputs/abs/scales, per-config LUT support, bump/tangent maps, Fresnel on the last slot,
+  geometric factors, clamped highlights, distance/spot attenuation); primary/secondary colour are
+  TEV sources 1 and 2. LUT tables go to the data buffer once per pass per distinct table, their
+  offsets patched into the draw's fragment block. **Fog** (mode 5, 128-entry LUT, flip) the same
+  way. Shadowed lighting and gas stay named gaps (Sonic hits neither: 0 in every run).
+  Sonic lights with config 0, one directional light, D0 + RR LUTs.
+- **PICA depth as Azahar's Vulkan path**: z/w = `-gl_FragCoord.z` (gpu3ds had the sign flipped) and
+  W-buffering when `0x06D` bit 0 is clear (Sonic's stage: W-buffered, scale -1e-4).
+- **The stage textures** (the cause of the black stage once lighting existed): a downscaling
+  display transfer's output-size register is the size *before* the downscale (Azahar
+  `output_width >> horizontal_scale`). gpu3ds wrote the unscaled size, so Sonic's per-frame 2x2
+  capture chain (`0x183ce400`, 256x512 -> ...) wrote 4x its output and wiped the stage textures
+  DMA'd right after it in VRAM (`0x18478400..`; notes showed every VRAM texture averaging
+  `020202`, the all-zero ETC1 block, while the DMA log showed the data arriving).
+- **Speed**: textures decoded once per content (address/format/size + content hash) and their
+  Vulkan images kept across passes (both were redone for every draw/pass); vertex programs
+  translated only over the instructions reachable from the entry and keyed on them (titles upload
+  the whole 512-word memory; the switch over every word cost the driver ~2 s per pipeline and
+  multi-second guest stalls during the Green Hill load).
+- **Diagnostics** (`3ds gpu:` lines via the feed, own lock): one line per new draw shape (target,
+  topology, GS mode and registers, lighting with light 0's constants and tables, TEV stages and
+  constants, buffer, blend, masks, depth mode, textures with average colour), slow lists
+  (>= 250 ms), slow pipelines (>= 50 ms), slow GS draws; os3ds DMA lines count non-zero bytes.
+- **Scenario**: `[sonic3ds]` adds a scripted run (`scripts/inputs/sonic3ds_run.txt`: run right,
+  jump, stop, spin dash, boost) with six shots, and a `green_hill` route check.
+
+### The loading-card wash
+
+Not reproduced on this base: the "Green Hill ACT 1 / Now loading..." card draws clean in every run
+(baseline and all of this wave's, `07-play_game.png`). Its draws are dumped by the notes (one
+quad per screen, tex0 the captured top target). The display-transfer overrun above wrote past the
+capture chain every frame; it is the likely cause of W5b's wash, not proven (W5b's harness is gone).
+
+### Verified (`play.py sonic3ds --env NXGFX_GPU=1 --faults`; other sessions' work on the machine)
+
+| run | what | FPS mean / 5% low | missing-stage |
+|---|---|---|---|
+| `D:\Projects\RecompLauncherEngine\build\play\20261128-133121-sonic3ds` | baseline | 7.0 / 2.0 | 383,569 |
+| `20261128-140346-sonic3ds` | GS + lighting, first | hung at 80 s (see gaps) | 0 |
+| `20261128-141118-sonic3ds` | + texture caches | 14.8 / 0.0 | 0 |
+| `20261128-142359-sonic3ds` | + reachable VS, depth | 14.2 / 0.0 | 0 |
+| `20261128-143756-sonic3ds` | + transfer fix (final) | **17.9 / 14.9** (min 12.2) | **0** |
+
+(runs under this worktree's `build\play\`). Final run: completed 29/29 steps, route checks title,
+menu and green_hill on route, no anomalies past the boot-time apt/cecd gaps.
+
+Sheets read (final run): logos, title, menu as before; the loading card clean; Green Hill drawn:
+checkered terrain and pillars, palms, sunflowers and flowers, rocks, rings, the item box,
+Motobug / Chopper / crab badniks, Sonic, dust particles (GS). Input: running right moves the
+camera and the START->GOAL marker; the jump collects rings (0 -> 2); the spin dash shot shows
+Sonic as the ball with dust; by the end Sonic holds 9 rings and the marker is about a quarter in.
+**Not right**: the sky is black (no sky/backdrop draw shows); the near ground in front of the
+camera is thin in some shots (may be the stage, unchecked); the earlier-runs'
+dark lighting was the zero textures, the lit result itself is unverified against hardware.
+
+### Gaps and next
+
+- The sky: find which draw (or missing feature: cube/projection textures, a proctex, a
+  render-to-texture) should paint it; the notes list every draw shape of the stage.
+- First-ever pipeline builds of the 467-word skinning program still take ~1.3-1.5 s in the driver
+  (the NVIDIA disk cache hides them on later runs: 0 slow pipelines in the final run). Next: a
+  structured translation (no pc switch) or graphics pipeline libraries.
+- Two runs with multi-second GPU stalls ended with every guest thread waiting
+  (`20261128-140346`, `20261128-140813`): an os3ds sync race exposed by long GX calls; gone with the
+  stalls, not fixed.
+- FPS 17.9 of 60: every pass still uploads the colour target from guest memory and reads it back
+  synchronously; the next structural step is keeping targets on the GPU between passes and reading
+  back only for transfers/LCD.
