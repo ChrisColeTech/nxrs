@@ -200,6 +200,12 @@ frames (162 s, as in every house run) and the dark load / waking cutscene (335 s
 134 / 136. The fix's `oot-saved --faults` against the baseline's with the same switches: 55.2 / 48.0 vs 56.0 / 50.1
 (the copy of every present that `--faults` makes is in both).
 
+FPS (`oot-saved`, no `--faults`), against `20261128-094134-saved-r3` (56.6 / 50.0): `20261128-132932-fix2-fps2` **54.3 /
+49.0**, on route 5/5. Indicative: another wave's compiles ran through its window (machine 63-80 % CPU, 3-14 compiler
+processes; pool sync 7.8 ms a frame against the baseline's 7.5). An earlier try, `20261128-132340-fix2-fps` (43.6 /
+32.0), ran at 100 % CPU with nine compilers and is void, as is `20261128-124120-final-fps` (24.7, a relink of
+another wave). The fix itself only keeps the images' lock across one view lookup per attachment.
+
 ### 4. Unproven
 
 - The lazy-batch / pool-snapshot race found by reading stays in the code (not shown to cause anything).
