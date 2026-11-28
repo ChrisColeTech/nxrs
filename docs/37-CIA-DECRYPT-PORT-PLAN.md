@@ -1,6 +1,7 @@
 # 37 - 3DS CIA decrypt port plan (encrypted `.cia`/`.3ds` read + decrypt inside nxrs)
 
-**Status: plan, owner-directed 2026-11-28 (wave CIA-PLAN); independently reviewed 2026-11-28 and corrected.** The
+**Status: plan, owner-directed 2026-11-28 (wave CIA-PLAN); independently reviewed 2026-11-28 and corrected; waves
+CIA-W0..W3 merged (2026-11-28), CIA-W4 (verification) next.** The
 3DS port (`docs/36`) reads **decrypted** dumps only; its D2 decision ("decrypted dumps only, no key lane") is
 **superseded by this owner directive**: nxrs must read a retail `.cia` (and an encrypted `.3ds`/`.cxi`), decrypt
 it with the 3DS key set, and hand the decrypted NCCH to the existing `translator3ds` pipeline exactly as a
@@ -306,7 +307,8 @@ source-art through contract v2) is **deferred**, owner-gated, and not part of th
 | `src/translator3ds/Cargo.toml` | dependency `cia3ds` |
 | `src/translator3ds/src/rom.rs` | `ReadAt`, the `from_ncch` probe/hook, `cia_executable` struct, `*_with` variants, refusal/tests |
 | `src/translator3ds/src/title.rs` | `DumpFiles` shares the reader; `open_with`; key identity in `romfs.source` |
-| `src/translator3ds/tests/real_titles.rs` | opt-in real-dump/env test (not a hard-coded path) |
+| `src/translator3ds/src/testfix.rs` | encrypted `.cxi`/`.cia`/`.3ds` fixtures (test-only key bags) |
+| `src/translator3ds/src/lib.rs` | re-export `cia3ds` for the CLI |
 | `src/cli/src/pipeline.rs` | keys line, wording/banner |
 | `src/cli/src/main.rs` | `--keys` help, doctor line (849) |
 | `docs/LAUNCHER_CONTRACT.md` | encrypted 3DS input line |
