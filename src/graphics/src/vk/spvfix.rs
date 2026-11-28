@@ -1688,6 +1688,314 @@ mod first_store_tests {
     }
 }
 
+/// `draw_params`: a vertex shader's reads of the NVN driver bank's base instance (c0 byte 0x644, `vp_c0[100].y`) read
+/// the `BaseInstance` built-in instead, as Ryujinx's own `DrawParametersReplace` does when the host has the draw
+/// parameters. On the console the word holds the draw's base instance whatever made the draw; here c0 is built on the
+/// CPU, which knows an indirect draw's base instance only as the record the GPU wrote (`exec::c0_bytes` wrote the
+/// CPU's 0). Mario Kart World's scenery vertex shaders index their instance list with `InstanceIndex - BaseInstance +
+/// c0[0x644]`, and the culling places each kind's instances at a base it allocates on the GPU in no fixed order: with
+/// 0 in c0 the shrubs and cacti drew other kinds' instances in some frames (objects in one frame and gone the next;
+/// MKW-FLICK). Vulkan's `BaseInstance` is the draw's `firstInstance`, the same value as c0's for a direct draw. A
+/// module without a `BaseInstance` variable gets one (with the DrawParameters capability, 32-bit int and Input pointer
+/// types as needed). None when the module is not a vertex shader or has no such read.
+pub fn draw_params(words: &[u32]) -> Option<(Vec<u32>, usize)> {
+    let w = with_base_instance(words)?;
+    draw_params_read(&w)
+}
+
+/// `words` with a `BaseInstance` input variable (the module as it is when it has one); None when it is not one
+/// vertex entry point's module.
+fn with_base_instance(words: &[u32]) -> Option<Vec<u32>> {
+    const OP_CAPABILITY: u32 = 17;
+    const OP_TYPE_INT: u32 = 21;
+    const CAP_DRAW_PARAMETERS: u32 = 4427;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut v: Vec<(usize, u32, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return None;
+        }
+        v.push((i, words[i] & 0xffff, n));
+        i += n;
+    }
+    let ops = |&(i, _, n): &(usize, u32, usize)| &words[i + 1..i + n];
+    let eps: Vec<_> = v.iter().filter(|x| x.1 == OP_ENTRY_POINT).copied().collect();
+    if eps.len() != 1 || ops(&eps[0])[0] != 0 {
+        return None;
+    }
+    if v.iter().any(|x| x.1 == OP_DECORATE && ops(x).len() >= 3 && ops(x)[1] == 11 && ops(x)[2] == 4425) {
+        return Some(words.to_vec());
+    }
+    let first_fn = v.iter().find(|x| x.1 == OP_FUNCTION)?.0;
+    let has_cap = v.iter().any(|x| x.1 == OP_CAPABILITY && ops(x)[0] == CAP_DRAW_PARAMETERS);
+    let last_cap = v.iter().filter(|x| x.1 == OP_CAPABILITY).last()?.0;
+    // the new decoration goes after the last annotation (or, with none, after the entry point, modes and debug names)
+    let after = |pick: &dyn Fn(u32) -> bool| {
+        v.iter().take_while(|x| x.0 < first_fn).filter(|x| pick(x.1)).last().map(|x| x.0 + x.2)
+    };
+    let decor_end = after(&|op| matches!(op, 71..=75 | 332 | 5632 | 5633))
+        .or_else(|| after(&|op| matches!(op, 3..=7 | 15 | 16 | 330 | 331)))?;
+    let int =v.iter().filter(|x| x.1 == OP_TYPE_INT && x.0 < first_fn).find_map(|x| {
+        let o = ops(x);
+        (o[1] == 32 && o[2] == 1).then_some(o[0])
+    });
+    let mut bound = words[3];
+    let mut fresh = || {
+        bound += 1;
+        bound - 1
+    };
+    let int_id = int.unwrap_or_else(&mut fresh);
+    let ptr = int.and_then(|t| {
+        v.iter().filter(|x| x.1 == OP_TYPE_POINTER && x.0 < first_fn).find_map(|x| {
+            let o = ops(x);
+            (o[1] == 1 && o[2] == t).then_some(o[0])
+        })
+    });
+    let ptr_id = ptr.unwrap_or_else(&mut fresh);
+    let var = fresh();
+    let mut out = Vec::with_capacity(words.len() + 16);
+    out.extend_from_slice(&words[..5]);
+    for &(i, op, n) in &v {
+        if i == first_fn {
+            if int.is_none() {
+                out.extend(ins(OP_TYPE_INT, &[int_id, 32, 1]));
+            }
+            if ptr.is_none() {
+                out.extend(ins(OP_TYPE_POINTER, &[ptr_id, 1, int_id]));
+            }
+            out.extend(ins(OP_VARIABLE, &[ptr_id, var, 1]));
+        }
+        if op == OP_ENTRY_POINT {
+            // the interface gets the new input
+            let mut e = words[i..i + n].to_vec();
+            e.push(var);
+            e[0] = ((n as u32 + 1) << 16) | OP_ENTRY_POINT;
+            out.extend(e);
+        } else {
+            out.extend_from_slice(&words[i..i + n]);
+        }
+        if i == last_cap && !has_cap {
+            out.extend(ins(OP_CAPABILITY, &[CAP_DRAW_PARAMETERS]));
+        }
+        if i + n == decor_end {
+            out.extend(ins(OP_DECORATE, &[var, 11, 4425]));
+        }
+    }
+    out[3] = bound;
+    Some(out)
+}
+
+/// `draw_params` on a module that has a `BaseInstance` variable.
+fn draw_params_read(words: &[u32]) -> Option<(Vec<u32>, usize)> {
+    const OP_CONSTANT: u32 = 43;
+    const OP_BITCAST: u32 = 124;
+    const BUILTIN: u32 = 11;
+    const BASE_INSTANCE: u32 = 4425;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut v: Vec<(usize, u32, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return None;
+        }
+        v.push((i, words[i] & 0xffff, n));
+        i += n;
+    }
+    let ops = |&(i, _, n): &(usize, u32, usize)| &words[i + 1..i + n];
+    // a vertex entry point (execution model 0)
+    let eps: Vec<_> = v.iter().filter(|x| x.1 == OP_ENTRY_POINT).collect();
+    if eps.len() != 1 || ops(eps[0])[0] != 0 {
+        return None;
+    }
+    // c0: the variable named `vp_c0` (the translator's name for the vertex stage's driver bank)
+    let c0 = v.iter().filter(|x| x.1 == OP_NAME).find_map(|x| {
+        let o = ops(x);
+        let name: Vec<u8> = o[1..].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
+        (name == b"vp_c0").then_some(o[0])
+    })?;
+    let base = v
+        .iter()
+        .filter(|x| x.1 == OP_DECORATE)
+        .find_map(|x| {
+            let o = ops(x);
+            (o.len() >= 3 && o[1] == BUILTIN && o[2] == BASE_INSTANCE).then_some(o[0])
+        })?;
+    // its type: the pointee of the variable's pointer type
+    let base_ptr = v.iter().filter(|x| x.1 == OP_VARIABLE).find_map(|x| {
+        let o = ops(x);
+        (o[1] == base).then_some(o[0])
+    })?;
+    let base_ty = v.iter().filter(|x| x.1 == OP_TYPE_POINTER).find_map(|x| {
+        let o = ops(x);
+        (o[0] == base_ptr).then_some(o[2])
+    })?;
+    let consts: HashMap<u32, u32> = v
+        .iter()
+        .filter(|x| x.1 == OP_CONSTANT && x.2 == 4)
+        .map(|x| (ops(x)[1], ops(x)[2]))
+        .collect();
+    // pointers to c0[0][100][1]: the word at byte 0x644 of a bank of vec4s
+    let ptrs: Vec<u32> = v
+        .iter()
+        .filter(|x| matches!(x.1, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN))
+        .filter_map(|x| {
+            let o = ops(x);
+            let idx: Vec<Option<u32>> = o[3..].iter().map(|id| consts.get(id).copied()).collect();
+            (o[2] == c0 && idx == [Some(0), Some(100), Some(1)]).then_some(o[1])
+        })
+        .collect();
+    let loads: Vec<usize> = v
+        .iter()
+        .filter(|x| x.1 == OP_LOAD && ptrs.contains(&ops(x)[2]))
+        .map(|x| x.0)
+        .collect();
+    if loads.is_empty() {
+        return None;
+    }
+    let mut bound = words[3];
+    let mut out = Vec::with_capacity(words.len() + loads.len() * 4);
+    out.extend_from_slice(&words[..5]);
+    for &(i, _, n) in &v {
+        if loads.contains(&i) {
+            // `%r = OpLoad %t %p` -> `%b = OpLoad %int %BaseInstance; %r = OpBitcast %t %b`
+            let (ty, r) = (words[i + 1], words[i + 2]);
+            let b = bound;
+            bound += 1;
+            out.extend(ins(OP_LOAD, &[base_ty, b, base]));
+            out.extend(ins(OP_BITCAST, &[ty, r, b]));
+        } else {
+            out.extend_from_slice(&words[i..i + n]);
+        }
+    }
+    out[3] = bound;
+    Some((out, loads.len()))
+}
+
+#[cfg(test)]
+mod draw_params_tests {
+    use super::*;
+
+    /// A vertex shader shaped as the translator writes MKW's shrub shader `def3f05b1930ac56`: `BaseInstance`
+    /// declared (the instance ID is `InstanceIndex - BaseInstance`), and the instance list indexed with that plus
+    /// `vp_c0[100].y`, which `name` names (`vp_c0`, or another bank).
+    fn module(name: &[u8; 8]) -> Vec<u32> {
+        // ids: 1 void, 2 fn, 3 int, 4 float, 5 vec4, 6 arr[256] vec4, 7 struct, 8 ptr Uniform struct, 9 c0 var,
+        // 10 ptr Uniform float, 11 ptr Input int, 12 BaseInstance var, 13-16 consts 0, 100, 1, 256, 20 main
+        let mut w = vec![0x0723_0203, 0x0001_0300, 0, 100, 0];
+        w.extend(ins(OP_ENTRY_POINT, &[0, 20, 0x6e69_616d, 0, 12]));
+        let n: Vec<u32> = name.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        w.extend(ins(OP_NAME, &[9, n[0], n[1], 0]));
+        w.extend(ins(OP_DECORATE, &[12, 11, 4425]));
+        w.extend(ins(19, &[1]));
+        w.extend(ins(33, &[2, 1]));
+        w.extend(ins(21, &[3, 32, 1]));
+        w.extend(ins(22, &[4, 32]));
+        w.extend(ins(23, &[5, 4, 4]));
+        w.extend(ins(43, &[3, 13, 0]));
+        w.extend(ins(43, &[3, 14, 100]));
+        w.extend(ins(43, &[3, 15, 1]));
+        w.extend(ins(43, &[3, 16, 256]));
+        w.extend(ins(28, &[6, 5, 16]));
+        w.extend(ins(30, &[7, 6]));
+        w.extend(ins(OP_TYPE_POINTER, &[8, 2, 7]));
+        w.extend(ins(OP_TYPE_POINTER, &[10, 2, 4]));
+        w.extend(ins(OP_TYPE_POINTER, &[11, 1, 3]));
+        w.extend(ins(OP_VARIABLE, &[8, 9, 2]));
+        w.extend(ins(OP_VARIABLE, &[11, 12, 1]));
+        w.extend(ins(OP_FUNCTION, &[1, 20, 0, 2]));
+        w.extend(ins(248, &[21]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[10, 30, 9, 13, 14, 15])); // c0[0][100][1]
+        w.extend(ins(OP_LOAD, &[4, 31, 30]));
+        w.extend(ins(124, &[3, 32, 31]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[10, 33, 9, 13, 14, 13])); // c0[0][100][0]: left alone
+        w.extend(ins(OP_LOAD, &[4, 34, 33]));
+        w.extend(ins(OP_RETURN, &[]));
+        w.extend(ins(56, &[]));
+        w
+    }
+
+    #[test]
+    fn the_driver_banks_base_instance_reads_the_draws_own() {
+        let w = module(b"vp_c0\0\0\0");
+        let (out, n) = draw_params(&w).expect("a read of c0's base instance");
+        assert_eq!(n, 1);
+        assert_eq!(out[3], 101);
+        // %100 = OpLoad %int %BaseInstance; %31 = OpBitcast %float %100
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_LOAD, 3, 100, 12]));
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | 124, 4, 31, 100]));
+        assert!(!out.windows(4).any(|x| x == [(4 << 16) | OP_LOAD, 4, 31, 30]));
+        // the other word of the same vec4 is still read from c0
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_LOAD, 4, 34, 33]));
+    }
+
+    #[test]
+    fn a_module_without_base_instance_gets_one() {
+        // the module without its BaseInstance variable, decoration and interface entry (74 of MKW's vertex shaders)
+        let mut w = module(b"vp_c0\0\0\0");
+        let strip = |w: &mut Vec<u32>, pat: &[u32]| {
+            let at = w.windows(pat.len()).position(|x| x == pat).unwrap();
+            w.drain(at..at + pat.len());
+        };
+        strip(&mut w, &ins(OP_DECORATE, &[12, 11, 4425]));
+        strip(&mut w, &ins(OP_VARIABLE, &[11, 12, 1]));
+        let ep = w.iter().position(|&x| x & 0xffff == OP_ENTRY_POINT).unwrap();
+        w[ep] -= 1 << 16;
+        w.remove(ep + 5);
+        w.splice(5..5, ins(17, &[1])); // OpCapability Shader
+        let (out, n) = draw_params(&w).expect("a read of c0's base instance");
+        assert_eq!(n, 1);
+        // a new variable (id 100) of the existing Input int pointer, decorated, in the interface, the capability
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_VARIABLE, 11, 100, 1]));
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_DECORATE, 100, 11, 4425]));
+        assert!(out.windows(6).any(|x| x == [(6 << 16) | OP_ENTRY_POINT, 0, 20, 0x6e69_616d, 0, 100]));
+        assert!(out.windows(2).any(|x| x == [(2 << 16) | 17, 4427]));
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_LOAD, 3, 101, 100]));
+        assert_eq!(out[3], 102);
+    }
+
+    #[test]
+    fn other_banks_and_stages_are_left_alone() {
+        assert!(draw_params(&module(b"vp_c9\0\0\0")).is_none());
+        let mut w = module(b"vp_c0\0\0\0");
+        w[6] = 4; // a fragment entry point
+        assert!(draw_params(&w).is_none());
+    }
+
+    /// Every vertex module of a folder (`NXGFX_SPVFIX_IN`) that reads c0's base instance, written to
+    /// `NXGFX_SPVFIX_OUT` as `<name>.dp.spv` for spirv-val; opt-in: `cargo test -p graphics --lib draw_params_folder --
+    /// --ignored`.
+    #[test]
+    #[ignore]
+    fn draw_params_folder() {
+        let (Ok(i), Ok(o)) = (std::env::var("NXGFX_SPVFIX_IN"), std::env::var("NXGFX_SPVFIX_OUT")) else {
+            return;
+        };
+        std::fs::create_dir_all(&o).unwrap();
+        let (mut n, mut reads) = (0, 0);
+        for e in std::fs::read_dir(&i).unwrap().flatten() {
+            let b = std::fs::read(e.path()).unwrap();
+            if b.len() % 4 != 0 || e.path().extension().is_none_or(|x| x != "spv") {
+                continue;
+            }
+            let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let Some((out, k)) = draw_params(&w) else { continue };
+            n += 1;
+            reads += k;
+            let stem = e.path().file_stem().unwrap().to_string_lossy().into_owned();
+            let bytes: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&o).join(format!("{stem}.dp.spv")), bytes).unwrap();
+        }
+        eprintln!("{n} vertex shaders, {reads} reads of c0's base instance");
+    }
+}
+
 /// The device has shaderZeroInitializeWorkgroupMemory (set when the device is made): `zero_workgroup` may run.
 pub static ZERO_WG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

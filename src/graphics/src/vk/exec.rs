@@ -2071,6 +2071,15 @@ fn mesh_draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, m: crate::nvn::cmd2::p_mes
         return;
     }
     let indirect = m.ind != 0;
+    if !indirect && super::indlog::on() {
+        let keys = format!(
+            "ts {} ms {} ps {}",
+            super::indlog::hex(qs.prog[3].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[4].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        super::indlog::direct(sub, "dmesh", &keys, [m.x as u32, m.y as u32, m.first as u32]);
+    }
     // Indirect execution remains the held pre-alignment path. Its GPU-generated
     // counts/total validation are unresolved; CPU admission must not reject every
     // valid indirect draw or pretend a CPU read proves its GPU arguments.
@@ -8014,6 +8023,14 @@ fn draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_draw) {
     } else {
         d.instances as u32
     };
+    if d.ind == 0 && super::indlog::on() {
+        let keys = format!(
+            "vs {} ps {}",
+            super::indlog::hex(qs.prog[0].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        super::indlog::direct(sub, "ddraw", &keys, [d.count as u32, inst, d.first as u32]);
+    }
     append::draw(g, sub, qs, d.ind, false);
     let rec = if d.ind != 0 {
         clamped_draw_record(g, sub, qs, d.ind, 16)
@@ -8105,6 +8122,14 @@ fn draw_idx(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_draw_idx) {
         index_type::U16 => 2,
         _ => 4,
     };
+    if d.ind == 0 && super::indlog::on() {
+        let keys = format!(
+            "vs {} ps {}",
+            super::indlog::hex(qs.prog[0].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        super::indlog::direct(sub, "ddraw", &keys, [d.count as u32, inst, d.base_vertex as u32]);
+    }
     append::draw(g, sub, qs, d.ind, true);
     let rec = if d.ind != 0 {
         clamped_draw_record(g, sub, qs, d.ind, 20)
