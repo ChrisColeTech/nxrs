@@ -10562,6 +10562,13 @@ mod par {
             wq.seg_mem = s.mem;
             // SAFETY: the stream outlives the job (`run` waits until no thread is inside it)
             let stream = unsafe { std::slice::from_raw_parts(job.stream.0 .0, job.stream.0 .1) };
+            // (diagnosis, OOT-FLASH2) `NXGFX_PAR_SERIALIZE=1`: one segment translated at a time, in the order the lanes
+            // get here (not the stream's): separates a race between simultaneous translations from an order effect
+            static SER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static ONE: Mutex<()> = Mutex::new(());
+            let _one = SER
+                .get_or_init(|| std::env::var("NXGFX_PAR_SERIALIZE").as_deref() == Ok("1"))
+                .then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()));
             job.run.enter(k);
             let t = std::time::Instant::now();
             let draws = translate_segment(job.g, &mut c, &mut wq, stream, s.start, s.end);
