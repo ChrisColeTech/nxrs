@@ -151,16 +151,17 @@ Landed and verified against the owner's Moon dump, then corrected per the send-b
 - `docs/LAUNCHER_CONTRACT.md`: builtin-only policy, seeddb stated as seeds-not-keys.
 - `README.md`: unchanged from `22bc71b` (owner correction).
 
-**Tests:** `cargo test --release -p translator3ds` (77 lib, 1+6+1 integration), `cargo test
+**Tests:** `cargo test --release -p translator3ds` (78 lib, 1+6+1 integration), `cargo test
 --release -p nxrs-cli` (49 + 1 ignored; the removed override test is gone),
 `cargo test --workspace --exclude renhdrum --locked` all green. One earlier workspace run failed
 on the pre-existing, untouched `os::ipc::tests::sm_and_dispatch` (order/race; it passes in
 isolation and in the final run), the same class as the graphics race W2 recorded. The
 new/changed tests: the ExHeader-hash probe (a dump decrypted with its flags left alone still
 loads, a broken ExeFS is told straight), an encrypted `.cxi` with a test-only in-memory key bag
-vs. the built-in/wrong bag, an encrypted `.3ds` through partition 0 (opened and staged), an
-encrypted `.cia` (including the CBC/ticket layer) vs. the built-in set, and `write_data` on an
-encrypted `.cia` with an in-memory test bag (the `DumpFiles` regression) with the `keys` row.
+vs. the built-in/wrong bag, a `.cxi` with no stored ExHeader digest (the donor line is kept),
+an encrypted `.3ds` through partition 0 (opened and staged), an encrypted `.cia` (including the
+CBC/ticket layer) vs. the built-in set, and `write_data` on an encrypted `.cia` with an in-memory
+test bag (the `DumpFiles` regression) with the `keys` row.
 
 **Verified (evidence `build/DS/CIA/W3/`, not committed):**
 

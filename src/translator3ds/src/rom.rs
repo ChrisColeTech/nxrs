@@ -1044,6 +1044,22 @@ pub(crate) mod tests {
         assert_eq!(wrong, builtin);
     }
 
+    /// an encrypted `.cxi` with no stored ExHeader digest has nothing to probe: the donor refusal
+    /// line is kept
+    #[test]
+    fn a_dump_without_a_stored_exheader_digest_keeps_the_donor_line() {
+        let fixture = crate::testfix::build(&[1, 2, 3, 4], &[], None);
+        let mut bytes = fixture.cxi.clone();
+        bytes[0x160..0x180].fill(0);
+        let path = crate::testfix::Temp::new("no-probe", &bytes);
+        let message = Title::load(path.path()).err().unwrap().to_string();
+        assert!(
+            message.starts_with("the dump is encrypted, it has to be decrypted first"),
+            "{message}"
+        );
+        assert!(message.contains("ExHeader SHA-256 mismatch"), "{message}");
+    }
+
     /// a literal and a run, the tiniest stream that hits both
     #[test]
     fn backwards_lzss_decompresses() {
