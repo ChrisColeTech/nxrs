@@ -187,7 +187,15 @@ the same way, it rarely uses that path). AAC is not wired.
   they are only attached (the 3D attach path), wrong if sampled.
 - Red lines also seen: `vertex stride of 1/2`, `B5G6R5_UNORM_PACK16 not supported`, `occlusion queries`, `more than 8
   vertex buffers`, `uniform bank c3 ... in no memory pool` (all present before this wave).
-- W10 (the rest of the library in the browser): not started (time went to the race).
+- **W10, first library title: New Super Mario Bros. U Deluxe** (0100EA80032EA000, library entry never built
+  natively). Built with this branch's nxrs-build, the launcher's arguments (`--target web`, no update: the entry has
+  none chosen), into `...\New Super Mario Bros U Deluxe [0100EA80032EA800][v131072][US]\nxrs-web\New Super Mario Bros
+  U Deluxe` (66 s; `build/WEB/W10d/nsmbud/build1.log`). The package reading looks wrong before anything web: only
+  `main` and `sdk` (no rtld / subsdk), `main: 631 functions (1 seeds)`, 2,291,625 traps (388,838 unsupported), 0
+  relocations, a 9.2 MiB module. In Chrome (`nsmbud/run1`): `FATAL: os boot: the modules do not define
+  _init_libc0`, exit 70 at 0.7 s. Next: a native build of the same NSP (not done here: nothing under P:\ but
+  `nxrs-web` folders may be written) to tell the package reader from the web lane; likely the base v0 NSP's ExeFS
+  (the 1.0.2 update NSP is beside it and was not passed, as the launcher does not pass it either).
 
 ### Files
 
