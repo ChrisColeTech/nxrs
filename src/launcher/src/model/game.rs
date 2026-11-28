@@ -109,6 +109,12 @@ impl Game {
             "DIRECT XCI"
         } else if ends_with_ci(s, ".nro") {
             "HOMEBREW"
+        } else if ends_with_ci(s, ".3ds") {
+            "3DS CART"
+        } else if ends_with_ci(s, ".cia") {
+            "3DS CIA"
+        } else if ends_with_ci(s, ".cxi") || ends_with_ci(s, ".app") {
+            "3DS CXI"
         } else if s.is_empty() && self.build_dir.is_empty() && !self.web_build.is_empty() {
             "WEB BUILD"
         } else if s.is_empty() {

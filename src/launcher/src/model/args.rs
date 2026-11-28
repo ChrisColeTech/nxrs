@@ -76,5 +76,10 @@ pub fn dlc_sync(game: &Game, keys: &str, keys_exist: bool) -> Vec<String> {
     args
 }
 
+/// `smdh <source> --out <file>`: a 3DS dump's SMDH (icons and titles) for its card
+pub fn smdh(source: &str, out: &str) -> Vec<String> {
+    vec!["smdh".into(), native(source), "--out".into(), native(out)]
+}
+
 pub const DOCTOR: &str = "doctor";
 pub const CONTRACT: &str = "contract";

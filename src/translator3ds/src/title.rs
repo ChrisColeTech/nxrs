@@ -229,9 +229,14 @@ impl Game3ds {
         };
         let mut files: Vec<(String, u64, u32)> = Vec::new();
         let mut entries: Vec<rom::FileEntry> = Vec::new();
-        if let Ok(root) = romfs.root() {
-            walk(romfs, &root, "", &mut files, &mut entries);
-        }
+        // a RomFS whose root does not read is refused, not staged empty
+        let root = romfs.root().map_err(|e| {
+            Error::from(format!(
+                "RomFS: {} cannot be read: {e}",
+                self.path.display()
+            ))
+        })?;
+        walk(romfs, &root, "", &mut files, &mut entries);
         let stored = RomFs::from_stored(
             &files,
             Arc::new(DumpFiles {
@@ -357,19 +362,58 @@ mod tests {
         );
 
         // content 0 behind the ticket's CBC layer
-        let mut cbc = crate::testfix::cia::build(crate::testfix::cia::Options {
+        let cbc = crate::testfix::cia::build(crate::testfix::cia::Options {
             content_cbc: true,
             ..Default::default()
         });
-        // the W2 fixture leaves the TMD signature type at 0; the engine reads a RSA-2048 TMD
-        let tmd = cbc.cia_tmd_offset as usize;
-        cbc.cia[tmd..tmd + 4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
         std::fs::write(&path, &cbc.cia).unwrap();
         let opened = open_with(&path, &crate::testfix::cia::test_keys()).unwrap();
         assert_eq!(opened.kind, DsKind::Cia);
         assert!(opened.title.is_encrypted());
         drop(opened);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// a .cia whose TMD is cut short, or carries an unknown signature type, is refused by name
+    /// (it panicked indexing the TMD before); an ECDSA-signed TMD (0x80 block) opens
+    #[test]
+    fn a_short_or_odd_tmd_refuses_instead_of_panicking() {
+        let code = words(&[0xE1A0_0000, 0xE12F_FF1E]);
+        let plain = cia_content(&crate::rom::tests::rom_bytes(&code, &[]), false);
+        let at = |name: &str, bytes: &[u8]| crate::testfix::Temp::new(name, bytes);
+        // the header names a TMD of 0x100 bytes: far short of its content records
+        let mut short = plain.clone();
+        short[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+        let file = at("short-tmd", &short);
+        let message = open(file.path()).err().unwrap().to_string();
+        assert!(message.contains("TMD is 256 bytes"), "{message}");
+        // the header's TMD runs past the end of the file
+        let mut past = plain.clone();
+        past[0x10..0x14].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+        let file = at("past-tmd", &past);
+        let message = open(file.path()).err().unwrap().to_string();
+        assert!(message.contains("cut short"), "{message}");
+        // an unknown signature type
+        let mut odd = plain;
+        odd[0x2040..0x2044].copy_from_slice(&0x0002_0000u32.to_be_bytes());
+        let file = at("odd-tmd", &odd);
+        let message = open(file.path()).err().unwrap().to_string();
+        assert!(message.contains("unknown signature type"), "{message}");
+    }
+
+    /// a RomFS the NCCH declares but that does not parse (no IVFC) refuses the open by name
+    /// instead of staging as "no RomFS"
+    #[test]
+    fn a_damaged_romfs_is_refused_not_staged_as_none() {
+        let code = words(&[0xE1A0_0000, 0xE12F_FF1E]);
+        let mut bytes = crate::rom::tests::rom_bytes(&code, &[("a.bin", b"data")]);
+        let romfs = u32::from_le_bytes(bytes[0x1B0..0x1B4].try_into().unwrap()) as usize * 0x200;
+        assert_eq!(&bytes[romfs..romfs + 4], b"IVFC");
+        bytes[romfs..romfs + 4].copy_from_slice(b"XXXX");
+        let file = crate::testfix::Temp::new("damaged-romfs.cxi", &bytes);
+        let message = open(file.path()).err().unwrap().to_string();
+        assert!(message.contains("RomFS"), "{message}");
+        assert!(message.contains("IVFC"), "{message}");
     }
 
     /// an encrypted `.3ds` opens through NCSD partition 0 with the synthetic keys and stages

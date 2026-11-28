@@ -822,29 +822,11 @@ fn builtin_3ds_keys() -> Result<translator3ds::cia3ds::KeyBag> {
         .map_err(|e| anyhow!("the built-in 3DS keys could not be read: {e}"))
 }
 
-/// `NXRS_3DS_SEEDDB`, else the launcher keys folder's `seeddb.bin`; absent is fine. A seed is
-/// per-title data, not a key, and never replaces the built-in key set.
+/// `NXRS_3DS_SEEDDB`, else the launcher data folder's `keys\seeddb.bin` (honouring
+/// `NXRS_DATA_DIR`, `card3ds::seeddb`); absent is fine. A seed is per-title data, not a key, and
+/// never replaces the built-in key set.
 fn three_ds_seeddb() -> Result<Option<translator3ds::cia3ds::seeddb::SeedDb>> {
-    let explicit = std::env::var_os("NXRS_3DS_SEEDDB").map(PathBuf::from);
-    let path = match &explicit {
-        Some(path) => path.clone(),
-        None => match std::env::var_os("LOCALAPPDATA") {
-            Some(base) => PathBuf::from(base)
-                .join("nxrs")
-                .join("keys")
-                .join("seeddb.bin"),
-            None => return Ok(None),
-        },
-    };
-    if !path.is_file() {
-        if explicit.is_some() {
-            bail!("the 3DS seeddb {} does not exist", path.display());
-        }
-        return Ok(None);
-    }
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("reading the 3DS seeddb {}", path.display()))?;
-    Ok(Some(translator3ds::cia3ds::seeddb::SeedDb::parse(&bytes)?))
+    crate::card3ds::seeddb()
 }
 
 /// the data file the 3DS runtime's interpreter writes its interpreted addresses to (3DS-W2);

@@ -132,7 +132,9 @@ ExeFS `.icon`: SMDH icons + titles; the launcher decodes the 48x48 icon for the 
 an encrypted dump adds a `keys` row). Decrypted dumps need no keys; an encrypted dump is decrypted by the
 engine with the built-in retail 3DS key set. There is no key-file override: `--keys` remains the Switch
 `prod.keys` and is never read as a 3DS key source. A seed-crypto title reads a per-title seed from
-`NXRS_3DS_SEEDDB` (else `<data>\keys\seeddb.bin`); seeds are not keys and do not replace the built-in set.
+`NXRS_3DS_SEEDDB` (else `<data>\keys\seeddb.bin`, `<data>` being `NXRS_DATA_DIR` when set, else
+`%LOCALAPPDATA%\nxrs`; the file is the standard `seeddb.bin`: a 0x10-byte header, 0x20-byte records);
+seeds are not keys and do not replace the built-in set.
 A dump the built-in set cannot open is refused by name (`the built-in 3DS key set cannot decrypt this
 title (... SHA-256 mismatch)`). Without `--no-build` the build compiles the C and links `<name>_code.dll`
 with `nxfront3ds.lib` (the 3DS engine, beside nxrs-build or `NXRS_ENGINE3DS_LIB`) and the same loader
@@ -142,6 +144,7 @@ with `nxfront3ds.lib` (the 3DS engine, beside nxrs-build or `NXRS_ENGINE3DS_LIB`
 | Update probe | `update-info --game <source> [--keys <prod.keys>] <pkg>...` |
 | DLC | `dlc sync --datadir <buildDir>\<name>_data [--keys <prod.keys>] [<pkg>...]` (Play, Install DLC, Remove, after a build) |
 | Version | `contract` |
+| 3DS card (Add game, 3DS-CIAFIX) | `smdh <source> --out <file>`: the dump's SMDH (ExeFS `icon`: icons + titles), read through the same open as a build (an encrypted dump decrypted with the built-in keys); prints `SMDH\t<file>`, exit 1 with the reason on stderr when the dump cannot be opened or has no icon. The launcher runs it (20 s limit) for a `.3ds/.cia/.cxi/.app` source, writes into `%TEMP%\nxrs-cards\<entry id>.smdh`, takes the English (else first) short title as the entry's title and the SMDH as its cover (copied into the artwork folder when the game is added). An engine without the verb only costs the card. After any build, an entry without a cover takes the data folder's cover (`control.smdh` for 3DS) |
 | Run-time shader (the web server) | `shader-xlate <webDir>\<name>_data\shaders`, the request on stdin, the key on stdout (Web builds, below) |
 | Pad output (the web server) | `pad-bridge`, the page's pad lines on stdin, its log on stdout and stderr (Web builds, below; added 2026-11-27, WEB-PADBRIDGE) |
 

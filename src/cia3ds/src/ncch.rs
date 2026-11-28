@@ -549,23 +549,24 @@ impl Ncch {
         ])
     }
 
-    /// The fixed AES key for `flags[7] & 0x1`: zero for application, patch and
-    /// DLC families, the public system constant otherwise.
+    /// The fixed AES key for `flags[7] & 0x1`: the public system constant for
+    /// system titles (the title id's system bit), zero for every other title.
     pub fn fixed_key(&self) -> [u8; 16] {
-        if is_application_family(self.title_id) {
-            [0u8; 16]
-        } else {
+        if is_system_title(self.title_id) {
             SYSTEM_FIXED_KEY
+        } else {
+            [0u8; 16]
         }
     }
 
-    /// The KeyX slot for the secondary key from `flags[3]`.
+    /// The KeyX slot for the secondary key from `flags[3]` (3dbrew NCCH: 0x00
+    /// original, 0x01 7.0.0, 0x0A New 3DS 9.3.0, 0x0B New 3DS 9.6.0).
     pub fn secondary_slot(&self) -> Result<u8, NcchError> {
         match self.header[0x18B] {
-            0 => Ok(0x2C),
-            1 => Ok(0x25),
-            2 => Ok(0x18),
-            3 => Ok(0x1B),
+            0x00 => Ok(0x2C),
+            0x01 => Ok(0x25),
+            0x0A => Ok(0x18),
+            0x0B => Ok(0x1B),
             value => Err(NcchError::UnknownSecondarySlot { value }),
         }
     }
@@ -763,13 +764,13 @@ pub fn is_twl_title(title_id: u64) -> bool {
     )
 }
 
-/// Whether a title id is an application, patch or DLC family (the zero fixed
-/// key applies to these).
-pub fn is_application_family(title_id: u64) -> bool {
-    matches!(
-        (title_id >> 32) as u32,
-        0x0004_0000 | 0x0004_0002 | 0x0004_000E
-    )
+/// Whether a title id is a system title: the category's system bit (0x10 of
+/// the high word's low half, e.g. `0004_0010` system applications, `0004_0030`
+/// system applets). The fixed-key flag means the system fixed key for these
+/// and the zero key for every other title (applications, DLP children, demos,
+/// patches, DLC), as 3dbrew's NCCH and docs/37 section 3.2 give it.
+pub fn is_system_title(title_id: u64) -> bool {
+    (title_id >> 32) & 0x10 != 0
 }
 
 fn u16_le(data: &[u8], offset: usize) -> u16 {
@@ -911,14 +912,48 @@ mod tests {
     fn fixed_key_follows_the_title_family() {
         let application = Ncch::parse(&header()).expect("header parses");
         assert_eq!(application.fixed_key(), [0u8; 16]);
-        assert!(is_application_family(TITLE_ID));
+        assert!(!is_system_title(TITLE_ID));
 
-        let mut system_header = header();
-        let system_id = 0x0004_0010_0012_3456u64;
-        system_header[0x108..0x110].copy_from_slice(&system_id.to_le_bytes());
-        let system = Ncch::parse(&system_header).expect("header parses");
-        assert_eq!(system.fixed_key(), SYSTEM_FIXED_KEY);
-        assert!(!is_application_family(system_id));
+        let with_id = |id: u64| {
+            let mut h = header();
+            h[0x108..0x110].copy_from_slice(&id.to_le_bytes());
+            Ncch::parse(&h).expect("header parses").fixed_key()
+        };
+        // system applications and applets carry the system bit
+        for system in [0x0004_0010_0002_0000u64, 0x0004_0030_0000_8102] {
+            assert!(is_system_title(system));
+            assert_eq!(with_id(system), SYSTEM_FIXED_KEY, "{system:016X}");
+        }
+        // applications, DLP children, demos, patches and DLC use the zero key
+        for other in [
+            0x0004_0000_0012_3456u64,
+            0x0004_0001_0012_3456,
+            0x0004_0002_0012_3456,
+            0x0004_000E_0012_3456,
+            0x0004_008C_0012_3456,
+        ] {
+            assert!(!is_system_title(other));
+            assert_eq!(with_id(other), [0u8; 16], "{other:016X}");
+        }
+    }
+
+    #[test]
+    fn new_3ds_secondary_slots_follow_3dbrew_flag_values() {
+        let with_flag = |value: u8| {
+            let mut h = header();
+            h[0x18B] = value;
+            Ncch::parse(&h).expect("header parses").secondary_slot()
+        };
+        assert_eq!(with_flag(0x00), Ok(0x2C));
+        assert_eq!(with_flag(0x01), Ok(0x25));
+        assert_eq!(with_flag(0x0A), Ok(0x18));
+        assert_eq!(with_flag(0x0B), Ok(0x1B));
+        for wrong in [0x02u8, 0x03, 0x0C] {
+            assert_eq!(
+                with_flag(wrong),
+                Err(NcchError::UnknownSecondarySlot { value: wrong })
+            );
+        }
     }
 
     fn exefs_header() -> [u8; 0x200] {

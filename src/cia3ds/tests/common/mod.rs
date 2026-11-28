@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use cia3ds::crypto::{cbc_encrypt, ctr_xor};
 use cia3ds::keys::{parse_aes_keys, KeyBag};
-use cia3ds::ncch::{add_blocks, is_application_family, SYSTEM_FIXED_KEY};
+use cia3ds::ncch::{add_blocks, SYSTEM_FIXED_KEY};
 use cia3ds::seeddb::{seed_check, SeedDb};
 use sha2::{Digest, Sha256};
 
@@ -146,10 +146,12 @@ pub fn build(options: Options) -> Fixture {
     let keys = test_keys();
     let title_id = options.title_id;
     let program_id = title_id;
-    let fixed = if is_application_family(title_id) {
-        [0u8; 16]
-    } else {
+    // 3dbrew NCCH: the fixed key is the system key when the title id's category has the system
+    // bit (0x10), else the zero key
+    let fixed = if (title_id >> 32) & 0x10 != 0 {
         SYSTEM_FIXED_KEY
+    } else {
+        [0u8; 16]
     };
     let primary = if options.fixed_key {
         fixed
@@ -168,11 +170,12 @@ pub fn build(options: Options) -> Fixture {
         }
         None => KEY_Y,
     };
+    // 3dbrew NCCH flags[3]: 0x00 original, 0x01 7.x, 0x0A New 3DS 9.3, 0x0B New 3DS 9.6
     let secondary_slot = match options.secondary_slot {
-        0 => 0x2C,
-        1 => 0x25,
-        2 => 0x18,
-        3 => 0x1B,
+        0x00 => 0x2C,
+        0x01 => 0x25,
+        0x0A => 0x18,
+        0x0B => 0x1B,
         other => panic!("bad secondary slot option {other}"),
     };
     let secondary = if options.fixed_key {
@@ -230,7 +233,7 @@ pub fn build(options: Options) -> Fixture {
     }
 
     let mut romfs = pattern(ROMFS_SIZE as usize, 0x22);
-    romfs[..4].copy_from_slice(b"IVFC");
+    empty_romfs(&mut romfs);
     let romfs_hash = sha256(&romfs[..ROMFS_HASH_SIZE as usize]);
 
     let mut header = [0u8; 0x200];
@@ -306,9 +309,12 @@ pub fn build(options: Options) -> Fixture {
     iv[..8].copy_from_slice(&title_id.to_be_bytes());
     let encrypted_title_key =
         cbc_encrypt(&title_keygen, &iv, &title_key).expect("title key is one block");
-    ticket[0x140 + 0x1BF..0x140 + 0x1CF].copy_from_slice(&encrypted_title_key);
+    // 3dbrew Ticket: the encrypted title key at ticket data + 0x7F
+    ticket[0x140 + 0x7F..0x140 + 0x8F].copy_from_slice(&encrypted_title_key);
 
+    // an RSA-2048 (SHA-256) signed TMD: signature type 0x00010004, header at 0x140
     let mut tmd = vec![0u8; 0xB04 + 0x30];
+    tmd[0..4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
     tmd[0x18C..0x194].copy_from_slice(&title_id.to_be_bytes());
     tmd[0x1DE..0x1E0].copy_from_slice(&1u16.to_be_bytes());
     tmd[0xB04 + 6..0xB04 + 8]
@@ -422,22 +428,72 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// A real (empty) RomFS at the start of `out`, as 3dbrew's RomFS page lays it out: the IVFC
+/// header (magic, magic id 0x10000, master hash size, three level descriptors of 0x18 bytes, the
+/// header size 0x5C), level 3 after the header and master hash aligned to its block size
+/// (2^7 here), then the level-3 header (0x28) naming a one-bucket directory hash table, the root
+/// directory entry (no siblings, children or files), an empty file hash bucket and no files.
+fn empty_romfs(out: &mut [u8]) {
+    let put =
+        |out: &mut [u8], at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
+    out[..0x100].fill(0);
+    put(out, 0x00, b"IVFC");
+    put(out, 0x04, &0x1_0000u32.to_le_bytes());
+    put(out, 0x08, &0x20u32.to_le_bytes()); // master hash size
+    for level in 0..3usize {
+        put(out, 0x0C + level * 0x18 + 0x10, &7u32.to_le_bytes()); // block size log2
+    }
+    put(out, 0x54, &0x5Cu32.to_le_bytes());
+    let level3 = 0x80; // (0x60 + 0x20) aligned to 0x80
+    let none = 0xFFFF_FFFFu32.to_le_bytes();
+    let header: [(usize, u32); 10] = [
+        (0x00, 0x28), // header length
+        (0x04, 0x28), // directory hash table offset, length
+        (0x08, 4),
+        (0x0C, 0x2C), // directory metadata table offset, length
+        (0x10, 0x18),
+        (0x14, 0x44), // file hash table offset, length
+        (0x18, 4),
+        (0x1C, 0x48), // file metadata table offset, length
+        (0x20, 0),
+        (0x24, 0x48), // file data offset
+    ];
+    for (at, value) in header {
+        put(out, level3 + at, &value.to_le_bytes());
+    }
+    put(out, level3 + 0x28, &0u32.to_le_bytes()); // the bucket holds the root at 0
+    let root = level3 + 0x2C;
+    put(out, root, &0u32.to_le_bytes()); // parent: itself
+    for field in [4, 8, 12, 16] {
+        put(out, root + field, &none); // sibling, child, first file, next in bucket
+    }
+    put(out, root + 20, &0u32.to_le_bytes()); // name length
+    put(out, level3 + 0x44, &none); // the file bucket is empty
+}
+
 fn align64(value: u64) -> u64 {
     (value + 0x3F) & !0x3F
 }
 
 pub fn seeddb_for(fixture: &Fixture) -> Option<SeedDb> {
     fixture.options.seed.map(|seed| {
-        let mut record = fixture.program_id.to_le_bytes().to_vec();
-        record.extend_from_slice(&seed);
-        SeedDb::parse(&record).expect("one seeddb record parses")
+        SeedDb::parse(&seeddb_file(fixture.program_id, seed)).expect("one seeddb record parses")
     })
 }
 
 pub fn seeddb_with_wrong_seed(fixture: &Fixture) -> SeedDb {
-    let mut record = fixture.program_id.to_le_bytes().to_vec();
-    record.extend_from_slice(&[0xEEu8; 16]);
-    SeedDb::parse(&record).expect("one seeddb record parses")
+    SeedDb::parse(&seeddb_file(fixture.program_id, [0xEEu8; 16])).expect("one seeddb record parses")
+}
+
+/// a one-record seeddb.bin as 3dbrew lays it out: a 0x10-byte header (u32 count + padding),
+/// then the 0x20-byte record (program id LE, seed, 8 padding bytes)
+pub fn seeddb_file(program_id: u64, seed: [u8; 16]) -> Vec<u8> {
+    let mut out = 1u32.to_le_bytes().to_vec();
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(&program_id.to_le_bytes());
+    out.extend_from_slice(&seed);
+    out.extend_from_slice(&[0u8; 8]);
+    out
 }
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);

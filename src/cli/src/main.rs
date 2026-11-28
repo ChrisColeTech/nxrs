@@ -24,6 +24,7 @@
 //!
 //! Exit codes: 0 done, 1 failed (the reason on stderr, or the UPDATE / DLC error lines), 2 bad arguments.
 
+mod card3ds;
 mod cc;
 mod cheats;
 mod fpsfind;
@@ -471,6 +472,13 @@ enum Cmd {
     Doctor,
     /// Print the contract version.
     Contract,
+    /// Write a 3DS dump's SMDH (its icons and titles, the ExeFS `icon`) to --out, decrypting an
+    /// encrypted dump with the built-in keys as a build does; prints `SMDH\t<out>`.
+    Smdh {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Translate one shader a web build's page asked for (stdin: u32 LE ctl length, ctl, code) into
     /// <shaders>\live\<key>\ as a native run's live translator does; prints the key.
     ShaderXlate { shaders: PathBuf },
@@ -527,6 +535,7 @@ const SUBCOMMANDS: &[&str] = &[
     "profile",
     "doctor",
     "contract",
+    "smdh",
     "shader-xlate",
     "pad-bridge",
     "translate",
@@ -546,6 +555,13 @@ fn run_v2(args: Vec<String>) -> i32 {
             out::line(CONTRACT);
             0
         }
+        Cmd::Smdh { input, out } => match card3ds::smdh(&input, &out) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                1
+            }
+        },
         Cmd::Build {
             input,
             out,

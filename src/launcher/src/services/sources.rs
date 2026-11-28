@@ -31,7 +31,9 @@ fn u64_be(bytes: &[u8], i: usize) -> Option<u64> {
 }
 
 /// An extracted folder (`main`, `exefs/main`, `ExeFS/main`), an indexed NUP, an application NSP, a
-/// card image (XCI), an NRO, or a decrypted 3DS dump (`.3ds`, `.cia`, `.cxi`/`.app`).
+/// card image (XCI), an NRO, or a 3DS dump (`.3ds`, `.cia`, `.cxi`/`.app`), encrypted or not: the
+/// engine decrypts with its built-in keys and judges by the ExHeader hash (docs/37), so the
+/// launcher checks the container's shape only and lets the engine refuse a dump it cannot open.
 pub fn valid_source(source: &str) -> Result<(), String> {
     if is_dir(source) {
         if ["main", "exefs/main", "ExeFS/main"]
@@ -60,17 +62,12 @@ pub fn valid_source(source: &str) -> Result<(), String> {
     }
 }
 
-/// The NCCH at `at`: its magic, and no encryption the engine would refuse (a crypto method other
-/// than none without the NoCrypto flag).
+/// The NCCH at `at`: its magic. Its crypto flags are not judged here (the engine probes the
+/// ExHeader hash and decrypts).
 fn ncch(source: &str, at: u64, missing: &str) -> Result<(), String> {
-    let head = read_at(source, at, 0x190)?;
+    let head = read_at(source, at, 0x104)?;
     if head.get(0x100..0x104) != Some(b"NCCH") {
         return Err(fill(missing, &[&file_name(source)]));
-    }
-    let method = head.get(0x18B).copied().unwrap_or(0);
-    let flags = head.get(0x18F).copied().unwrap_or(0);
-    if method != 0 && flags & 0x04 == 0 {
-        return Err(fill(w::ENCRYPTED_3DS, &[&file_name(source)]));
     }
     Ok(())
 }
@@ -87,7 +84,7 @@ fn cart(source: &str) -> Result<(), String> {
 }
 
 /// A .cia: the 0x2020-byte header, then the TMD, whose content record 0 must name a game (not an
-/// update or add-on title) and be plain (the encrypted bit clear).
+/// update or add-on title).
 fn cia(source: &str) -> Result<(), String> {
     let head = read_at(source, 0, 0x2020)?;
     if u32_le(&head, 0) != Some(0x2020) {
@@ -124,11 +121,9 @@ fn cia(source: &str) -> Result<(), String> {
     if u16_be(&raw, sig + 0x9E) == Some(0) || u16_be(&raw, record + 4) != Some(0) {
         return Err(refuse());
     }
+    // content 0's CBC (title-key) layer is no refusal: the engine opens it with the ticket
     if head.get(0x20).is_none_or(|b| b & 0x80 == 0) {
         return Err(refuse());
-    }
-    if u16_be(&raw, record + 6).is_some_and(|kind| kind & 1 != 0) {
-        return Err(fill(w::ENCRYPTED_3DS, &[&file_name(source)]));
     }
     Ok(())
 }
@@ -156,6 +151,17 @@ pub fn game_from_source(source: &str, output_root: &str) -> Game {
         output_name,
         ..Game::default()
     }
+}
+
+/// The entry takes the title its dump says (a 3DS SMDH's short title) and the output name and
+/// build folder that follow from it; an empty title changes nothing.
+pub fn retitle(game: &mut Game, title: &str, output_root: &str) {
+    if title.trim().is_empty() {
+        return;
+    }
+    game.title = title.trim().to_string();
+    game.output_name = output_name_for(&game.title);
+    game.build_dir = build_dir_for(&game.source, output_root, &game.output_name);
 }
 
 /// A native build on disk: its executable, code module and data folder; source, update, renderer and
