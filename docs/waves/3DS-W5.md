@@ -113,3 +113,123 @@ the harness's generate + compile (the path every 3DS DLL so far was built by: `n
 at `--no-build` for 3DS until W6), boot on GPU 1, read sheets, probe `0x46DD44` if the GSP thread
 still spins. 5. Whatever the next boundary is (y2r/soc/gpu3ds features/runtime defects), named.
 6. Outcome below; checkpoint commits throughout.
+
+## Outcome (deadline reached; gameplay NOT reached)
+
+### Built
+
+- **`src/os3ds/src/dsp/` (new): the HLE audio firmware**, per the decision above:
+  `shared.rs` (the region layout, middle-endian u32, region choice with wraparound), `source.rs`
+  (24 voices: every dirty bit of the source configuration, embedded + 4 queued buffers lowest id
+  first, looping re-queue, play position, partial embedded update, PCM8/PCM16/GC-ADPCM read from
+  guest memory as played, linear/none interpolation, simple + biquad filters, ramped gains, the
+  12-byte status), `mixer.rs` (aux send/return through the intermediate-mix structure, master and
+  aux return volumes, stereo/mono downmix; the 32,728 Hz -> 48 kHz resampler), `mod.rs` (8 pipes,
+  Audio-pipe Initialize/Shutdown/Wakeup/Sleep with the 15 structure addresses and the delayed
+  sleep reply, RecvData, the frame tick writing statuses/final samples/dsp status into the
+  write region and clearing the read region's dirty words). Delay/reverb effects are not built:
+  a title enabling one gets a log line and the dry mix (named, not hidden).
+- **`services/dsp.rs`** over it: WriteProcessPipe (static buffer, bytes 2-3 zeroed as RE'd),
+  ReadPipe / ReadPipeIfPossible / GetPipeReadableSize (reply into the thread's static buffer 0),
+  RecvData(IsReady), RegisterInterruptEvents (type 0/1/pipe), the frame clock thread (one frame
+  every 4.889 ms of wall time from the first Initialize; signals the pipe-2 event; plays each frame
+  through `nxos::media::sink`, the sink's existing interface; `manual_clock` keeps unit tests off
+  the sound card). `os3ds` now depends on `os` for the sink (Cargo.lock: one line).
+- **`services/cfg.rs`**: config block `0x00050005` (stereo camera settings, Azahar's factory
+  values). Sonic read it right after the DSP and `svcBreak`ed on the refusal.
+- **Harness**: `--ticks` (runtime3ds's default 200M-instruction cap ended runs at ~7 s), the
+  `-- dsp audio --` log section (frames, voices, RMS/peak, the sink's own lines),
+  `NXRS3DS_WATCH=<hex>` (logs changes of one guest word with every thread's pc).
+- **os3ds kernel probes**: SignalEvent/ClearEvent answered with the kernel table's own calls so a
+  refused handle is always named; the first 20 signals/clears of each handle always logged;
+  every kernel-object CloseHandle named.
+- **runtime3ds (blocking defects, named per the brief):**
+  1. `ControlMemory` FREE of 0 bytes inside the heap/linear windows answered success (Azahar
+     `HeapFree`/`LinearFree` `R_SUCCEED_IF(size == 0)`); Sonic frees 0 bytes at each heap's end.
+  2. **The cond = 1111 decode** (`interp/arm.rs unconditional`) matched on `opcode >> 25`
+     without masking the cond bits, so *no* form there ever ran (PLD, BLX(1), CPS, SETEND), and
+     PLD's class was wrong (it is `01x`, not `101`). Sonic's memcpy `PLD [r1,#0x40]` at
+     `0x333540` re-entered the interpreter forever (55,000+ entries, registers unchanged).
+     Fixed, plus CLREX; BLX(1)'s offset was also halved (`>> 7`), now `imm24 << 2 | H << 1`.
+  3. **One application core** (`thread::Core`, a FIFO ticket lock held per slice, released
+     while parked): guest threads ran truly in parallel on host threads while LDREX/STREX use a
+     per-thread monitor, so two threads could both win a `strex`. With the audio thread waking
+     every 4.9 ms the runs showed heap corruption: the GSP thread's event field zeroed
+     (`ClearEvent 0` at `0x46dc74` -> the `0xF8C007F4` err:f), the APT thread's event global
+     zero (`SignalEvent 0` at `0x44ac9c`), a two-node list cycle at `0x335300`
+     (`0x4ba318 <-> 0x5b14f8`), jumps below the text base (`0xf7500`, `0xfb500` with
+     `lr 0x14a6f4`). After the core: none of these in two runs.
+
+### Tests
+
+- `cargo test --release -p os3ds -p runtime3ds`: all green. os3ds 36 (new `tests/dsp.rs` 10:
+  struct addresses = Azahar's table; Initialize -> 32-byte pipe reply + pipe interrupt, reads of
+  count then addresses, short reads, wrong-size/unserved pipes refused; Shutdown/Sleep/Wakeup with
+  the 2-frame reply interrupt; region choice + wraparound; middle-endian; ADPCM nibbles incl.
+  negative and clamping, PCM8/PCM16; a PCM16 voice through the final mix, dirty words cleared,
+  status/position/buffer ids, voice disabled with last id; a looping buffer re-read as the title
+  refills it; aux send + mono downmix; the resampler's 48,000 frames per second.
+  `tests/devices.rs`: the dsp service round trip (Initialize via static buffer, readable size 32,
+  ReadPipeIfPossible into TLS+0x184, RecvData 0, Binary pipe refused) replacing W3's "pipe
+  refused" test; the stereo-camera block). runtime3ds 53 (+`the_unconditional_space_runs_pld_
+  clrex_cps_setend_and_blx`: PLD imm/reg, CLREX, SETEND, CPS, BLX both directions, RFE stays a
+  miss; `wait_answers` + FREE 0 in heap/linear succeeds, outside refused). The PLD test fails
+  on the base (every form returned Unsupported); the FREE-0 cases were refused at base (the boot's
+  gap lines `ControlMemory refused: op 0x1 ... size 0x0`).
+
+### Verified (Sonic, `NXGFX_GPU=1`, `boot3ds_os --gpu`, DLL `build/DS/W5/sonic/sonic-w5.dll`)
+
+Evidence: `D:\Projects\RecompLauncherEngine\build\DS\W5\run1..run9\` (boot.log, gaps.txt,
+frames/, sheet-*.png); the DLL rebuilt from the 29-hint union (`hints-union-w2-w4.tsv`), 93.7 MB.
+
+- **Past the DSP (the W4 boundary):** `dsp: Audio pipe Initialize -> 15 structure addresses, DSP
+  on`, `read pipe 2: 2 of 2 bytes (32 held)`, `read pipe 2: 30 of 30 bytes (30 held)`, 30 address
+  conversions, `SetSemaphore`; the title signals the real semaphore event (`SignalEvent handle
+  0x101b thread 0 at 0x39e954`, W4's was `0x1ff6cff2` -> refused). Its audio thread (thread 8)
+  then runs the firmware's frame loop: `WaitSynchronizationN [0000101a]` (the pipe event),
+  `ClearEvent 0x101a`, `SignalEvent 0x101b`, every frame.
+- run1: cfg `0x00050005` refused -> `svcBreak` (fixed). run2/run3: 200M tick cap, then err:f
+  (ControlMemory FREE 0 refused; fixed). run4/run5: the PLD spin (fixed), the zero-handle err:f.
+  run6/run7: the watch, a nondeterministic run (wild PCs) -> the core. run8/run9 (with the core):
+  the same deterministic stop both times: **thread 2 (the SDK's APT handler) `ClearEvent 0x1007`
+  at `0x44acb8` (lr `0x44ac78`), `APT InquireNotification` (cmd 0x000B, answered 0 = none),
+  `svcBreak reason 0 r1 0 r2 0xffffffe8 lr 0x44aea0`.** No SignalEvent of `0x1007` (the APT
+  notification event os3ds hands out at Initialize) appears in the log before it.
+- **Audio numbers** (run5, 40 s, before the core): 7,934 DSP frames produced and sent to the sink
+  on `65S451 (NVIDIA High Definition Audio)`, WASAPI 48 kHz; the sink: 39.1 s played, **0.0 s
+  not silent, 3 underruns**, slowed 1.8 s. **No voice was ever enabled** (`0 with a voice on`,
+  `buffers started 0`, RMS -inf dBFS): Sonic had not started any sound before it stopped, so
+  the path is proven to the device but **nothing audible was produced; this is not an audio
+  pass.** run9 (with the core): 1,152 frames in 13 s, 518 underruns, slowed 7.9 s: the frame
+  clock fell behind once the guest threads were serialized (below).
+- **Sheets read:** run5 `sheet-1/2.png` (40 frames) and run9 `sheet-1.png` (14 frames): every
+  frame black on both screens. Correct for the runs: gpu3ds `draws assembled 0` (one command list,
+  one display transfer, the same as W4); the title never drew. No menu, nothing to judge.
+- **Input:** the HID ring was published every frame (2,338 pad updates in run5) and all 5 script
+  steps applied, but `hid shared-memory serves 1`: the title never read the pad. **Input did not
+  reach the title (W3's item stays unproven).**
+- **GSP thread re-entry at `0x46DD30`** (W4): not seen with the rebuilt DLL (the 4.8M re-entries
+  are gone; the hint made the branch recompiled). The `0x46DD44` lock was not probed: no spin.
+- y2r / soc: Sonic never opened either service in any run; per §4 they stay as they are
+  (handshakes answered, conversions/sockets gap-refused, nothing faked). Not built.
+- gpu3ds: no new feature: no draw reached it.
+
+### Unproven / the exact next blocker
+
+1. **The APT notification assert** (run8/run9, deterministic): thread 2 wakes from
+   `WaitSynchronizationN [1007, 1008, 100b]`, clears `0x1007` and asks InquireNotification, gets
+   0 and breaks. Next: probe the WaitSynchronizationN answer that precedes `0x44ac78` (index and
+   result: a spurious index-0 answer would be a runtime3ds wait defect under the new core), and
+   the code at `0x44ac60..0x44aca0` (the path that itself signals `[0x4f3acc]` = `0x1007`; the
+   watch showed the global set to `0x1007` at 13 ms). If the wake is genuine, APT needs a real
+   notification source (Azahar's applet manager) instead of the constant 0.
+2. **The core's scheduling:** FIFO turns, not the 3DS kernel's strict priorities. Guest
+   throughput fell (run9: 216M ticks in 13 s vs run5's 4,847M in 40 s) and the DSP clock thread
+   (a host thread, not on the core) fell behind (518 underruns). Next: a priority-ordered core
+   (highest-priority runnable thread first, round-robin within a level, as the kernel does) and a
+   check of the DSP thread's own pacing under load. The machine was shared with another
+   session's Switch waves during these runs (numbers indicative).
+3. Audio audible: needs the title to start a voice (after 1/2). The DSP path to the device is
+   built and counted; RMS is reported from the frames the moment one plays.
+4. Delay/reverb effects, the AAC (Binary pipe) decoder, the compressor: not built (named).
+
