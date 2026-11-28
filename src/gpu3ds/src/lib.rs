@@ -199,6 +199,8 @@ pub struct Profile {
     pub list_us: u64,
     pub transfers: u64,
     pub transfer_us: u64,
+    /// draw assembly: all, vertex gather, textures, geometry stage (`gx::Pica::prof`)
+    pub assemble_us: [u64; 4],
     pub vk: vk::Profile,
 }
 
@@ -212,10 +214,15 @@ pub fn profile_line(a: &Profile, b: &Profile) -> String {
         .filter(|(i, _)| y.why[*i] > x.why[*i])
         .map(|(i, name)| format!("{name} {}", y.why[i] - x.why[i]))
         .collect();
+    let asm = |i: usize| ms(a.assemble_us[i], b.assemble_us[i]);
     format!(
-        "lists {} ({:.1} ms), passes {} (draws {}; keep {} clear {} upload {} {:.1} ms; record {:.1} ms, pipelines {:.1} ms), submits {}, waits {} ({:.1} ms), read-backs {} ({} KB, {:.1} ms: {}), transfers+copies {} ({:.1} ms), sets {} new {} reused",
+        "lists {} ({:.1} ms; assembly {:.1} ms: vertices {:.1}, textures {:.1}, geometry {:.1}), passes {} (draws {}; keep {} clear {} upload {} {:.1} ms; record {:.1} ms, pipelines {:.1} ms), submits {}, waits {} ({:.1} ms), read-backs {} ({} KB, {:.1} ms: {}), transfers+copies {} ({:.1} ms), sets {} new {} reused",
         b.lists - a.lists,
         ms(a.list_us, b.list_us),
+        asm(0),
+        asm(1),
+        asm(2),
+        asm(3),
         y.passes - x.passes,
         y.draws - x.draws,
         y.keeps - x.keeps,
@@ -236,6 +243,31 @@ pub fn profile_line(a: &Profile, b: &Profile) -> String {
         y.sets_written - x.sets_written,
         y.sets_reused - x.sets_reused
     )
+}
+
+/// the first vertices of a draw through its vertex program on the CPU (`shader::interp`, the
+/// GLSL's semantics): clip position as the rasteriser gets it (x, y, z, w with z already the
+/// PICA's, in [-w, 0] when inside) and the colour, for the notes (3DS-W5d: which draw is the sky,
+/// and is it clipped or black)
+pub fn probe(d: &gx::Draw) -> String {
+    let unit = shader::interp::Unit { code: &d.vs.code, desc: &d.vs.desc, entry: d.vs.entry, uniforms: &d.uniforms };
+    let routes = shader::pica::semantic_routes(&d.vs);
+    let mut parts = Vec::new();
+    for v in d.vertices.chunks_exact(16).take(3) {
+        let mut inputs = [[0.0f32; 4]; 16];
+        inputs.copy_from_slice(v);
+        let o = shader::interp::run(&unit, &inputs, None);
+        let mut sem = [0.0f32; 24];
+        sem[3] = 1.0;
+        for &(s, r, c) in &routes {
+            sem[s as usize] = o[r as usize][c];
+        }
+        parts.push(format!(
+            "pos ({:.2} {:.2} {:.2} {:.2}) col ({:.2} {:.2} {:.2} {:.2}) tc0 ({:.2} {:.2})",
+            sem[0], sem[1], sem[2], sem[3], sem[8], sem[9], sem[10], sem[11], sem[12], sem[13]
+        ));
+    }
+    parts.join("; ")
 }
 
 /// notes a draw whose shape (target, stages, blend, textures' formats, geometry, lighting) was not
@@ -265,6 +297,9 @@ fn note_draw(shapes: &mut std::collections::HashMap<u64, u32>, notes: &Notes, dr
         }
     }
     notes.push(format!("draw shape {shape:016x}{}: {}", if first { "" } else { " (again)" }, describe(draw)));
+    if first {
+        notes.push(format!("draw shape {shape:016x} vertices: {}", probe(draw)));
+    }
 }
 
 struct Inner {
@@ -537,6 +572,7 @@ impl Gpu {
     pub fn profile_since_last(&self) -> String {
         let mut inner = self.inner.lock().unwrap();
         let mut now = inner.profile;
+        now.assemble_us = inner.pica.prof;
         if let Some(vk) = inner.vk.as_ref() {
             now.vk = vk.profile;
         }

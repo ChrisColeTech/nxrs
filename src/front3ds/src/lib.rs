@@ -57,6 +57,8 @@ pub unsafe extern "C" fn nxfront3ds_main(argc: i32, argv: *const *const core::ff
         .map(|i| std::ffi::CStr::from_ptr(*argv.add(i)).to_string_lossy().into_owned())
         .collect();
     nxfront::setup(&args);
+    // the window is GDI-presented from gpu3ds' read-back: no Switch graphics device (3DS-W5d)
+    nxfront::NO_SWITCH_GRAPHICS.store(true, std::sync::atomic::Ordering::Release);
     nxfront::start();
     match boot() {
         Ok(stop) => nxfront::quit(&format!("the title stopped: {stop}")),

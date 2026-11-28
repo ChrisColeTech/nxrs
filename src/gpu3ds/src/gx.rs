@@ -134,6 +134,9 @@ pub struct Pica {
     pub lists: u64,
     /// the GPU's diagnostic notes (slow geometry draws)
     pub notes: Option<Arc<crate::Notes>>,
+    /// microseconds in draw assembly (3DS-W5d profile): all of it, vertex gather, textures
+    /// (read + hash + decode), the geometry stage on the CPU
+    pub prof: [u64; 4],
 }
 
 impl Default for Pica {
@@ -152,6 +155,7 @@ impl Default for Pica {
             draws: 0,
             lists: 0,
             notes: None,
+            prof: [0; 4],
         }
     }
 }
@@ -209,7 +213,9 @@ impl Pica {
         match id {
             regs::FINALIZE => sink(Event::Finalize),
             regs::DRAW_ARRAYS | regs::DRAW_ELEMENTS => {
+                let began = std::time::Instant::now();
                 let draw = self.assemble(guest, id == regs::DRAW_ELEMENTS);
+                self.prof[0] += began.elapsed().as_micros() as u64;
                 self.draws += 1;
                 sink(Event::Draw(Box::new(draw)));
             }
@@ -345,11 +351,13 @@ impl Pica {
     /// assembles a draw from the current state
     pub fn assemble(&mut self, guest: &dyn Guest, indexed: bool) -> Draw {
         let mut missing = Vec::new();
+        let gather_began = std::time::Instant::now();
         let layout = vertex::Layout::decode(&self.regs);
         let indices = vertex::indices(guest, &self.regs, indexed, layout.base);
         let input_map = (self.unit_reg(regs::SH_INPUT_MAP_LOW) as u64) | ((self.unit_reg(regs::SH_INPUT_MAP_HIGH) as u64) << 32);
         let topology = (self.regs[regs::PRIMITIVE_CONFIG as usize] >> 8) & 3;
         let per_index = vertex::gather_inputs(guest, &layout, &self.fixed, input_map, &indices);
+        self.prof[1] += gather_began.elapsed().as_micros() as u64;
         // the semantic map of what reaches the rasteriser (the geometry program's outputs when
         // one runs)
         let mut output_map = [0u32; 7];
@@ -380,6 +388,7 @@ impl Pica {
             }
             let (vertices, stats) = gs::run(&unit, vs.output_mask, &mut setup, &per_index, &indices, topology);
             let spent = began.elapsed();
+            self.prof[3] += spent.as_micros() as u64;
             if let (Some(notes), true) = (&self.notes, spent.as_millis() >= 20) {
                 notes.push(format!(
                     "gs draw: {} vertices, mode {}, {} ms ({} runs, {} emits, {} triangles; vs {} words, gs {} words)",
@@ -412,6 +421,7 @@ impl Pica {
         }
         let mut textures: [Option<Texture>; 3] = [None, None, None];
         let mut frag = vec![[0.0f32; 4]; FRAG_VEC4S as usize];
+        let textures_began = std::time::Instant::now();
         for unit in 0..3 {
             let reg = regs::TEXTURE_UNIT[unit] as usize;
             frag[crate::shader::FRAG_BORDER as usize + unit] = rgba_word(r[reg]);
@@ -460,6 +470,7 @@ impl Pica {
                 wrap_t: (params >> 8) & 7,
             });
         }
+        self.prof[2] += textures_began.elapsed().as_micros() as u64;
         // fragment lighting (Azahar: on unless `0x1C6` bit 0) and fog (`0x0E0` mode 5)
         let lighting = (r[regs::LIGHT_DISABLE as usize] & 1 == 0).then(|| LightKey::decode(r));
         if lighting.is_some() {

@@ -41,6 +41,10 @@ pub fn game() -> &'static Game {
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 pub static FRAME_SKIP: AtomicU32 = AtomicU32::new(0);
+/// A front end whose game draws through another GPU path (the 3DS engine: gpu3ds, its own device, a GDI
+/// present) sets this before `start`: the window then never hands itself to the Switch graphics, which would
+/// bring up that device (on `NXGFX_GPU`) only to sit idle (3DS-RUN's gap). Switch games never set it.
+pub static NO_SWITCH_GRAPHICS: AtomicBool = AtomicBool::new(false);
 
 /// `[front t] ...` on stderr (the run's log).
 pub fn line(msg: &str) {
