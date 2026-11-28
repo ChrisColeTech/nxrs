@@ -83,4 +83,93 @@ Every 3DS wave so far ran `boot3ds_os`, a headless test binary: no game exe, no 
 
 ## Outcome
 
-(written at the end)
+### Built
+
+1. **`nxfront3ds.lib`** (`src/front3ds`, lib `nxfront3ds`, rlib + staticlib): `nxfront3ds_main` runs
+   `nxfront::setup` + `nxfront::start` (the ini, `<name>.log`, the window, keyboard and pads, the
+   control pipe, metrics, the graceful exit), then boots the title from `<name>_data`
+   (`exefs/code`, `exefs/exheader.bin`, `romfs/`, the dump named in `romfs.source` for the
+   SelfNCCH RomFS image) on gpu3ds (`NXGFX_GPU`, else the first discrete GPU, as gpu3ds chose
+   before) and runtime3ds. `NXOS_SAVE` is the save root (else `<data>\save`).
+   - `present.rs`: on each guest buffer swap both LCDs are read back, counted as a present
+     (`nxos::nvn::note_external_present`, so `status`, the title-bar FPS and `metrics-*.csv` work
+     unchanged), given a `frames-*.csv` row (`present,seconds,frame_ms`), composed stacked and
+     blitted with GDI into the front end's window. Player 1 (`peek_player1`: keyboard, pads,
+     `press`, the replay) goes to HID every 4 ms (`pad.rs`: Plus = Start, Minus = Select, left
+     stick = circle pad); the mouse's left button on the bottom screen and the pipe's `touch` are
+     the touch. `NXGFX_FAULT_SHOTS`: the frame and the one before at each new gap, guest fault or
+     all-white/all-black frame (max 40).
+   - `ctl.rs`: `fullres` (both screens 400x480, now), `touch x y [s]` (bottom screen), `threads`,
+     `gfx`, `gaps`; `status`, `shot` (window), `press`, `counters`, `quit` are the front end's.
+   - `feed`: once a second the new gap lines (`3ds gap:`), new guest faults (`3ds guest fault:`),
+     the os3ds/runtime3ds log (IPC and GX-fill lines left out), a totals line, engine counters
+     (`ds_*`), and `<data>\discovered.tsv` (interpreter starts merged with earlier runs') for
+     the next build.
+2. **`os3ds::launch`**: the image/region mapping, the program id, `romfs.source`'s dump and the
+   RomFS range, shared by the game and `boot3ds_os` (whose private copies are gone).
+3. **runtime3ds**: `Library::open_self` (the tables from the DLL holding an address), live
+   `gaps`/`log_since`/`thread_count`. **os**: `nvn::note_external_present` (shared code; no Switch
+   title relinked: no Switch path calls it). **os3ds**: `Host::log_since`.
+4. **nxrs-build** (§7): `build_3ds` compiles the generated C at `cc::GEN3DS_FLAGS` (one object
+   per file, content-keyed), writes `nxrs_main3ds.c` (`nxrs_game_main` -> `nxfront3ds_main`),
+   links `<name>_code.dll` with `cc::find_engine3ds` (`NXRS_ENGINE3DS_LIB`, else
+   `nxfront3ds.lib` beside nxrs-build) and the unchanged loader; the Switch build's
+   `Compiling` / `compiled n/m` / `Linking` lines and `@progress compile/link`. Switch link code
+   untouched. Note: `msvc_ready()` still keys on `nxfront.lib` beside nxrs-build, so a tree
+   must have both libraries (a release does).
+5. **Harness**: `play_events` reads `3ds screenshot:` / `3ds fault capture` lines and the kinds
+   `gap`, `gap-answers`, `interp`, `missing-stage`; `[sonic3ds]` scenario + title/menu
+   references in `checkpoints.json`.
+6. **`boot3ds_os` kept** as a developer tool (probes, `NXRS3DS_WATCH`/`DUMP`, headless
+   captures); not the way 3DS titles are tested.
+
+### Library (what changed in `%LOCALAPPDATA%\nxrs`)
+
+Sonic 3DS was not in the library. One entry added by the launcher's own add + build path
+(`dist\nxrs\nxrs.exe --library <the real library.json> --build-output <its default folder>
+--smoke-build <dump>`; plain `--smoke-build` refuses without both), then built with
+`--select-title "Sonic Generations (USA) Decrypted" --build`, `NXRS_BUILD` pointing at this
+worktree's nxrs-build (env only; no setting changed). Entry: title "Sonic Generations (USA)
+Decrypted", buildDir `P:\Games\Nintendo\DUMPS\Sonic Generations (3ds)\nxrs\Sonic Generations USA
+Decrypted` (the launcher's default layout). Nothing else changed by this wave.
+
+### Verified (`NXGFX_GPU=1`, machine shared with another session's Switch waves)
+
+```
+py scripts/play.py sonic3ds --env NXGFX_GPU=1 --faults
+```
+
+Run `build/play/20261128-133121-sonic3ds` (build with the hints from run `...-132235-sonic3ds-hints`):
+
+```
+# sonic3ds: completed
+- ran 239.2 s, steps 22/22
+- exit: normal exit
+- FPS in [60, 280] s: mean 7.0, 5% low 2.0, min 0.0 (target 60); 2571 frames
+| `02-title.png` | the title screen ... | 0.0 | on route |
+| `06-menu_later.png` | the main menu ... | 0.0 | on route |
+| capture | 6 | ... | gap | 8 | ... | gap-answers | 14 | ... | missing-stage | 383569 |
+```
+
+Sheet read: SEGA/Sonic Team logos (8 s), title (22 s), window shot, Start -> main menu (27-72 s),
+Play Game -> "Green Hill ACT 1 / Now loading..." (78 s), then **Green Hill running**: the HUD
+timer counts (0:05 at 118 s, 0:16, 0:27) and the bottom screen's START->GOAL bar with Sonic's
+icon, but the top screen's stage is black (the geometry-shader and fragment-lighting draws gpu3ds
+lacks: 383k in the window; W5c). Before the hints build (`...-131852-sonic3ds`) the title stopped
+swapping after the loading card with 2920 interpreter starts (5 sites); with them, 0. The title
+reaches its screens far sooner than under the W5b harness (title 20 s vs 65 s). Audio: 108 s
+played, 0 underruns (`...-131852`).
+
+Launcher Play: `dist\nxrs\nxrs.exe --select-title "Sonic Generations (USA) Decrypted"
+--show-window play` with `NXRS_DATA_DIR` = a copy of the library: no web build, so Play started
+the native exe (PID 23824, parent the launcher 27724) from the build folder; PrintWindow at 25 s:
+`build/play/launcher-play/game-0.png` (title screen, "Sonic Generations USA Decrypted - nxrs |
+27.8 FPS"). Both closed by PID. No launcher change.
+
+### Unproven / gaps
+
+- FPS 7 in gameplay (target 60), the black 3D stage: gpu3ds GS + fragment lighting (W5c).
+- The front end's `start` also brings up the Switch graphics' Vulkan device (on `NXGFX_GPU`,
+  idle); harmless, a waste to remove later.
+- `ds_layout` setting, `find3ds` profiles, the web lane: not built (docs/36 §7 status).
+- `press` takes the Switch names (Plus/Minus); no `Start`/`Select` aliases.
