@@ -89,8 +89,9 @@ The executable is content 0. TMD content records: at `tmd + 0x140 + 0xC4 + 64*0x
 `content_id u32 BE, index u16 BE, type u16 BE (bit 0 = an extra AES-CBC layer over the content),
 size u64 BE, SHA-256`.
 
-Ticket: signature block 0x140 (type 4 + RSA-2048 0x100 + pad 0x3C), ticket data at +0x140; title id at +0x9C,
-common-keyY index at +0xB1, encrypted title key at +0x1BF. Title key = AES-CBC-decrypt(title key, key =
+Ticket: signature block 0x140 (type 4 + RSA-2048 0x100 + pad 0x3C; RSA-4096 0x240, ECDSA 0x80), ticket data
+after it; relative to the ticket data: encrypted title key at +0x7F (absolute ticket +0x1BF for RSA-2048), title id
+at +0x9C, common-keyY index at +0xB1 (3DS-CIAFIX C-02: this line once listed "+0x1BF" among data-relative offsets). Title key = AES-CBC-decrypt(title key, key =
 keygen(KeyX 0x3D, `common<index>`), IV = title id big-endian, 8 zero bytes). The Moon dump uses the dev
 placeholder `RikuKH3**RikuKH3` there; its content uses the **two-keyslot NCCH scheme** (KeyX 0x2C/0x25 with
 keyY = signature), so the ticket is not needed for it (the port still implements the ticket path for CIAs whose
@@ -158,8 +159,9 @@ seeked to `(file_offset + 0x200) / 16` blocks.
 
 ### 3.4 Seed crypto
 
-`keyY_secondary = SHA-256(keyY_primary || seed)[0..16]`. Seeds come from a `seeddb.bin` whose records are 24
-bytes (`program id` 8 bytes stored little-endian, then 16 seed bytes); the header's seed-check field (0x114)
+`keyY_secondary = SHA-256(keyY_primary || seed)[0..16]`. Seeds come from a `seeddb.bin`: a 0x10-byte header
+(u32 record count + 12 padding) then 0x20-byte records (`program id` 8 bytes stored little-endian, 16 seed bytes,
+8 padding; 3DS-CIAFIX C-04 corrected an earlier "24-byte records"); the header's seed-check field (0x114)
 equals the first big-endian u32 of `SHA-256(seed || program_id)` for seeded titles. A missing seed is a named
 refusal, never a silent wrong key. Seeddb search: `NXRS_3DS_SEEDDB`, then `<data>\keys\seeddb.bin` (the launcher
 data folder pattern); no `--seed` flag in this track.
