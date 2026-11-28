@@ -88,9 +88,9 @@ flag (flags[7] & 0x04) whose crypto method byte (flags[3]) is non-zero is refuse
 table still reads as garbage (no `.code` name) is refused with "the dump is encrypted, it has to be decrypted
 first"; a `.cia` whose content record says encrypted (flag bit 0) is refused the same way (rom.rs:289-297,
 314-320, 247-249). 3DS encryption (NCCH key slots, ticket title keys for CIAs) is a different key set from the
-Switch's prod.keys and is **not** implemented in the first waves; nxrs says the same refusal line until the owner
-decides a decryption lane (section 10, D2). Decrypted dumps are the common case from GodMode9 and no-intro-style
-sources.
+Switch's prod.keys; the owner-directed decryption lane landed on 2026-11-28 (`docs/37`): nxrs reads a retail
+`.cia`/`.3ds` with the built-in 3DS key set and stages it through the normal pipeline. The donor refusal line
+remains only for inputs the built-in set cannot open. Decrypted dumps still work unchanged.
 
 **The precise changes.** The Switch package reader stays untouched; the 3DS formats get their own reader in the
 new crate, and `nxrs-build` picks between them by magic:
@@ -98,7 +98,8 @@ new crate, and `nxrs-build` picks between them by magic:
 - `translator3ds/src/rom.rs`: 3dsrecomp's rom.rs, reworked to read through the same seek/read abstraction the
   Switch package uses (`package::io::Blob`) so one open path serves both, with `Game3ds { program_id, exheader,
   code programs, romfs, smdh }`. `.3ds`, `.cia` and `.cxi` (and a bare `.app`/NCCH content file) detected by
-  magic; encrypted inputs refused with 3dsrecomp's exact line.
+  magic; encrypted inputs are probed and decrypted through `cia3ds` (`docs/37`); the donor line remains for inputs
+  the built-in set cannot open.
 - `translator3ds/src/cro.rs`, `image.rs`: the CRO/CRS parse and the exe segment split, as upstream.
 - `translator3ds/src/title.rs`: the nxrs-side glue — `programs()` (exe first, then every `*.cro` in the RomFS,
   each with the seeds the relocations and anonymous imports give, exactly `lib.rs::programs` upstream), and a
@@ -511,7 +512,7 @@ makes.
 | # | Risk / question | Recommendation |
 |---|---|---|
 | R1 | The donor is WIP upstream; a vendored copy drifts | Vendor once at the current commit into `translator3ds`, note the pin in the wave doc; upstream diffs port hunk by hunk afterwards. Absorbing vs keeping a separate crate: **vendor into the engine workspace** (one build, one cache); not an owner decision by default, but noted (D4) |
-| R2 | Encrypted dumps: 3DS key handling is a different key set (NCCH slots, CIA title keys) and a new policy surface | First waves accept decrypted dumps only and refuse with the donor's exact line (already implemented in the vendored rom.rs). A decryption lane later needs the owner's key policy (D2: same shape as prod.keys — `%LOCALAPPDATA%\nxrs\keys\` — or refuse forever) |
+| R2 | Encrypted dumps: 3DS key handling is a different key set (NCCH slots, CIA title keys) and a new policy surface | **Resolved 2026-11-28 (`docs/37`, owner-directed):** a retail `.cia`/`.3ds` is decrypted on read with the built-in base64 3DS key set (no key-file override); the NCCH hashes verify the result, and the donor line remains for inputs the built-in set cannot open |
 | R3 | Minimum game target: the port's first title decides W3-W5's order (which services the game actually touches first) | Recommend one of the donor's four proven titles (Pokémon Alpha Sapphire, Pokémon Y, Majora's Mask 3D, Persona Q — README) that the owner owns a decrypted dump of (D1: the owner names it; the waves' titles follow) |
 | R4 | DSP audio is the largest single unknown: real titles load DSP firmware and run DSP-encoded audio; an honest path is a DSP program interpreter (the class of work Citra's teakra does) | Budget it as its own wave inside W5; until it lands, a title without audio must not pretend (the repo's real-I/O rule): the dsp service refuses audibly and the game decides. Do not ship a silent sink as a pass (D5: accept the interpreter's size, or defer audio-critical titles) |
 | R5 | Geometry shaders on WebGPU: PICA GS has no WebGPU equivalent | Per docs/35 §4.4's rule: lower to instanced-vertex on the web or refuse per title with a named reason; never skip silently. Native Vulkan keeps real GS |
@@ -522,8 +523,7 @@ makes.
 | R10 | wasm memory model: page tables point into Emscripten linear memory; 4 GiB-scale reservations do not exist there | The page-table model is the mitigation (tables are arrays of offsets; uncommitted pages are null → callbacks). Proven or refuted in W0's emcc object + W7's run, like docs/35 W0 proved the Switch lane's |
 
 Owner decisions this plan needs before or during the waves: **D1** the first 3DS title (recommendation: a donor-proven
-title the owner owns decrypted); **D2** 3DS key policy (recommendation: decrypted dumps only for now, keys folder
-convention later); **D3** whether DLC CIAs are ever in scope (recommendation: out of scope, launcher shows the
+title the owner owns decrypted); **D2** 3DS key policy (settled 2026-11-28: built-in retail key set, `docs/37`; no key-file override); **D3** whether DLC CIAs are ever in scope (recommendation: out of scope, launcher shows the
 empty state); **D4** absorb the donor as a vendored crate (recommendation: yes, as section 3 argues); **D5** the
 DSP interpreter's budget (recommendation: its own wave inside W5, teakra-class scope); **D6** stereoscopy
 (recommendation: defer, slider 0); **D7** the `os` input/media leaf extraction (recommendation: allow it, minimal
