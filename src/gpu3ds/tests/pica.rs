@@ -242,6 +242,17 @@ fn a_program_that_does_not_nest_keeps_the_switch() {
     // an IF whose else block leaves the region of the CALL it is in
     let leaves = key(vec![(0x24 << 26) | (2 << 10) | 2, END, (0x27 << 26) | (3 << 10) | 4, mov(0, 0), mov(1, 1), END]);
     assert!(pica::structured(&leaves).is_none());
+    // Sonic's skinning shape: a subroutine whose JMPU leaves it for the program's tail (to END)
+    let jmpu_out = |to: u32| (0x2D << 26) | (to << 10);
+    let tail = key(vec![(0x24 << 26) | (3 << 10) | 3, mov(2, 2), END, mov(0, 0), jmpu_out(7), mov(1, 1), END, mov(2, 0), END]);
+    let body = pica::structured(&tail).unwrap_or_else(|| panic!("{:?}", pica::structure(&tail)));
+    assert!(body.starts_with("if (true) { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } if ((ub(0) == true)) { "), "{body}");
+    assert!(body.contains("o[2].xyzw = t_.xyzw; } return; } "), "the escape runs the tail to END: {body}");
+    gpu3ds::shader::compile(&pica::vertex_glsl(&tail), naga::ShaderStage::Vertex).unwrap();
+    // an escape that would run into the end of the frame it left keeps the switch
+    // (a subroutine inside a loop body escapes to code that reaches the loop's end)
+    let back_in = key(vec![(0x29 << 26) | (6 << 10), (0x24 << 26) | (4 << 10) | 1, mov(2, 2), mov(1, 1), jmpu_out(6), mov(0, 0), mov(1, 1), END]);
+    assert!(pica::structured(&back_in).is_none(), "{:?}", pica::structure(&back_in));
     // a CALL to a subroutine: inlined at the call
     let call = key(vec![(0x24 << 26) | (3 << 10) | 1, mov(1, 1), END, mov(0, 0)]);
     let body = pica::structured(&call).unwrap();

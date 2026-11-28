@@ -312,13 +312,23 @@ fn flow_test(opcode: u32, word: u32) -> String {
 /// enclose the region (BREAK needs one); `depth`: inlined calls. `budget` bounds the size (calls
 /// inlined many times). Err: a shape this translation does not nest (a backward jump, a region
 /// that leaves its parent, a BREAK outside a loop); the switch translation runs those.
-fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, depth: u32, budget: &mut usize) -> Result<(), String> {
+///
+/// `finals`: the end addresses of the regions (call, IF, loop frames) enclosing this one. A JMP
+/// forward out of its region (Sonic's skinning program jumps from a subroutine to the shared
+/// tail) is emitted as an "escape": the code from its target to END, inlined, which must end the
+/// program before it reaches any enclosing frame's end (where the PICA would pop that frame).
+#[allow(clippy::too_many_arguments)]
+fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, depth: u32, budget: &mut usize, finals: &mut Vec<usize>) -> Result<(), String> {
     let code = &key.code;
     let mut pc = start;
     let fail = |pc: usize, word: u32, why: &str| Err(format!("{why} at {pc} ({word:#010x}) in [{start}, {end})"));
+    let escape = end == usize::MAX && !finals.is_empty();
     while pc < end {
         if *budget == 0 {
             return fail(pc, 0, "size budget spent");
+        }
+        if escape && finals.contains(&pc) {
+            return fail(pc, 0, "escaped code reaching an enclosing frame's end");
         }
         *budget -= 1;
         let Some(&word) = code.get(pc) else {
@@ -349,7 +359,10 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
                     return fail(pc, word, "CALL too deep, empty or past the code");
                 }
                 let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
-                region(out, key, dst, dst + num, loops, depth + 1, budget)?;
+                finals.push(dst + num);
+                let r = region(out, key, dst, dst + num, loops, depth + 1, budget, finals);
+                finals.pop();
+                r?;
                 out.push_str("} ");
                 pc += 1;
             }
@@ -358,9 +371,16 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
                     return fail(pc, word, "IF leaving its region");
                 }
                 let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
-                region(out, key, pc + 1, dst, loops, depth, budget)?;
+                // both branches return to dst + num (the true branch's frame ends at dst)
+                finals.push(dst);
+                let r = region(out, key, pc + 1, dst, loops, depth, budget, finals);
+                finals.pop();
+                r?;
                 out.push_str("} else { ");
-                region(out, key, dst, dst + num, loops, depth, budget)?;
+                finals.push(dst + num);
+                let r = region(out, key, dst, dst + num, loops, depth, budget, finals);
+                finals.pop();
+                r?;
                 out.push_str("} ");
                 pc = dst + num;
             }
@@ -371,18 +391,32 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
                 let int_id = (word >> 22) & 3;
                 // the body runs x + 1 times; aL starts at y and steps by z between iterations
                 let _ = write!(out, "{{ ivec4 li = ui({int_id}); aL = li.y; for (int it = 0; it < 256; it++) {{ ");
-                region(out, key, pc + 1, dst + 1, loops + 1, depth, budget)?;
+                finals.push(dst + 1);
+                let r = region(out, key, pc + 1, dst + 1, loops + 1, depth, budget, finals);
+                finals.pop();
+                r?;
                 out.push_str("if (it >= li.x) { break; } aL += li.z; } } ");
                 pc = dst + 1;
             }
             0x2C | 0x2D => {
-                if dst <= pc || dst > end {
-                    return fail(pc, word, "JMP backward or out of its region");
+                if dst <= pc {
+                    return fail(pc, word, "JMP backward");
                 }
-                let _ = write!(out, "if (!({})) {{ ", flow_test(opcode, word));
-                region(out, key, pc + 1, dst, loops, depth, budget)?;
-                out.push_str("} ");
-                pc = dst;
+                if dst <= end {
+                    let _ = write!(out, "if (!({})) {{ ", flow_test(opcode, word));
+                    region(out, key, pc + 1, dst, loops, depth, budget, finals)?;
+                    out.push_str("} ");
+                    pc = dst;
+                } else {
+                    // out of the region: the code from the target runs to END (an escape)
+                    let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
+                    finals.push(end);
+                    let r = region(out, key, dst, usize::MAX, 0, depth, budget, finals);
+                    finals.pop();
+                    r?;
+                    out.push_str("} ");
+                    pc += 1;
+                }
             }
             _ => {
                 let body = instruction(pc as u32, word, &key.desc);
@@ -407,7 +441,7 @@ pub fn structured(key: &VsKey) -> Option<String> {
 pub fn structure(key: &VsKey) -> Result<String, String> {
     let mut out = String::new();
     let mut budget = key.code.len() * 8 + 1024;
-    region(&mut out, key, key.entry as usize, usize::MAX, 0, 0, &mut budget)?;
+    region(&mut out, key, key.entry as usize, usize::MAX, 0, 0, &mut budget, &mut Vec::new())?;
     Ok(out)
 }
 

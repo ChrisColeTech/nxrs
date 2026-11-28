@@ -277,6 +277,28 @@ pub fn probe(d: &gx::Draw) -> String {
             sem[0], sem[1], sem[2], sem[3], sem[8], sem[9], sem[10], sem[11], sem[12], sem[13]
         ));
     }
+    // every vertex: how many are behind the eye (w <= 0), and the range of w and z/w of the rest
+    let (mut behind, mut w_range, mut ndc_range) = (0usize, [f32::MAX, f32::MIN], [f32::MAX, f32::MIN]);
+    for v in d.vertices.chunks_exact(16).take(4096) {
+        let mut inputs = [[0.0f32; 4]; 16];
+        inputs.copy_from_slice(v);
+        let o = shader::interp::run(&unit, &inputs, None);
+        let (mut z, mut w) = (0.0f32, 1.0f32);
+        for &(s, r, c) in &routes {
+            match s {
+                2 => z = o[r as usize][c],
+                3 => w = o[r as usize][c],
+                _ => {}
+            }
+        }
+        if w <= 0.0 {
+            behind += 1;
+            continue;
+        }
+        w_range = [w_range[0].min(w), w_range[1].max(w)];
+        ndc_range = [ndc_range[0].min(z / w), ndc_range[1].max(z / w)];
+    }
+    parts.push(format!("all: {behind} behind, w {:.1}..{:.1}, z/w {:.6}..{:.6}", w_range[0], w_range[1], ndc_range[0], ndc_range[1]));
     parts.join("; ")
 }
 

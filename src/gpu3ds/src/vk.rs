@@ -27,7 +27,9 @@ const DATA_BYTES: u64 = 64 << 20;
 const STAGING_BYTES: u64 = 64 << 20;
 const READBACK_BYTES: u64 = 8 << 20;
 /// each batch slot owns this share of the data and staging buffers
-const SLOTS: usize = 2;
+/// (3DS-W5d: with two, every third command list waited for the GPU to finish the first; Sonic
+/// submits ~700 lists a second)
+const SLOTS: usize = 4;
 const SLOT_SETS: u32 = 4096;
 const COLOR: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
