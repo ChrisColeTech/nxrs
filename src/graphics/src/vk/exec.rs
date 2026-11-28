@@ -2862,18 +2862,37 @@ fn target_image(
     vk::SampleCountFlags,
 )> {
     let mut imgs = super::gate::lock(&g.images, 2);
+    let serial = target_set_up(g, &mut imgs, sub, t)?;
+    let im = imgs.by_serial.get(&serial)?;
+    Some((im.image, im.tf, im.extent, im.samples))
+}
+
+/// `target_image`'s work under the images' lock the caller holds: the serial whose image the write goes to (made
+/// GPU-owned, prepared in the upload command buffer when new). A caller that goes on to that image's view does so under
+/// the same hold (`attach_view_layers`).
+fn target_set_up(g: &Gpu, imgs: &mut super::image::Images, sub: &mut Sub, t: &tex_t) -> Option<u64> {
     // (the image a later segment's takeover holds now, when this use comes first in the stream: audit M1)
-    let serial = g.ensure_target(&mut imgs, t)?;
-    g.prepare_image(&mut imgs, serial, sub);
-    g.tex_gpu_written(&mut imgs, serial);
+    let serial = g.ensure_target(imgs, t)?;
+    g.prepare_image(imgs, serial, sub);
+    g.tex_gpu_written(imgs, serial);
     static WB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *WB.get_or_init(|| std::env::var("NXGFX_TEX_WB").as_deref() == Ok("1"))
         && t.l.size <= 512 << 10
     {
         sub.tex_wb.push(serial);
     }
-    let im = imgs.by_serial.get(&serial)?;
-    Some((im.image, im.tf, im.extent, im.samples))
+    Some(serial)
+}
+
+/// `NXGFX_ATTACH_ONE_LOCK` (default on; `0`: off, OOT-FLASH2): a pass's target is set up and its view taken under one
+/// hold of the images' lock. Set up under one hold and looked up again under a second, another translation lane could
+/// take the image over in between (OoT makes a new texture object over each render target's storage every frame, and
+/// the objects of two frames pass the image back and forth inside one parallel run); the second lookup then found no
+/// image, and the pass ran with that attachment left out, silently, for a frame (Fault A). With `0` each such miss is
+/// logged and noted as a fault.
+fn attach_one_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_ATTACH_ONE_LOCK").as_deref() != Ok("0"))
 }
 fn source_image(
     g: &Gpu,
@@ -2944,9 +2963,35 @@ fn attach_view_layers(
     ),
     u32,
 )> {
-    let _ = target_image(g, sub, t)?;
-    let mut imgs = super::gate::lock(&g.images, 2);
-    let serial = imgs.target_serial(t.serial);
+    let (mut imgs, serial) = if attach_one_lock() {
+        let mut imgs = super::gate::lock(&g.images, 2);
+        let serial = target_set_up(g, &mut imgs, sub, t)?;
+        (imgs, serial)
+    } else {
+        let _ = target_image(g, sub, t)?;
+        let imgs = super::gate::lock(&g.images, 2);
+        let serial = imgs.target_serial(t.serial);
+        if !imgs.by_serial.contains_key(&serial) {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let d = format!(
+                "render target ser{} ({}x{} fmt {:#x}) lost its image between its set-up and its view after present {}: \
+                 the pass runs without it (NXGFX_ATTACH_ONE_LOCK=0)",
+                t.serial,
+                t.d.width,
+                t.d.height,
+                t.d.format,
+                super::present::frames()
+            );
+            drop(imgs);
+            if n < 200 {
+                crate::vklog!("{d}");
+            }
+            super::shot::fault::note("attach-lost", &d);
+            return None;
+        }
+        (imgs, serial)
+    };
     let im = imgs.by_serial.get_mut(&serial)?;
     let lvl = v
         .filter(|v| v.bits & VW_LEVELS != 0)
