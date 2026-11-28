@@ -4222,11 +4222,15 @@ pub fn begin_submit_ex(
             for &(a, n) in &ranges {
                 if imp.is_some() {
                     if !super::lazy::holds_any(a, n) {
-                        copies.push(vk::BufferCopy {
-                            src_offset: p.imp_off + (a - p.base),
-                            dst_offset: p.buf_off + (a - p.base),
-                            size: n,
-                        });
+                        // (a pool backed in granules: only its bound granules; the others take the guest bytes when
+                        // they are bound, as for the staged uploads)
+                        for (qa, qn) in p.bound_parts(a, n) {
+                            copies.push(vk::BufferCopy {
+                                src_offset: p.imp_off + (qa - p.base),
+                                dst_offset: p.buf_off + (qa - p.base),
+                                size: qn,
+                            });
+                        }
                         // the upload skip's hashes of these pages no longer describe the GPU copy
                         super::upskip::forget(a, n);
                         super::hotcopy::COPIED_B.fetch_add(n, Ordering::Relaxed);
@@ -4298,13 +4302,13 @@ pub fn begin_submit_ex(
             }
             p.dirty_frame = f;
             // (`hotcopy`) a mirror the CPU writes frame after frame gets an import of its guest pages beside its buffer:
-            // from the next sync its writes are copied by the GPU. Only a pool backed whole by one buffer; tried once
+            // from the next sync its writes are copied by the GPU. Only a pool of one buffer (backed whole or in
+            // granules); tried once
             if super::hotcopy::on()
                 && p.imp.is_none()
                 && p.placement == Placement::Mirror
                 && p.watched
                 && p.win == 0
-                && p.gran.is_none()
                 && p.buf.is_some()
                 && p.hot.note(f, ranges.iter().map(|r| r.1).sum(), p.size)
             {
