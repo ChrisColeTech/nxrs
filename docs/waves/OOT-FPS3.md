@@ -68,6 +68,51 @@ lock 0.33, `land_first` 0.32; translation `record` 6.94 (`par::work` 5.31, `bind
 for the pool costs this wave cuts. (The walk's profile could not be symbolized: the DLL and PDB were relinked before
 it was read.)
 
+## The change: hot mirrors' CPU writes copied by the GPU (`NXGFX_HOT_COPY`, default on)
+
+`vk/hotcopy.rs` (rule, counters, tests), `vk/mem.rs` (the import beside the buffer, the copy in the sync, release),
+`vk/queue.rs` (`Sub::copy_in`: a buffer-to-buffer copy in the upload commands, under the shared upload buffer's lock).
+
+- **Rule** (`Hot::note`, pure): a Mirror of 1 MB or more whose syncs found 64 KB or more CPU-written in a frame, on 60
+  such frames in a row (gaps of up to two frames: double-buffered pools are written every other frame). One buffer
+  (no windows); backed whole or in granules. Tried once: an import refused leaves the pool as it was.
+- **Import** beside the VRAM buffer (`mem::import`, as `Placement::Host` makes them). The buffer stays what every draw
+  reads: no `POOL_GEN` move, no resolve or descriptor change. Freed with the pool, after its last use.
+- **Sync**: each CPU-written range of an imported pool (after the in-flight write-back guard, as before) is one
+  `vkCmdCopyBuffer` region from the import into the buffer (over the bound granules only, for a granule pool), in the
+  submission's upload commands where the staged upload went; the upload skip's hashes of those pages are forgotten
+  (they no longer describe the GPU copy). A range with a page held on the device (lazy write-back) goes the staged way,
+  as before (the buffer has that page's newest bytes; the staged path's guest read brings it back first). The pages of
+  an imported pool are not hashed ahead (`prehash`). The budget is not charged (nothing is staged).
+- **Why it is right**: the GPU reads the guest bytes at its copy instead of the replay thread at the sync: later than
+  now, still before the submission's fence, which is all the game's own fences promise (the console's GPU reads the
+  memory at execution too). Ranges under a write-back in flight wait, as before, so a copy never puts guest bytes over
+  GPU writes that have not landed.
+
+First version (`c542a2d`, granule pools left out) imported 19-22 pools (48-54 MB), 20-25 MB a frame copied; the
+uploads trace (`20261128-141301-fps3-v2-trace`, diagnostic, `NXGFX_UPLOAD_TRACE=1`) named the pools still hashed: the
+two 15.2 MB pools `0x29da46000` / `0x29e97b000` (7.6 MB a frame each) and two 8.6 MB pools (4.3 MB each), all backed in
+2 MB granules. `b194e29` counts a frame by all its syncs' writes; `3eafe1d` takes granule pools (copies over their bound
+granules). Then: **25 pools (100 MB) imported, 10 refused, 47 MB a frame copied by the GPU**. The refusals are 1-4 MB
+pools whose import the driver refuses (`VK_ERROR_OUT_OF_DEVICE_MEMORY`, as OOT-HOST saw for one), staged as before.
+
+## Runs (GPU 0, this worktree's `build/play/`; load from `scratchpad` samples, 60-94 % CPU from other sessions)
+
+| run | build | standing [80, 155] FPS / 5 % low | walking [165, 233] (frames CSV) | frame ms | GPU ms | replay | prep (pool sync) | route |
+|---|---|---|---|---|---|---|---|---|
+| `20261128-141942-fps3-diag-hc0` | `3eafe1d`, `NXGFX_HOT_COPY=0` (diagnostic: is the change or the load slowing v1?) | 48.1 / 38.1 | 48.7 | 20.77 | 8.29 | 8.20 | 8.36 (8.05) | 5/5 |
+| **`20261128-142346-fps3-v3`** | **`3eafe1d`** (run right after the one above) | **59.3 / 54.0** | **53.9** | **16.87** | **8.09** | 6.99 | **4.55 (4.43)** | 5/5 |
+| `20261128-142803-fps3-v3-faults` | `3eafe1d`, `--faults` | 59.2 / 54.0 | | | | | | |
+
+The diagnostic pair settles that the earlier slow runs (v1 32.1, v2 33.1) were the machine: the same build with the
+change off ran 48.1 under the same load, with it 59.3. The GPU did not pay for the copies (8.29 -> 8.09 ms a frame);
+the pool sync halved (8.05 -> 4.43 ms). Sheets of v3 read: title, Load list, load black, Link standing in his house
+with Navi at every shot, the walk through the house (colours as OOT-FIX left them). Anomaly kinds as before.
+
+**Faults** (`20261128-142803-fps3-v3-faults`, `NXGFX_FAULT_MAX=200`, `NXGFX_FAULT_PER_REASON=80`): **0 white flashes**;
+99 `no-target` captures (the known empty pixel shader) and one `red`: four queues parked for 2 s at 50.6 s waiting on
+GPU events during the save's load (the ~5 s load frame; seen in this run only, load completed, picture right after).
+
 Verification: after the work, `oot-saved` and `oot-saved-walk` against the baseline and its diagnostics (no switch-off
 controls), one `oot` full-route run, one `oot-saved --faults` run (white-flash count); every sheet read, report.md's
 anomalies and route checks. `cargo test --release -p graphics`. Numbers: FPS mean / 5 % low (standing, walking, route),
