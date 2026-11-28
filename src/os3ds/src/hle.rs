@@ -269,6 +269,8 @@ pub struct State {
     pub apt_parameter_event: Option<u32>,
     /// srv's notification semaphore (EnableNotification), one per process
     pub srv_semaphore: Option<u32>,
+    /// ldr:ro: the mapped CRS and CROs
+    pub ro: crate::services::ldr_ro::RoState,
 }
 
 impl State {
@@ -290,6 +292,7 @@ impl State {
             apt_lock: None,
             apt_parameter_event: None,
             srv_semaphore: None,
+            ro: Default::default(),
         }
     }
 

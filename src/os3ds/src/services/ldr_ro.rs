@@ -1,12 +1,19 @@
-//! ldr:ro: the CRO loader (3dbrew `RO Services`). The piece this wave owns is the module-base
-//! write (`place_module`: runtime3ds's `Library::place` stores the load address in the generated
-//! module's `base` variable so its code runs wherever the loader put it). Mapping a CRO,
-//! applying its relocations and running its init are not built yet, so every RO command is
-//! refused with a gap line rather than answered as if a module had loaded. Sonic Generations
-//! ships no CRO (its code table has 0 modules).
+//! ldr:ro: the CRO loader (3dbrew `RO Services`, Azahar `ldr_ro.cpp`). Initialize maps the CRS
+//! (the static module describing the exe), LoadCRO maps a CRO at the address the title chose,
+//! rebases and links it (`cro.rs`), puts it on the module list, fixes it, and writes the load
+//! address into the generated module's `base` variable (`place_module`) so its recompiled code
+//! runs there. UnloadCRO undoes all of it.
+//!
+//! Mapping: the kernel aliases the title's buffer pages at the mapping address. Guest memory here
+//! is one flat reservation (host reads and writes go to `base + address`, not through the page
+//! tables), so an alias cannot share pages; the buffer is copied to the mapping address (mapped
+//! read-only, as RO maps it) and the module's bytes are copied back into the buffer at unload.
+//! While loaded, the title only touches the module through the mapping (the buffer belongs to RO).
 
-use crate::hle::{Host, Reply, Request, R_INVALID_CMD};
+use crate::hle::{Host, Reply, Request, R_INVALID_CMD, R_OK};
+use crate::services::cro::{self, Cro, Guest};
 use runtime3ds::dispatch::Library;
+use runtime3ds::mem::{Kind, Memory, Perm, State};
 use runtime3ds::Process3ds;
 
 pub const INITIALIZE: u32 = 0x0001;
@@ -19,6 +26,59 @@ pub const UNLINK_CRO: u32 = 0x0007;
 pub const SHUTDOWN: u32 = 0x0008;
 pub const LOAD_CRO_NEW: u32 = 0x0009;
 
+const PAGE_MASK: u32 = 0xFFF;
+/// the process image region mappings must sit in (Azahar PROCESS_IMAGE_VADDR..._END)
+const IMAGE_START: u32 = 0x0010_0000;
+const IMAGE_END: u32 = 0x0400_0000;
+
+const ERROR_ALREADY_INITIALIZED: u32 = 0xD961_2FF9;
+const ERROR_NOT_INITIALIZED: u32 = 0xD961_2FF8;
+const ERROR_MISALIGNED_ADDRESS: u32 = 0xD901_2FF1;
+const ERROR_MISALIGNED_SIZE: u32 = 0xD901_2FF2;
+const ERROR_ILLEGAL_ADDRESS: u32 = 0xE161_2C0F;
+const ERROR_NOT_LOADED: u32 = 0xD8A1_2C0D;
+const ERROR_INVALID_MEMORY_STATE: u32 = 0xD8A1_2C08;
+/// LoadCRO's reserved word was not zero (description 29, Internal, Usage)
+const ERROR_ZERO_NOT_ZERO: u32 = 0xE161_2C1D;
+
+/// one mapped module: where it is, the title's buffer behind it, how much is mapped now
+#[derive(Debug, Clone, Copy)]
+pub struct Mapping {
+    pub address: u32,
+    pub buffer: u32,
+    pub size: u32,
+}
+
+/// the RO client state (one session per process in practice)
+#[derive(Debug, Default)]
+pub struct RoState {
+    pub crs: Option<Mapping>,
+    pub cros: Vec<Mapping>,
+}
+
+/// guest memory for the helper: RO is privileged, so it writes the read-only mapping too;
+/// addresses nothing maps are dropped (a bad relocation must not take the host down)
+struct Privileged<'m>(&'m Memory);
+
+impl Guest for Privileged<'_> {
+    fn read8(&self, address: u32) -> u8 {
+        self.0.read8(address)
+    }
+    fn read32(&self, address: u32) -> u32 {
+        self.0.read32(address)
+    }
+    fn write8(&self, address: u32, value: u8) {
+        if self.0.query(address).state != State::Free {
+            self.0.load_bytes(address, &[value]);
+        }
+    }
+    fn write32(&self, address: u32, value: u32) {
+        if self.0.query(address).state != State::Free && self.0.query(address + 3).state != State::Free {
+            self.0.load_bytes(address, &value.to_le_bytes());
+        }
+    }
+}
+
 /// writes a module's load address where the generated code reads it; says whether the module exists
 pub fn place_module(library: &mut Library, name: &str, base: u32) -> bool {
     match library.module_index(name) {
@@ -30,21 +90,247 @@ pub fn place_module(library: &mut Library, name: &str, base: u32) -> bool {
     }
 }
 
-pub fn command(host: &Host, _process: &Process3ds, _tls: u32, request: &Request) -> Reply {
-    let what = match request.cmd {
+/// the shared checks of Initialize and LoadCRO (alignment, buffer state, the image region)
+fn check_mapping(memory: &Memory, buffer: u32, address: u32, size: u32) -> Result<(), u32> {
+    if buffer & PAGE_MASK != 0 || address & PAGE_MASK != 0 {
+        return Err(ERROR_MISALIGNED_ADDRESS);
+    }
+    if size & PAGE_MASK != 0 {
+        return Err(ERROR_MISALIGNED_SIZE);
+    }
+    let info = memory.query(buffer);
+    let buffer_end = u64::from(info.base) + u64::from(info.size);
+    if info.perm != Perm::Rw || buffer_end < u64::from(buffer) + u64::from(size) {
+        return Err(ERROR_INVALID_MEMORY_STATE);
+    }
+    if address < IMAGE_START || u64::from(address) + u64::from(size) > u64::from(IMAGE_END) {
+        return Err(ERROR_ILLEGAL_ADDRESS);
+    }
+    Ok(())
+}
+
+/// maps `size` bytes at `address` read-only and copies the buffer there
+fn map_copy(memory: &Memory, mapping: Mapping) -> Result<(), String> {
+    let mut bytes = vec![0u8; mapping.size as usize];
+    memory.read_bytes(mapping.buffer, &mut bytes);
+    memory.map(mapping.address, mapping.size, Perm::R, State::AliasCode, Kind::Exe)?;
+    memory.load_bytes(mapping.address, &bytes);
+    Ok(())
+}
+
+/// copies the mapped bytes back into the buffer and unmaps
+fn unmap_copy(memory: &Memory, mapping: Mapping) -> Result<(), String> {
+    let mut bytes = vec![0u8; mapping.size as usize];
+    memory.read_bytes(mapping.address, &mut bytes);
+    memory.write_bytes(mapping.buffer, &bytes);
+    memory.unmap(mapping.address, mapping.size)
+}
+
+fn command_name(cmd: u32) -> &'static str {
+    match cmd {
         INITIALIZE => "Initialize",
         LOAD_CRR => "LoadCRR",
         UNLOAD_CRR => "UnloadCRR",
-        LOAD_CRO | LOAD_CRO_NEW => "LoadCRO",
+        LOAD_CRO => "LoadCRO",
+        LOAD_CRO_NEW => "LoadCRO_New",
         UNLOAD_CRO => "UnloadCRO",
         LINK_CRO => "LinkCRO",
         UNLINK_CRO => "UnlinkCRO",
         SHUTDOWN => "Shutdown",
         _ => "an unknown command",
+    }
+}
+
+pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) -> Reply {
+    let mut state = host.state.lock().unwrap();
+    let ro = &mut state.ro;
+    let memory = &*process.memory;
+    let g = Privileged(memory);
+    let p = |i: usize| request.word(i);
+    let result: Result<Vec<u32>, u32> = match request.cmd {
+        INITIALIZE => initialize(host, memory, &g, ro, p(0), p(1), p(2)),
+        // the CRR lists the hashes of the CROs the title may load; RO checks a CRO's hash
+        // against it, which the recompiled code needs nothing from (Azahar does not either)
+        LOAD_CRR | UNLOAD_CRR => Ok(vec![]),
+        LOAD_CRO | LOAD_CRO_NEW => {
+            let args = LoadArgs {
+                buffer: p(0),
+                address: p(1),
+                size: p(2),
+                data: p(3),
+                zero: p(4),
+                data_size: p(5),
+                bss: p(6),
+                bss_size: p(7),
+                auto_link: p(8) & 0xFF != 0,
+                fix_level: p(9),
+            };
+            load(host, process, &g, ro, &args, request.cmd == LOAD_CRO_NEW)
+        }
+        UNLOAD_CRO => unload(host, process, &g, ro, p(0)),
+        LINK_CRO | UNLINK_CRO => {
+            let crs = ro.crs.map(|m| m.address);
+            match crs {
+                None => Err(ERROR_NOT_INITIALIZED),
+                Some(_) if p(0) & PAGE_MASK != 0 => Err(ERROR_MISALIGNED_ADDRESS),
+                Some(crs) => {
+                    let module = Cro::new(&g, p(0));
+                    if !module.is_loaded() {
+                        Err(ERROR_NOT_LOADED)
+                    } else if request.cmd == LINK_CRO {
+                        module.link(crs, false).map(|()| vec![])
+                    } else {
+                        module.unlink(crs).map(|()| vec![])
+                    }
+                }
+            }
+        }
+        SHUTDOWN => match ro.crs.take() {
+            None => Err(ERROR_NOT_INITIALIZED),
+            Some(mapping) => {
+                Cro::new(&g, mapping.address).unrebase(true);
+                if let Err(why) = unmap_copy(memory, mapping) {
+                    host.gap(format!("ldr:ro: Shutdown could not unmap the CRS: {why}"));
+                }
+                Ok(vec![])
+            }
+        },
+        other => {
+            host.gap(format!("ldr:ro: command {other:#06x} is not an RO command"));
+            Err(R_INVALID_CMD)
+        }
     };
-    host.gap(format!(
-        "ldr:ro: {what} ({:#06x}) refused: CRO mapping/relocation is not built",
-        request.cmd
+    match result {
+        Ok(mut words) => {
+            words.insert(0, R_OK);
+            Reply::new(words, 0)
+        }
+        Err(code) => {
+            host.gap(format!("ldr:ro: {} ({:#06x}) failed {code:#010x}", command_name(request.cmd), request.cmd));
+            // LoadCRO answers its size word even on failure
+            let words = if matches!(request.cmd, LOAD_CRO | LOAD_CRO_NEW) { vec![code, 0] } else { vec![code] };
+            Reply::new(words, 0)
+        }
+    }
+}
+
+fn initialize(host: &Host, memory: &Memory, g: &Privileged, ro: &mut RoState, buffer: u32, size: u32, address: u32) -> Result<Vec<u32>, u32> {
+    if ro.crs.is_some() {
+        return Err(ERROR_ALREADY_INITIALIZED);
+    }
+    if size < cro::HEADER_SIZE {
+        return Err(cro::ERROR_BUFFER_TOO_SMALL);
+    }
+    check_mapping(memory, buffer, address, size)?;
+    let mapping = Mapping { address, buffer, size };
+    if let Err(why) = map_copy(memory, mapping) {
+        host.gap(format!("ldr:ro: Initialize could not map the CRS at {address:#x}: {why}"));
+        return Err(ERROR_INVALID_MEMORY_STATE);
+    }
+    let crs = Cro::new(g, address);
+    crs.init_crs();
+    if let Err(code) = crs.rebase(0, size, 0, 0, 0, 0, true) {
+        let _ = unmap_copy(memory, mapping);
+        return Err(code);
+    }
+    host.say(format!("ldr:ro: CRS at {address:#x} ({size:#x} bytes, from {buffer:#x})"));
+    ro.crs = Some(mapping);
+    Ok(vec![])
+}
+
+struct LoadArgs {
+    buffer: u32,
+    address: u32,
+    size: u32,
+    data: u32,
+    zero: u32,
+    data_size: u32,
+    bss: u32,
+    bss_size: u32,
+    auto_link: bool,
+    fix_level: u32,
+}
+
+fn load(host: &Host, process: &Process3ds, g: &Privileged, ro: &mut RoState, a: &LoadArgs, on_load_fix: bool) -> Result<Vec<u32>, u32> {
+    let memory = &*process.memory;
+    let crs = ro.crs.ok_or(ERROR_NOT_INITIALIZED)?.address;
+    if a.size < cro::HEADER_SIZE {
+        return Err(cro::ERROR_BUFFER_TOO_SMALL);
+    }
+    check_mapping(memory, a.buffer, a.address, a.size)?;
+    if a.zero != 0 {
+        return Err(ERROR_ZERO_NOT_ZERO);
+    }
+    let mapping = Mapping { address: a.address, buffer: a.buffer, size: a.size };
+    if let Err(why) = map_copy(memory, mapping) {
+        host.gap(format!("ldr:ro: LoadCRO could not map {:#x}: {why}", a.address));
+        return Err(ERROR_INVALID_MEMORY_STATE);
+    }
+    let module = Cro::new(g, a.address);
+    let steps = module
+        .rebase(crs, a.size, a.data, a.data_size, a.bss, a.bss_size, false)
+        .and_then(|()| module.link(crs, on_load_fix));
+    if let Err(code) = steps {
+        let _ = unmap_copy(memory, mapping);
+        return Err(code);
+    }
+    module.register(crs, a.auto_link);
+    let fixed = module.fix(a.fix_level);
+    let mut kept = mapping;
+    if fixed < a.size {
+        // the tail past the fix goes back to the title: map only what the module keeps (the
+        // backing keeps its bytes across the remap; the buffer's tail was never touched)
+        let shrink = memory
+            .unmap(a.address, a.size)
+            .and_then(|()| memory.map(a.address, fixed, Perm::R, State::AliasCode, Kind::Exe));
+        match shrink {
+            Ok(()) => kept.size = fixed,
+            Err(why) => host.gap(format!("ldr:ro: could not crop {:#x} to {fixed:#x}: {why}", a.address)),
+        }
+        memory.populate(a.address, kept.size);
+    }
+    ro.cros.push(kept);
+    let name = module.module_name();
+    let placed = place_module(&mut process.library.lock().unwrap(), &name, a.address);
+    let (code, code_size) = module.code();
+    host.say(format!(
+        "ldr:ro: CRO {name:?} at {:#x} (code {code:#x}+{code_size:#x}, data {:#x}, bss {:#x}), fixed {fixed:#x} level {}, auto-link {}, {} relocations skipped, {}",
+        a.address,
+        a.data,
+        a.bss,
+        a.fix_level,
+        a.auto_link,
+        module.skipped.get(),
+        if placed { "recompiled code placed" } else { "no recompiled code (interpreter)" }
     ));
-    Reply::err(R_INVALID_CMD)
+    if !placed {
+        host.gap(format!("ldr:ro: CRO {name:?} has no recompiled module"));
+    }
+    Ok(vec![fixed])
+}
+
+fn unload(host: &Host, process: &Process3ds, g: &Privileged, ro: &mut RoState, address: u32) -> Result<Vec<u32>, u32> {
+    let memory = &*process.memory;
+    let crs = ro.crs.ok_or(ERROR_NOT_INITIALIZED)?.address;
+    if address & PAGE_MASK != 0 {
+        return Err(ERROR_MISALIGNED_ADDRESS);
+    }
+    let module = Cro::new(g, address);
+    let Some(index) = ro.cros.iter().position(|m| m.address == address).filter(|_| module.is_loaded()) else {
+        return Err(ERROR_NOT_LOADED);
+    };
+    let name = module.module_name();
+    module.unregister(crs);
+    module.unlink(crs)?;
+    if !module.is_fixed() {
+        module.clear_relocations()?;
+    }
+    module.unrebase(false);
+    let mapping = ro.cros.remove(index);
+    place_module(&mut process.library.lock().unwrap(), &name, 0);
+    if let Err(why) = unmap_copy(memory, mapping) {
+        host.gap(format!("ldr:ro: UnloadCRO could not unmap {address:#x}: {why}"));
+    }
+    host.say(format!("ldr:ro: CRO {name:?} unloaded from {address:#x}"));
+    Ok(vec![])
 }
