@@ -293,6 +293,16 @@ Open: GAR-5 raw-writeback producer delta (DKB/MKW), indirect mesh count validati
       (`-094134-saved-r3`, 5/5 on route), walk 43.5 / 29.5 (`-092149-saved-walk-r2`); full `oot` 43.1 / 29.6
       (`-092605-oot-regr`, on route; base 44.9 / 30, machine shared). The wave was rebased by the lead onto
       `gameplay-harness` after the branch's 08:42 history rewrite (fast-import; content unchanged).
+- [x] **MKW-SHRUB2** (2026-11-28, merged; `docs/waves/MKW-SHRUB2.md`). MKW's near-black roadside shrubs and cacti
+      are lit. Cause: `vk/sparse.rs` laid out each layer of the 8192x8192x68 terrain arrays as 341 pages; NVN's layer
+      is 342 (341 tile pages + 1 tail page for levels 5-11; the game's own mappings step by 342). Layers 1+ were
+      shifted and the tail pages ignored, so the shrubs' fallback (level 11, which the game maps onto the
+      default-texture arrays' memory) read empty private memory. Fix: NVN's layer stride; each layer's tail levels
+      bound by the physical page mapped at its tail page and shared like tiles (340 shared entries at 13.5 s).
+      `mkw-pop` 49.2 / 33.8 (`20261128-101022-s2-base-pop`) -> 51.2 / 40.0 (`-102338-s2-fix1-pop`); `mkw` 55.9 / 50.0
+      (`-102947-s2-fix1-mkw`, GPU 1, OoT wave running alongside); route checks on route; lead compared `63-pop`
+      before/after (black -> green bushes, cactus). Open: peak memory 17.7 -> 18.5 GB (not attributed); no other
+      sparse title run. mkw-recomp's `vk_sparse.c` has the same 341 stride.
 - [ ] **MKW-RECORD steps 4-6** (2026-11-25 late, branch `mkw-record` up to `2d02e3b`, report in the worktree's
       `docs/waves/MKW-RECORD.md`): 6 translation lanes by default, in-pass cuts, walker walks count as scans. MKW
       30.1 FPS (5% low 28.0) of 60, was 26.9/22.0; replay thread 23.4 ms (was 30.3). Smash 59.8/59.0 unchanged.
