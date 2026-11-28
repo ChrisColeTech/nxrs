@@ -46,3 +46,53 @@ with the stride fixed and the tail bound to the mapped page the shrubs stay blac
 
 Files expected: `src/graphics/src/vk/sparse.rs` (and its tests), maybe `src/graphics/src/tex/layout.rs` (a helper for
 the layer size), `docs/env_switches.tsv` if a switch is added, this document.
+
+**Outcome in one line: the shrubs and cacti are lit (green) in every race shot and at the title demo.** The hypothesis
+held: the engine's sparse layer stride was 341 pages where NVN's (and the game's mappings') is 342.
+
+## Built (`5c6ee8f`, `src/graphics/src/vk/sparse.rs`)
+
+- The layer stride is the texture's NVN layer size in pages (`t.l.layer_size`), not the tile pages alone; a page is
+  a tile, a layer's first tail page, or nothing (`page_role`, `tile_pages`).
+- A layer's levels outside the NVN tiles (the Vulkan blocks below them and the Vulkan mip tail when it fits one 64 KiB
+  slot) bind slots keyed by the physical page mapped at the layer's first tail page, as tiles do; unmapped: unbound.
+  A layout with no tail page, or a mip tail larger than a slot or one for all layers, keeps memory of its own as before.
+- The sparse image line logs tile pages a layer and tail entries; the bind line counts tail entries bound and shared.
+
+What the fix run shows (`20261128-102338-s2-fix1-pop` run.log): all 68 layers of the first set (`ser33398/33401/33404`,
+the default texture in every level) have their tail page mapped at creation; when the sampled set
+(`ser33391/33393/33395`) appears at 13.5 s, **340 of its tail entries share a slot already bound** — every layer of all
+three arrays aliases the first set's tail. So the sampled set's level 11 (the shrubs' fallback) is the default
+texture's level 11, as on the console.
+
+## Tests
+
+`cargo test --release -p graphics`: lib 331 passed, 6 ignored. New: `layer_stride_is_nvn_layer_size_with_its_tail_page`
+(ASTC 8x8 and a 16-byte 4x4 8192x8192x68 array: 341 / 1365 tile pages, stride = tiles + 1 = NVN layer size, storage
+68 x stride, layer 1's level 3 at stride + 336 / 1344 as the game maps it, tail pages of layers 0 and 1, past the
+layers; under the old 341 stride the layer-1 level-3 page reads as tile 1, so it fails), and
+`no_tail_page_without_one_in_the_layout`.
+
+## Runs (GPU 1; the OoT wave built and ran on GPU 0 meanwhile)
+
+| run (`build/play/`) | build | scenario | FPS / 5 % low (window) | route | anomalies | exit |
+|---|---|---|---|---|---|---|
+| `20261128-101022-s2-base-pop` | base `c534656` | `mkw-pop --faults` | 49.2 / 33.8 [245, 290] | 2/2 on | 1 stand-in (known boot one), 0 skipped draws, 6 captures (timestamp red line, boot white flashes) | normal |
+| `20261128-102338-s2-fix1-pop` | `5c6ee8f` | `mkw-pop --faults` | **51.2 / 40.0** | 2/2 on | same set (1 stand-in, 6 captures, no new kind) | normal |
+| `20261128-102947-s2-fix1-mkw` | `5c6ee8f` | `mkw` | **55.9 / 50.0** [250, 325] | 3/3 on | 1 stand-in (known), no new red line | normal |
+
+`mkw` against MKW-ATLAS's `20261127-143834-at-final-mkw` 58.5 / 53.5 (GPU 0, another day's load): 2.6 lower; no own
+`mkw` baseline on GPU 1 was taken (the brief's baseline is `mkw-pop`, which moved up 2.0 / 6.2). Run peak memory
+18.45 GB vs 17.70 GB in the base `mkw-pop`.
+
+## Pictures (before: base `mkw-pop`; after: fix `mkw-pop`; game time drifts, so spots are close, not identical)
+
+| what | before | after |
+|---|---|---|
+| title demo / grid, roadside shrubs | `20261128-101022-s2-base-pop/18-title.png` (black clumps left of the road) | `20261128-102338-s2-fix1-pop/20-grid.png` (green bush right), `03-02.png` (green shrubs) |
+| horizon shrubs past the first turn | `…base-pop/23-pop.png` (black) | `…fix1-pop/23-pop.png` (green) |
+| near roadside bush, pit straight | `…base-pop/34-pop.png` (dark brown) | `…fix1-pop/32-pop.png`, `57-pop.png` (green, lit) |
+| dirt climb, cacti and shrubs on the ridge | `…base-pop/63-pop.png` (black) | `…fix1-pop/63-pop.png`, `64-pop.png` (green) |
+
+Every sheet of the three runs read. Shadows (the sparse D16 shadow array now binds its tail through its tail pages:
+101 entries) are present in every race shot.
