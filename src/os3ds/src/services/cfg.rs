@@ -55,12 +55,13 @@ pub fn hash_console_unique(salt: u32) -> (u32, u32) {
     (word(24), word(28))
 }
 
-/// one name per system language: 16 slots of 0x40 bytes (31 UTF-16LE units and a NUL)
+/// one name per system language: 16 slots of 0x80 bytes (63 UTF-16LE units and a NUL), 0x800
+/// bytes in all
 fn names(name: &str) -> Vec<u8> {
-    let mut bytes = vec![0u8; 16 * 0x40];
+    let mut bytes = vec![0u8; 16 * 0x80];
     for slot in 0..16 {
-        for (i, unit) in name.encode_utf16().take(31).enumerate() {
-            let at = slot * 0x40 + i * 2;
+        for (i, unit) in name.encode_utf16().take(63).enumerate() {
+            let at = slot * 0x80 + i * 2;
             bytes[at..at + 2].copy_from_slice(&unit.to_le_bytes());
         }
     }
@@ -97,7 +98,7 @@ pub fn block(block_id: u32) -> Option<Vec<u8>> {
         0x000A_0002 => vec![LANGUAGE_ENGLISH],
         // country info: byte 2 = state/province, byte 3 = country
         0x000B_0000 => vec![0, 0, 2, COUNTRY_USA],
-        // country name: 16 UTF-16LE strings of 0x40 bytes, one per system language (3dbrew
+        // country name: 16 UTF-16LE strings of 0x80 bytes, one per system language (3dbrew
         // `Config Savegame` 0x000B0001); the same name in every slot
         0x000B_0001 => names("United States"),
         // state/province name, the same layout (0x000B0002): empty strings (this host keeps no
@@ -205,7 +206,7 @@ mod tests {
         let country = block(0x000B_0001).unwrap();
         assert_eq!(country.len(), 0x800);
         let slot = |bytes: &[u8], i: usize| {
-            let units: Vec<u16> = bytes[i * 0x40..(i + 1) * 0x40]
+            let units: Vec<u16> = bytes[i * 0x80..(i + 1) * 0x80]
                 .chunks(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .take_while(|&u| u != 0)
