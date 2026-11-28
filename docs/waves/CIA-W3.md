@@ -138,7 +138,9 @@ Landed and verified against the owner's Moon dump.
 
 **Tests:** `cargo test --release -p translator3ds` (77 lib, 1+6+1 integration), `cargo test
 --release -p nxrs-cli` (50), `cargo test --workspace --exclude renhdrum --locked` all green.
-The new/changed tests: the ExHeader-hash probe (a dump decrypted with its flags left alone
+One earlier workspace run failed on the pre-existing, untouched `os::ipc::tests::sm_and_dispatch`
+(order/race; it passes in isolation and in the final run), the same class as the graphics race
+W2 recorded. The new/changed tests: the ExHeader-hash probe (a dump decrypted with its flags left alone
 still loads, a broken ExeFS is told straight), an encrypted `.cxi` with the synthetic keys vs.
 the built-in/wrong key bags, an encrypted `.3ds` through partition 0 (opened and staged), an
 encrypted `.cia` (including the CBC/ticket layer) vs. the built-in set, `write_data` on an
