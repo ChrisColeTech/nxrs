@@ -450,6 +450,12 @@ pub fn record_present(g: &Gpu, sub: &mut Sub, t: &tex_t, origin_ll: bool, crop: 
     } else {
         (cy, cy + ch)
     };
+    // the window fits itself to the game's picture in game pixels (the resolution scale is nxrs's, not the game's)
+    note_picture(
+        hwnd,
+        (cw as f32 / sscale).round() as u32,
+        (ch as f32 / sscale).round() as u32,
+    );
     // frame generation: the generated frames first, then the game's frame (from the history, upright)
     if let Some(out) = super::framegen::process(g, sub, src, cx, sy0, cx + cw, sy1) {
         for gi in out.gens {
@@ -475,6 +481,55 @@ pub fn record_present(g: &Gpu, sub: &mut Sub, t: &tex_t, origin_ll: bool, crop: 
         return;
     }
     present_image(g, sub, src, sfmt, srgb, [cx, sy0, cx + cw, sy1]);
+}
+
+/// How far above a whole multiple `k` of the picture a window may be (as a fraction of `k`) and still show the picture
+/// at exactly `k` times its size. Resampling by a scale `s` just above `k` slides the source's pixel grid against the
+/// window's by `s - k` source pixels per pixel: detail at the source's pixel pitch (OoT's hair, grass) comes in and
+/// out of step every `k * s / (s - k)` window pixels, a lattice over the whole picture (O3: the default 2637x1483
+/// window over OoT's 2560x1440, a 34.7 px grid). Below 1/8 that lattice is 9 or more window pixels per `k`; above it
+/// the alias is a fine even texture, and the window's extra size is worth more than a whole multiple's border.
+const WHOLE_SNAP: f64 = 0.125;
+
+/// Where an `sw` x `sh` picture goes in an `ew` x `eh` window: `[x, y, w, h]`, centred and letterboxed to the
+/// picture's aspect. A window just above a whole multiple of the picture (`WHOLE_SNAP`) shows it at exactly that
+/// multiple, so every source pixel covers the same whole block of window pixels; a window smaller than the picture
+/// (scale below 1) is fitted as before.
+pub(crate) fn destination(sw: u32, sh: u32, ew: u32, eh: u32) -> [i32; 4] {
+    let (sw, sh) = (sw.max(1) as f64, sh.max(1) as f64);
+    let fit = (ew as f64 / sw).min(eh as f64 / sh);
+    let whole = fit.floor();
+    let scale = if whole >= 1.0 && fit < whole * (1.0 + WHOLE_SNAP) {
+        whole
+    } else {
+        fit
+    };
+    let (dw, dh) = ((sw * scale) as i32, (sh * scale) as i32);
+    [(ew as i32 - dw) / 2, (eh as i32 - dh) / 2, dw, dh]
+}
+
+/// The game's picture size last shown (`w << 32 | h`), and the window message that tells the front end of a new one
+/// (`wparam` w, `lparam` h): a window still at the size nxrs chose is fitted to a whole multiple of it.
+static PICTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub const WM_APP_PICTURE: u32 = 0x8000 + 3;
+
+/// Tells the window the game's picture size when it changes (Windows: a posted `WM_APP_PICTURE`).
+fn note_picture(hwnd: isize, w: u32, h: u32) {
+    let v = (w as u64) << 32 | h as u64;
+    if w == 0 || h == 0 || PICTURE.swap(v, std::sync::atomic::Ordering::Relaxed) == v {
+        return;
+    }
+    crate::vklog!("present: the game's picture is {w}x{h}");
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PostMessageW(h: isize, msg: u32, w: usize, l: isize) -> i32;
+        }
+        unsafe { PostMessageW(hwnd, WM_APP_PICTURE, w as usize, h as isize) };
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
 }
 
 /// Acquires a swap chain image and records the blit of `src`'s region [x0, y0, x1, y1] (y0 > y1: turned over) into it,
@@ -554,13 +609,12 @@ fn present_image(
         .subresource_range(range)];
     // the letterboxed destination
     let [x0, y0, x1, y1] = r;
-    let (sw, sh) = (
-        ((x1 - x0).abs()).max(1) as f64,
-        ((y1 - y0).abs()).max(1) as f64,
+    let [dx, dy, dw, dh] = destination(
+        (x1 - x0).unsigned_abs(),
+        (y1 - y0).unsigned_abs(),
+        ext.width,
+        ext.height,
     );
-    let scale = (ext.width as f64 / sw).min(ext.height as f64 / sh);
-    let (dw, dh) = ((sw * scale) as i32, (sh * scale) as i32);
-    let (dx, dy) = ((ext.width as i32 - dw) / 2, (ext.height as i32 - dh) / 2);
     // a window larger than the picture: upscaled sharp into an image of the letterboxed size, copied 1:1
     let up = if fmt != vk::Format::UNDEFINED {
         super::upscale::record(g, sub, src, fmt, r, dw.max(1) as u32, dh.max(1) as u32)
@@ -978,6 +1032,41 @@ mod tests {
         let mut v: Vec<f64> = (0..60).map(|i| if i == 10 { 40.0 } else { 16.6 }).collect();
         let l = super::pacing_line(&mut v, 1.0);
         assert_eq!(l, "pacing: 60.00 FPS | p95 16.60 p99 40.00 max 40.00 ms | >16.67 1 >33/50/100 1/0/0 (last 60 intervals)");
+    }
+
+    use super::destination;
+
+    #[test]
+    fn a_window_just_above_the_picture_shows_it_one_to_one() {
+        // O3: the default window on this machine over OoT's picture; the fitted 1.030 scale made a 34.7 px lattice
+        assert_eq!(destination(2560, 1440, 2637, 1483), [38, 21, 2560, 1440]);
+        assert_eq!(destination(2560, 1440, 2560, 1440), [0, 0, 2560, 1440]);
+        assert_eq!(destination(1920, 1080, 2150, 1210), [115, 65, 1920, 1080]);
+    }
+
+    #[test]
+    fn a_window_just_above_twice_the_picture_shows_it_at_exactly_twice() {
+        assert_eq!(destination(1280, 720, 2637, 1483), [38, 21, 2560, 1440]);
+        assert_eq!(destination(1280, 720, 3840, 2160), [0, 0, 3840, 2160]);
+    }
+
+    #[test]
+    fn a_window_well_above_a_whole_multiple_is_fitted() {
+        // 1.5x: the sharp upscale's size, as before
+        assert_eq!(destination(2560, 1440, 3840, 2160), [0, 0, 3840, 2160]);
+        // 1.2x
+        assert_eq!(destination(1280, 720, 1536, 864), [0, 0, 1536, 864]);
+    }
+
+    #[test]
+    fn other_aspects_are_letterboxed_and_small_windows_fitted() {
+        // a wide window, 1.0x by height: one to one, centred
+        assert_eq!(destination(2560, 1440, 3000, 1450), [220, 5, 2560, 1440]);
+        // a tall window, 1.5x by width
+        assert_eq!(destination(1280, 720, 1920, 1600), [0, 260, 1920, 1080]);
+        // smaller than the picture: scaled down to fit, as before
+        assert_eq!(destination(2560, 1440, 1280, 800), [0, 40, 1280, 720]);
+        assert_eq!(destination(2560, 1440, 933, 524), [1, 0, 931, 524]);
     }
 }
 

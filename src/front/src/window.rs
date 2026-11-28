@@ -29,6 +29,74 @@ static STATE: Mutex<[String; 3]> = Mutex::new([String::new(), String::new(), Str
 pub const WM_APP_TITLE: u32 = WM_APP + 1;
 pub const WM_APP_FULLSCREEN: u32 = WM_APP + 2;
 
+/// The default client area's box (the largest 16:9 in three quarters of the work area), the client size nxrs set
+/// last (None once the player sized the window), and the game's picture size (graphics' `WM_APP_PICTURE`).
+static BOX: Mutex<(i32, i32)> = Mutex::new((0, 0));
+static AUTO: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+static PICTURE: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+/// The client size for a `pic` picture in the default `bx`: the largest whole multiple of the picture that fits, so
+/// the present shows it pixel for pixel (O3: a window 3 % larger than the picture made a lattice over it). None when
+/// even one picture does not fit (the default box stays; the picture is scaled down to it).
+pub fn fit_client(pic: (i32, i32), bx: (i32, i32)) -> Option<(i32, i32)> {
+    if pic.0 <= 0 || pic.1 <= 0 {
+        return None;
+    }
+    let k = (bx.0 / pic.0).min(bx.1 / pic.1);
+    (k >= 1).then_some((pic.0 * k, pic.1 * k))
+}
+
+/// The game's picture is known (or changed): a window still at the size nxrs chose takes the fitting client size.
+/// A window the player sized, maximised or made fullscreen keeps its size (the present shows the picture at a whole
+/// multiple when the window is just above one).
+fn fit_to_picture(h: HWND) {
+    let Some(auto) = *AUTO.lock().unwrap() else {
+        return;
+    };
+    let pic = *PICTURE.lock().unwrap();
+    unsafe {
+        if fullscreen() || IsZoomed(h) != 0 || IsIconic(h) != 0 {
+            return;
+        }
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(h, &mut cr);
+        if (cr.right, cr.bottom) != auto {
+            *AUTO.lock().unwrap() = None;
+            return;
+        }
+        let Some((cw, ch)) = fit_client(pic, *BOX.lock().unwrap()) else {
+            return;
+        };
+        if (cw, ch) == auto {
+            return;
+        }
+        let mut wr: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut wr);
+        let (fw, fh) = (
+            wr.right - wr.left - cr.right,
+            wr.bottom - wr.top - cr.bottom,
+        );
+        SetWindowPos(
+            h,
+            std::ptr::null_mut(),
+            0,
+            0,
+            cw + fw,
+            ch + fh,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        );
+        GetClientRect(h, &mut cr);
+        *AUTO.lock().unwrap() = Some((cr.right, cr.bottom));
+        crate::flog!(
+            "window: {}x{} client, fitted to the game's {}x{} picture",
+            cr.right,
+            cr.bottom,
+            pic.0,
+            pic.1
+        );
+    }
+}
+
 pub fn hwnd() -> HWND {
     HWND_.load(Ordering::Acquire) as HWND
 }
@@ -114,6 +182,10 @@ pub fn set_fullscreen(on: bool) {
     }
     FULLSCREEN.store(on, Ordering::Release);
     crate::flog!("window: {}", if on { "fullscreen" } else { "windowed" });
+    if !on {
+        // back at the size nxrs chose (a fullscreen start, or a picture named while fullscreen): fitted now
+        fit_to_picture(h);
+    }
 }
 
 pub fn fullscreen() -> bool {
@@ -430,6 +502,15 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             nxgfx::vk::present::window_resized();
             return 0;
         }
+        WM_EXITSIZEMOVE => {
+            // the player dragged the window's size: theirs from now on, never fitted again
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let mut auto = AUTO.lock().unwrap();
+            if auto.is_some_and(|a| a != (cr.right, cr.bottom)) {
+                *auto = None;
+            }
+        }
         WM_APP_TITLE => {
             let t = title_text().encode_wide_z();
             SetWindowTextW(h, t.as_ptr());
@@ -437,6 +518,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_APP_FULLSCREEN => {
             set_fullscreen(w != 0);
+            return 0;
+        }
+        nxgfx::vk::present::WM_APP_PICTURE => {
+            *PICTURE.lock().unwrap() = (w as i32, l as i32);
+            fit_to_picture(h);
             return 0;
         }
         WM_SYSKEYDOWN | WM_KEYDOWN => {
@@ -606,11 +692,16 @@ pub fn open(title: &str) {
                 hwndTarget: h,
             };
             RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            // the size nxrs chose (the windowed client, also when starting fullscreen); fitted to the game's picture
+            // when graphics names it (WM_APP_PICTURE)
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            *BOX.lock().unwrap() = (cw.max(640), ch.max(360));
+            *AUTO.lock().unwrap() = Some((cr.right, cr.bottom));
             if nxconfig::flag("fullscreen") {
                 set_fullscreen(true);
             }
             UpdateWindow(h);
-            let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
             crate::flog!(
                 "window: {}x{} client ({})",
@@ -657,5 +748,19 @@ mod tests {
             },
             0
         );
+    }
+
+    /// The default window takes the largest whole multiple of the game's picture that fits its box.
+    #[test]
+    fn the_default_window_fits_a_whole_multiple_of_the_picture() {
+        use super::fit_client;
+        // O3: this machine's default box (2637x1483) over OoT's 2560x1440: one to one
+        assert_eq!(fit_client((2560, 1440), (2637, 1483)), Some((2560, 1440)));
+        assert_eq!(fit_client((1280, 720), (2637, 1483)), Some((2560, 1440)));
+        assert_eq!(fit_client((1920, 1080), (2637, 1483)), Some((1920, 1080)));
+        assert_eq!(fit_client((1280, 720), (3840, 2160)), Some((3840, 2160)));
+        // a picture larger than the box: the box stays (scaled down)
+        assert_eq!(fit_client((2560, 1440), (1920, 1080)), None);
+        assert_eq!(fit_client((0, 0), (2637, 1483)), None);
     }
 }
