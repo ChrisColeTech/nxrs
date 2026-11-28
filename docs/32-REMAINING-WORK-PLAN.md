@@ -17,7 +17,8 @@ Rules (owner, 2026-11-28):
 
 | # | Issue | Source | Status | Wave / evidence |
 |---|---|---|---|---|
-| O1 | OoT frame rate to 59 | owner (goal) | open: ~47-50 route, 56.6 standing in the house, 43.5 walking | OOT-FPS..OOT-WAIT merged; next after OOT-FLASH2 frees OoT |
+| O1 | OoT frame rate to 59 | owner (goal) | open, standing at target: standing 59.3 / 54.0 (`20261128-142346-fps3-v3`), walking 53.4 / 46.2 (`-143634-fps3-after-walk`), full route 51.3 / 36.9 (`-144039-fps3-route`); the 2,100-draw standing stretch of the route is translation-bound at 42-45. Not verified by owner | OOT-FPS..OOT-WAIT, OOT-FPS3 (`NXGFX_HOT_COPY`) merged |
+| S6 | `NXGFX_HOT_COPY` applies to every title (only OoT run); some 1-4 MB pools refuse the import (`VK_ERROR_OUT_OF_DEVICE_MEMORY`, stay staged) | suspected | parked: one MKW / MK8D run would show it | OOT-FPS3 |
 | O2 | OoT washed-out colours | owner | fixed, not verified by owner (lead read the house/Link/forest sheets) | OOT-FIX |
 | O3 | OoT fine grid on screen | owner (told the OOT-HOST agent) | fixed, not verified by owner: the present resampled 2560x1440 into the default 2637x1483 window (1.03x), a 34.7 px beat lattice (owner's capture: 212x/141x the spectrum median); now 1:1 within 1/8 above a whole multiple, and the default window fits the picture. After: 8.0x/6.6x (`20261128-140943-grid-after`, `docs/images/oot-grid/`). Owner checks a default window: the ~35 px grid gone | OOT-GRID merged |
 | O10 | OoT 1-px alternating pattern inside hair and lit grass | seen (owner's capture; in the game's own frame, fullres read-backs) | open, cause unknown: the game's look or its own reconstruction, no reference compared | OOT-GRID |
