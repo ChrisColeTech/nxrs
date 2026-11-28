@@ -1,0 +1,16 @@
+[package]
+name = "gpu3ds"
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+description = "RecompLauncher engine: the 3DS GPU (PICA200 command lists, shaders and TEV to SPIR-V, Vulkan executor, display transfers, LCD read-out)"
+
+[lib]
+name = "gpu3ds"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+ash = "0.38"
+# PICA shaders and TEV combiners are generated as GLSL at run time and compiled to SPIR-V in process
+naga = { version = "30.0.2", default-features = false, features = ["glsl-in", "spv-out"] }
