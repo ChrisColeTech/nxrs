@@ -101,9 +101,32 @@ pub fn block(block_id: u32) -> Option<Vec<u8>> {
         // country name: 16 UTF-16LE strings of 0x80 bytes, one per system language (3dbrew
         // `Config Savegame` 0x000B0001); the same name in every slot
         0x000B_0001 => names("United States"),
-        // state/province name, the same layout (0x000B0002): empty strings (this host keeps no
-        // province name beside the code in 0x000B0000)
-        0x000B_0002 => names(""),
+        // state/province name, the same layout (0x000B0002): province 2 of the USA, Washington DC
+        // (Azahar `cfg_defaults.cpp` WASHINGTON_DC_STATE_ID)
+        0x000B_0002 => names("Washington DC"),
+        // the rest of Azahar's default set (`cfg_defaults.cpp` DEFAULT_CONFIG_BLOCKS), at its
+        // sizes and values (3DS-MOON: Moon reads 0x000B0003 and threw when it was not held):
+        // latitude/longitude (u32 0)
+        0x000B_0003 => vec![0; 4],
+        // New 3DS backlight controls (8 bytes, all off)
+        0x0005_0009 => vec![0; 8],
+        // console unique ID 1 (the same identity as ID 2) and ID 3 (a random u32: 0)
+        0x0009_0000 => CONSOLE_UNIQUE_ID.to_le_bytes().to_vec(),
+        0x0009_0002 => vec![0; 4],
+        // parental restriction e-mail (0x200 bytes): none
+        0x000C_0002 => vec![0; 0x200],
+        // unknown 0x000E0000 (u8 0)
+        0x000E_0000 => vec![0],
+        // X-Device token (0x28 bytes): none
+        0x000F_0006 => vec![0; 0x28],
+        // system setup required flag (u32 1, Azahar's default)
+        0x0011_0000 => vec![1, 0, 0, 0],
+        // debug mode flag, clock sequence (u32 0 each)
+        0x0013_0000 | 0x0015_0000 => vec![0; 4],
+        // server type: "L1"
+        0x0015_0002 => vec![b'L', b'1', 0, 0],
+        // unknown 0x00160000, Miiverse access key (u32 0 each)
+        0x0016_0000 | 0x0017_0000 => vec![0; 4],
         // parental controls: none set
         0x000C_0000 => vec![0; 0xC0],
         // COPPACS: none
@@ -216,6 +239,24 @@ mod tests {
         assert_eq!(slot(&country, 0), "United States");
         assert_eq!(slot(&country, 15), "United States", "every language slot");
         let province = block(0x000B_0002).unwrap();
-        assert_eq!((province.len(), slot(&province, 1)), (0x800, String::new()));
+        assert_eq!((province.len(), slot(&province, 1)), (0x800, "Washington DC".to_owned()));
+        // Azahar's default set, at its sizes
+        for (id, size) in [
+            (0x000B_0003, 4),
+            (0x0005_0009, 8),
+            (0x0009_0000, 8),
+            (0x0009_0002, 4),
+            (0x000C_0002, 0x200),
+            (0x000E_0000, 1),
+            (0x000F_0006, 0x28),
+            (0x0011_0000, 4),
+            (0x0013_0000, 4),
+            (0x0015_0000, 4),
+            (0x0015_0002, 4),
+            (0x0016_0000, 4),
+            (0x0017_0000, 4),
+        ] {
+            assert_eq!(block(id).map(|b| b.len()), Some(size), "block {id:#010x}");
+        }
     }
 }
