@@ -373,9 +373,10 @@ fn hi_register(ctx: &mut Context, address: u32, hw: u16, _log: &mut dyn MissLog)
             // bx lr, blx r3: the register in bits[6:3], bit7 links (blx: return in Thumb, go ARM)
             let target = reg_read(ctx, (((hw >> 6 & 1) as usize) << 3) | ((hw >> 3 & 0x7) as usize), address, true);
             if hw >> 7 & 1 == 1 {
-                ctx.r[14] = address + 4 | 1;
-                ctx.thumb = 0;
-                ctx.r[15] = target & !3;
+                // BLX (register) is 16 bits: it returns to the next halfword, and the target's
+                // bit 0 picks the state (ARM ARM A7.7.19)
+                ctx.r[14] = address + 2 | 1;
+                jump_arm(ctx, target);
             } else {
                 jump_arm(ctx, target);
             }

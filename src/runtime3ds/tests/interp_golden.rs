@@ -662,3 +662,38 @@ fn vfp_conversions_and_flush() {
     );
     assert_eq!(vfp_word(&machine, 1), (1e-60_f32).to_bits(), "kept subnormal with FZ off");
 }
+
+/// 3DS-MOON: interworking calls and returns. Thumb `blx rM` links the next halfword (it linked
+/// +4, skipping an instruction) and goes to the state the target's bit 0 names (it always went
+/// ARM); an ARM `pop {r4, pc}` returning to Thumb continues in Thumb (it stayed ARM at the
+/// word below). Moon's init-array loop (Thumb, 0x100efc) calls ARM constructors this way.
+#[test]
+fn thumb_blx_and_arm_pop_pc_interwork() {
+    let mut machine = setup();
+    load_thumb(
+        &mut machine,
+        &[
+            0x4788, // blx r1          ; the ARM function below
+            0x47B0, // blx r6          ; the Thumb function below
+            0x2207, // movs r2, #7
+            0x4728, // bx r5           ; the return sentinel (ARM)
+        ],
+    );
+    let arm = [
+        0xE92D_4010u32, // push {r4, lr}
+        0xE3A0_3005,    // mov r3, #5
+        0xE8BD_8010,    // pop {r4, pc}   ; lr = BASE + 2 | 1: back to Thumb
+    ];
+    let bytes: Vec<u8> = arm.iter().flat_map(|w| w.to_le_bytes()).collect();
+    machine.memory.load_bytes(BASE + 0x20, &bytes);
+    machine.memory.load_bytes(BASE + 0x40, &[0x09, 0x24, 0x70, 0x47]); // movs r4, #9; bx lr
+    machine.ctx.r[1] = BASE + 0x20;
+    machine.ctx.r[6] = (BASE + 0x40) | 1;
+    machine.ctx.r[5] = RETURN;
+    walk(&mut machine);
+    assert_eq!(machine.ctx.r[3], 5, "the ARM function ran");
+    assert_eq!(machine.ctx.r[4], 9, "the Thumb function ran after it");
+    assert_eq!(machine.ctx.r[2], 7, "the instruction after each blx ran");
+    assert_eq!(machine.ctx.r[14], (BASE + 4) | 1, "the second blx linked its next halfword");
+    assert_eq!(machine.ctx.r[13], STACK_TOP);
+}
