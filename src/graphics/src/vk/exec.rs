@@ -2989,10 +2989,12 @@ fn attach_view_layers(
     let view = g.image_view(im, v, true)?;
     super::image::life_log(t, || {
         format!(
-            "a pass's attachment: view {:#x} of image {:#x} ({} layers)",
+            "a pass's attachment: view {:#x} of image {:#x} ({} layers) as ser{serial} in submission {} lane {}",
             vk::Handle::as_raw(view),
             vk::Handle::as_raw(im.image),
-            layers
+            layers,
+            sub.serial,
+            sub.lane
         )
     });
     Some(((view, fmt, e, samples, kind), layers))
@@ -4201,6 +4203,9 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
         g.prepare_image(&mut imgs, serial, sub);
         if let Some(im) = imgs.by_serial.get_mut(&serial) {
             if generic_typed_placeholder(im.tex.d.target, im.extent, im.layers, im.samples, want) {
+                super::image::life_log(&im.tex, || {
+                    format!("sampled as ID {id} (registered ser{reg_serial}) in submission {}: a typed placeholder", sub.serial)
+                });
                 return dummy_view(g, sub, want, storage);
             }
             let mut v = view.unwrap_or_default();
@@ -4273,6 +4278,16 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
                             vk::Handle::as_raw(view)
                         );
                     }
+                    super::image::life_log(&im.tex, || {
+                        format!(
+                            "sampled as ID {id} (registered ser{reg_serial}) in submission {} lane {}: view {:#x} of image {:#x}{}",
+                            sub.serial,
+                            sub.lane,
+                            vk::Handle::as_raw(view),
+                            vk::Handle::as_raw(im.image),
+                            if super::gate::given_up() { " (segment given up)" } else { "" }
+                        )
+                    });
                     return view;
                 }
             } else if !compatible {
