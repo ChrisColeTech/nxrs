@@ -6772,6 +6772,10 @@ fn bind_sets(
     dispatch: [u32; 3],
     base_instance: u32,
 ) {
+    // (diagnosis, OOT-FLASH2) `NXGFX_PAR_SERIALIZE=sets`: a parallel run's lanes build their stage sets one at a time
+    static SETS_ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = (par_serialize() == 2 && super::gate::parallel())
+        .then(|| SETS_ONE.lock().unwrap_or_else(|e| e.into_inner()));
     LAST_SETS.with(|l| l.set([(u64::MAX, 0); 6]));
     if super::lost::bindings::enabled() {
         qs.sets
@@ -10266,6 +10270,17 @@ pub fn run_segmented(
     Some(park)
 }
 
+/// `NXGFX_PAR_SERIALIZE` (diagnosis, OOT-FLASH2): 1 a parallel run's segments are translated one at a time (in the
+/// lanes' order); `sets` only their stage sets are built one at a time; unset 0.
+fn par_serialize() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("NXGFX_PAR_SERIALIZE").as_deref() {
+        Ok("1") => 1,
+        Ok("sets") => 2,
+        _ => 0,
+    })
+}
+
 /// `NXGFX_PAR_STREAMS=<mask>` (diagnosis, OOT-FLASH2): only the segmented streams of a frame whose place in it (0 the
 /// frame's first segmented stream, 1 the second, ...; 63 and on share bit 63) has its bit set are translated in
 /// parallel; the others take the serial segment path (`NXGFX_TRANSLATE_THREADS=1`'s). Unset: every stream.
@@ -10564,11 +10579,8 @@ mod par {
             let stream = unsafe { std::slice::from_raw_parts(job.stream.0 .0, job.stream.0 .1) };
             // (diagnosis, OOT-FLASH2) `NXGFX_PAR_SERIALIZE=1`: one segment translated at a time, in the order the lanes
             // get here (not the stream's): separates a race between simultaneous translations from an order effect
-            static SER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             static ONE: Mutex<()> = Mutex::new(());
-            let _one = SER
-                .get_or_init(|| std::env::var("NXGFX_PAR_SERIALIZE").as_deref() == Ok("1"))
-                .then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()));
+            let _one = (par_serialize() == 1).then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()));
             job.run.enter(k);
             let t = std::time::Instant::now();
             let draws = translate_segment(job.g, &mut c, &mut wq, stream, s.start, s.end);
