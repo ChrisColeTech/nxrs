@@ -137,7 +137,7 @@ struct V1 {
     #[arg(long)]
     keys: Option<PathBuf>,
     /// 3DS keys, aes_keys.txt or boot9.bin (default: NXRS_3DS_KEYS, else the built-in retail set)
-    #[arg(long)]
+    #[arg(long = "3ds-keys")]
     keys_3ds: Option<PathBuf>,
     /// print the contract version and exit
     #[arg(long)]
@@ -420,7 +420,7 @@ enum Cmd {
         #[command(flatten)]
         pkg: PkgArgs,
         /// 3DS keys, aes_keys.txt or boot9.bin (default: NXRS_3DS_KEYS, else the built-in retail set)
-        #[arg(long)]
+        #[arg(long = "3ds-keys")]
         keys_3ds: Option<PathBuf>,
         /// clang to compile with (default: NXRS_CLANG, the bundled one, LLVM's folder, PATH)
         #[arg(long)]
