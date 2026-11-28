@@ -307,16 +307,9 @@ function run(op, p, len) {
     case OP.VIEW: return createView(JSON.parse(text(p, len)));
     case OP.SAMPLER: {
       const j = JSON.parse(text(p, len));
-      let d = j;
-      if (j.twinOf !== undefined) {
-        d = Object.assign({}, info.get(j.twinOf), { magFilter: 'nearest', minFilter: 'nearest', mipmapFilter: 'nearest', maxAnisotropy: 1 });
-      }
-      const id = d.id === undefined ? j.id : j.id;
-      const desc = Object.assign({}, d);
-      delete desc.id;
-      delete desc.twinOf;
-      objs.set(id, device.createSampler(desc));
-      info.set(id, desc);
+      const desc = samplerDesc(j, info.get(j.twinOf));
+      objs.set(j.id, device.createSampler(desc));
+      info.set(j.id, desc);
       return false;
     }
     case OP.SHADER: {
@@ -384,6 +377,25 @@ function run(op, p, len) {
       once('unknown' + op, `unknown ring op ${op}`);
       return false;
   }
+}
+
+// A sampler's descriptor: `j` as sent, or for a twin (`twinOf`, `base` the original's descriptor) the original with
+// nearest filtering (`nearest`, the default) and `compare` set (a string) or removed (null) where `j` has it
+// (WEB-W10e: a binding typed comparison takes a comparing sampler, the others a non-comparing one).
+function samplerDesc(j, base) {
+  let d;
+  if (j.twinOf === undefined) {
+    d = Object.assign({}, j);
+  } else {
+    d = Object.assign({}, base);
+    if (j.nearest !== false) Object.assign(d, { magFilter: 'nearest', minFilter: 'nearest', mipmapFilter: 'nearest', maxAnisotropy: 1 });
+    if (j.compare === null) delete d.compare;
+    else if (j.compare !== undefined) d.compare = j.compare;
+  }
+  delete d.id;
+  delete d.twinOf;
+  delete d.nearest;
+  return d;
 }
 
 function createTexture(j) {

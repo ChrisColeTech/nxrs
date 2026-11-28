@@ -95,6 +95,12 @@ pub struct Pool {
     /// in: a use compares only the pages of its range not compared in this sync yet (`compare_unseen`)
     #[cfg(target_os = "emscripten")]
     pub web_seen: Vec<u32>,
+    /// (web) the sync each page was last compared in *and its changes uploaded* (`web_seen` is marked before the
+    /// upload): read by `resolve` without the pools' lock through the `PLAIN` copy, so a range every page of which a
+    /// use already brought up to date in this sync is answered by a lane without the lock (WEB-W10e: MK8D's race,
+    /// ~4,300 resolves a frame took the lock, the lanes waited 61 ms a frame for it)
+    #[cfg(target_os = "emscripten")]
+    pub web_ready: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
     /// (web, `NXGFX_WEB_SYNC_AUDIT=1`) the pages that differed from the snapshot at this sync's start and no use has
     /// compared since (`web_audit_sync`)
     #[cfg(target_os = "emscripten")]
@@ -337,6 +343,27 @@ static EXTENTS: std::sync::RwLock<Option<std::sync::Arc<Extents>>> = std::sync::
 struct Plain {
     gen: u64,
     v: Vec<(u64, u64, vk::Buffer, u64)>,
+    /// (web) pools compared by use, by base: their pages' `Pool::web_ready` marks and the offset of `base` from their
+    /// first page. Their entries in `v` carry the buffer, but answer only for a range whose every page is marked with
+    /// `sync` (this copy's sync generation, `Pools::gen`; every sync moves `POOL_GEN`, so the copy is one sync's)
+    #[cfg(target_os = "emscripten")]
+    web: HashMap<u64, (std::sync::Arc<[std::sync::atomic::AtomicU32]>, u64)>,
+    #[cfg(target_os = "emscripten")]
+    sync: u32,
+}
+
+/// Whether every page of [a, a + n) in a pool at `base` (`head` bytes after its first page, `size` bytes) is marked
+/// `gen` in `marks` (one per page from the first): such a range was compared and uploaded in this sync already.
+#[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
+pub(crate) fn pages_marked(marks: &[std::sync::atomic::AtomicU32], base: u64, head: u64, size: u64, gen: u32, a: u64, n: u64) -> bool {
+    let lo = a.max(base) - base;
+    let hi = a.saturating_add(n).min(base + size).saturating_sub(base);
+    if lo >= hi {
+        return true;
+    }
+    let k0 = ((lo + head) / PAGE) as usize;
+    let k1 = (hi + head).div_ceil(PAGE) as usize;
+    k1 <= marks.len() && marks[k0..k1].iter().all(|m| m.load(Ordering::Acquire) == gen)
 }
 
 static PLAIN: std::sync::RwLock<Option<std::sync::Arc<Plain>>> = std::sync::RwLock::new(None);
@@ -405,6 +432,21 @@ mod extents_tests {
         assert_eq!(plain_find(&v, 0x800, 4), None, "in no pool");
         assert_eq!(plain_find(&v, 0x3100, 4), None, "not plain");
         assert_eq!(plain_find(&v, 0x3810, 4), Some((0x3800, 0x100, u64::MAX, b, 0, 0x3800)), "a pool laid over");
+    }
+
+    #[test]
+    fn a_compared_range_is_answered_only_when_every_page_is_marked_with_this_sync() {
+        use std::sync::atomic::AtomicU32;
+        // a pool of 3 pages starting 0x100 into its first page (4 pages of marks), sync 7
+        let marks: Vec<AtomicU32> = [7, 7, 6, 7].into_iter().map(AtomicU32::new).collect();
+        let (base, head, size) = (0x1_0100, 0x100, 3 * PAGE);
+        assert!(pages_marked(&marks, base, head, size, 7, base, 0x100), "inside page 0");
+        assert!(pages_marked(&marks, base, head, size, 7, base + 0xe00, 0x300), "pages 0 and 1");
+        assert!(!pages_marked(&marks, base, head, size, 7, base + 0x1f00, 0x200), "page 2 compared in sync 6 only");
+        assert!(!pages_marked(&marks, base, head, size, 8, base, 4), "a later sync: nothing marked");
+        assert!(pages_marked(&marks, base, head, size, 7, base + 0x2f00, 0x100), "page 3 (the pool's last bytes)");
+        let none: Vec<AtomicU32> = Vec::new();
+        assert!(!pages_marked(&none, base, head, size, 7, base, 4), "no marks made yet");
     }
 }
 
@@ -842,6 +884,8 @@ pub fn pool_add(p: &pool_t) {
         hot: Default::default(),
         #[cfg(target_os = "emscripten")]
         web_seen: Vec::new(),
+        #[cfg(target_os = "emscripten")]
+        web_ready: std::sync::Arc::from(Vec::new()),
         #[cfg(target_os = "emscripten")]
         web_audit: Vec::new(),
     };
@@ -1834,6 +1878,11 @@ impl Pool {
         if self.web_seen.len() != self.page_gen.len() {
             // a new snapshot was taken whole: nothing compared in this sync yet
             self.web_seen = vec![gen.wrapping_sub(1); self.page_gen.len()];
+            self.web_ready = (0..self.page_gen.len())
+                .map(|_| std::sync::atomic::AtomicU32::new(gen.wrapping_sub(1)))
+                .collect();
+            // the lanes' `PLAIN` copy holds the old marks: made again
+            POOL_GEN.fetch_add(1, Ordering::AcqRel);
         }
         let (lo, hi) = (
             a.max(self.base) - self.base,
@@ -1900,6 +1949,45 @@ impl Pool {
         ranges
     }
 }
+
+#[cfg(target_os = "emscripten")]
+impl Pool {
+    /// The pages of [a, a + n) compared in sync `gen` (`web_seen`) marked ready (`web_ready`), after `web_sync`
+    /// uploaded what changed in them.
+    fn web_mark_ready(&self, gen: u32, a: u64, n: u64) {
+        if self.web_ready.len() != self.web_seen.len() {
+            return;
+        }
+        let lo = a.max(self.base) - self.base;
+        let hi = a.saturating_add(n).min(self.base + self.size).saturating_sub(self.base);
+        if lo >= hi {
+            return;
+        }
+        let head = self.base - self.page_lo;
+        let k0 = ((lo + head) / PAGE) as usize;
+        let k1 = ((hi + head).div_ceil(PAGE) as usize).min(self.web_seen.len());
+        for k in k0.min(k1)..k1 {
+            if self.web_seen[k] == gen {
+                self.web_ready[k].store(gen, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// (web) Whether a pool compared by use goes into the lanes' `PLAIN` copy with its pages' marks (a mirror with its
+/// buffer and marks made); `NXGFX_WEB_UNLOCKED=0`: never (every use of it takes the pools' lock, as before W10e).
+#[cfg(target_os = "emscripten")]
+fn web_marks(p: &Pool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_WEB_UNLOCKED").as_deref() != Ok("0"))
+        && p.placement == Placement::Mirror
+        && p.buf.is_some()
+        && !p.web_ready.is_empty()
+        && p.web_ready.len() == p.web_seen.len()
+}
+
+/// (web) Resolves of a pool compared by use answered without the pools' lock (`summary`).
+static WEB_UNLOCKED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the web compares snapshots by use (`Pool::web_sync`); `NXGFX_WEB_USE_SYNC=0`: every snapshot whole at every
 /// sync, as before (WEB-W4; for comparison). Always false off the web.
@@ -2302,13 +2390,29 @@ fn resolve_in(
         let cur = PLAIN.read().unwrap().as_ref().filter(|s| s.gen == gen).cloned();
         if let Some(s) = cur {
             if let Some((lo, size, next, buf, off, pool)) = plain_find(&s.v, a, n1) {
-                LAST.with(|l| {
-                    let mut v = l.get();
-                    v.rotate_right(1);
-                    v[0] = (gen, lo, size, next, buf, off, pool);
-                    l.set(v);
-                });
-                return Some((buf, off + (a - lo), pool));
+                // (web) a pool compared by use: only a range brought up to date in this sync already, and never kept
+                // in `LAST` (it answers for the whole pool)
+                #[cfg(target_os = "emscripten")]
+                let marked = s.web.get(&pool).map(|(marks, head)| pages_marked(marks, pool, *head, size, s.sync, a, n1));
+                #[cfg(not(target_os = "emscripten"))]
+                let marked: Option<bool> = None;
+                match marked {
+                    Some(true) => {
+                        WEB_UNLOCKED.fetch_add(1, Ordering::Relaxed);
+                        return Some((buf, off + (a - lo), pool));
+                    }
+                    // pages not compared in this sync yet: the locked path below compares them
+                    Some(false) => {}
+                    None => {
+                        LAST.with(|l| {
+                            let mut v = l.get();
+                            v.rotate_right(1);
+                            v[0] = (gen, lo, size, next, buf, off, pool);
+                            l.set(v);
+                        });
+                        return Some((buf, off + (a - lo), pool));
+                    }
+                }
             }
         }
     }
@@ -2325,8 +2429,10 @@ fn resolve_in(
                     // `web_sync` below, the only place the CPU's writes to it are found and uploaded (WEB-WPAGE: a
                     // copy answering for the whole pool skipped them, the GPU drew from stale uniforms and the web
                     // build's picture stood still on a splash screen while the game ran on)
+                    // (WEB-W10e: such a pool's buffer is in the copy with its pages' marks, `Plain::web`: a range
+                    // whose every page a use already compared in this sync is answered without the lock)
                     #[cfg(target_os = "emscripten")]
-                    let compared = p.snapshot.is_some() && web_by_use();
+                    let compared = p.snapshot.is_some() && web_by_use() && !web_marks(p);
                     #[cfg(not(target_os = "emscripten"))]
                     let compared = false;
                     let plain = p.gran.is_none() && p.win == 0 && p.deferred.is_empty() && !compared;
@@ -2337,7 +2443,21 @@ fn resolve_in(
                     (p.base, p.size, buf, off)
                 })
                 .collect();
-            *PLAIN.write().unwrap() = Some(std::sync::Arc::new(Plain { gen: now, v }));
+            #[cfg(target_os = "emscripten")]
+            let web = m
+                .by_base
+                .values()
+                .filter(|p| p.snapshot.is_some() && web_by_use() && web_marks(p))
+                .map(|p| (p.base, (p.web_ready.clone(), p.base - p.page_lo)))
+                .collect();
+            *PLAIN.write().unwrap() = Some(std::sync::Arc::new(Plain {
+                gen: now,
+                v,
+                #[cfg(target_os = "emscripten")]
+                web,
+                #[cfg(target_os = "emscripten")]
+                sync: m.gen,
+            }));
         }
     }
     let Some(b) = find(&m, a, n1) else {
@@ -2402,6 +2522,8 @@ fn resolve_in(
     let by_use = {
         let changed = p.web_sync(g, sub, sync_gen, a, n1);
         p.tex_dirty.extend(changed);
+        // the range's pages are up to date for this sync now: the lanes may answer for them without the lock
+        p.web_mark_ready(sync_gen, a, n1);
         p.snapshot.is_some() && web_by_use()
     };
     #[cfg(not(target_os = "emscripten"))]
@@ -5078,7 +5200,8 @@ pub fn summary(g: &Gpu, frames: u64) -> String {
 fn web_summary(f: f64) -> String {
     let mb = WEB_CMP_B.swap(0, Ordering::Relaxed) as f64 / f / 1048576.0;
     let ms = WEB_CMP_NS.swap(0, Ordering::Relaxed) as f64 / f / 1e6;
-    format!("; compared by use a frame (no write watch): {mb:.2} MB in {ms:.2} ms")
+    let free = WEB_UNLOCKED.swap(0, Ordering::Relaxed) as f64 / f;
+    format!("; compared by use a frame (no write watch): {mb:.2} MB in {ms:.2} ms, {free:.0} uses of compared ranges answered without the pools' lock")
 }
 #[cfg(not(target_os = "emscripten"))]
 fn web_summary(_f: f64) -> String {
@@ -5340,6 +5463,8 @@ mod seal_tests {
             hot: Default::default(),
             #[cfg(target_os = "emscripten")]
             web_seen: Vec::new(),
+            #[cfg(target_os = "emscripten")]
+            web_ready: std::sync::Arc::from(Vec::new()),
             #[cfg(target_os = "emscripten")]
             web_audit: Vec::new(),
         }
