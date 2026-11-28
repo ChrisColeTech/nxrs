@@ -13,6 +13,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (mut dump, mut out, mut dll, mut romfs, mut save, mut input) = (None, None, None, None, None, None);
     let (mut slice, mut seconds) = (200_000i32, 90u64);
+    let mut ticks = runtime3ds::BootOptions::default().tick_cap;
     let (mut gpu, mut shots) = (false, 1000u64);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -24,6 +25,8 @@ fn main() {
             "--input" => input = args.next(),
             "--slice" => slice = args.next().and_then(|v| v.parse().ok()).unwrap_or(slice),
             "--seconds" => seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(seconds),
+            // 3DS-W5: the guest instruction cap (runtime3ds's default stops a boot after 200M)
+            "--ticks" => ticks = args.next().and_then(|v| v.parse().ok()).unwrap_or(ticks),
             // 3DS-W4: run the GPU (Vulkan on the NXGFX_GPU device) and capture both screens
             "--gpu" => gpu = true,
             "--shots" => shots = args.next().and_then(|v| v.parse().ok()).unwrap_or(shots),
@@ -44,7 +47,7 @@ fn main() {
         std::process::exit(2);
     }
     let capture = gpu.then_some(shots.max(100));
-    if let Err(error) = run(&dump, &out, dll.map(PathBuf::from), romfs.map(PathBuf::from), save.map(PathBuf::from), input.map(PathBuf::from), slice, seconds, capture) {
+    if let Err(error) = run(&dump, &out, dll.map(PathBuf::from), romfs.map(PathBuf::from), save.map(PathBuf::from), input.map(PathBuf::from), slice, seconds, ticks, capture) {
         eprintln!("boot3ds_os: {error}");
         std::process::exit(1);
     }
@@ -59,6 +62,7 @@ fn run(
     input: Option<PathBuf>,
     slice: i32,
     seconds: u64,
+    ticks: u64,
     capture: Option<u64>,
 ) -> Result<(), String> {
     let say = |line: String| {
@@ -184,6 +188,7 @@ fn run(
     let options = runtime3ds::BootOptions {
         slice,
         time_cap: std::time::Duration::from_secs(seconds),
+        tick_cap: ticks,
         ..Default::default()
     };
     let process = runtime3ds::Process3ds::new(library, memory.clone(), options);
@@ -202,7 +207,38 @@ fn run(
         }
         None => None,
     };
-    let report = os3ds::nxos3ds_main(host.clone(), &process, program_id, image.entry, 0x1000_0000, 0x4000)?;
+    // 3DS-W5 diagnostics: NXRS3DS_WATCH=<hex address> logs every change of that guest word with
+    // each thread's last pc (who overwrote it, to the grain the run loop records pcs)
+    let watch = std::env::var("NXRS3DS_WATCH").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+    let watch_stop = std::sync::atomic::AtomicBool::new(false);
+    let (report, watched) = std::thread::scope(|scope| {
+        let watcher = watch.map(|address| {
+            let (process, watch_stop, began) = (&process, &watch_stop, Instant::now());
+            scope.spawn(move || {
+                let mut lines = Vec::new();
+                let mut last = process.memory.read32(address);
+                while !watch_stop.load(std::sync::atomic::Ordering::Acquire) && lines.len() < 64 {
+                    let now = process.memory.read32(address);
+                    if now != last {
+                        let pcs: Vec<String> = (0..10)
+                            .filter_map(|i| process.thread_pc(i).map(|(pc, _, _)| format!("t{i}@{pc:#x}")))
+                            .collect();
+                        lines.push(format!("watch {address:#x}: {last:#x} -> {now:#x} at {} ms ({})", began.elapsed().as_millis(), pcs.join(" ")));
+                        last = now;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                lines
+            })
+        });
+        let report = os3ds::nxos3ds_main(host.clone(), &process, program_id, image.entry, 0x1000_0000, 0x4000);
+        watch_stop.store(true, std::sync::atomic::Ordering::Release);
+        (report, watcher.and_then(|w| w.join().ok()).unwrap_or_default())
+    });
+    let report = report?;
+    for line in &watched {
+        host.say(line.clone());
+    }
     stop.store(true, std::sync::atomic::Ordering::Release);
     let shots = capturer.and_then(|c| c.join().ok()).unwrap_or_default();
     if !shots.is_empty() {
@@ -273,6 +309,30 @@ fn run(
             log.push_str(&line);
             log.push('\n');
         }
+    }
+    // 3DS-W5: the DSP's frames and what the sound card did with them
+    log.push_str("\n-- dsp audio --\n");
+    let sent = *host.dsp.sent_frames.lock().unwrap();
+    if sent > 0 {
+        // the DSP thread writes the sink's numbers once the process has stopped
+        for _ in 0..50 {
+            if !host.dsp.sink_report.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    let stats = host.dsp.stats();
+    log.push_str(&format!(
+        "frames {} ({} sent to the sink, {} with sound, {} with a voice on, at most {} voices), buffers started {}\n",
+        stats.frames, sent, stats.frames_with_sound, stats.voice_frames, stats.max_voices, stats.buffers_started
+    ));
+    match stats.rms_dbfs() {
+        Some(db) => log.push_str(&format!("final mix RMS {db:.1} dBFS, peak {} ({:.1} dBFS)\n", stats.peak, 20.0 * (stats.peak.max(1) as f64 / 32768.0).log10())),
+        None => log.push_str("final mix: no frame was produced (the DSP never ran)\n"),
+    }
+    for line in host.dsp.sink_report.lock().unwrap().iter() {
+        log.push_str(&format!("{line}\n"));
     }
     log.push_str("\n-- input --\n");
     let (applied, serves, updates) = {

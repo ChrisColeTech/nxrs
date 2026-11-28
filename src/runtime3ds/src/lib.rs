@@ -131,6 +131,8 @@ pub struct Process3ds {
     stop: Mutex<Option<String>>,
     options: BootOptions,
     scheduler: &'static dyn thread::Scheduler,
+    /// the one application core the guest threads take turns on (3DS-W5, `thread::Core`)
+    pub core: thread::Core,
     /// the boot's start, for the wall clock cap
     began: std::time::Instant,
     /// host threads that have returned (the boot waits for them before it reports)
@@ -223,6 +225,7 @@ impl Process3ds {
             stop: Mutex::new(None),
             options,
             scheduler: &thread::NoScheduler,
+            core: thread::Core::default(),
             began: std::time::Instant::now(),
             finished: AtomicU64::new(0),
         }
@@ -555,7 +558,10 @@ impl Process3ds {
             // the guest sleeps in nanoseconds; a slice of host time stands in for them
             std::time::Duration::from_nanos(ns.min(2_000_000_000) as u64 / 100)
         });
+        // parked inside a slice: the core goes to the other threads until the wait ends
+        self.core.release();
         let woke = thread.park_until(timeout);
+        self.core.acquire();
         self.scheduler.block_leave();
         let mut run = thread.state.lock().unwrap();
         run.waiting = Waiting::None;
@@ -1005,7 +1011,10 @@ fn thread_loop(process_ptr: usize, index: usize) {
         if process.stopped() {
             return;
         }
-        match run::run_slice(process, state, process.options.slice) {
+        process.core.acquire();
+        let outcome = run::run_slice(process, state, process.options.slice);
+        process.core.release();
+        match outcome {
             run::SliceOutcome::Continue => {
                 if process.tick_counter.load(Ordering::Relaxed) > process.options.tick_cap {
                     process.stop_boot("instruction cap reached".to_owned());

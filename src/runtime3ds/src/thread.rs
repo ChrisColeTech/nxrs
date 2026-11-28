@@ -24,6 +24,38 @@ pub trait Scheduler: Sync {
 pub struct NoScheduler;
 impl Scheduler for NoScheduler {}
 
+/// the application core (3DS-W5): the title's threads share one ARM11 core on the hardware, and
+/// the generated code's exclusive monitor (`ctx->exclusive`, per thread) and the donor ABI's
+/// "switching guest threads only means switching what is in the context" both assume one guest
+/// thread runs at a time. A guest thread holds the core while it runs a slice and gives it back
+/// between slices and while it is parked; turns are taken in arrival order (a ticket lock), so a
+/// thread woken by an interrupt (the DSP's audio frame) waits at most one slice per runnable
+/// thread. Without it, two host threads both won a `strex` on Sonic's locks and corrupted its
+/// heap (zeroed GSP/APT event handles, a two-node list cycle, jumps below the text base).
+#[derive(Default)]
+pub struct Core {
+    turns: Mutex<(u64, u64)>, // (next ticket, now serving)
+    cv: Condvar,
+}
+
+impl Core {
+    pub fn acquire(&self) {
+        let mut turns = self.turns.lock().unwrap();
+        let mine = turns.0;
+        turns.0 += 1;
+        while turns.1 != mine {
+            turns = self.cv.wait(turns).unwrap();
+        }
+    }
+
+    pub fn release(&self) {
+        let mut turns = self.turns.lock().unwrap();
+        turns.1 += 1;
+        drop(turns);
+        self.cv.notify_all();
+    }
+}
+
 /// the thread-local guest state the C callbacks reach through ctx.user
 pub struct ThreadState {
     pub process: *const Process3ds,

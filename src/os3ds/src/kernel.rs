@@ -39,16 +39,50 @@ pub fn install(host: Arc<Host>) {
     svc::set_handler(0x25, wait_n_probe);
     svc::set_handler(0x3C, break_probe);
     svc::set_handler(0x18, signal_probe);
+    svc::set_handler(0x19, signal_probe);
 }
 
 /// diagnostics: name the event and thread of every SignalEvent, then let the kernel answer
-fn signal_probe(_process: &Process3ds, ctx: &mut Context, _number: u32) -> bool {
+/// (the answer is the kernel table's own: `signal_event`/`clear_event`, R_STUB for a handle that
+/// is not an event; answered here so a refused handle is always named, whatever the probe budget)
+fn signal_probe(process: &Process3ds, ctx: &mut Context, number: u32) -> bool {
+    let handle = ctx.r[0];
+    let ok = if number == 0x18 { process.signal_event(handle) } else { process.clear_event(handle) };
+    ctx.r[0] = if ok { hle::R_OK } else { hle::R_STUB };
     if let Some(host) = host() {
         let thread = unsafe { runtime3ds::thread::ThreadState::of(ctx) }.thread;
-        probe(host, format!("svc SignalEvent handle {:#x} thread {thread} at {:#x}", ctx.r[0], ctx.r[15]));
+        let name = if number == 0x18 { "SignalEvent" } else { "ClearEvent" };
+        let line = format!("svc {name} handle {handle:#x} thread {thread} at {:#x} lr {:#x}", ctx.r[15], ctx.r[14]);
+        // the first 20 signals/clears of each handle are always named (a per-frame signal
+        // must not hide a rare one)
+        static SEEN: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+        let first = {
+            let mut seen = SEEN.lock().unwrap();
+            match seen.iter_mut().find(|(h, _)| *h == (handle | number << 24)) {
+                Some((_, n)) => {
+                    *n += 1;
+                    *n <= 20
+                }
+                None => {
+                    seen.push((handle | number << 24, 1));
+                    true
+                }
+            }
+        };
+        if ok && first {
+            host.say(line);
+        } else if ok {
+            probe(host, line);
+        } else {
+            host.say(format!("{line} -> not an event"));
+        }
     }
-    false
+    process.note_svc(number, ctx.r[0]);
+    true
 }
+
+/// every handle runtime3ds/os3ds create is below this (kernel 0x1000.., sessions 0x9000..)
+const BAD_HANDLE_FLOOR: u32 = 0xFFFF;
 
 fn break_probe(_process: &Process3ds, ctx: &mut Context, _number: u32) -> bool {
     if let Some(host) = host() {
@@ -163,6 +197,10 @@ fn close_handler(_process: &Process3ds, ctx: &mut Context, _number: u32) -> bool
         ctx.r[0] = hle::R_OK;
         true
     } else {
+        // a kernel object's close (few per boot): named, the kernel table answers it
+        let thread = unsafe { runtime3ds::thread::ThreadState::of(ctx) }.thread;
+        let flag = if ctx.r[0] > BAD_HANDLE_FLOOR { " (past every handle this kernel hands out)" } else { "" };
+        host.say(format!("svc CloseHandle handle {:#x} thread {thread} at {:#x} lr {:#x}{flag}", ctx.r[0], ctx.r[15], ctx.r[14]));
         false
     }
 }

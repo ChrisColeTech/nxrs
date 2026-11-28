@@ -40,29 +40,33 @@ pub fn step(ctx: &mut Context, mem: &Memory, address: u32, log: &mut dyn MissLog
     }
 }
 
-/// the cond = 1111 space: BLX(1), PLD, CPS, SETEND and the 2-form coprocessors
+/// the cond = 1111 space (ARM ARM v6 A3.16): BLX(1), PLD, CLREX, CPS, SETEND. The class is bits
+/// 27-25 (the cond bits masked off: 3DS-W5 found every form here refused, Sonic's memcpy `PLD`
+/// at 0x333540 re-entering the interpreter forever).
 fn unconditional(ctx: &mut Context, address: u32, opcode: u32, log: &mut dyn MissLog) -> Step {
-    match opcode >> 25 {
-        // BLX(1): 1111 101H imm24
-        5 if opcode >> 24 & 1 == 1 => {
-            let offset = (((opcode & 0x00FF_FFFF) << 8) as i32) >> 7 | ((opcode >> 24) as i32 & 1) << 1;
+    match opcode >> 25 & 7 {
+        // BLX(1): 1111 101H imm24 (H = bit 24, the halfword)
+        5 => {
+            let offset = ((((opcode & 0x00FF_FFFF) << 8) as i32) >> 6) | ((opcode >> 24) as i32 & 1) << 1;
             ctx.r[14] = address + 4;
             ctx.thumb = 1;
-            ctx.r[15] = (address as i32 + 8 + offset) as u32 & !1;
+            ctx.r[15] = (address as i32 + 8 + offset) as u32;
             Step::Taken
         }
-        // PLD: a prefetch hint, nothing to do
-        5 => {
+        // PLD: 1111 01I1 U101 Rn 1111 ... (immediate or register offset), a prefetch hint
+        2 | 3 if opcode >> 20 & 0xD7 == 0x55 && opcode >> 12 & 0xF == 0xF => {
             ctx.r[15] = address + 4;
             Step::Next
         }
-        // SETEND changes no byte order this host keeps
-        7 if opcode >> 20 & 0xF7 == 0x10 => {
+        // CLREX (v6K): 1111 0101 0111 1111 1111 0000 0001 1111, drops the exclusive reservation
+        2 if opcode == 0xF57F_F01F => {
+            ctx.exclusive = 0;
             ctx.r[15] = address + 4;
             Step::Next
         }
-        // CPS: mode changes have no meaning on this flat host
-        0 => {
+        // CPS (1111 0001 0000 ...) and SETEND (1111 0001 0000 0001 ...): mode and byte-order
+        // changes have no meaning on this flat little-endian host
+        0 if opcode >> 20 & 0xFF == 0x10 => {
             ctx.r[15] = address + 4;
             Step::Next
         }
@@ -856,6 +860,34 @@ fn coprocessor_or_svc(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32
 #[cfg(test)]
 mod tests {
     use super::parallel_add_sub;
+    use super::{unconditional, Step};
+    use crate::interp::NoLog;
+
+    #[test]
+    fn the_unconditional_space_runs_pld_clrex_cps_setend_and_blx() {
+        let mut ctx = crate::interp::tests::boxed_context();
+        let mut log = NoLog;
+        // Sonic's memcpy at 0x333540: pld [r1, #0x40] (refused before 3DS-W5: the cond bits
+        // were not masked off the class)
+        for pld in [0xF5D1_F040u32, 0xF551_F000, 0xF7D1_F002] {
+            assert_eq!(unconditional(&mut ctx, 0x0033_3540, pld, &mut log), Step::Next, "{pld:#x}");
+            assert_eq!(ctx.r[15], 0x0033_3544);
+        }
+        ctx.exclusive = 1;
+        assert_eq!(unconditional(&mut ctx, 0x1000, 0xF57F_F01F, &mut log), Step::Next);
+        assert_eq!(ctx.exclusive, 0, "CLREX drops the reservation");
+        assert_eq!(unconditional(&mut ctx, 0x1000, 0xF101_0200, &mut log), Step::Next, "SETEND BE");
+        assert_eq!(unconditional(&mut ctx, 0x1000, 0xF10C_0080, &mut log), Step::Next, "CPSID i");
+        // BLX(1) to a Thumb target: imm24 = 2 (8 bytes), H = 1 (+2): 0x1000 + 8 + 8 + 2
+        assert_eq!(unconditional(&mut ctx, 0x1000, 0xFB00_0002, &mut log), Step::Taken);
+        assert_eq!((ctx.r[15], ctx.r[14], ctx.thumb), (0x1012, 0x1004, 1));
+        // backwards: imm24 = -4 (-16 bytes), H = 0
+        ctx.thumb = 0;
+        assert_eq!(unconditional(&mut ctx, 0x1000, 0xFAFF_FFFC, &mut log), Step::Taken);
+        assert_eq!(ctx.r[15], 0x0FF8);
+        // RFE/SRS stay misses
+        assert_eq!(unconditional(&mut ctx, 0x1000, 0xF8BD_0A00, &mut log), Step::Unsupported);
+    }
 
     #[test]
     fn uqsub8_finds_the_zero_bytes_strcmp_looks_for() {

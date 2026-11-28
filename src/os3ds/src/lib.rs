@@ -7,6 +7,7 @@
 //! refused payloads are named in the gap ledger (`Host::gaps`).
 
 pub mod boot;
+pub mod dsp;
 pub mod hle;
 pub mod kernel;
 pub mod services;

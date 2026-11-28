@@ -97,6 +97,17 @@ unsafe extern "C" fn main_entry(ctx: *mut Context) -> u32 {
     svc(ctx, 0x08);
     wait_n(ctx, &[quiet, woken], u64::MAX);
     record("woken", context);
+    // ControlMemory FREE of 0 bytes: success inside the heap / linear windows (Azahar
+    // HeapFree/LinearFree), refused outside them
+    for (case, address) in [("free 0 heap", 0x0838_0000u32), ("free 0 linear", 0x17C8_0000), ("free 0 code", 0x0010_0000)] {
+        context.r[0] = 1;
+        context.r[1] = address;
+        context.r[2] = 0;
+        context.r[3] = 0;
+        context.r[4] = 0;
+        svc(ctx, 0x01);
+        record(case, context);
+    }
     svc(ctx, 0x09); // ExitThread
     0
 }
@@ -143,4 +154,7 @@ fn wait_answers_follow_the_kernel_abi() {
     assert_eq!(answer("timeout"), (R_TIMEOUT, u32::MAX));
     assert_eq!(SIGNALED.load(Ordering::Relaxed), 1);
     assert_eq!(answer("woken"), (R_OK, 1), "the signaled handle's index");
+    assert_eq!(answer("free 0 heap"), (R_OK, 0x0838_0000));
+    assert_eq!(answer("free 0 linear"), (R_OK, 0x17C8_0000));
+    assert_ne!(answer("free 0 code").0, R_OK);
 }
