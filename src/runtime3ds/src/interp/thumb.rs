@@ -138,7 +138,10 @@ pub fn step(ctx: &mut Context, mem: &Memory, address: u32, log: &mut dyn MissLog
             // imm11<<1, sign-extended from bit 22
             let raw = ((hw as u32 & 0x7FF) << 12) | ((second as u32 & 0x7FF) << 1);
             let offset = ((raw << 9) as i32) >> 9;
-            ctx.r[14] = address + 4 | if bl { 1 } else { 0 };
+            // both BL and BLX return to the Thumb code after the pair: LR's bit 0 is set either
+            // way (ARM ARM A7.7.18/19). 3DS-MOON: BLX linked without it, so an ARM callee's
+            // `bx lr` came back in ARM state and ran Moon's Thumb code at 0x103ec0 as ARM.
+            ctx.r[14] = address + 4 | 1;
             let target = (address as i32 + 4 + offset) as u32;
             if bl {
                 ctx.r[15] = target & !1;

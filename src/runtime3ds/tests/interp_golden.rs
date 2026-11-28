@@ -697,3 +697,27 @@ fn thumb_blx_and_arm_pop_pc_interwork() {
     assert_eq!(machine.ctx.r[14], (BASE + 4) | 1, "the second blx linked its next halfword");
     assert_eq!(machine.ctx.r[13], STACK_TOP);
 }
+
+/// 3DS-MOON: a Thumb `blx <imm>` pair (H=01 suffix) to an ARM function links the Thumb return
+/// (bit 0 set), so the callee's `bx lr` comes back in Thumb. It linked without bit 0 and Moon's
+/// constructor at 0x103e94 resumed in ARM state at 0x103ec0 (40 guest faults, then a loop).
+#[test]
+fn thumb_blx_immediate_links_a_thumb_return() {
+    let mut machine = setup();
+    load_thumb(
+        &mut machine,
+        &[
+            0xF000, 0xE80E, // blx BASE + 0x20   ; offset 0x1C from BASE + 4
+            0x2207,         // movs r2, #7
+            0x4728,         // bx r5             ; the return sentinel (ARM)
+        ],
+    );
+    let arm = [0xE3A0_3005u32, 0xE12F_FF1E]; // mov r3, #5; bx lr
+    let bytes: Vec<u8> = arm.iter().flat_map(|w| w.to_le_bytes()).collect();
+    machine.memory.load_bytes(BASE + 0x20, &bytes);
+    machine.ctx.r[5] = RETURN;
+    walk(&mut machine);
+    assert_eq!(machine.ctx.r[3], 5, "the ARM function ran");
+    assert_eq!(machine.ctx.r[2], 7, "and returned into the Thumb code after the pair");
+    assert_eq!(machine.ctx.r[14], (BASE + 4) | 1);
+}
