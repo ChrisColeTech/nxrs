@@ -713,7 +713,9 @@ pub fn open(title: &str) {
                     "windowed"
                 }
             );
-            nxgfx::set_window(h as isize, hi as isize);
+            if !crate::NO_SWITCH_GRAPHICS.load(std::sync::atomic::Ordering::Acquire) {
+                nxgfx::set_window(h as isize, hi as isize);
+            }
             crate::lsfg::launch_app();
             mouse_capture();
             let _ = tx.send(());

@@ -66,19 +66,10 @@ impl Layout {
 
 /// reads one attribute of one vertex
 fn read_attribute(guest: &dyn Guest, address: u32, format: u32, n: u32) -> [f32; 4] {
-    let mut value = [0.0, 0.0, 0.0, 1.0];
     let size = element_size(format);
     let mut bytes = [0u8; 16];
     guest.read(address, &mut bytes[..(size * n) as usize]);
-    for c in 0..n as usize {
-        value[c] = match format {
-            0 => bytes[c] as i8 as f32,
-            1 => bytes[c] as f32,
-            2 => i16::from_le_bytes([bytes[2 * c], bytes[2 * c + 1]]) as f32,
-            _ => f32::from_le_bytes([bytes[4 * c], bytes[4 * c + 1], bytes[4 * c + 2], bytes[4 * c + 3]]),
-        };
-    }
-    value
+    decode_attribute(&bytes, format, n)
 }
 
 /// the vertex indices a draw reads (draw arrays: first + i; indexed: the index buffer)
@@ -157,6 +148,26 @@ pub fn gather_inputs(
 ) -> Vec<[[f32; 4]; 16]> {
     let base = layout.base;
     let mut per_index: Vec<[[f32; 4]; 16]> = Vec::with_capacity(indices.len());
+    // 3DS-W5d: each attribute's bytes for the draw's index range are read from guest memory once
+    // (a read per vertex and attribute was most of the draw assembly time)
+    let (lo, hi) = (indices.iter().copied().min().unwrap_or(0), indices.iter().copied().max().unwrap_or(0));
+    let spans: Vec<Option<(u32, Vec<u8>)>> = (0..layout.count.min(12) as usize)
+        .map(|attribute| {
+            if layout.fixed_mask & (1 << attribute) != 0 {
+                return None;
+            }
+            let (offset, stride) = layout.sources[attribute]?;
+            let (format, n) = layout.formats[attribute];
+            let start = base.wrapping_add(offset).wrapping_add(lo.wrapping_mul(stride));
+            let len = (hi - lo) as u64 * stride as u64 + (element_size(format) * n) as u64;
+            if len > SPAN_BYTES {
+                return None;
+            }
+            let mut bytes = vec![0u8; len as usize];
+            guest.read(start, &mut bytes);
+            Some((start, bytes))
+        })
+        .collect();
     for &index in indices {
         let mut inputs = [[0.0, 0.0, 0.0, 1.0]; 16];
         for attribute in 0..layout.count.min(12) as usize {
@@ -165,7 +176,11 @@ pub fn gather_inputs(
                 fixed[attribute]
             } else if let Some((offset, stride)) = layout.sources[attribute] {
                 let (format, n) = layout.formats[attribute];
-                read_attribute(guest, base + offset + index * stride, format, n)
+                let address = base.wrapping_add(offset).wrapping_add(index.wrapping_mul(stride));
+                match &spans[attribute] {
+                    Some((start, bytes)) => decode_attribute(&bytes[(address - start) as usize..], format, n),
+                    None => read_attribute(guest, address, format, n),
+                }
             } else {
                 fixed[attribute]
             };
@@ -174,4 +189,21 @@ pub fn gather_inputs(
         per_index.push(inputs);
     }
     per_index
+}
+
+/// an attribute range larger than this is read per vertex instead
+const SPAN_BYTES: u64 = 16 << 20;
+
+/// one attribute from its bytes
+fn decode_attribute(bytes: &[u8], format: u32, n: u32) -> [f32; 4] {
+    let mut value = [0.0, 0.0, 0.0, 1.0];
+    for c in 0..n as usize {
+        value[c] = match format {
+            0 => bytes[c] as i8 as f32,
+            1 => bytes[c] as f32,
+            2 => i16::from_le_bytes([bytes[2 * c], bytes[2 * c + 1]]) as f32,
+            _ => f32::from_le_bytes([bytes[4 * c], bytes[4 * c + 1], bytes[4 * c + 2], bytes[4 * c + 3]]),
+        };
+    }
+    value
 }

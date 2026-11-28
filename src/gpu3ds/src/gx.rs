@@ -134,6 +134,13 @@ pub struct Pica {
     pub lists: u64,
     /// the GPU's diagnostic notes (slow geometry draws)
     pub notes: Option<Arc<crate::Notes>>,
+    /// microseconds in draw assembly (3DS-W5d profile): all of it, vertex gather, textures
+    /// (read + hash + decode), the geometry stage on the CPU
+    pub prof: [u64; 4],
+    /// textures already read and hashed in this command list (the guest's CPU cannot run while
+    /// a list is processed, so its bytes only change through `Guest::generation`) (3DS-W5d)
+    list_textures: std::collections::HashMap<(u32, u32, u32, u32), (u64, Arc<Vec<u8>>)>,
+    list_generation: u64,
 }
 
 impl Default for Pica {
@@ -152,6 +159,9 @@ impl Default for Pica {
             draws: 0,
             lists: 0,
             notes: None,
+            prof: [0; 4],
+            list_textures: Default::default(),
+            list_generation: 0,
         }
     }
 }
@@ -167,6 +177,8 @@ impl Pica {
     /// runs a command list (physical address, byte size), following command-buffer jumps
     pub fn run_list(&mut self, guest: &dyn Guest, address: u32, bytes: u32, sink: &mut dyn FnMut(Event)) {
         self.lists += 1;
+        self.list_textures.clear();
+        self.list_generation = guest.generation();
         let mut words = read_words(guest, address, bytes);
         let mut at = 0usize;
         let mut jumps = 0;
@@ -209,7 +221,9 @@ impl Pica {
         match id {
             regs::FINALIZE => sink(Event::Finalize),
             regs::DRAW_ARRAYS | regs::DRAW_ELEMENTS => {
+                let began = std::time::Instant::now();
                 let draw = self.assemble(guest, id == regs::DRAW_ELEMENTS);
+                self.prof[0] += began.elapsed().as_micros() as u64;
                 self.draws += 1;
                 sink(Event::Draw(Box::new(draw)));
             }
@@ -345,11 +359,13 @@ impl Pica {
     /// assembles a draw from the current state
     pub fn assemble(&mut self, guest: &dyn Guest, indexed: bool) -> Draw {
         let mut missing = Vec::new();
+        let gather_began = std::time::Instant::now();
         let layout = vertex::Layout::decode(&self.regs);
         let indices = vertex::indices(guest, &self.regs, indexed, layout.base);
         let input_map = (self.unit_reg(regs::SH_INPUT_MAP_LOW) as u64) | ((self.unit_reg(regs::SH_INPUT_MAP_HIGH) as u64) << 32);
         let topology = (self.regs[regs::PRIMITIVE_CONFIG as usize] >> 8) & 3;
         let per_index = vertex::gather_inputs(guest, &layout, &self.fixed, input_map, &indices);
+        self.prof[1] += gather_began.elapsed().as_micros() as u64;
         // the semantic map of what reaches the rasteriser (the geometry program's outputs when
         // one runs)
         let mut output_map = [0u32; 7];
@@ -380,6 +396,7 @@ impl Pica {
             }
             let (vertices, stats) = gs::run(&unit, vs.output_mask, &mut setup, &per_index, &indices, topology);
             let spent = began.elapsed();
+            self.prof[3] += spent.as_micros() as u64;
             if let (Some(notes), true) = (&self.notes, spent.as_millis() >= 20) {
                 notes.push(format!(
                     "gs draw: {} vertices, mode {}, {} ms ({} runs, {} emits, {} triangles; vs {} words, gs {} words)",
@@ -412,6 +429,7 @@ impl Pica {
         }
         let mut textures: [Option<Texture>; 3] = [None, None, None];
         let mut frag = vec![[0.0f32; 4]; FRAG_VEC4S as usize];
+        let textures_began = std::time::Instant::now();
         for unit in 0..3 {
             let reg = regs::TEXTURE_UNIT[unit] as usize;
             frag[crate::shader::FRAG_BORDER as usize + unit] = rgba_word(r[reg]);
@@ -431,20 +449,32 @@ impl Pica {
                 missing.push("texture with an invalid size");
                 continue;
             }
-            let mut data = vec![0u8; tex::texture_size(format, width, height)];
-            guest.read(address, &mut data);
-            // decoded once per content: the same address, format, size and bytes reuse the image
-            let hash = content_hash(&data);
             let key = (address, format, width, height);
-            let rgba = match self.decoded.get(&key) {
-                Some((h, rgba)) if *h == hash => rgba.clone(),
-                _ => {
-                    let rgba = Arc::new(tex::decode_texture(format, width, height, &data));
-                    if self.decoded.len() >= DECODED_TEXTURES {
-                        self.decoded.clear();
-                    }
-                    self.decoded.insert(key, (hash, rgba.clone()));
-                    rgba
+            let generation = guest.generation();
+            if generation != self.list_generation {
+                self.list_textures.clear();
+                self.list_generation = generation;
+            }
+            let (hash, rgba) = match self.list_textures.get(&key) {
+                Some((h, rgba)) => (*h, rgba.clone()),
+                None => {
+                    let mut data = vec![0u8; tex::texture_size(format, width, height)];
+                    guest.read(address, &mut data);
+                    // decoded once per content: the same address, format, size and bytes reuse the image
+                    let hash = content_hash(&data);
+                    let rgba = match self.decoded.get(&key) {
+                        Some((h, rgba)) if *h == hash => rgba.clone(),
+                        _ => {
+                            let rgba = Arc::new(tex::decode_texture(format, width, height, &data));
+                            if self.decoded.len() >= DECODED_TEXTURES {
+                                self.decoded.clear();
+                            }
+                            self.decoded.insert(key, (hash, rgba.clone()));
+                            rgba
+                        }
+                    };
+                    self.list_textures.insert(key, (hash, rgba.clone()));
+                    (hash, rgba)
                 }
             };
             textures[unit] = Some(Texture {
@@ -460,6 +490,7 @@ impl Pica {
                 wrap_t: (params >> 8) & 7,
             });
         }
+        self.prof[2] += textures_began.elapsed().as_micros() as u64;
         // fragment lighting (Azahar: on unless `0x1C6` bit 0) and fog (`0x0E0` mode 5)
         let lighting = (r[regs::LIGHT_DISABLE as usize] & 1 == 0).then(|| LightKey::decode(r));
         if lighting.is_some() {

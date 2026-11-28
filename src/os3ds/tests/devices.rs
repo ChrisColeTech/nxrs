@@ -116,6 +116,69 @@ fn gsp_runs_cpu_gx_commands_and_refuses_gpu_ones() {
     let _ = SharedKind::Gsp;
 }
 
+/// 3DS-W5d, the stall deadlock (runs 20261128-140346/-140813): a GX command holding its guest
+/// thread for seconds let the frame clock fill the interrupt queue with VBlanks; the command
+/// list's P3D was then dropped and the thread waiting for it never woke
+#[test]
+fn a_long_gx_stall_cannot_crowd_the_p3d_out_of_the_interrupt_queue() {
+    let host = Host::new(staged("gsp-stall"), Vec::new());
+    let process = process();
+    let register = request(gsp::REGISTER_INTERRUPT_RELAY_QUEUE, vec![1], vec![0, process.create_event(0)]);
+    let reply = gsp::command(&host, &process, TLS, &register);
+    assert!(host.map_block(&process, reply.words[3], SHARED_AT));
+    let memory = &process.memory;
+    // 2 s of frames while nothing drains the queue: one VBlank pair stays pending, not 0x34 entries
+    for _ in 0..120 {
+        host.frame(&process);
+    }
+    assert_eq!(memory.read8(SHARED_AT + 1), 2, "a pending VBlank is not queued again");
+    assert_eq!(memory.read8(SHARED_AT + 2), 0, "nothing missed");
+    os3ds::hle::push_interrupt(&process, SHARED_AT, 5);
+    assert_eq!(memory.read8(SHARED_AT + 1), 3);
+    assert_eq!(memory.read8(SHARED_AT + 0xC + 2), 5, "the P3D is queued after the VBlanks");
+    // a queue already full of VBlanks (the old behaviour's state): the P3D replaces the oldest one
+    memory.write8(SHARED_AT, 7);
+    memory.write8(SHARED_AT + 1, 0x34);
+    for i in 0..0x34u32 {
+        memory.write8(SHARED_AT + 0xC + i, if i % 2 == 0 { GSP_VBLANK0 } else { GSP_VBLANK1 });
+    }
+    os3ds::hle::push_interrupt(&process, SHARED_AT, 4);
+    assert_eq!(memory.read8(SHARED_AT + 1), 0x34);
+    assert_eq!(memory.read8(SHARED_AT + 2), 0, "not missed");
+    let last = (7 + 0x33) % 0x34;
+    assert_eq!(memory.read8(SHARED_AT + 0xC + last), 4, "the PPF is the newest entry");
+    let pending: Vec<u8> = (0..0x34u32).map(|i| memory.read8(SHARED_AT + 0xC + (7 + i) % 0x34)).collect();
+    assert_eq!(pending.iter().filter(|&&id| id == 4).count(), 1);
+    // a full queue of non-VBlank interrupts still sets the missed flag
+    for i in 0..0x34u32 {
+        memory.write8(SHARED_AT + 0xC + i, 5);
+    }
+    os3ds::hle::push_interrupt(&process, SHARED_AT, 4);
+    assert_eq!(memory.read8(SHARED_AT + 2), 1);
+}
+
+/// the frame clock writes the queue (the title's LDREX/STREX word) only while it holds the core,
+/// so it never lands between a guest thread's LDREX and STREX
+#[test]
+fn the_frame_clock_writes_the_interrupt_queue_only_on_the_core() {
+    let host = std::sync::Arc::new(Host::new(staged("gsp-core"), Vec::new()));
+    let process: &'static runtime3ds::Process3ds = Box::leak(process());
+    let register = request(gsp::REGISTER_INTERRUPT_RELAY_QUEUE, vec![1], vec![0, process.create_event(0)]);
+    let reply = gsp::command(&host, process, TLS, &register);
+    assert!(host.map_block(process, reply.words[3], SHARED_AT));
+    // a guest thread runs (holds the core) between its LDREX and STREX
+    process.core.acquire(0x30);
+    let clock = {
+        let host = host.clone();
+        std::thread::spawn(move || host.frame(process))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(process.memory.read8(SHARED_AT + 1), 0, "no write while the guest holds the core");
+    process.core.release();
+    clock.join().unwrap();
+    assert_eq!(process.memory.read8(SHARED_AT + 1), 2, "the VBlanks land once it is free");
+}
+
 #[test]
 fn dsp_converts_dram_addresses_and_answers_the_audio_pipe() {
     let host = Host::new(staged("dsp"), Vec::new());

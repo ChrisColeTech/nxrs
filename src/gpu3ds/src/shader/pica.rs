@@ -293,8 +293,225 @@ pub fn semantic_routes(key: &VsKey) -> Vec<(u32, u32, usize)> {
     routes
 }
 
-/// the vertex stage's GLSL
+/// how many nested CALLs the structured translation inlines
+const CALL_DEPTH: u32 = 32;
+
+/// the flow condition of a jump/call/if word as GLSL (`None`: not a conditional form)
+fn flow_test(opcode: u32, word: u32) -> String {
+    let bool_id = (word >> 22) & 0xF;
+    match opcode {
+        0x24 | 0x20 => "true".to_owned(),
+        0x25 | 0x28 | 0x23 | 0x2C => condition(word),
+        0x26 | 0x27 => format!("ub({bool_id})"),
+        // JMPU jumps when the bool equals !(num & 1)
+        _ => format!("(ub({bool_id}) == {})", if word & 1 != 0 { "false" } else { "true" }),
+    }
+}
+
+/// emits the instructions of [start, end) as nested GLSL (3DS-W5d). `loops`: how many loops
+/// enclose the region (BREAK needs one); `depth`: inlined calls. `budget` bounds the size (calls
+/// inlined many times). Err: a shape this translation does not nest (a backward jump, a region
+/// that leaves its parent, a BREAK outside a loop); the switch translation runs those.
+///
+/// `finals`: the end addresses of the regions (call, IF, loop frames) enclosing this one. A JMP
+/// forward out of its region (Sonic's skinning program jumps from a subroutine to the shared
+/// tail) is emitted as an "escape": the code from its target to END, inlined, which must end the
+/// program before it reaches any enclosing frame's end (where the PICA would pop that frame).
+#[allow(clippy::too_many_arguments)]
+fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, depth: u32, budget: &mut usize, finals: &mut Vec<usize>) -> Result<(), String> {
+    let code = &key.code;
+    let mut pc = start;
+    let fail = |pc: usize, word: u32, why: &str| Err(format!("{why} at {pc} ({word:#010x}) in [{start}, {end})"));
+    let escape = end == usize::MAX && !finals.is_empty();
+    while pc < end {
+        if *budget == 0 {
+            return fail(pc, 0, "size budget spent");
+        }
+        if escape && finals.contains(&pc) {
+            return fail(pc, 0, "escaped code reaching an enclosing frame's end");
+        }
+        *budget -= 1;
+        let Some(&word) = code.get(pc) else {
+            // past the program: the switch's default ends the program
+            out.push_str("return; ");
+            return Ok(());
+        };
+        let opcode = word >> 26;
+        let dst = ((word >> 10) & 0xFFF) as usize;
+        let num = (word & 0xFF) as usize;
+        match opcode {
+            0x22 => {
+                out.push_str("return; ");
+                return Ok(());
+            }
+            0x20 | 0x23 => {
+                if loops == 0 {
+                    return fail(pc, word, "BREAK outside a loop");
+                }
+                let _ = write!(out, "if ({}) {{ break; }} ", flow_test(opcode, word));
+                if opcode == 0x20 {
+                    return Ok(());
+                }
+                pc += 1;
+            }
+            0x24..=0x26 => {
+                if depth >= CALL_DEPTH || dst + num > code.len() || num == 0 {
+                    return fail(pc, word, "CALL too deep, empty or past the code");
+                }
+                let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
+                finals.push(dst + num);
+                let r = region(out, key, dst, dst + num, loops, depth + 1, budget, finals);
+                finals.pop();
+                r?;
+                out.push_str("} ");
+                pc += 1;
+            }
+            0x27 | 0x28 => {
+                if dst < pc + 1 || dst + num > end {
+                    return fail(pc, word, "IF leaving its region");
+                }
+                let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
+                // both branches return to dst + num (the true branch's frame ends at dst)
+                finals.push(dst);
+                let r = region(out, key, pc + 1, dst, loops, depth, budget, finals);
+                finals.pop();
+                r?;
+                out.push_str("} else { ");
+                finals.push(dst + num);
+                let r = region(out, key, dst, dst + num, loops, depth, budget, finals);
+                finals.pop();
+                r?;
+                out.push_str("} ");
+                pc = dst + num;
+            }
+            0x29 => {
+                if dst < pc + 1 || dst + 1 > end {
+                    return fail(pc, word, "LOOP leaving its region");
+                }
+                let int_id = (word >> 22) & 3;
+                // the body runs x + 1 times; aL starts at y and steps by z between iterations
+                let _ = write!(out, "{{ ivec4 li = ui({int_id}); aL = li.y; for (int it = 0; it < 256; it++) {{ ");
+                finals.push(dst + 1);
+                let r = region(out, key, pc + 1, dst + 1, loops + 1, depth, budget, finals);
+                finals.pop();
+                r?;
+                out.push_str("if (it >= li.x) { break; } aL += li.z; } } ");
+                pc = dst + 1;
+            }
+            0x2C | 0x2D => {
+                if dst <= pc {
+                    return fail(pc, word, "JMP backward");
+                }
+                if dst <= end {
+                    let _ = write!(out, "if (!({})) {{ ", flow_test(opcode, word));
+                    region(out, key, pc + 1, dst, loops, depth, budget, finals)?;
+                    out.push_str("} ");
+                    pc = dst;
+                } else {
+                    // out of the region: the code from the target runs to END (an escape)
+                    // the PICA compares the pc with the top frame's end only (Azahar
+                    // `shader_interpreter.cpp`): the frame just left is the one that matters
+                    // The tail is one function a target, called from every escape to it (inlined,
+                    // Sonic's skinning program blew past any size bound)
+                    let name = escape_function(key, dst, end, budget)?;
+                    let _ = write!(out, "if ({}) {{ {name}(); return; }} ", flow_test(opcode, word));
+                    pc += 1;
+                }
+            }
+            _ => {
+                let body = instruction(pc as u32, word, &key.desc);
+                let tail = format!("pc = {};", pc + 1);
+                let Some(body) = body.strip_suffix(&tail) else { return fail(pc, word, "instruction with its own flow") };
+                out.push_str(body);
+                pc += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// the program as nested GLSL statements (if/else, inlined calls, for loops, `return` at END),
+/// or `None` when its control flow does not nest (3DS-W5c: the `switch (pc)` form of the
+/// 467-word skinning program cost the driver 1.3-1.5 s on its first pipeline build)
+pub fn structured(key: &VsKey) -> Option<String> {
+    structure(key).ok()
+}
+
+/// the escape tails of the program being translated: finished (address, body) in the order they
+/// were finished (callees first), and the ones being emitted (a tail that escapes to itself is
+/// recursion GLSL cannot express)
+#[derive(Default)]
+struct Escapes {
+    done: Vec<(usize, String)>,
+    open: Vec<usize>,
+}
+
+thread_local! {
+    static ESCAPES: std::cell::RefCell<Escapes> = Default::default();
+}
+
+/// the function running the code from `dst` to END (made once a program)
+fn escape_function(key: &VsKey, dst: usize, left: usize, budget: &mut usize) -> Result<String, String> {
+    let name = format!("esc_{dst}");
+    let state = ESCAPES.with(|e| {
+        let e = e.borrow();
+        if e.done.iter().any(|(a, _)| *a == dst) {
+            Some(true)
+        } else if e.open.contains(&dst) {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    match state {
+        Some(true) => return Ok(name),
+        Some(false) => return Err(format!("an escape to {dst} inside its own tail")),
+        None => {}
+    }
+    ESCAPES.with(|e| e.borrow_mut().open.push(dst));
+    let mut body = String::new();
+    let r = region(&mut body, key, dst, usize::MAX, 0, 0, budget, &mut vec![left]);
+    ESCAPES.with(|e| {
+        let mut e = e.borrow_mut();
+        e.open.retain(|&a| a != dst);
+        if r.is_ok() {
+            e.done.push((dst, body));
+        }
+    });
+    r.map(|_| name)
+}
+
+/// the structured program text (the escape tails' functions, then `prog`), or why the program
+/// does not nest (the notes say it)
+pub fn structure(key: &VsKey) -> Result<String, String> {
+    ESCAPES.with(|e| *e.borrow_mut() = Escapes::default());
+    let mut out = String::new();
+    let mut budget = key.code.len() * 8 + 1024;
+    let r = region(&mut out, key, key.entry as usize, usize::MAX, 0, 0, &mut budget, &mut Vec::new());
+    let escapes = ESCAPES.with(|e| std::mem::take(&mut *e.borrow_mut()));
+    r?;
+    let mut text = String::new();
+    for (address, body) in escapes.done {
+        let _ = writeln!(text, "void esc_{address}() {{ {body}}}");
+    }
+    let _ = write!(text, "void prog() {{ {out}}}");
+    Ok(text)
+}
+
+const HELPERS: &str = "float sm(float a, float b) { float p = a * b; return (isnan(p) && !isnan(a) && !isnan(b)) ? 0.0 : p; }
+vec4 smul(vec4 a, vec4 b) { return vec4(sm(a.x, b.x), sm(a.y, b.y), sm(a.z, b.z), sm(a.w, b.w)); }
+float dot3s(vec4 a, vec4 b) { return sm(a.x, b.x) + sm(a.y, b.y) + sm(a.z, b.z); }
+float dot4s(vec4 a, vec4 b) { return dot3s(a, b) + sm(a.w, b.w); }
+";
+
+/// the vertex stage's GLSL: the structured form when the program nests, else the interpreter
+/// loop over a `switch (pc)`
 pub fn vertex_glsl(key: &VsKey) -> String {
+    structured_glsl(key).unwrap_or_else(|| switch_glsl(key))
+}
+
+/// the declarations and helpers both forms share
+fn header() -> String {
     let mut out = String::from(PRELUDE);
     for (i, name) in super::VARYINGS.iter().enumerate() {
         let _ = writeln!(out, "layout(location = {i}) out vec4 {name};");
@@ -304,11 +521,38 @@ pub fn vertex_glsl(key: &VsKey) -> String {
         "vec4 uf(int n) {{ return (n >= 0 && n < 96) ? data[pc_.ubase + uint(n)] : vec4(1.0); }}
 ivec4 ui(int n) {{ return ivec4(data[pc_.ubase + {UNIFORM_INTS}u + uint(n)]); }}
 bool ub(int n) {{ return ((uint(data[pc_.ubase + {UNIFORM_BOOLS}u].x) >> uint(n)) & 1u) != 0u; }}
-float sm(float a, float b) {{ float p = a * b; return (isnan(p) && !isnan(a) && !isnan(b)) ? 0.0 : p; }}
-vec4 smul(vec4 a, vec4 b) {{ return vec4(sm(a.x, b.x), sm(a.y, b.y), sm(a.z, b.z), sm(a.w, b.w)); }}
-float dot3s(vec4 a, vec4 b) {{ return sm(a.x, b.x) + sm(a.y, b.y) + sm(a.z, b.z); }}
-float dot4s(vec4 a, vec4 b) {{ return dot3s(a, b) + sm(a.w, b.w); }}
+{HELPERS}"
+    );
+    out
+}
+
+/// the structured form (3DS-W5d), `None` when the program's control flow does not nest
+pub fn structured_glsl(key: &VsKey) -> Option<String> {
+    let body = structured(key)?;
+    let mut out = header();
+    {
+        let _ = write!(
+            out,
+            "vec4 v[16]; vec4 r[16]; vec4 o[16]; ivec2 a0; int aL; bvec2 cond;
+{body}
 void main() {{
+    for (int i = 0; i < 16; i++) {{ v[i] = data[pc_.vbase + uint(gl_VertexIndex) * 16u + uint(i)]; r[i] = vec4(0.0); o[i] = vec4(0.0, 0.0, 0.0, 1.0); }}
+    a0 = ivec2(0); aL = 0; cond = bvec2(false);
+    prog();
+"
+        );
+        routes(&mut out, key);
+    }
+    Some(out)
+}
+
+/// the interpreter form: every reachable instruction a `case` of a `switch (pc)` in a bounded
+/// loop, the PICA control stack in local arrays (any control shape)
+pub fn switch_glsl(key: &VsKey) -> String {
+    let mut out = header();
+    let _ = write!(
+        out,
+        "void main() {{
     vec4 v[16]; vec4 r[16]; vec4 o[16];
     for (int i = 0; i < 16; i++) {{ v[i] = data[pc_.vbase + uint(gl_VertexIndex) * 16u + uint(i)]; r[i] = vec4(0.0); o[i] = vec4(0.0, 0.0, 0.0, 1.0); }}
     ivec2 a0 = ivec2(0); int aL = 0; bvec2 cond = bvec2(false);
@@ -333,13 +577,25 @@ void main() {{
         }
     }
     out.push_str("        default: { pc = -1; break; }\n        }\n    }\n");
-    // route the outputs to their semantics
+    routes(&mut out, key);
+    out
+}
+
+/// the end of `main`: the output registers routed to their semantics and the varyings
+fn routes(out: &mut String, key: &VsKey) {
     out.push_str("    float sem[24]; for (int i = 0; i < 24; i++) { sem[i] = 0.0; }\n    sem[3] = 1.0;\n");
     for (semantic, register, c) in semantic_routes(key) {
         let _ = writeln!(out, "    sem[{semantic}] = o[{register}].{};", COMPONENTS[c]);
     }
     out.push_str(
-        "    gl_Position = vec4(sem[0], -sem[1], -sem[2], sem[3]);
+        "    // Azahar's SanitizeVertex (glsl_shader_gen.cpp): a z a hair past the far plane (z/w in
+    // (-1.00001, -1)) is put on it, one a hair in front of the near plane on it. 3DS-W5d: Green
+    // Hill's sky is drawn on the far plane (z = -w up to rounding) and was clipped away (black)
+    vec4 p_ = vec4(sem[0], sem[1], sem[2], sem[3]);
+    float ndc_z = p_.z / p_.w;
+    if (ndc_z > 0.0 && ndc_z < 0.000001) { p_.z = 0.0; }
+    if (ndc_z < -1.0 && ndc_z > -1.00001) { p_.z = -p_.w; }
+    gl_Position = vec4(p_.x, -p_.y, -p_.z, p_.w);
     v_color = min(abs(vec4(sem[8], sem[9], sem[10], sem[11])), vec4(1.0));
     v_tc01 = vec4(sem[12], sem[13], sem[14], sem[15]);
     v_tc2w = vec4(sem[22], sem[23], sem[16], 0.0);
@@ -348,5 +604,4 @@ void main() {{
 }
 ",
     );
-    out
 }

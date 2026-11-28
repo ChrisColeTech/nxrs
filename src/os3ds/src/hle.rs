@@ -39,20 +39,43 @@ pub const GSP_VBLANK0: u8 = 2;
 pub const GSP_VBLANK1: u8 = 3;
 /// the interrupt relay queue's entry count (0x34 one-byte entries from +0xC)
 pub const GSP_QUEUE_ENTRIES: u32 = 0x34;
+/// the frame clock takes the core ahead of every guest thread (priorities 0x00..0x3F) for the
+/// few writes of a VBlank
+pub const FRAME_CLOCK_PRIORITY: i32 = -1;
 
 /// pushes one interrupt id into a client's GSP interrupt relay queue (3dbrew `GSP Shared
 /// Memory`: header byte 0 = index of the first pending entry, byte 1 = pending count, byte 2 =
-/// missed flag; entries are bytes from +0xC). A full queue sets the missed flag.
+/// missed flag; entries are bytes from +0xC). The caller holds the application core (the title
+/// pops the queue with LDREX/STREX on the header word, and a host write between them would be
+/// lost to its STREX).
+///
+/// 3DS-W5d: a VBlank already pending is not queued again (the title's handler signals the same
+/// event for each copy), and a full queue makes room for any other interrupt by dropping its
+/// oldest pending VBlank. Before, a GX command holding its guest thread for seconds (a first
+/// pipeline build) let the frame clock fill all 0x34 entries with VBlanks while the title's
+/// interrupt thread could not run; the command list's P3D was then dropped, the thread waiting
+/// for it never woke, and every guest thread ended up waiting (runs 20261128-140346/-140813).
 pub fn push_interrupt(process: &Process3ds, queue: u32, id: u8) {
     let memory = &process.memory;
-    let first = memory.read8(queue) as u32;
-    let count = memory.read8(queue + 1) as u32;
-    if count >= GSP_QUEUE_ENTRIES {
-        memory.write8(queue + 2, 1);
+    let first = memory.read8(queue) as u32 % GSP_QUEUE_ENTRIES;
+    let mut count = (memory.read8(queue + 1) as u32).min(GSP_QUEUE_ENTRIES);
+    let entry = |i: u32| queue + 0xC + (first + i) % GSP_QUEUE_ENTRIES;
+    let vblank = |x: u8| x == GSP_VBLANK0 || x == GSP_VBLANK1;
+    if vblank(id) && (0..count).any(|i| memory.read8(entry(i)) == id) {
         return;
     }
-    let slot = (first + count) % GSP_QUEUE_ENTRIES;
-    memory.write8(queue + 0xC + slot, id);
+    if count >= GSP_QUEUE_ENTRIES {
+        let Some(drop) = (0..count).find(|&i| vblank(memory.read8(entry(i)))).filter(|_| !vblank(id)) else {
+            memory.write8(queue + 2, 1);
+            return;
+        };
+        // close the gap: the entries after the dropped VBlank move up one place
+        for i in drop..count - 1 {
+            memory.write8(entry(i), memory.read8(entry(i + 1)));
+        }
+        count -= 1;
+    }
+    memory.write8(entry(count), id);
     memory.write8(queue + 1, (count + 1) as u8);
 }
 
@@ -755,8 +778,12 @@ impl Host {
         let gsp = self.gsp_address.load(Ordering::Acquire);
         let gsp_event = self.gsp_event.load(Ordering::Acquire);
         if gsp != 0 && gsp_event != 0 {
+            // the queue is the title's LDREX/STREX word: written only while holding the core, as
+            // the GX commands' pushes are (they run on the calling guest thread) (3DS-W5d)
+            process.core.acquire(FRAME_CLOCK_PRIORITY);
             push_interrupt(process, gsp + CLIENT_ID * 0x40, GSP_VBLANK0);
             push_interrupt(process, gsp + CLIENT_ID * 0x40, GSP_VBLANK1);
+            process.core.release();
             process.signal_event(gsp_event);
             self.vblanks.fetch_add(1, Ordering::Relaxed);
             crate::services::gsp::vblank_framebuffers(self, process, gsp);

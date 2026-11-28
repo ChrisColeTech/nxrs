@@ -41,6 +41,38 @@ impl DisplayTransfer {
     pub fn scaling(&self) -> u32 {
         (self.flags >> 24) & 3
     }
+
+    /// the guest bytes the transfer reads: [start, end)
+    pub fn input_range(&self) -> (u32, u32) {
+        let (w, h) = dims(self.input_dims);
+        (self.input, self.input.saturating_add(w * h * lcd_bpp(self.input_format())))
+    }
+
+    /// the guest bytes the transfer writes (the output size is the size before the downscale)
+    pub fn output_range(&self) -> (u32, u32) {
+        let (w, h) = dims(self.output_dims);
+        let (sx, sy) = match self.scaling() {
+            1 => (2, 1),
+            2 => (2, 2),
+            _ => (1, 1),
+        };
+        (self.output, self.output.saturating_add((w / sx) * (h / sy) * lcd_bpp(self.output_format())))
+    }
+}
+
+/// the guest bytes a texture copy reads and writes: ([start, end) in, [start, end) out), the gaps
+/// between lines included
+pub fn texture_copy_ranges(input: u32, output: u32, size: u32, in_wg: u32, out_wg: u32) -> ((u32, u32), (u32, u32)) {
+    let span = |base: u32, wg: u32| {
+        let (width, gap) = ((wg & 0xFFFF) * 16, (wg >> 16) * 16);
+        let size = size & !0xF;
+        if width == 0 {
+            return (base, base);
+        }
+        let lines = size.div_ceil(width);
+        (base, base.saturating_add(lines.saturating_mul(width + gap).saturating_sub(gap)))
+    };
+    (span(input, in_wg), span(output, out_wg))
 }
 
 fn dims(word: u32) -> (u32, u32) {
@@ -70,49 +102,26 @@ pub fn display_transfer(guest: &dyn Guest, t: &DisplayTransfer) -> String {
         return format!("display transfer downscaled to nothing ({in_w}x{in_h}, flags {:#x})", t.flags);
     }
     let mut output = vec![0u8; (out_w * out_h * out_bpp) as usize];
-    // the visible output: the crop flag uses the output width as the input line length
-    let line = if t.crop() { out_w * scale_x } else { in_w };
-    let tiled_in = !t.input_linear() && !t.dont_swizzle();
-    let tiled_out = t.input_linear() && !t.dont_swizzle();
-    let pixel_at = |x: u32, y: u32| -> [u8; 4] {
-        let index = if tiled_in {
-            let coarse = (y & !7) * line + (x & !7) * 8;
-            coarse + morton(x & 7, y & 7)
-        } else {
-            y * line + x
+    // 3DS-W5d: the pixel loop specialised per (input, output) format, so the per-pixel format
+    // match folds away (the per-frame LCD and capture transfers cost ~0.75 ms each)
+    let shape = Shape { t, in_w, out_w, out_h, scale_x, scale_y };
+    macro_rules! by_output {
+        ($i:literal) => {
+            match t.output_format() {
+                0 => pixels::<$i, 0>(&shape, &input, &mut output),
+                1 => pixels::<$i, 1>(&shape, &input, &mut output),
+                2 => pixels::<$i, 2>(&shape, &input, &mut output),
+                3 => pixels::<$i, 3>(&shape, &input, &mut output),
+                _ => pixels::<$i, 4>(&shape, &input, &mut output),
+            }
         };
-        let at = (index * in_bpp) as usize;
-        if at + in_bpp as usize > input.len() {
-            return [0, 0, 0, 0];
-        }
-        decode_lcd_pixel(t.input_format(), &input[at..])
-    };
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let mut sum = [0u32; 4];
-            for dy in 0..scale_y {
-                for dx in 0..scale_x {
-                    let source_y = y * scale_y + dy;
-                    let source_y = if t.flip() { (out_h * scale_y).saturating_sub(1 + source_y) } else { source_y };
-                    let px = pixel_at(x * scale_x + dx, source_y);
-                    for c in 0..4 {
-                        sum[c] += px[c] as u32;
-                    }
-                }
-            }
-            let n = scale_x * scale_y;
-            let px = sum.map(|v| (v / n) as u8);
-            let index = if tiled_out {
-                let coarse = (y & !7) * out_w + (x & !7) * 8;
-                coarse + morton(x & 7, y & 7)
-            } else {
-                y * out_w + x
-            };
-            let at = (index * out_bpp) as usize;
-            if at + out_bpp as usize <= output.len() {
-                encode_lcd_pixel(t.output_format(), px, &mut output[at..]);
-            }
-        }
+    }
+    match t.input_format() {
+        0 => by_output!(0),
+        1 => by_output!(1),
+        2 => by_output!(2),
+        3 => by_output!(3),
+        _ => by_output!(4),
     }
     guest.write(t.output, &output);
     format!(
@@ -123,6 +132,63 @@ pub fn display_transfer(guest: &dyn Guest, t: &DisplayTransfer) -> String {
         t.output_format(),
         t.flags
     )
+}
+
+/// a display transfer's geometry (sizes after the downscale)
+struct Shape<'a> {
+    t: &'a DisplayTransfer,
+    in_w: u32,
+    out_w: u32,
+    out_h: u32,
+    scale_x: u32,
+    scale_y: u32,
+}
+
+/// the transfer's pixels: each output pixel the average of its scale block of input pixels
+/// (tiled or linear, flipped or not), from input format `I` to output format `O`
+fn pixels<const I: u32, const O: u32>(s: &Shape, input: &[u8], output: &mut [u8]) {
+    let t = s.t;
+    let (in_bpp, out_bpp) = (lcd_bpp(I) as usize, lcd_bpp(O) as usize);
+    let (out_w, out_h, scale_x, scale_y) = (s.out_w, s.out_h, s.scale_x, s.scale_y);
+    // the visible output: the crop flag uses the output width as the input line length
+    let line = if t.crop() { out_w * scale_x } else { s.in_w };
+    let tiled_in = !t.input_linear() && !t.dont_swizzle();
+    let tiled_out = t.input_linear() && !t.dont_swizzle();
+    let flip = t.flip();
+    let pixel_at = |x: u32, y: u32| -> [u8; 4] {
+        let index = if tiled_in { (y & !7) * line + (x & !7) * 8 + morton(x & 7, y & 7) } else { y * line + x };
+        let at = index as usize * in_bpp;
+        match input.get(at..at + in_bpp) {
+            Some(b) => decode_lcd_pixel(I, b),
+            None => [0, 0, 0, 0],
+        }
+    };
+    let n = scale_x * scale_y;
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let px = if n == 1 {
+                pixel_at(x, if flip { out_h.saturating_sub(1 + y) } else { y })
+            } else {
+                let mut sum = [0u32; 4];
+                for dy in 0..scale_y {
+                    for dx in 0..scale_x {
+                        let source_y = y * scale_y + dy;
+                        let source_y = if flip { (out_h * scale_y).saturating_sub(1 + source_y) } else { source_y };
+                        let px = pixel_at(x * scale_x + dx, source_y);
+                        for c in 0..4 {
+                            sum[c] += px[c] as u32;
+                        }
+                    }
+                }
+                sum.map(|v| (v / n) as u8)
+            };
+            let index = if tiled_out { (y & !7) * out_w + (x & !7) * 8 + morton(x & 7, y & 7) } else { y * out_w + x };
+            let at = index as usize * out_bpp;
+            if let Some(out) = output.get_mut(at..at + out_bpp) {
+                encode_lcd_pixel(O, px, out);
+            }
+        }
+    }
 }
 
 /// a texture copy: `size` bytes, read in lines of `in_width` bytes skipping `in_gap`, written in

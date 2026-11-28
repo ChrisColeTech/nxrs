@@ -44,12 +44,9 @@ const SLICE: i32 = 200_000;
 impl Running {
     /// both LCDs as upright RGBA (top 400x240, bottom 320x240), `None` before the title set one
     pub fn screens(&self) -> [Option<Vec<u8>>; 2] {
+        // the scan-out reads guest memory; a GPU-resident target over a framebuffer lands first
         let guest = os3ds::services::gsp::Phys(&self.process.memory);
-        let [top, bottom] = self.gpu.screens();
-        [
-            gpu3ds::lcd::read_screen(&guest, &top, gpu3ds::lcd::TOP_WIDTH).map(|i| i.rgba),
-            gpu3ds::lcd::read_screen(&guest, &bottom, gpu3ds::lcd::BOTTOM_WIDTH).map(|i| i.rgba),
-        ]
+        self.gpu.read_screens(&guest).map(|i| i.map(|i| i.rgba))
     }
 }
 
@@ -60,6 +57,8 @@ pub unsafe extern "C" fn nxfront3ds_main(argc: i32, argv: *const *const core::ff
         .map(|i| std::ffi::CStr::from_ptr(*argv.add(i)).to_string_lossy().into_owned())
         .collect();
     nxfront::setup(&args);
+    // the window is GDI-presented from gpu3ds' read-back: no Switch graphics device (3DS-W5d)
+    nxfront::NO_SWITCH_GRAPHICS.store(true, std::sync::atomic::Ordering::Release);
     nxfront::start();
     match boot() {
         Ok(stop) => nxfront::quit(&format!("the title stopped: {stop}")),
@@ -201,6 +200,8 @@ fn feed_once(running: &Running, state: &mut FeedState) {
     for line in &lines {
         flog!("3ds gpu: {line}");
     }
+    // 3DS-W5d: where the GPU's second went (lists, passes, uploads, read-backs and why, waits)
+    flog!("3ds gpu profile: {}", running.gpu.profile_since_last());
     let (host_gaps, cpu_gaps, gpu_gaps) = (running.host.gaps(), running.process.gaps(), running.gpu.gaps());
     for ledger in [&host_gaps, &cpu_gaps, &gpu_gaps] {
         for line in feed::new_gaps(&mut state.seen, ledger) {
