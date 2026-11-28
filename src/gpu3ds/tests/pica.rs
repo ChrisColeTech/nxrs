@@ -416,6 +416,27 @@ fn display_transfer_detiles_and_converts() {
 }
 
 #[test]
+fn a_downscaling_transfer_writes_only_the_scaled_size() {
+    // 16x16 RGBA8 tiled -> 2x2 downscale, the output size register 16x16 (the pre-scale size):
+    // 8x8 pixels (256 bytes) are written, the bytes after them are left alone
+    let guest = Flat::new(BASE, 0x1_0000);
+    guest.write(BASE, &[0x80; 16 * 16 * 4]);
+    guest.write(BASE + 0x2000 + 256, &[0x5A; 64]);
+    let t = transfer::DisplayTransfer {
+        input: BASE,
+        output: BASE + 0x2000,
+        input_dims: 16 | (16 << 16),
+        output_dims: 16 | (16 << 16),
+        flags: 0x2000020 | (0 << 12), // 2x2, no swizzle, RGBA8 -> RGBA8
+    };
+    transfer::display_transfer(&guest, &t);
+    let mut out = [0u8; 256 + 64];
+    guest.read(BASE + 0x2000, &mut out);
+    assert!(out[..256].iter().all(|&b| b == 0x80), "the scaled image");
+    assert!(out[256..].iter().all(|&b| b == 0x5A), "nothing written past 8x8");
+}
+
+#[test]
 fn lcd_read_out_rotates_columns() {
     let guest = Flat::new(BASE, 400 * 240 * 3);
     // memory row 0 (screen column 0), first byte triple = the screen's bottom-left pixel

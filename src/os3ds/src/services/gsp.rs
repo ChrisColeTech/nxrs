@@ -203,7 +203,9 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                 let mut bytes = vec![0u8; size as usize];
                 memory.read_bytes(source, &mut bytes);
                 memory.write_bytes(destination, &bytes);
-                host.say(format!("gsp: GX DMA {source:#x} -> {destination:#x} ({size:#x} bytes)"));
+                // 3DS-W5c: how much of the copy is data (textures in VRAM sampled as all zero)
+                let nonzero = bytes.iter().filter(|&&b| b != 0).count();
+                host.say(format!("gsp: GX DMA {source:#x} -> {destination:#x} ({size:#x} bytes, {nonzero} non-zero)"));
                 push_interrupt(process, interrupts, IRQ_DMA);
             }
             // process command list: address, size (3dbrew GX command 1)
