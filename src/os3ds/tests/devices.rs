@@ -164,10 +164,21 @@ fn moon_boot_handshakes_answer_and_the_rest_stays_refused() {
     assert_eq!(misc::command(&host, &process, TLS, "frd:u", &frd).words, vec![R_OK]);
     let boss = request(misc::BOSS_INITIALIZE_SESSION, vec![0, 0], vec![0x20, 0]);
     assert_eq!(misc::command(&host, &process, TLS, "boss:U", &boss).words, vec![R_OK]);
+    // frd as Azahar answers it: no friend key, an empty presence, no friends; the outputs land in
+    // the receiving thread's static buffer 0 (TLS+0x184)
+    process.memory.write32(TLS + 0x184, HEAP);
+    process.memory.write_bytes(HEAP, &[0xAA; 0x200]);
+    let key = misc::command(&host, &process, TLS, "frd:u", &request(misc::FRD_GET_MY_FRIEND_KEY, vec![], vec![]));
+    assert_eq!(key.words, vec![R_OK, 0, 0, 0, 0]);
+    let presence = misc::command(&host, &process, TLS, "frd:u", &request(misc::FRD_GET_MY_PRESENCE, vec![], vec![]));
+    assert_eq!(presence.words, vec![R_OK, (0x12C << 14) | 2, HEAP]);
+    assert_eq!((process.memory.read8(HEAP + 0x12B), process.memory.read8(HEAP + 0x12C)), (0, 0xAA));
+    let list = request(misc::FRD_GET_FRIEND_KEY_LIST, vec![0, 4], vec![]);
+    assert_eq!(misc::command(&host, &process, TLS, "frd:u", &list).words, vec![R_OK, 0, (64 << 14) | 2, HEAP]);
     assert!(host.gaps().is_empty());
-    let other = request(0x0005, vec![], vec![]);
+    let other = request(0x0009, vec![], vec![]);
     assert_eq!(misc::command(&host, &process, TLS, "frd:u", &other).words, vec![R_INVALID_CMD]);
-    assert_eq!(host.gaps().len(), 1, "anything past the handshake is a named gap");
+    assert_eq!(host.gaps().len(), 1, "anything else is a named gap");
 }
 
 #[repr(C)]
