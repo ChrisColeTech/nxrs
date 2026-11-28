@@ -2380,7 +2380,11 @@ pub fn submit(qserial: u64, origin_ll: bool, handles: &[u64]) {
                     syncs.push(core::ptr::read_unaligned(r.as_ptr().add(8) as *const u64));
                 }
                 occl.record(op, r);
-                stream.extend_from_slice(r)
+                if op == crate::nvn::obj::op::RENDER_COND {
+                    render_cond_queued(&mut stream, r);
+                } else {
+                    stream.extend_from_slice(r)
+                }
             })
         };
         super::occl::submitted(&occl);
@@ -2432,6 +2436,39 @@ pub fn submit(qserial: u64, origin_ll: bool, handles: &[u64]) {
     let mut stream = Vec::new();
     unsafe { crate::nvn::cmd::for_each_record(handles, |_, r| stream.extend_from_slice(r)) };
     run_stream(g, &mut st, qserial, origin_ll, stream, Vec::new());
+}
+
+/// The size of a render-condition record with the game's counters appended (`render_cond_queued`): header, the
+/// condition {mode, pad, addr}, then the two counters' `RcSnap`s {value, seq}.
+pub(crate) const RENDER_COND_QUEUED_SIZE: usize = 8 + 16 + 32;
+
+/// Appends render-condition record `r` to `stream` (on the game's thread, as it queues the work): a condition on
+/// counters in memory (mode 0 / 1) carries the counters as the game leaves them now (`counters::rc_snapshot`), which
+/// the replay decides it from (`counters::rc_queued_on`); any other is appended as it is.
+fn render_cond_queued(stream: &mut Vec<u8>, r: &[u8]) {
+    if r.len() != 8 + 16 || !super::counters::rc_queued_on() {
+        stream.extend_from_slice(r);
+        return;
+    }
+    // SAFETY: a 24-byte record: its header and {mode i32, pad i32, addr u64}
+    let (mode, addr) = unsafe {
+        (
+            core::ptr::read_unaligned(r.as_ptr().add(8) as *const i32),
+            core::ptr::read_unaligned(r.as_ptr().add(16) as *const u64),
+        )
+    };
+    if mode >= 2 || addr == 0 {
+        stream.extend_from_slice(r);
+        return;
+    }
+    let snap = super::counters::rc_snapshot(addr);
+    stream.extend_from_slice(&r[..4]);
+    stream.extend_from_slice(&(RENDER_COND_QUEUED_SIZE as u32).to_le_bytes());
+    stream.extend_from_slice(&r[8..24]);
+    for s in snap {
+        stream.extend_from_slice(&s.value.to_le_bytes());
+        stream.extend_from_slice(&s.seq.to_le_bytes());
+    }
 }
 
 /// A submission given as its flattened records (the capture's replay; `submit` without async replay).

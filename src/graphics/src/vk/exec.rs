@@ -11097,6 +11097,37 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
 }
 
 /// A state record (`is_state_op`); the rest of them in `state_op2`.
+/// Render conditions the queue-time counters decided otherwise than guest memory at replay time would have.
+pub static RC_DIFFERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A render condition on `addr` that the counters as the game queued it (`s0`, `s1`: `queued` rendering) and guest
+/// memory at replay time decide differently (`counters::rc_queued_on`): counted, the first 200 logged with the present
+/// and what memory holds now; with `NXGFX_RC_QUEUED=log` (memory decides) also a fault note, so a capture shows the frame.
+fn rc_differs(addr: u64, mode: i32, s0: super::counters::RcSnap, s1: super::counters::RcSnap, queued: bool) {
+    let n = RC_DIFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = || {
+        format!(
+            "render condition mode {mode} at {addr:#x} after present {}: queued as {:#x}/{:#x} (replayed {:#x}/{:#x}), \
+             memory now {:?}/{:?}: queued counters {}, memory now {}",
+            super::present::frames(),
+            s0.value,
+            s1.value,
+            s0.seq,
+            s1.seq,
+            super::counters::rc_value(addr),
+            super::counters::rc_value(addr + 16),
+            if queued { "render" } else { "skip" },
+            if queued { "skips" } else { "renders" }
+        )
+    };
+    if n < 200 {
+        crate::vklog!("{}", d());
+    }
+    if !super::counters::rc_queued_decides() {
+        super::shot::fault::note("render-cond", &d());
+    }
+}
+
 fn state_op(g: &Gpu, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
     let dev = g.dev();
     match opc {
@@ -11742,23 +11773,47 @@ fn state_op2(g: &Gpu, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
         op::RENDER_COND if qs.seg => qs.render_on = qs.seg_rc.pop_front().unwrap_or(true),
         op::RENDER_COND => {
             let r: crate::nvn::cmd2::p_render_cond = rd_payload(rec);
+            let decide = |m: i32, x: Option<u64>, y: Option<u64>| match (x, y) {
+                (Some(x), Some(y)) => {
+                    if m == 0 {
+                        x == y
+                    } else {
+                        x != y
+                    }
+                }
+                _ => true,
+            };
             qs.render_on = match r.mode {
                 2 => true,
                 3 => false,
                 m if r.addr != 0 => {
                     // the counters at addr and addr + 16 as the GPU will find them (counters.rs rc_value); not known: drawn
-                    match (
+                    let now = decide(
+                        m,
                         super::counters::rc_value(r.addr),
                         super::counters::rc_value(r.addr + 16),
-                    ) {
-                        (Some(x), Some(y)) => {
-                            if m == 0 {
-                                x == y
-                            } else {
-                                x != y
-                            }
+                    );
+                    if rec.len() == super::queue::RENDER_COND_QUEUED_SIZE {
+                        // the counters as the game left them when it queued this work (`counters::rc_queued_on`)
+                        let snap = |k: usize| unsafe {
+                            super::counters::RcSnap { value: rd_at(rec, 16 + 16 * k), seq: rd_at(rec, 24 + 16 * k) }
+                        };
+                        let (s0, s1) = (snap(0), snap(1));
+                        let queued = decide(
+                            m,
+                            super::counters::rc_value_queued(r.addr, s0),
+                            super::counters::rc_value_queued(r.addr + 16, s1),
+                        );
+                        if queued != now {
+                            rc_differs(r.addr, m, s0, s1, queued);
                         }
-                        _ => true,
+                        if super::counters::rc_queued_decides() {
+                            queued
+                        } else {
+                            now
+                        }
+                    } else {
+                        now
                     }
                 }
                 _ => true,

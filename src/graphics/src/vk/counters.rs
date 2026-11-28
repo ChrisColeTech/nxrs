@@ -152,6 +152,8 @@ static RC: Mutex<Option<Rc>> = Mutex::new(None);
 struct Rc {
     pending: std::collections::HashMap<u64, u32>,
     occl: std::collections::HashSet<u64>,
+    /// timestamp reports replayed at each address so far (never goes down: `rc_snapshot` compares it)
+    replayed: std::collections::HashMap<u64, u64>,
 }
 
 /// A report replayed at `addr` (timestamp: counter 0 once it lands; samples passed: unknown at replay).
@@ -160,9 +162,75 @@ pub fn rc_note(addr: u64, timestamp: bool) {
     let r = g.get_or_insert_with(Rc::default);
     if timestamp {
         *r.pending.entry(addr).or_insert(0) += 1;
+        *r.replayed.entry(addr).or_insert(0) += 1;
     } else if r.occl.len() < 1 << 20 {
         r.occl.insert(addr);
     }
+}
+
+/// `RcSnap::seq`'s flag: a timestamp report at the address was replayed and had not landed when the game queued the
+/// work (the GPU writes its 0 before the condition).
+const SNAP_PENDING: u64 = 1 << 63;
+
+/// One counter of a render condition as the game left it when it queued the work holding the condition
+/// (`rc_snapshot`): the guest memory's counter then, and the timestamp reports replayed at the address by then (with
+/// `SNAP_PENDING`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RcSnap {
+    pub value: u64,
+    pub seq: u64,
+}
+
+/// `NXGFX_RC_QUEUED` (default on; `0`: off, OOT-FLASH2): a render condition is decided from its counters as the game
+/// left them when it queued the work (`rc_snapshot`, taken on the game's thread at nvnQueueSubmitCommands) and the
+/// timestamp reports replayed since, not from guest memory at replay time. agl sets a target's "needs a clear" record
+/// to 1 on the CPU, wraps each clear of that target in a condition on it and resets it with a timestamp report after
+/// the clear; the replay runs a frame or more behind the game, so at replay time the record already held the game's 1
+/// for its next frame: a clear meant to be skipped (the target cleared earlier in the frame, its report landed) ran
+/// again over what had been drawn since. In Ocarina of Time's house that wiped the static casters from the sun's shadow
+/// map after they were drawn (only Link's shadow left), so the sun lit the floor and shelves white for one frame.
+/// `NXGFX_RC_QUEUED=log` (diagnosis): the snapshots are taken and compared, but the condition is decided from memory
+/// at replay time as before; each condition the two rules decide differently is logged and noted as a fault.
+pub fn rc_queued_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_RC_QUEUED").as_deref() != Ok("0"))
+}
+
+/// The snapshot decides the condition (not `NXGFX_RC_QUEUED=log`).
+pub fn rc_queued_decides() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_RC_QUEUED").as_deref() != Ok("log"))
+}
+
+/// The counters at `addr` and `addr + 16` as the game leaves them now (it is queuing work that holds a condition on
+/// them): read on the game's thread before the work can be replayed.
+pub fn rc_snapshot(addr: u64) -> [RcSnap; 2] {
+    let g = RC.lock().unwrap();
+    let r = g.as_ref();
+    let one = |a: u64| {
+        let replayed = r.and_then(|r| r.replayed.get(&a)).copied().unwrap_or(0);
+        let pending = r.is_some_and(|r| r.pending.contains_key(&a));
+        // SAFETY: the game's report memory, as `rc_value` reads it (identity mapped guest memory)
+        let value = unsafe { core::ptr::read_unaligned(a as *const u64) };
+        RcSnap { value, seq: replayed | if pending { SNAP_PENDING } else { 0 } }
+    };
+    [one(addr), one(addr + 16)]
+}
+
+/// The counter at `addr` as the GPU will see it when it reaches a condition the game queued with snapshot `s`: 0 when
+/// a timestamp report there was pending then or has been replayed since (both run on the GPU before the condition),
+/// else the value the game had left there; None: written by a samples-passed report, known only on the GPU.
+pub fn rc_value_queued(addr: u64, s: RcSnap) -> Option<u64> {
+    let g = RC.lock().unwrap();
+    let r = g.as_ref();
+    if r.is_some_and(|r| r.occl.contains(&addr)) || addr == 0 {
+        return None;
+    }
+    let replayed = r.and_then(|r| r.replayed.get(&addr)).copied().unwrap_or(0);
+    if s.seq & SNAP_PENDING != 0 || replayed > s.seq {
+        return Some(0);
+    }
+    Some(s.value)
 }
 
 /// A timestamp report at `addr` landed.
@@ -258,6 +326,44 @@ mod tests {
         assert!(a <= t && t <= b, "{a} <= {t} <= {b}");
         assert!(t > crate::nvn::device::now_ns() / scale + 4_000_000_000_000 / scale, "not graphics' own clock");
         assert!(super::guest_ns() < guest(), "the clock is restored");
+    }
+
+    /// agl's "needs a clear" record in OoT's order (OOT-FLASH2): the game sets it to 1 and queues two submissions of a
+    /// frame, the first holding condition + clear + timestamp report, the second another condition + clear of the
+    /// same target. The replay runs the first; its report lands (0); the game, a frame ahead, sets the record to 1 for
+    /// its next frame; the replay reaches the second condition. Guest memory then says "clear" (the old rule wiped what
+    /// was drawn since); the counters as the game queued the second submission, with the report replayed since, say
+    /// "already cleared".
+    #[test]
+    fn a_condition_sees_the_record_as_queued_not_the_next_frames_write() {
+        // the record {counter, time} and the zero record at +16 it is compared with (mode 0: render when equal is
+        // "already cleared"; agl: mode 1, render when different = needs a clear)
+        let mem: Box<[u64; 4]> = Box::new([1, 0, 0, 0]);
+        let a = mem.as_ptr() as u64;
+        // the game queues both submissions now: snapshots taken
+        let first = super::rc_snapshot(a);
+        let second = super::rc_snapshot(a);
+        assert_eq!((first[0].value, first[1].value), (1, 0));
+        // the replay: the first condition renders (needs a clear), then the report after the clear
+        assert_eq!(super::rc_value_queued(a, first[0]), Some(1));
+        super::rc_note(a, true);
+        // it lands: counter 0
+        super::write_record(a, 0, 7);
+        super::rc_landed(a);
+        // the game's next frame sets the record again before the replay reaches the second condition
+        unsafe { core::ptr::write_volatile(a as *mut u64, 1) };
+        assert_eq!(super::rc_value(a), Some(1), "memory at replay time says: clear again");
+        assert_eq!(super::rc_value_queued(a, second[0]), Some(0), "as queued, with the report since: cleared");
+        assert_eq!(super::rc_value_queued(a + 16, second[1]), Some(0));
+        // the next frame's own condition, queued after that write, clears again
+        let next = super::rc_snapshot(a);
+        assert_eq!(super::rc_value_queued(a, next[0]), Some(1));
+        // a report replayed but not landed when the game queued: the GPU writes its 0 first
+        super::rc_note(a, true);
+        let behind = super::rc_snapshot(a);
+        assert_eq!(super::rc_value_queued(a, behind[0]), Some(0));
+        super::rc_landed(a);
+        drop(mem);
     }
 
     #[test]
