@@ -55,6 +55,18 @@ pub fn hash_console_unique(salt: u32) -> (u32, u32) {
     (word(24), word(28))
 }
 
+/// one name per system language: 16 slots of 0x40 bytes (31 UTF-16LE units and a NUL)
+fn names(name: &str) -> Vec<u8> {
+    let mut bytes = vec![0u8; 16 * 0x40];
+    for slot in 0..16 {
+        for (i, unit) in name.encode_utf16().take(31).enumerate() {
+            let at = slot * 0x40 + i * 2;
+            bytes[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    bytes
+}
+
 /// a config-savegame block (3dbrew `Config Savegame`), as a fresh USA/English Old 3DS keeps it;
 /// `None` for a block this host does not hold
 pub fn block(block_id: u32) -> Option<Vec<u8>> {
@@ -85,6 +97,12 @@ pub fn block(block_id: u32) -> Option<Vec<u8>> {
         0x000A_0002 => vec![LANGUAGE_ENGLISH],
         // country info: byte 2 = state/province, byte 3 = country
         0x000B_0000 => vec![0, 0, 2, COUNTRY_USA],
+        // country name: 16 UTF-16LE strings of 0x40 bytes, one per system language (3dbrew
+        // `Config Savegame` 0x000B0001); the same name in every slot
+        0x000B_0001 => names("United States"),
+        // state/province name, the same layout (0x000B0002): empty strings (this host keeps no
+        // province name beside the code in 0x000B0000)
+        0x000B_0002 => names(""),
         // parental controls: none set
         0x000C_0000 => vec![0; 0xC0],
         // COPPACS: none
@@ -178,5 +196,25 @@ mod tests {
         assert_eq!(hash_console_unique(0xFFF6_2300), expected, "the salt is 20 bits");
         assert_ne!(hash_console_unique(0x62301), expected);
         assert_eq!(block(0x0009_0001).unwrap().len(), 8);
+    }
+
+    /// 3DS-MOON: Moon reads the country name block (0x800 bytes); it was not held and the title
+    /// threw a fatal err:f
+    #[test]
+    fn the_country_and_province_name_blocks_are_held() {
+        let country = block(0x000B_0001).unwrap();
+        assert_eq!(country.len(), 0x800);
+        let slot = |bytes: &[u8], i: usize| {
+            let units: Vec<u16> = bytes[i * 0x40..(i + 1) * 0x40]
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+        assert_eq!(slot(&country, 0), "United States");
+        assert_eq!(slot(&country, 15), "United States", "every language slot");
+        let province = block(0x000B_0002).unwrap();
+        assert_eq!((province.len(), slot(&province, 1)), (0x800, String::new()));
     }
 }
