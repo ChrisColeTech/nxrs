@@ -1767,6 +1767,259 @@ pub mod passdump {
     }
 }
 
+/// `NXGFX_PASS_RING=1` (diagnosis, OOT-FLASH2): a 16 x 9 grid of texels of every pass's colour and depth targets, and of
+/// every texture copy's destination, copied back in every frame (one 1x1 copy region a texel, no full-target read-back)
+/// into a short ring, written out by a fault capture (`shot::fault`) for the frames around its present: the first pass
+/// whose texels go wrong in the faulting frame names the pass (its targets and shaders), against the frames before.
+pub mod pass_ring {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    const GX: u32 = 16;
+    const GY: u32 = 9;
+    /// bytes a texel takes in the read-back buffer (a copy's buffer offset is a multiple of the texel's size and of 4)
+    const SLOT: u64 = 16;
+    const CAP: usize = 6000;
+
+    struct Rec {
+        frame: u64,
+        sub: u64,
+        lane: usize,
+        /// the pass (or copy) ordinal in its submission on its thread
+        pass: u32,
+        /// `t<i>` a colour target, `d` the depth target, `copy<-ser<src>>` a texture copy's destination
+        what: String,
+        serial: u64,
+        w: u32,
+        h: u32,
+        fmt: vk::Format,
+        depth: bool,
+        shaders: String,
+        /// the grid's texels, row by row: RGBA8 (colour) or the depth aspect's raw 32-bit word
+        px: Vec<u8>,
+    }
+    static R: Mutex<VecDeque<Rec>> = Mutex::new(VecDeque::new());
+
+    thread_local! {
+        /// (submission, passes ended in it on this thread)
+        static PASS: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0)) };
+    }
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NXGFX_PASS_RING").as_deref() == Ok("1"))
+    }
+
+    fn next_pass(sub: &Sub) -> u32 {
+        PASS.with(|c| {
+            let (s, n) = c.get();
+            let n = if s == sub.serial { n + 1 } else { 0 };
+            c.set((sub.serial, n));
+            n
+        })
+    }
+
+    /// The level and layer a target view names.
+    fn level_layer(v: Option<view_t>) -> (u32, u32) {
+        let level = v.filter(|v| v.bits & VW_LEVELS != 0).map(|v| v.base_level as u32).unwrap_or(0);
+        let layer = v.filter(|v| v.bits & VW_LAYERS != 0).map(|v| v.min_layer as u32).unwrap_or(0);
+        (level, layer)
+    }
+
+    /// The grid of texture `t`'s image (level, layer) copied back after the work recorded so far, into the ring.
+    #[allow(clippy::too_many_arguments)]
+    fn sample(g: &Gpu, sub: &mut Sub, t: &tex_t, level: u32, layer: u32, pass: u32, what: String, shaders: String) {
+        let Some(tf) = crate::tex::format::tex_format(t.d.format) else {
+            return;
+        };
+        let depth = matches!(tf.kind, Kind::Depth | Kind::DepthStencil);
+        let (bpb, bw, bh) = crate::tex::layout::fmt_bpb(t.d.format);
+        if !depth && (bw != 1 || bh != 1 || !matches!(bpb, 1 | 2 | 4 | 8 | 16)) {
+            return;
+        }
+        let img = g.images.lock().unwrap().by_serial.get(&t.serial).map(|im| (im.image, im.extent));
+        let Some((img, ext)) = img else { return };
+        // the image's own extent (a scaled target is larger than the texture says)
+        let (w, h) = ((ext.width >> level).max(1), (ext.height >> level).max(1));
+        let n = (GX * GY) as u64;
+        let Ok(buf) = g.buffer(n * SLOT, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "pass ring")
+        else {
+            return;
+        };
+        let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        let regions: Vec<vk::BufferImageCopy> = (0..n as u32)
+            .map(|k| vk::BufferImageCopy {
+                buffer_offset: k as u64 * SLOT,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: aspect,
+                    mip_level: level,
+                    base_array_layer: layer,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D {
+                    x: ((k % GX) * 2 + 1) as i32 * w as i32 / (2 * GX) as i32,
+                    y: ((k / GX) * 2 + 1) as i32 * h as i32 / (2 * GY) as i32,
+                    z: 0,
+                },
+                image_extent: vk::Extent3D { width: 1, height: 1, depth: 1 },
+            })
+            .collect();
+        super::super::queue::full_barrier(g, sub.main);
+        unsafe { g.dev().cmd_copy_image_to_buffer(sub.main, img, vk::ImageLayout::GENERAL, buf.buf, &regions) };
+        super::super::queue::full_barrier(g, sub.main);
+        let ptr = buf.ptr as usize;
+        sub.transient.push(buf);
+        let (frame, serial, lane, fmt, tserial) = (sub.frame, sub.serial, sub.lane, tf.vk, t.serial);
+        sub.post.push(Post::Callback(Box::new(move |_g: &Gpu| {
+            let mut px = vec![0u8; n as usize * 4];
+            for k in 0..n as usize {
+                let len = if depth { 4 } else { bpb as usize };
+                // SAFETY: the read-back buffer, kept until after this callback
+                let src = unsafe { core::slice::from_raw_parts((ptr + k * SLOT as usize) as *const u8, len) };
+                if depth {
+                    px[k * 4..k * 4 + 4].copy_from_slice(src);
+                } else {
+                    let _ = super::super::shot::to_rgba8(fmt, src, 1, &mut px[k * 4..k * 4 + 4]);
+                }
+            }
+            let mut r = R.lock().unwrap();
+            if r.len() >= CAP {
+                r.pop_front();
+            }
+            r.push_back(Rec { frame, sub: serial, lane, pass, what, serial: tserial, w, h, fmt, depth, shaders, px });
+        })));
+    }
+
+    pub fn pass_end(g: &Gpu, sub: &mut Sub, qs: &QState) {
+        if !on() {
+            return;
+        }
+        let pass = next_pass(sub);
+        let mut shaders = String::new();
+        for (i, m) in qs.prog.iter().enumerate() {
+            if let Some(m) = m {
+                use std::fmt::Write;
+                let _ = write!(shaders, "{i}:");
+                for b in m.key {
+                    let _ = write!(shaders, "{b:02x}");
+                }
+                shaders.push(' ');
+            }
+        }
+        for i in 0..qs.rt_n {
+            let Some(t) = qs.rt[i].tex else { continue };
+            let (level, layer) = level_layer(qs.rt[i].view);
+            sample(g, sub, &t, level, layer, pass, format!("t{i}"), shaders.clone());
+        }
+        if let Some(t) = qs.rt_depth.tex {
+            let (level, layer) = level_layer(qs.rt_depth.view);
+            sample(g, sub, &t, level, layer, pass, "d".into(), shaders);
+        }
+    }
+
+    /// A texture copy into `d` (level, layer) from `s` was recorded: its destination's grid after it.
+    pub fn copied(g: &Gpu, sub: &mut Sub, s: &tex_t, d: &tex_t, level: u32, layer: u32) {
+        if !on() {
+            return;
+        }
+        let pass = next_pass(sub);
+        let what = format!("copy<-ser{} {}x{} L{level}/{layer}", s.serial, s.d.width, s.d.height);
+        sample(g, sub, d, level, layer, pass, what, String::new());
+    }
+
+    /// The records of the frames `present - 3 ..= present + 1` into `path`, in submission and pass order: per pass
+    /// target, its fully white texels (of 144) and mean luma (colour) or its distinct words (depth), and the texels.
+    pub fn dump(present: u64, path: &std::path::Path) {
+        if !on() {
+            return;
+        }
+        let r = R.lock().unwrap();
+        let mut v: Vec<&Rec> = r.iter().filter(|x| x.frame + 3 >= present && x.frame <= present + 1).collect();
+        v.sort_by(|a, b| (a.frame, a.sub, a.pass, &a.what).cmp(&(b.frame, b.sub, b.pass, &b.what)));
+        let mut s = String::new();
+        for x in v {
+            let summary = if x.depth {
+                let mut w: Vec<&[u8]> = x.px.chunks_exact(4).collect();
+                w.sort();
+                w.dedup();
+                format!("distinct {}", w.len())
+            } else {
+                let (mut white, mut luma) = (0u32, 0u64);
+                for p in x.px.chunks_exact(4) {
+                    white += (p[0] >= 250 && p[1] >= 250 && p[2] >= 250) as u32;
+                    luma += (p[0] as u64 * 3 + p[1] as u64 * 6 + p[2] as u64) / 10;
+                }
+                format!("white {white} luma {}", luma / (x.px.len() as u64 / 4).max(1))
+            };
+            let hex: String = x
+                .px
+                .chunks_exact(4)
+                .map(|p| format!("{:02x}{:02x}{:02x}{:02x} ", p[0], p[1], p[2], p[3]))
+                .collect();
+            s.push_str(&format!(
+                "f{} s{} l{} p{} {} ser{} {}x{} {:?} {summary} [{}] {}\n",
+                x.frame,
+                x.sub,
+                x.lane,
+                x.pass,
+                x.what,
+                x.serial,
+                x.w,
+                x.h,
+                x.fmt,
+                x.shaders.trim_end(),
+                hex
+            ));
+        }
+        drop(r);
+        let _ = std::fs::write(path, s);
+    }
+}
+
+/// `NXGFX_RUN_RING=1` (diagnosis, OOT-FLASH2): the parallel runs' joins: per run, the frame, the submission, each
+/// segment's draws and the segments translated again at the join (gave up, or overlapped an older segment's change);
+/// a fault capture writes the frames around it to `fault-NN-runs.txt`.
+pub mod run_ring {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    static R: Mutex<VecDeque<(u64, u64, String)>> = Mutex::new(VecDeque::new());
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NXGFX_RUN_RING").as_deref() == Ok("1"))
+    }
+
+    pub fn note(frame: u64, sub: u64, sizes: &[u64], redone: &[usize], takeovers: &[(usize, u64, u64)]) {
+        if !on() {
+            return;
+        }
+        let t: Vec<String> = takeovers.iter().map(|(k, o, n)| format!("{k}:ser{o}->ser{n}")).collect();
+        let s = format!("draws {sizes:?} redone {redone:?} takeovers [{}]", t.join(" "));
+        let mut r = R.lock().unwrap();
+        if r.len() >= 4096 {
+            r.pop_front();
+        }
+        r.push_back((frame, sub, s));
+    }
+
+    pub fn dump(present: u64, path: &std::path::Path) {
+        if !on() {
+            return;
+        }
+        let r = R.lock().unwrap();
+        let mut s = String::new();
+        for (f, sub, t) in r.iter().filter(|x| x.0 + 6 >= present && x.0 <= present + 1) {
+            s.push_str(&format!("f{f} s{sub} {t}\n"));
+        }
+        drop(r);
+        let _ = std::fs::write(path, s);
+    }
+}
+
 /// NVN2's DrawMeshTasks*: the bound task and mesh shaders through VK_EXT_mesh_shader. Direct: `x` (`y`, `z`)
 /// workgroups. Indirect: the game's records ({count, first}, 3D {x, y, z}) are written by the GPU earlier in the same
 /// submission, so the workgroup counts are copied on the GPU into Vulkan's {x, y, z} records (outside the pass) and
@@ -2526,6 +2779,7 @@ fn end_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
             p.after_init_pass(g, sub);
         }
         passdump::pass_end(g, sub, qs);
+        pass_ring::pass_end(g, sub, qs);
         linear_rt_readback(g, sub, qs);
         // compressed targets drawn through a block alias: the texels become the blocks
         // (through a buffer: an image copy cannot name a level smaller than one block, a buffer copy can)
@@ -2608,18 +2862,37 @@ fn target_image(
     vk::SampleCountFlags,
 )> {
     let mut imgs = super::gate::lock(&g.images, 2);
+    let serial = target_set_up(g, &mut imgs, sub, t)?;
+    let im = imgs.by_serial.get(&serial)?;
+    Some((im.image, im.tf, im.extent, im.samples))
+}
+
+/// `target_image`'s work under the images' lock the caller holds: the serial whose image the write goes to (made
+/// GPU-owned, prepared in the upload command buffer when new). A caller that goes on to that image's view does so under
+/// the same hold (`attach_view_layers`).
+fn target_set_up(g: &Gpu, imgs: &mut super::image::Images, sub: &mut Sub, t: &tex_t) -> Option<u64> {
     // (the image a later segment's takeover holds now, when this use comes first in the stream: audit M1)
-    let serial = g.ensure_target(&mut imgs, t)?;
-    g.prepare_image(&mut imgs, serial, sub);
-    g.tex_gpu_written(&mut imgs, serial);
+    let serial = g.ensure_target(imgs, t)?;
+    g.prepare_image(imgs, serial, sub);
+    g.tex_gpu_written(imgs, serial);
     static WB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *WB.get_or_init(|| std::env::var("NXGFX_TEX_WB").as_deref() == Ok("1"))
         && t.l.size <= 512 << 10
     {
         sub.tex_wb.push(serial);
     }
-    let im = imgs.by_serial.get(&serial)?;
-    Some((im.image, im.tf, im.extent, im.samples))
+    Some(serial)
+}
+
+/// `NXGFX_ATTACH_ONE_LOCK` (default on; `0`: off, OOT-FLASH2): a pass's target is set up and its view taken under one
+/// hold of the images' lock. Set up under one hold and looked up again under a second, another translation lane could
+/// take the image over in between (OoT makes a new texture object over each render target's storage every frame, and
+/// the objects of two frames pass the image back and forth inside one parallel run); the second lookup then found no
+/// image, and the pass ran with that attachment left out, silently, for a frame (Fault A). With `0` each such miss is
+/// logged and noted as a fault.
+fn attach_one_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_ATTACH_ONE_LOCK").as_deref() != Ok("0"))
 }
 fn source_image(
     g: &Gpu,
@@ -2690,9 +2963,35 @@ fn attach_view_layers(
     ),
     u32,
 )> {
-    let _ = target_image(g, sub, t)?;
-    let mut imgs = super::gate::lock(&g.images, 2);
-    let serial = imgs.target_serial(t.serial);
+    let (mut imgs, serial) = if attach_one_lock() {
+        let mut imgs = super::gate::lock(&g.images, 2);
+        let serial = target_set_up(g, &mut imgs, sub, t)?;
+        (imgs, serial)
+    } else {
+        let _ = target_image(g, sub, t)?;
+        let imgs = super::gate::lock(&g.images, 2);
+        let serial = imgs.target_serial(t.serial);
+        if !imgs.by_serial.contains_key(&serial) {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let d = format!(
+                "render target ser{} ({}x{} fmt {:#x}) lost its image between its set-up and its view after present {}: \
+                 the pass runs without it (NXGFX_ATTACH_ONE_LOCK=0)",
+                t.serial,
+                t.d.width,
+                t.d.height,
+                t.d.format,
+                super::present::frames()
+            );
+            drop(imgs);
+            if n < 200 {
+                crate::vklog!("{d}");
+            }
+            super::shot::fault::note("attach-lost", &d);
+            return None;
+        }
+        (imgs, serial)
+    };
     let im = imgs.by_serial.get_mut(&serial)?;
     let lvl = v
         .filter(|v| v.bits & VW_LEVELS != 0)
@@ -2735,10 +3034,12 @@ fn attach_view_layers(
     let view = g.image_view(im, v, true)?;
     super::image::life_log(t, || {
         format!(
-            "a pass's attachment: view {:#x} of image {:#x} ({} layers)",
+            "a pass's attachment: view {:#x} of image {:#x} ({} layers) as ser{serial} in submission {} lane {}",
             vk::Handle::as_raw(view),
             vk::Handle::as_raw(im.image),
-            layers
+            layers,
+            sub.serial,
+            sub.lane
         )
     });
     Some(((view, fmt, e, samples, kind), layers))
@@ -3957,6 +4258,9 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
         g.prepare_image(&mut imgs, serial, sub);
         if let Some(im) = imgs.by_serial.get_mut(&serial) {
             if generic_typed_placeholder(im.tex.d.target, im.extent, im.layers, im.samples, want) {
+                super::image::life_log(&im.tex, || {
+                    format!("sampled as ID {id} (registered ser{reg_serial}) in submission {}: a typed placeholder", sub.serial)
+                });
                 return dummy_view(g, sub, want, storage);
             }
             let mut v = view.unwrap_or_default();
@@ -4029,6 +4333,16 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
                             vk::Handle::as_raw(view)
                         );
                     }
+                    super::image::life_log(&im.tex, || {
+                        format!(
+                            "sampled as ID {id} (registered ser{reg_serial}) in submission {} lane {}: view {:#x} of image {:#x}{}",
+                            sub.serial,
+                            sub.lane,
+                            vk::Handle::as_raw(view),
+                            vk::Handle::as_raw(im.image),
+                            if super::gate::given_up() { " (segment given up)" } else { "" }
+                        )
+                    });
                     return view;
                 }
             } else if !compatible {
@@ -6517,6 +6831,10 @@ fn bind_sets(
     dispatch: [u32; 3],
     base_instance: u32,
 ) {
+    // (diagnosis, OOT-FLASH2) `NXGFX_PAR_SERIALIZE=sets`: a parallel run's lanes build their stage sets one at a time
+    static SETS_ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = (par_serialize() == 2 && super::gate::parallel())
+        .then(|| SETS_ONE.lock().unwrap_or_else(|e| e.into_inner()));
     LAST_SETS.with(|l| l.set([(u64::MAX, 0); 6]));
     if super::lost::bindings::enabled() {
         qs.sets
@@ -9984,7 +10302,7 @@ pub fn run_segmented(
     seg_stats::SEGMENTS.fetch_add(segs.len() as u64, Relaxed);
     let t1 = std::time::Instant::now();
     let n = segs.len();
-    if translate_lanes() > 1 && n > 1 && (!rare || rare_split()) {
+    if translate_lanes() > 1 && n > 1 && (!rare || rare_split()) && par_stream_allowed() {
         let mut q = if rare {
             run_mixed(g, sub, stream, segs, child)
         } else {
@@ -10034,6 +10352,48 @@ pub fn run_segmented(
     }
     seg_stats::RUN_NS.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
     Some(park)
+}
+
+/// `NXGFX_PAR_SERIALIZE` (diagnosis, OOT-FLASH2): 1 a parallel run's segments are translated one at a time (in the
+/// lanes' order); `sets` only their stage sets are built one at a time; unset 0.
+fn par_serialize() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("NXGFX_PAR_SERIALIZE").as_deref() {
+        Ok("1") => 1,
+        Ok("sets") => 2,
+        Ok("records") => 3,
+        Ok("draws") => 4,
+        Ok("nondraws") => 5,
+        _ => 0,
+    })
+}
+
+/// `NXGFX_PAR_STREAMS=<mask>` (diagnosis, OOT-FLASH2): only the segmented streams of a frame whose place in it (0 the
+/// frame's first segmented stream, 1 the second, ...; 63 and on share bit 63) has its bit set are translated in
+/// parallel; the others take the serial segment path (`NXGFX_TRANSLATE_THREADS=1`'s). Unset: every stream.
+fn par_stream_allowed() -> bool {
+    static MASK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(mask) = *MASK.get_or_init(|| {
+        std::env::var("NXGFX_PAR_STREAMS").ok().and_then(|v| {
+            let v = v.trim();
+            match v.strip_prefix("0x") {
+                Some(h) => u64::from_str_radix(h, 16).ok(),
+                None => v.parse().ok(),
+            }
+        })
+    }) else {
+        return true;
+    };
+    // (frame, segmented streams of it so far): only the replay thread asks
+    static AT: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+    let f = super::present::frames();
+    let mut a = AT.lock().unwrap();
+    if a.0 != f {
+        *a = (f, 0);
+    }
+    let k = a.1.min(63);
+    a.1 += 1;
+    mask >> k & 1 != 0
 }
 
 /// Whether `stream` holds a record that is translated on the replay thread only (DLSS, a downsample, a depth resolve:
@@ -10182,7 +10542,18 @@ fn translate_segment(
         let rec = &stream[p..p + sz];
         super::queue::wait_diag::record(p, h.op, wq.prog[5].as_ref().map(|m| m.key));
         let t = timing.then(std::time::Instant::now);
+        // (diagnosis, OOT-FLASH2) `NXGFX_PAR_SERIALIZE=records|draws|nondraws`: those records one at a time across lanes
+        static REC_ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = gated
+            && match par_serialize() {
+                3 => true,
+                4 => is_draw(h.op),
+                5 => !is_draw(h.op),
+                _ => false,
+            };
+        let _one = one.then(|| REC_ONE.lock().unwrap_or_else(|e| e.into_inner()));
         let ok = record(g, c, wq, h.op, rec);
+        drop(_one);
         // a segment's waits were evaluated by the pre-pass (it ends where the stream parks): none parks here (audit L8)
         debug_assert!(ok, "a wait parked inside a segment");
         if let Some(t) = t {
@@ -10304,6 +10675,10 @@ mod par {
             wq.seg_mem = s.mem;
             // SAFETY: the stream outlives the job (`run` waits until no thread is inside it)
             let stream = unsafe { std::slice::from_raw_parts(job.stream.0 .0, job.stream.0 .1) };
+            // (diagnosis, OOT-FLASH2) `NXGFX_PAR_SERIALIZE=1`: one segment translated at a time, in the order the lanes
+            // get here (not the stream's): separates a race between simultaneous translations from an order effect
+            static ONE: Mutex<()> = Mutex::new(());
+            let _one = (par_serialize() == 1).then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()));
             job.run.enter(k);
             let t = std::time::Instant::now();
             let draws = translate_segment(job.g, &mut c, &mut wq, stream, s.start, s.end);
@@ -10384,17 +10759,21 @@ mod par {
         let mut later = 0u64;
         let mut last: Option<QState> = None;
         let mut gathered: Vec<Seeds> = Vec::new();
+        let mut redone: Vec<usize> = Vec::new();
+        let mut sizes: Vec<u64> = Vec::new();
         for k in 0..n {
             let Some(Own((c, wq, draws))) = job.out[k].lock().unwrap().take() else {
                 unreachable!("segment {k} of {n} was not translated");
             };
             seg_stats::LARGEST.fetch_max(draws, Relaxed);
+            sizes.push(draws);
             let s = again[k].take().unwrap();
             let (c, wq) = if job.run.stands(k, &mut later) {
                 (c, wq)
             } else {
                 // translated again from its entry state, in order (nothing else is translated now)
                 seg_stats::REDO.fetch_add(1, Relaxed);
+                redone.push(k);
                 sub.dropped.push(c);
                 let mut c = child();
                 queue::child_begin_with(&job.init, &mut c);
@@ -10434,6 +10813,7 @@ mod par {
             }
         }
         queue::child_settle(sub, &job.init);
+        super::run_ring::note(sub.frame, sub.serial, &sizes, &redone, &job.run.takeover_list());
         let last: QState = last.expect("a parallel run has segments");
         if set_seed_on() && !gathered.is_empty() {
             // newest first (the last segment's own copies stay its state's working copies)
@@ -11395,6 +11775,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                 }
             }
             barrier(g, sub);
+            pass_ring::copied(g, sub, &s, &d, dsl.mip_level, dsl.base_array_layer);
         }
         op::CLEAR_TEX => {
             end_pass(g, sub, qs);

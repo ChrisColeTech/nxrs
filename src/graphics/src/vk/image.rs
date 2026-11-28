@@ -2505,6 +2505,26 @@ impl Gpu {
             _ => 3,
         });
         life_log(t, || format!("{}: {}", how.get(), img_desc(&im)));
+        // (diagnosis, OOT-FLASH2) `NXGFX_IMG_EVENTS=1`: every image not taken over, with where it was made
+        static EV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *EV.get_or_init(|| std::env::var("NXGFX_IMG_EVENTS").as_deref() == Ok("1"))
+            && how.get() != "taken over from an older object"
+        {
+            crate::vklog!(
+                "image event: ser{} {} at present {} ({}x{}x{} fmt {:#x} at {:#x} +{:#x}; parallel {}): {}",
+                t.serial,
+                how.get(),
+                super::present::frames(),
+                t.d.width,
+                t.d.height,
+                t.d.depth,
+                t.d.format,
+                t.mem as u64,
+                t.l.size,
+                super::gate::parallel(),
+                img_desc(&im)
+            );
+        }
         if !t.mem.is_null() {
             // textures of sparse virtual pools are checked through their pages, not by address (a 5.8 GB terrain
             // array in this map made every CPU write scan every image: Mario Kart World's first frame took 76 s)
