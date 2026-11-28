@@ -54,4 +54,83 @@ Also found: `build_dmsh_xlate.ps1`'s default `-Commit` is `7ebb76ed`, while CI (
 
 ## Results
 
-(written as the work lands)
+### The operation table (settled; upstream's fix is wrong for two of MKW's three masks)
+
+SM86 FSWZADD: quad lane k (0 top left, 1 top right, 2 bottom left, 3 bottom right) takes the code in mask bits
+`6-2k..7-2k` (**lane 0 in the high bits**), and the codes are **0 `a + c`, 1 `a - c`, 2 `c - a`, 3 `c`**.
+
+| source | what it says |
+|---|---|
+| nvdisasm (CUDA 13.0), raw SM86 words disassembled here | mask 1 prints `PPPPPPPN`, 2 `PPPPPPNP`, 3 `PPPPPPZP`: per lane, the signs of a and c; the low bits are the last pair |
+| NVIDIA's SM86 description (`build/tools/sm86/sm_86_instructions.txt:1348`, type `NP`) against its legacy `PNWord` (`:1134`) | the same lane positions, codes 1 and 2 named the other way round |
+| Mesa NAK `sm70_encode.rs` (`OpFSwzAdd`) | `ops[i]` at bits `(3 - i) * 2` (lane 0 high), `SubLeft` (`srcs[0] - srcs[1]`) = 1, `SubRight` = 2; conformant driver, derivatives built this way |
+| Mesa nouveau `nv50_ir_emit_gv100.cpp` `emitFSWZADD` over `QUADOP(UL, UR, LL, LR)` (UL in bits 6-7) | "NP/PN swapped vs SM60": the same table |
+| MKW's own programs (nvdisasm on the exported code) | `0x66` `PNNPPNNP` with Ra = `SHFL.BFLY 1` of Rc: ddx needs `a - c` in lanes 0/2, `c - a` in 1/3, which is the string read lane 0 first. `0x5a` `PNPNNPNP` with `SHFL.BFLY 2`: ddy, same reading. `0xeb` `ZPNPNPZP` with Ra = quad lane 0's value (`SHFL.IDX 0`); lanes 1 and 2 are read back (`SHFL.IDX 1`, `2`) as ddx / ddy, so they need `c - a` |
+
+Ryujinx's `SwizzleAdd` (what nxrs emits) implements Maxwell's order: lane k in bits `2k..2k+1`, codes 1 `c - a`,
+2 `a - c`. On a mask whose lane fields mirror with codes 1 and 2 exchanged (`0x66`, `0x5a`: every ddx / ddy NVIDIA's
+compiler and NAK emit) that gives the same result as the hardware, so those were right. On `0xeb` (lanes 1 and 2 hold
+code 2 in either lane order) it gave `a - c`: **ddx and ddy with their sign flipped**. mkw-recomp `1bd32ff` exchanged
+codes 1 and 2 without moving the lanes: that fixes `0xeb` and negates `0x66` / `0x5a` (20 programs). Its "replays as
+before" is explained below: the sign does not reach MKW's picture in either case.
+
+### Fix
+
+`src/shaders/tools/dmsh_xlate.patch`: `AFswzadd` (`InstEmitAmpereAlu.cs`) passes `AFswzaddMaxwellMask(mask)` to
+`FPSwizzleAdd`: each lane's field moved from bits `6-2k` to `2k`, codes 1 and 2 exchanged. Ampere only (Maxwell
+programs keep their table). `Program.cs` untouched, so `--source-sha` stays `e11dc43d4ddc5b58` (CI's `XLATE_SHA`); the
+executable's hash changes. The patch applies to both nxnative pins (`e4b0d9b`, `7ebb76ed`).
+
+### Tests
+
+`src/shaders/tests/fswzadd.rs` (opt-in, it runs the translator): a synthetic SM86 compute program (`S2R`, `I2FP`,
+`FSWZADD R2, R0, R1, mask`, `STS`, `EXIT`, encodings from MKW's programs) through `prebuild::translate_one`
+(dmsh_xlate + spirv-val); the test reads the swizzle-add's two operand tables and the mask constant from the module
+and checks every lane's factors against the hardware table, for masks `0x00 0x55 0xaa 0xff` (each code in every lane),
+`0x1b 0xe4 0x2d` (lanes told apart) and MKW's `0x66 0x5a 0xeb`.
+
+    $env:NXSHADERS_XLATE = "<tool>"; cargo test --release -p shaders --test fswzadd -- --ignored
+
+Shipped tool and a rebuilt baseline: fail (codes 1 / 2 and the code-3 lanes wrong; `0x66` / `0x5a` pass). Fixed tool
+(both pins): pass. `cargo test --release -p shaders`: all pass (86 + 2).
+
+### Offline proof on Mario Kart World (no game run)
+
+- `nxshaders export --arch sm86`, then a scan of every 16-byte instruction for opcode `0x822`: **37 programs, 102
+  FSWZADD**, all pixel shaders, masks `0x66` (47), `0xeb` (40), `0x5a` (15). The 20 programs with only `0x66` / `0x5a`
+  are unchanged by the fix; **17 programs use `0xeb`**.
+- `nxshaders prebuild` of the whole game three times into the scratchpad: the shipped tool (`bin 7a28092f`), a baseline
+  rebuilt from `7ebb76ed` + the old patch (`bin a85dea46`) and the fix (`bin fea91dfa`). Shipped vs baseline: 0 of
+  11,609 modules differ. Baseline vs fix: **exactly the 17 `0xeb` programs differ**, each by its mask constant
+  (`OpConstant %uint 235` -> `215`, i.e. `0xeb` -> `0xd7`). All 11,609 modules spirv-val clean (vulkan1.3) in every
+  run; the 17 re-validated alone.
+- The 17 keys, all from `/Effect/static.Nin_Ounce_NVN2.esetb.byml.zs` (particle effects):
+  `038b2da53e9d22d6 0d1dbf36bd33d16c 17cf06934267fdf8 1a24991ad377293d 1c69cb474981e944 22f1b39147dc372d
+  3a3d70feef5fa6d7 4b8b719a99387631 500d8813d8143dc8 87610a145088e703 87d7ef2f34ad4fa3 96170166691210c7
+  a6b147a74caa4042 b171fed7b323ee7c b5305c57e16df8ae d358cf3b0968151c ef7c2a88765921c6`.
+  Seven of them (`038b…`, `17cf…`, `1a24…`, `1c69…`, `500d…`, `d358…`, `ef7c…`) appear in the pipeline lines of
+  earlier MKW runs' `run.log` (`build/play/20261125-*`).
+- **What the picture will show: nothing.** In all 17 the flipped values feed only `|ddx| + |ddy|` (the programs pick,
+  per pixel, whichever of two texture coordinates, an `atan`-based one or its `fract`, changes less across the quad:
+  the usual fix for the seam of a polar mapping), so the sign cancels. The fix makes the translation exact; it is not
+  a visible MKW change. No other MKW program uses FSWZADD.
+
+### For the lead (after merge)
+
+1. Rebuild the tool: `pwsh src/shaders/tools/build_dmsh_xlate.ps1` (pin `7ebb76ed`, into `build\tools\dmsh_xlate`),
+   then `scripts/build/build.ps1` so `dist\nxrs\nxrs-engine\tools\dmsh_xlate.exe` is the new one.
+2. Relink MKW (`dist\nxrs\nxrs.exe --select-title "Mario Kart World" --build`). The prebuild's chain key includes the
+   executable's hash, so every module is translated again (about 8 minutes of translate + validate here); nothing
+   else needs deleting. Live translations (`live/`) are used only for keys missing from the build, and the 17 are not.
+3. Check: `Mario Kart World_data\shaders\manifest.tsv` line 2 names the new `bin` hash, and
+   `spirv-dis spv\038b2da53e9d22d6.spv` shows `OpConstant %uint 215` where it showed 235. In the game, a run with
+   `--diag pipeline` should compile the seven keys above without a red line; no picture change is expected.
+
+### Found on the way (not changed)
+
+The shipped `build\tools\dmsh_xlate\dmsh_xlate.exe` is the `7ebb76ed` build (its output equals a rebuild from that
+pin, module for module), but CI (`ci.yml`, `release.yml`: `NXNATIVE_XLATE`) and `build/tools/dmsh_xlate_src` are
+`e4b0d9b`. The two translate MKW differently: an `e4b0d9b` build (with this fix) differs from the shipped tool on
+10,343 of 11,609 modules (e.g. `00003eca0d463706`: 1,143 ids against 523, extra integer-float bit tricks). A release
+built by CI therefore ships a different translator from the one the games here were checked with. Either CI's pin
+moves to `7ebb76ed` or the script's default moves back; that is a lead / owner choice, outside this wave.
