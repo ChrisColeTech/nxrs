@@ -4,6 +4,7 @@
 //! (by linear-memory address), the read-backs it owes host-visible memory, and the values to signal when done. One
 //! ring packet (`op::SUBMIT_BEGIN`) carries the whole submission; objects it needs are created by packets before it.
 
+use super::bind::{take_dynamic, twin_for, Twin, DYN_UNIFORMS};
 use super::cmd::{Attachment, Cmd, Dyn};
 use super::fmt;
 use super::obj::{self, objs, op, Desc, Objs, Pipeline};
@@ -54,7 +55,8 @@ struct Cache {
 /// when a new layout is made.
 #[derive(Hash)]
 enum LayEnt {
-    Buffer(u32, u32, &'static str),
+    /// type, dynamic offset (WEB-W10e: `DYN_UNIFORMS`)
+    Buffer(u32, u32, &'static str, bool),
     /// sample type, view dimension, multisampled
     Texture(u32, u32, &'static str, &'static str, bool),
     /// access, format, view dimension
@@ -65,7 +67,9 @@ enum LayEnt {
 impl LayEnt {
     fn json(&self) -> serde_json::Value {
         match *self {
-            LayEnt::Buffer(b, v, ty) => serde_json::json!({ "binding": b, "visibility": v, "buffer": { "type": ty } }),
+            LayEnt::Buffer(b, v, ty, dynamic) => {
+                serde_json::json!({ "binding": b, "visibility": v, "buffer": { "type": ty, "hasDynamicOffset": dynamic } })
+            }
             LayEnt::Texture(b, v, st, dim, multi) => serde_json::json!({ "binding": b, "visibility": v,
                 "texture": { "sampleType": st, "viewDimension": dim, "multisampled": multi } }),
             LayEnt::StorageTexture(b, v, access, format, dim) => serde_json::json!({ "binding": b, "visibility": v,
@@ -290,10 +294,14 @@ impl DsAtt {
     }
 }
 
+/// Groups 0-2's dynamic offsets (by binding, `DYN_UNIFORMS` at most) and how many of them.
+type DynOffs = [([u32; DYN_UNIFORMS], u8); 3];
+
 #[derive(Default, Clone, PartialEq)]
 struct Bound {
     pipe: u32,
     groups: [u32; 4],
+    dynoffs: DynOffs,
     g3: (u32, u32, u32),
     vb: Vec<(u32, u32, u64, u64)>,
     ib: (u32, u32, u64),
@@ -325,6 +333,9 @@ struct Rs<'a> {
     last_uni: Option<([u8; 128], [u8; 16], [u32; 64], (u32, u32, u32))>,
     /// WEB-W10d: the bytes each storage binding of the groups being resolved was rounded down by (`wgsl::soff_slot`)
     soff: [u32; 64],
+    /// WEB-W10e: the dynamic offsets of the groups being resolved, and the dynamic uniforms the layout has left
+    dynoffs: DynOffs,
+    dyn_left: usize,
     /// WEB-W10d: compute storage bindings left out of the groups being resolved, read through another: (its module
     /// name, the other's)
     alias: Vec<(String, String)>,
@@ -365,6 +376,8 @@ impl<'a> Rs<'a> {
             bound: Bound::default(),
             last_uni: None,
             soff: [0; 64],
+            dynoffs: Default::default(),
+            dyn_left: DYN_UNIFORMS,
             alias: Vec::new(),
         }
     }
@@ -826,6 +839,8 @@ impl<'a> Rs<'a> {
         let mut entries: Vec<GrpEnt> = Vec::new();
         // WEB-W10d: the entries of writable storage buffers (clip_aliasing)
         let mut writable: Vec<usize> = Vec::new();
+        // WEB-W10e: the entries of uniforms with a dynamic offset
+        let mut dynamic_at: Vec<usize> = Vec::new();
         // storage buffers bound so far: (buffer, offset, module name, writable)
         let mut seen: Vec<(u32, u64, String, bool)> = Vec::new();
         // first pass: textures decide whether their paired samplers must be non-filtering
@@ -845,7 +860,13 @@ impl<'a> Rs<'a> {
                     } else {
                         "storage"
                     };
-                    layout.push(LayEnt::Buffer(b.binding, *vis, ty));
+                    // the layout's first uniforms take dynamic offsets (decided by position only: the layout is the
+                    // same for every draw of these bindings)
+                    let dynamic = uniform && self.dyn_left > 0;
+                    if dynamic {
+                        self.dyn_left -= 1;
+                    }
+                    layout.push(LayEnt::Buffer(b.binding, *vis, ty, dynamic));
                     let (id, off, size) = match desc {
                         Desc::Buf { buf, off, range } => {
                             let bsize = self.o.buf.get(&buf).map_or(0, |x| x.size);
@@ -893,8 +914,8 @@ impl<'a> Rs<'a> {
                             None => red_once(&format!("a storage buffer at an offset WebGPU cannot bind (group {g} binding {})", b.binding)),
                         }
                     }
-                    let name = format!("s{}b{}", b.set, b.binding);
                     if compute && !uniform {
+                        let name = format!("s{}b{}", b.set, b.binding);
                         // WEB-W10d: a compute module given one storage buffer at two bindings (or two buffers inside
                         // one 256-byte block): WebGPU refuses two writable bindings over the same bytes, so the second
                         // binding is left out and the module reads it through the first (cs_alias); its offset slot
@@ -908,6 +929,9 @@ impl<'a> Rs<'a> {
                     }
                     if ty == "storage" {
                         writable.push(entries.len());
+                    }
+                    if dynamic {
+                        dynamic_at.push(entries.len());
                     }
                     entries.push(GrpEnt::Buffer(b.binding, id, off, size));
                 }
@@ -995,6 +1019,24 @@ impl<'a> Rs<'a> {
             entries.push(GrpEnt::Sampler(b.binding, id));
         }
         clip_aliasing(&mut entries, &writable);
+        // the dynamic uniforms' offsets go to setBindGroup (in binding order, as the entries are); the group binds them
+        // at 0
+        let mut offs = [0u64; DYN_UNIFORMS];
+        let n = dynamic_at.len().min(DYN_UNIFORMS);
+        for (k, &i) in dynamic_at.iter().take(n).enumerate() {
+            if let GrpEnt::Buffer(_, _, off, _) = entries[i] {
+                if off > u32::MAX as u64 {
+                    red_once("a uniform buffer at an offset past 4 GiB: its dynamic offset is wrong");
+                }
+                offs[k] = off;
+            }
+        }
+        self.dynoffs[g as usize] = take_dynamic(&mut offs[..n], &[0, 1, 2, 3, 4][..n]);
+        for &i in dynamic_at.iter().take(n) {
+            if let GrpEnt::Buffer(_, _, off, _) = &mut entries[i] {
+                *off = 0;
+            }
+        }
         // WEB-W8: the caches are keyed by the entries' plain values; JSON is written only for a layout or group not
         // seen before (building and printing JSON for every draw's groups was most of the web replay's "sets" time)
         let lkey = h64(|h| layout.hash(h));
@@ -1040,6 +1082,8 @@ impl<'a> Rs<'a> {
         let mut bgl = [eb; 3];
         let mut bg = [eg; 3];
         self.soff = [0; 64];
+        self.dynoffs = Default::default();
+        self.dyn_left = DYN_UNIFORMS;
         self.alias.clear();
         for g in 0..3 {
             if let Some((l, b)) = self.group(compute, stages, g) {
@@ -1090,10 +1134,15 @@ impl<'a> Rs<'a> {
     fn set_groups(&mut self, bg: [u32; 3], uni: (u32, u32, u32)) {
         let g3 = cache().g3_bg;
         for (i, &b) in bg.iter().enumerate() {
-            if self.bound.groups[i] != b {
+            let offs = self.dynoffs[i];
+            if self.bound.groups[i] != b || self.bound.dynoffs[i] != offs {
                 self.bound.groups[i] = b;
+                self.bound.dynoffs[i] = offs;
                 self.put(op::SET_BIND_GROUP, |p| {
-                    p.u32(i as u32).u32(b).u32(0);
+                    p.u32(i as u32).u32(b).u32(offs.1 as u32);
+                    for &o in &offs.0[..offs.1 as usize] {
+                        p.u32(o);
+                    }
                 });
             }
         }
@@ -1809,29 +1858,6 @@ fn dummy_texture(dim: &'static str, sample: &'static str, multi: bool) -> u32 {
     view
 }
 
-/// How a sampler's twin differs from it: nearest filtering, and `compare` added (`Some(true)`: as `always`) or taken
-/// away (`Some(false)`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Twin {
-    nearest: bool,
-    compare: Option<bool>,
-}
-
-/// The twin a sampler needs for a binding WebGPU types `ty` ("comparison", "filtering", "non-filtering"); None: the
-/// sampler itself fits. WebGPU refuses a sampler whose comparison differs from the binding's (WEB-W10e: MK8D's race
-/// binds a sampler without depth compare where its shadow lookup compares, `Non-comparison sampler ... incompatible
-/// with comparison sampler binding`, from 229 s every frame's group refused) and a filtering sampler for a texture it
-/// cannot filter. A Vulkan Dref lookup through a sampler without compare is undefined (the hardware returns the
-/// texel); WebGPU can only compare, so the twin compares `always` (the lookup reads as lit).
-fn twin_for(compares: bool, ty: &str) -> Option<Twin> {
-    let t = match ty {
-        "comparison" => Twin { nearest: false, compare: (!compares).then_some(true) },
-        "non-filtering" => Twin { nearest: true, compare: compares.then_some(false) },
-        _ => Twin { nearest: false, compare: compares.then_some(false) },
-    };
-    (t != Twin { nearest: false, compare: None }).then_some(t)
-}
-
 /// A sampler's twin (`twin_for`), made once per (sampler, kind).
 fn sampler_twin(id: u32, t: Twin) -> u32 {
     let mut c = cache();
@@ -1848,24 +1874,6 @@ fn sampler_twin(id: u32, t: Twin) -> u32 {
     obj::json(op::SAMPLER, &j);
     c.twins.insert((id, t), s);
     s
-}
-
-#[cfg(test)]
-mod twin_tests {
-    use super::{Twin, twin_for};
-
-    #[test]
-    fn a_sampler_takes_the_comparison_its_binding_has() {
-        // MK8D's race: no compare where the shader compares -> a twin comparing 'always'
-        assert_eq!(twin_for(false, "comparison"), Some(Twin { nearest: false, compare: Some(true) }));
-        assert_eq!(twin_for(true, "comparison"), None);
-        // a comparing sampler where the shader samples plainly: the twin without compare
-        assert_eq!(twin_for(true, "filtering"), Some(Twin { nearest: false, compare: Some(false) }));
-        assert_eq!(twin_for(false, "filtering"), None);
-        // a texture WebGPU cannot filter: nearest, and never comparing
-        assert_eq!(twin_for(false, "non-filtering"), Some(Twin { nearest: true, compare: None }));
-        assert_eq!(twin_for(true, "non-filtering"), Some(Twin { nearest: true, compare: Some(false) }));
-    }
 }
 
 fn factor(f: vk::BlendFactor) -> &'static str {
