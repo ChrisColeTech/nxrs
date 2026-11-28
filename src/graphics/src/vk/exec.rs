@@ -1979,6 +1979,47 @@ pub mod pass_ring {
     }
 }
 
+/// `NXGFX_RUN_RING=1` (diagnosis, OOT-FLASH2): the parallel runs' joins: per run, the frame, the submission, each
+/// segment's draws and the segments translated again at the join (gave up, or overlapped an older segment's change);
+/// a fault capture writes the frames around it to `fault-NN-runs.txt`.
+pub mod run_ring {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    static R: Mutex<VecDeque<(u64, u64, String)>> = Mutex::new(VecDeque::new());
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NXGFX_RUN_RING").as_deref() == Ok("1"))
+    }
+
+    pub fn note(frame: u64, sub: u64, sizes: &[u64], redone: &[usize], takeovers: &[(usize, u64, u64)]) {
+        if !on() {
+            return;
+        }
+        let t: Vec<String> = takeovers.iter().map(|(k, o, n)| format!("{k}:ser{o}->ser{n}")).collect();
+        let s = format!("draws {sizes:?} redone {redone:?} takeovers [{}]", t.join(" "));
+        let mut r = R.lock().unwrap();
+        if r.len() >= 4096 {
+            r.pop_front();
+        }
+        r.push_back((frame, sub, s));
+    }
+
+    pub fn dump(present: u64, path: &std::path::Path) {
+        if !on() {
+            return;
+        }
+        let r = R.lock().unwrap();
+        let mut s = String::new();
+        for (f, sub, t) in r.iter().filter(|x| x.0 + 6 >= present && x.0 <= present + 1) {
+            s.push_str(&format!("f{f} s{sub} {t}\n"));
+        }
+        drop(r);
+        let _ = std::fs::write(path, s);
+    }
+}
+
 /// NVN2's DrawMeshTasks*: the bound task and mesh shaders through VK_EXT_mesh_shader. Direct: `x` (`y`, `z`)
 /// workgroups. Indirect: the game's records ({count, first}, 3D {x, y, z}) are written by the GPU earlier in the same
 /// submission, so the workgroup counts are copied on the GPU into Vulkan's {x, y, z} records (outside the pass) and
@@ -10558,17 +10599,21 @@ mod par {
         let mut later = 0u64;
         let mut last: Option<QState> = None;
         let mut gathered: Vec<Seeds> = Vec::new();
+        let mut redone: Vec<usize> = Vec::new();
+        let mut sizes: Vec<u64> = Vec::new();
         for k in 0..n {
             let Some(Own((c, wq, draws))) = job.out[k].lock().unwrap().take() else {
                 unreachable!("segment {k} of {n} was not translated");
             };
             seg_stats::LARGEST.fetch_max(draws, Relaxed);
+            sizes.push(draws);
             let s = again[k].take().unwrap();
             let (c, wq) = if job.run.stands(k, &mut later) {
                 (c, wq)
             } else {
                 // translated again from its entry state, in order (nothing else is translated now)
                 seg_stats::REDO.fetch_add(1, Relaxed);
+                redone.push(k);
                 sub.dropped.push(c);
                 let mut c = child();
                 queue::child_begin_with(&job.init, &mut c);
@@ -10608,6 +10653,7 @@ mod par {
             }
         }
         queue::child_settle(sub, &job.init);
+        super::run_ring::note(sub.frame, sub.serial, &sizes, &redone, &job.run.takeover_list());
         let last: QState = last.expect("a parallel run has segments");
         if set_seed_on() && !gathered.is_empty() {
             // newest first (the last segment's own copies stay its state's working copies)
