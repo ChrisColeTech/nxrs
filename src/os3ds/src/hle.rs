@@ -126,6 +126,9 @@ pub struct AptState {
     pub last_signaled: u32,
     /// is an APT parameter (the initial wakeup) waiting for ReceiveParameter
     pub parameter_pending: bool,
+    /// the application's last ReplySleepQuery answer (0 reject, 1 accept, 2 later), which the
+    /// applet manager consults when the system asks to sleep (3DS-W5b)
+    pub sleep_reply: Option<u32>,
 }
 
 impl Default for AptState {
@@ -139,6 +142,7 @@ impl Default for AptState {
             preparation: 0,
             last_signaled: 0,
             parameter_pending: true,
+            sleep_reply: None,
         }
     }
 }

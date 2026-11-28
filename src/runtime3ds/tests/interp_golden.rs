@@ -107,6 +107,35 @@ fn arm_tst_and_teq_write_no_register() {
     assert_eq!(machine.ctx.z, 1);
 }
 
+/// 3DS-W5b: an immediate LSR #0 / ASR #0 is a shift by 32 (it was taken for a shift by 1), in
+/// data processing, in register-offset addressing and in Thumb
+#[test]
+fn shifts_by_immediate_zero_mean_thirty_two() {
+    let mut machine = setup();
+    run_arm(
+        &mut machine,
+        &[
+            0xE3A0_1102, // mov r1, #0x80000000
+            0xE1B0_2021, // movs r2, r1, lsr #32    ; 0, carry = bit 31
+            0xE1A0_3041, // mov r3, r1, asr #32     ; 0xFFFFFFFF
+            0xE3A0_5055, // mov r5, #0x55
+            0xE580_5000, // str r5, [r0]
+            0xE790_4021, // ldr r4, [r0, r1, lsr #32] ; offset 0
+            0xE12F_FF1E, // bx lr
+        ],
+    );
+    assert_eq!(machine.ctx.r[2], 0);
+    assert_eq!(machine.ctx.c, 1, "the carry out is bit 31");
+    assert_eq!(machine.ctx.r[3], 0xFFFF_FFFF);
+    assert_eq!(machine.ctx.r[4], 0x55);
+    let mut machine = setup();
+    machine.ctx.r[1] = 0x8000_0000;
+    // lsrs r2, r1, #32 ; asrs r3, r1, #32 ; bx lr  (Thumb: imm5 = 0)
+    run_thumb(&mut machine, &[0x080A, 0x100B, 0x4770]);
+    assert_eq!(machine.ctx.r[2], 0);
+    assert_eq!(machine.ctx.r[3], 0xFFFF_FFFF);
+}
+
 /// shifts: immediate forms with carry outs, register-controlled amounts, rrx
 #[test]
 fn arm_shifts_and_carry() {

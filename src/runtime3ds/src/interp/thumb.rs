@@ -158,11 +158,13 @@ fn shift_imm(ctx: &mut Context, address: u32, hw: u16) -> Step {
     let rm = (hw >> 3 & 0x7) as usize;
     let rd = (hw & 0x7) as usize;
     let value = ctx.r[rm];
+    // 3DS-W5b: Thumb LSR #0 / ASR #0 encode a shift by 32 (they were taken for 1)
+    let wide = if amount == 0 { 32 } else { amount };
     let (result, carry) = match op {
         0 if amount == 0 => (value, ctx.c != 0),
         0 => shift_value(value, &Shift { kind: ShiftKind::Lsl, amount, by_register: false }, ctx.c != 0, amount),
-        1 => shift_value(value, &Shift { kind: ShiftKind::Lsr, amount: amount.max(1), by_register: false }, ctx.c != 0, amount.max(1)),
-        _ => shift_value(value, &Shift { kind: ShiftKind::Asr, amount: amount.max(1), by_register: false }, ctx.c != 0, amount.max(1)),
+        1 => shift_value(value, &Shift { kind: ShiftKind::Lsr, amount: wide, by_register: false }, ctx.c != 0, wide),
+        _ => shift_value(value, &Shift { kind: ShiftKind::Asr, amount: wide, by_register: false }, ctx.c != 0, wide),
     };
     ctx.r[rd] = result;
     ctx.n = (result >> 31 != 0) as u8;

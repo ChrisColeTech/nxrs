@@ -21,6 +21,8 @@ pub const GLANCE_PARAMETER: u32 = 0x000E;
 pub const CANCEL_PARAMETER: u32 = 0x000F;
 pub const GET_PREPARATION_STATE: u32 = 0x0013;
 pub const SET_PREPARATION_STATE: u32 = 0x0014;
+pub const REPLY_SLEEP_QUERY: u32 = 0x003E;
+pub const REPLY_SLEEP_NOTIFICATION_COMPLETE: u32 = 0x003F;
 pub const NOTIFY_TO_WAIT: u32 = 0x0043;
 pub const GET_SHARED_FONT: u32 = 0x0044;
 pub const GET_PROGRAM_ID: u32 = 0x0058;
@@ -157,6 +159,21 @@ pub fn command(host: &Host, process: &Process3ds, tls: u32, request: &Request) -
             host.state.lock().unwrap().apt.preparation = request.word(0);
             Reply::ok()
         }
+        REPLY_SLEEP_QUERY => {
+            // 3dbrew APT:ReplySleepQuery (0x003E0080): AppID, reply (0 reject, 1 accept, 2
+            // later). The applet manager keeps the answer for the next sleep request (Azahar
+            // records it the same way); no sleep query is pending headless, so nothing else moves
+            let reply = request.word(1);
+            host.state.lock().unwrap().apt.sleep_reply = Some(reply);
+            host.say(format!("apt: ReplySleepQuery appID {:#x} reply {reply}", request.word(0)));
+            Reply::ok()
+        }
+        REPLY_SLEEP_NOTIFICATION_COMPLETE => {
+            // 3dbrew APT:ReplySleepNotificationComplete (0x003F0040): AppID; the title is done
+            // with a sleep it was told about. With no sleep in progress there is nothing to finish.
+            host.say(format!("apt: ReplySleepNotificationComplete appID {:#x}", request.word(0)));
+            Reply::ok()
+        }
         NOTIFY_TO_WAIT => Reply::ok(),
         GET_SHARED_FONT => {
             // a zero page for now: W4 owns the font. The map address is ours to pick, outside the
@@ -253,6 +270,26 @@ mod tests {
         command(&host, &process, 0, &request(INITIALIZE, vec![0x300, 0]));
         let reply = command(&host, &process, 0, &request(GET_APPLET_MAN_INFO, vec![0]));
         assert_eq!(reply.words, vec![R_OK, 0, 0x300, 0x101, 0x300]);
+    }
+
+    /// 3DS-W5b: an application starts with the Wakeup parameter pending and nothing in the
+    /// notification slot: the notification event stays unsignaled (a poll on it times out) while
+    /// the parameter event is ready, InquireNotification answers none, and a ReplySleepQuery is
+    /// kept for the applet manager
+    #[test]
+    fn the_notification_event_is_quiet_until_a_notification_exists() {
+        let host = Host::new(std::env::temp_dir(), Vec::new());
+        let (_memory, process) = process();
+        let init = command(&host, &process, 0, &request(INITIALIZE, vec![0x300, 0]));
+        let (notification, parameter) = (init.words[2], init.words[3]);
+        assert!(!process.try_acquire(notification, 0), "no notification is queued at start");
+        assert!(process.try_acquire(parameter, 0), "the Wakeup parameter is");
+        let inquire = command(&host, &process, 0, &request(INQUIRE_NOTIFICATION, vec![0x300]));
+        assert_eq!(inquire.words, vec![R_OK, 0]);
+        let reply = command(&host, &process, 0, &request(REPLY_SLEEP_QUERY, vec![0x300, 1]));
+        assert_eq!(reply.words[0], R_OK);
+        assert_eq!(host.state.lock().unwrap().apt.sleep_reply, Some(1));
+        assert!(host.gaps().is_empty(), "{:?}", host.gaps());
     }
 
     #[test]

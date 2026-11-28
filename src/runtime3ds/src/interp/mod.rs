@@ -240,8 +240,8 @@ fn trace(ctx: &Context, address: u32) {
     if (lo..hi).contains(&address) && LINES.fetch_add(1, Ordering::Relaxed) < 4000 {
         let r = &ctx.r;
         eprintln!(
-            "trace {address:#x}: r0 {:x} r1 {:x} r2 {:x} r3 {:x} r4 {:x} r5 {:x} r6 {:x} r7 {:x} r8 {:x} sp {:x} nzcv {}{}{}{}",
-            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[13], ctx.n, ctx.z, ctx.c, ctx.v
+            "trace {address:#x}: r0 {:x} r1 {:x} r2 {:x} r3 {:x} r4 {:x} r5 {:x} r6 {:x} r7 {:x} r8 {:x} sp {:x} lr {:x} nzcv {}{}{}{}",
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[13], r[14], ctx.n, ctx.z, ctx.c, ctx.v
         );
     }
 }

@@ -301,10 +301,14 @@ fn data_processing(ctx: &mut Context, address: u32, opcode: u32, log: &mut dyn M
             }
         } else {
             let amount = opcode >> 7 & 0x1F;
+            // 3DS-W5b: LSR #0 and ASR #0 encode a shift by 32 (ARM ARM A5.1.7/A5.1.9); this
+            // took them for 1, and Sonic's CRILAYLA bit reader (`lsr rX, rY, #32` forms)
+            // decompressed garbage whenever a slice resumed in the interpreter
+            let wide = if amount == 0 { 32 } else { amount };
             match opcode >> 5 & 3 {
                 0 => Shift { kind: ShiftKind::Lsl, amount, by_register: false },
-                1 => Shift { kind: ShiftKind::Lsr, amount: amount.max(1), by_register: false },
-                2 => Shift { kind: ShiftKind::Asr, amount: amount.max(1), by_register: false },
+                1 => Shift { kind: ShiftKind::Lsr, amount: wide, by_register: false },
+                2 => Shift { kind: ShiftKind::Asr, amount: wide, by_register: false },
                 _ if amount == 0 => Shift { kind: ShiftKind::Rrx, amount: 0, by_register: false },
                 _ => Shift { kind: ShiftKind::Ror, amount, by_register: false },
             }
@@ -551,10 +555,12 @@ fn register_transfer_word_byte(ctx: &mut Context, mem: &Memory, address: u32, op
     let rm = (opcode & 0xF) as usize;
     let value = reg_read(ctx, rm, address, false);
     let amount = opcode >> 7 & 0x1F;
+    // LSR #0 / ASR #0 encode 32 (as in data processing)
+    let wide = if amount == 0 { 32 } else { amount };
     let shift = match opcode >> 5 & 3 {
         0 => Shift { kind: ShiftKind::Lsl, amount, by_register: false },
-        1 => Shift { kind: ShiftKind::Lsr, amount: amount.max(1), by_register: false },
-        2 => Shift { kind: ShiftKind::Asr, amount: amount.max(1), by_register: false },
+        1 => Shift { kind: ShiftKind::Lsr, amount: wide, by_register: false },
+        2 => Shift { kind: ShiftKind::Asr, amount: wide, by_register: false },
         _ if amount == 0 => Shift { kind: ShiftKind::Rrx, amount: 0, by_register: false },
         _ => Shift { kind: ShiftKind::Ror, amount, by_register: false },
     };
