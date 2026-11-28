@@ -309,52 +309,42 @@ pub(crate) struct CiaExecutable {
     pub content_cbc: bool,
 }
 
-/// where a .cia's exe content starts
-/// header, certs, ticket, TMD and contents each start on 64 bytes, contents follow in TMD record order (those in the header's bitmap)
-fn cia_executable(
-    header: &[u8],
-    mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, Error>,
-) -> Result<CiaExecutable, Error> {
-    let align = |n: u64| n.next_multiple_of(0x40);
-    let bitmap = read(0x20, 0x2000)?;
-    let tmd_offset = align(
-        align(align(CIA_HEADER_SIZE as u64) + u32_at(header, 0x08) as u64)
-            + u32_at(header, 0x0C) as u64,
-    );
-    let contents = align(tmd_offset + u32_at(header, 0x10) as u64);
-    let tmd = read(tmd_offset, u32_at(header, 0x10) as usize)?;
-    let be16 = |at: usize| u16::from_be_bytes([tmd[at], tmd[at + 1]]);
-    let be64 = |at: usize| u64::from_be_bytes(tmd[at..at + 8].try_into().unwrap());
-    // signature size depends on its type, padded to 64 bytes
-    let signature = match u32::from_be_bytes(tmd[..4].try_into().unwrap()) & 0xFFFF {
-        0x0000 | 0x0003 => 0x240,
-        0x0001 | 0x0004 => 0x140,
-        0x0002 | 0x0005 => 0x80,
-        _ => return error("the .cia's TMD has an unknown signature"),
-    };
-    let title_id = be64(signature + 0x4C);
+/// where a .cia's exe content starts: the one CIA walker (`cia3ds::CiaFormat::parse_layout`, which
+/// the decrypting source also uses), so both agree on every signature type and content order;
+/// a short or damaged header/TMD is an error, never a panic
+fn cia_executable(blob: &Blob) -> Result<CiaExecutable, Error> {
+    let head = blob.read_at(0, 0x20.min(blob.size))?;
+    let refused = |e: cia3ds::CiaError| Error(format!("the .cia cannot be read: {e}"));
+    let prefix_len = cia3ds::CiaFormat::prefix_len(&head).map_err(refused)?;
+    if prefix_len > blob.size {
+        return error(format!(
+            "the .cia is cut short: its header and TMD need 0x{prefix_len:X} bytes, the file has 0x{:X}",
+            blob.size
+        ));
+    }
+    let prefix = blob.read_at(0, prefix_len)?;
+    // the title id first, so an update or DLC .cia is named before any content check
+    let (tmd_offset, tmd_size) = cia3ds::CiaFormat::tmd_section(&prefix).map_err(refused)?;
+    let tmd = prefix
+        .get(tmd_offset as usize..(tmd_offset + tmd_size) as usize)
+        .ok_or_else(|| Error("the .cia's TMD does not fit its header".into()))?;
+    let (title_id, _) = cia3ds::cia::parse_tmd(tmd).map_err(refused)?;
     match title_id >> 32 {
         0x0004_000E => return error("this .cia is an update, not a game"),
         0x0004_008C => return error("this .cia is downloadable content, not a game"),
         _ => {}
     }
-    let mut offset = contents;
-    for i in 0..be16(signature + 0x9E) as usize {
-        let record = signature + 0xC4 + 64 * 0x24 + i * 0x30;
-        let index = be16(record + 4) as usize;
-        if bitmap[index / 8] & (0x80 >> (index % 8)) == 0 {
-            continue;
+    let cia = cia3ds::CiaFormat::parse_layout(&prefix, blob.size).map_err(|e| match e {
+        cia3ds::CiaError::MissingContentZero | cia3ds::CiaError::MissingContentRecord { .. } => {
+            Error("the .cia has no executable".into())
         }
-        if index == 0 {
-            return Ok(CiaExecutable {
-                offset,
-                title_id,
-                content_cbc: be16(record + 6) & 1 != 0,
-            });
-        }
-        offset = align(offset + be64(record + 8));
-    }
-    error("the .cia has no executable")
+        other => refused(other),
+    })?;
+    Ok(CiaExecutable {
+        offset: cia.content0_offset(),
+        title_id,
+        content_cbc: cia.content0_cbc_layer(),
+    })
 }
 
 /// a game's exe partition
@@ -413,8 +403,7 @@ impl Title {
             b"NCSD" => u32_at(&start, 0x120) as u64 * MEDIA_UNIT,
             b"NCCH" => 0,
             _ if u32_at(&start, 0) == CIA_HEADER_SIZE => {
-                let exe =
-                    cia_executable(&start, |offset, len| Ok(blob.read_at(offset, len as u64)?))?;
+                let exe = cia_executable(&blob)?;
                 if exe.content_cbc {
                     // the content layer hides the NCCH header; the source decrypts it
                     let source = DecryptingSource::open_with_seeddb(&blob.path, keys, seeddb)
@@ -523,8 +512,14 @@ impl Title {
         let code = entry(".code").ok_or_else(|| Error("the ExeFS has no .code".into()))?;
         let icon = entry("icon").or_else(|| entry(".icon"));
 
+        // a RomFS the header declares but that does not parse is a damaged (or mis-decrypted)
+        // dump: refused by name, never staged as "no RomFS"
         let romfs = if has_romfs {
-            read_romfs(source.as_ref(), romfs_offset).ok()
+            Some(read_romfs(source.as_ref(), romfs_offset).map_err(|e| {
+                Error(format!(
+                    "the dump's RomFS (at 0x{romfs_offset:X}) cannot be read: {e}"
+                ))
+            })?)
         } else {
             None
         };
