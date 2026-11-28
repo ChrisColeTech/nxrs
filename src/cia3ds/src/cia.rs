@@ -16,19 +16,49 @@ pub const CIA_HEADER_SIZE: u32 = 0x2020;
 /// The alignment of every CIA section from file offset 0.
 pub const SECTION_ALIGN: u64 = 0x40;
 
-/// Offset of the first TMD content record inside the TMD.
-pub const TMD_CONTENT_RECORDS_OFFSET: usize = 0x140 + 0xC4 + 64 * 0x24;
+/// Offset of the first TMD content record after the TMD's signature block:
+/// the 0xC4-byte TMD header, then 64 content-info records of 0x24 bytes.
+pub const TMD_CONTENT_RECORDS_AFTER_SIGNATURE: usize = 0xC4 + 64 * 0x24;
+
+/// Offset of the first TMD content record inside an RSA-2048 signed TMD (the
+/// retail case: a 0x140-byte signature block).
+pub const TMD_CONTENT_RECORDS_OFFSET: usize = 0x140 + TMD_CONTENT_RECORDS_AFTER_SIGNATURE;
 
 /// Size of one TMD content record.
 pub const TMD_CONTENT_RECORD_SIZE: usize = 0x30;
 
-/// Offset of the first ticket data field inside the ticket (after the
-/// 0x140-byte signature block).
+/// Offset of the ticket data inside an RSA-2048 signed ticket (the retail
+/// case: a 0x140-byte signature block).
 pub const TICKET_DATA_OFFSET: usize = 0x140;
 
-/// The smallest ticket section this parser accepts (through the encrypted
-/// title key).
-pub const TICKET_MIN_SIZE: usize = TICKET_DATA_OFFSET + 0x1BF + 16;
+/// The encrypted title key's offset inside the ticket data (3dbrew Ticket:
+/// issuer 0x40, ECC public key 0x3C, version, CA CRL and signer CRL versions,
+/// then the title key at 0x7F).
+pub const TICKET_TITLE_KEY: usize = 0x7F;
+
+/// The title id's offset inside the ticket data.
+pub const TICKET_TITLE_ID: usize = 0x9C;
+
+/// The common-keyY index's offset inside the ticket data.
+pub const TICKET_COMMON_KEY_INDEX: usize = 0xB1;
+
+/// The ticket data this parser reads: through the common-keyY index.
+pub const TICKET_DATA_MIN: usize = TICKET_COMMON_KEY_INDEX + 1;
+
+/// The smallest RSA-2048 signed ticket section this parser accepts.
+pub const TICKET_MIN_SIZE: usize = TICKET_DATA_OFFSET + TICKET_DATA_MIN;
+
+/// The length of a signature block (type, signature, padding to 0x40) for a
+/// 3dbrew signature type (`0x0001000N`): RSA-4096 0x240, RSA-2048 0x140,
+/// ECDSA 0x80; `None` for any other type.
+pub fn signature_block_len(kind: u32) -> Option<usize> {
+    match kind {
+        0x0001_0000 | 0x0001_0003 => Some(0x240),
+        0x0001_0001 | 0x0001_0004 => Some(0x140),
+        0x0001_0002 | 0x0001_0005 => Some(0x80),
+        _ => None,
+    }
+}
 
 /// A typed CIA parse failure.
 #[derive(Debug)]
@@ -47,6 +77,8 @@ pub enum CiaError {
     },
     /// The TMD is too short for its declared content count.
     TmdTooShort { len: usize, needed: usize },
+    /// A ticket or TMD signature type that is not one of the six 3dbrew types.
+    UnknownSignature { section: &'static str, kind: u32 },
     /// The content index bitmap does not mark content 0.
     MissingContentZero,
     /// The TMD has no record for content index 0.
@@ -92,6 +124,10 @@ impl fmt::Display for CiaError {
             Self::TmdTooShort { len, needed } => write!(
                 f,
                 "the CIA TMD is {len} bytes; its content records need {needed}"
+            ),
+            Self::UnknownSignature { section, kind } => write!(
+                f,
+                "the CIA {section} has an unknown signature type 0x{kind:08X}"
             ),
             Self::MissingContentZero => write!(
                 f,
@@ -271,10 +307,32 @@ impl CiaFormat {
         Ok(section_layout(header)?.3)
     }
 
+    /// The TMD section's (offset, size) from the header's first 0x20 bytes.
+    pub fn tmd_section(header: &[u8]) -> Result<(u64, u64), CiaError> {
+        Self::prefix_len(header)?;
+        let (_, _, tmd, _) = section_layout(header)?;
+        Ok((tmd, u64::from(u32_le(header, 0x10))))
+    }
+
     /// Parses a CIA from `prefix` (at least [`CiaFormat::prefix_len`] bytes of
     /// the file) and the full file length. `keys` is used only when content 0
     /// declares the CBC layer.
     pub fn parse(prefix: &[u8], file_len: u64, keys: &KeyBag) -> Result<Self, CiaError> {
+        let mut cia = Self::parse_layout(prefix, file_len)?;
+        if cia.content0_cbc_layer() {
+            let ticket = cia.ticket.as_ref().ok_or(CiaError::MissingTicketForCbc)?;
+            cia.content_cbc = Some(ticket.title_key(keys)?);
+        }
+        Ok(cia)
+    }
+
+    /// Parses the CIA layout without any key: the sections, the TMD records,
+    /// content 0's place and the ticket fields. [`CiaFormat::content_cbc`] is
+    /// `None` here; [`CiaFormat::parse`] adds the title key when content 0 asks
+    /// for the CBC layer. Every signature type of the ticket and TMD is read by
+    /// its size, and content 0's offset is the TMD-order walk over the contents
+    /// the header's bitmap marks present (each 0x40-aligned).
+    pub fn parse_layout(prefix: &[u8], file_len: u64) -> Result<Self, CiaError> {
         if prefix.len() < 0x20 {
             return Err(CiaError::HeaderTooShort { len: prefix.len() });
         }
@@ -282,12 +340,12 @@ impl CiaFormat {
         if header_size != CIA_HEADER_SIZE {
             return Err(CiaError::BadHeaderSize { size: header_size });
         }
-        let (cert, ticket_offset, tmd, content0) = section_layout(prefix)?;
+        let (cert, ticket_offset, tmd, contents_start) = section_layout(prefix)?;
         let limit = prefix.len() as u64;
-        if content0 > limit {
+        if contents_start > limit {
             return Err(CiaError::SectionOutOfBounds {
                 section: "prefix",
-                offset: content0,
+                offset: contents_start,
                 size: 0,
                 limit,
             });
@@ -297,23 +355,32 @@ impl CiaFormat {
         let tmd_size = u64::from(u32_le(prefix, 0x10));
 
         let tmd_data = slice(prefix, tmd, tmd_size, "TMD", limit)?;
-        let title_id = be_u64(tmd_data, 0x18C);
+        let (title_id, contents) = parse_tmd(tmd_data)?;
         if crate::ncch::is_twl_title(title_id) {
             return Err(CiaError::TwlTitle { title_id });
         }
-        let contents = parse_content_records(tmd_data)?;
 
         if !content_present(prefix, 0) {
             return Err(CiaError::MissingContentZero);
         }
-        let record = contents
-            .iter()
-            .find(|record| record.index == 0)
-            .ok_or(CiaError::MissingContentRecord { index: 0 })?;
+        // contents follow the TMD in record order, only those the bitmap marks present
+        let mut content0 = contents_start;
+        let mut found = None;
+        for record in &contents {
+            if !content_present(prefix, usize::from(record.index)) {
+                continue;
+            }
+            if record.index == 0 {
+                found = Some(record);
+                break;
+            }
+            content0 = align64(content0.saturating_add(record.size));
+        }
+        let record = found.ok_or(CiaError::MissingContentRecord { index: 0 })?;
         if record.size == 0 {
             return Err(CiaError::EmptyContent { index: 0 });
         }
-        if content0 + record.size > file_len {
+        if content0.saturating_add(record.size) > file_len {
             return Err(CiaError::ContentOutOfBounds {
                 offset: content0,
                 size: record.size,
@@ -326,12 +393,6 @@ impl CiaFormat {
         } else {
             let data = slice(prefix, ticket_offset, ticket_size, "ticket", limit)?;
             Some(parse_ticket(data)?)
-        };
-        let content_cbc = if record.cbc_layer() {
-            let ticket = ticket.as_ref().ok_or(CiaError::MissingTicketForCbc)?;
-            Some(ticket.title_key(keys)?)
-        } else {
-            None
         };
 
         Ok(Self {
@@ -356,9 +417,9 @@ impl CiaFormat {
             content0_offset: content0,
             content_size: record.size,
             title_id,
-            contents,
+            contents: contents.clone(),
             ticket,
-            content_cbc,
+            content_cbc: None,
         })
     }
 
@@ -370,6 +431,14 @@ impl CiaFormat {
     /// The size of content 0 in bytes.
     pub fn content_size(&self) -> u64 {
         self.content_size
+    }
+
+    /// Whether content 0's TMD record sets the CBC layer bit.
+    pub fn content0_cbc_layer(&self) -> bool {
+        self.contents
+            .iter()
+            .find(|record| record.index == 0)
+            .is_some_and(ContentRecord::cbc_layer)
     }
 
     /// The title key of the content CBC layer, when content 0 asks for it.
@@ -457,15 +526,39 @@ pub fn content_present(header: &[u8], index: usize) -> bool {
     byte_index < header.len() && header[byte_index] & (0x80 >> (index % 8)) != 0
 }
 
-fn parse_content_records(tmd: &[u8]) -> Result<Vec<ContentRecord>, CiaError> {
-    if tmd.len() < 0x1E0 {
-        return Err(CiaError::TmdTooShort {
-            len: tmd.len(),
-            needed: 0x1E0,
+/// The signature block's length at the start of a ticket or TMD.
+fn signature_len(data: &[u8], section: &'static str) -> Result<usize, CiaError> {
+    if data.len() < 4 {
+        return Err(if section == "TMD" {
+            CiaError::TmdTooShort {
+                len: data.len(),
+                needed: 4,
+            }
+        } else {
+            CiaError::TicketTooShort {
+                len: data.len(),
+                needed: 4,
+            }
         });
     }
-    let count = usize::from(be_u16(tmd, 0x1DE));
-    let needed = TMD_CONTENT_RECORDS_OFFSET + count * TMD_CONTENT_RECORD_SIZE;
+    let kind = be_u32(data, 0);
+    signature_block_len(kind).ok_or(CiaError::UnknownSignature { section, kind })
+}
+
+/// The TMD's title id and content records, after a signature block of any
+/// 3dbrew type (title id at header + 0x4C, content count at + 0x9E).
+pub fn parse_tmd(tmd: &[u8]) -> Result<(u64, Vec<ContentRecord>), CiaError> {
+    let header = signature_len(tmd, "TMD")?;
+    let records = header + TMD_CONTENT_RECORDS_AFTER_SIGNATURE;
+    if tmd.len() < records {
+        return Err(CiaError::TmdTooShort {
+            len: tmd.len(),
+            needed: records,
+        });
+    }
+    let title_id = be_u64(tmd, header + 0x4C);
+    let count = usize::from(be_u16(tmd, header + 0x9E));
+    let needed = records + count * TMD_CONTENT_RECORD_SIZE;
     if tmd.len() < needed {
         return Err(CiaError::TmdTooShort {
             len: tmd.len(),
@@ -474,7 +567,7 @@ fn parse_content_records(tmd: &[u8]) -> Result<Vec<ContentRecord>, CiaError> {
     }
     let mut contents = Vec::with_capacity(count);
     for index in 0..count {
-        let offset = TMD_CONTENT_RECORDS_OFFSET + index * TMD_CONTENT_RECORD_SIZE;
+        let offset = records + index * TMD_CONTENT_RECORD_SIZE;
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&tmd[offset + 16..offset + 48]);
         contents.push(ContentRecord {
@@ -485,22 +578,27 @@ fn parse_content_records(tmd: &[u8]) -> Result<Vec<ContentRecord>, CiaError> {
             hash,
         });
     }
-    Ok(contents)
+    Ok((title_id, contents))
 }
 
+/// The ticket fields after a signature block of any 3dbrew type: the
+/// encrypted title key at data + 0x7F, the title id at + 0x9C and the
+/// common-keyY index at + 0xB1.
 fn parse_ticket(ticket: &[u8]) -> Result<Ticket, CiaError> {
-    if ticket.len() < TICKET_MIN_SIZE {
+    let data = signature_len(ticket, "ticket")?;
+    let needed = data + TICKET_DATA_MIN;
+    if ticket.len() < needed {
         return Err(CiaError::TicketTooShort {
             len: ticket.len(),
-            needed: TICKET_MIN_SIZE,
+            needed,
         });
     }
+    let key = data + TICKET_TITLE_KEY;
     let mut encrypted_title_key = [0u8; 16];
-    encrypted_title_key
-        .copy_from_slice(&ticket[TICKET_DATA_OFFSET + 0x1BF..TICKET_DATA_OFFSET + 0x1BF + 16]);
+    encrypted_title_key.copy_from_slice(&ticket[key..key + 16]);
     Ok(Ticket {
-        title_id: be_u64(ticket, TICKET_DATA_OFFSET + 0x9C),
-        common_key_index: ticket[TICKET_DATA_OFFSET + 0xB1],
+        title_id: be_u64(ticket, data + TICKET_TITLE_ID),
+        common_key_index: ticket[data + TICKET_COMMON_KEY_INDEX],
         encrypted_title_key,
     })
 }
@@ -615,20 +713,135 @@ mod tests {
         assert!(!content_present(&only_zero, 1));
     }
 
+    /// A ticket laid out field by field as 3dbrew's Ticket page gives it: the
+    /// signature block, then the ticket data (issuer 0x40, ECC public key 0x3C,
+    /// version, CA CRL version, signer CRL version, title key 0x10 at 0x7F,
+    /// reserved, ticket id, console id, title id at 0x9C, ..., common-keyY
+    /// index at 0xB1).
+    fn ticket(signature: u32, block: usize, title_key: &[u8; 16]) -> Vec<u8> {
+        let mut out = signature.to_be_bytes().to_vec();
+        out.resize(block, 0);
+        let mut data = b"Root-CA00000003-XS0000000c".to_vec();
+        data.resize(0x40, 0); // issuer
+        data.extend_from_slice(&[0u8; 0x3C]); // ECC public key
+        data.extend_from_slice(&[1, 0, 0]); // version, CA CRL, signer CRL
+        assert_eq!(data.len(), 0x7F);
+        data.extend_from_slice(title_key);
+        data.push(0); // reserved
+        data.extend_from_slice(&0x0123_4567_89AB_CDEFu64.to_be_bytes()); // ticket id
+        data.extend_from_slice(&0u32.to_be_bytes()); // console id
+        assert_eq!(data.len(), 0x9C);
+        data.extend_from_slice(&0x0004_0000_0017_5E00u64.to_be_bytes());
+        data.resize(0xB1, 0);
+        data.push(2); // common keyY index
+        data.resize(0x210, 0);
+        out.extend_from_slice(&data);
+        out
+    }
+
     #[test]
-    fn ticket_fields_are_at_the_pinned_offsets() {
-        let mut ticket = vec![0u8; 0x350];
-        ticket[0..4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
-        ticket[TICKET_DATA_OFFSET + 0x9C..TICKET_DATA_OFFSET + 0xA4]
-            .copy_from_slice(&0x0004_0000_0017_5E00u64.to_be_bytes());
-        ticket[TICKET_DATA_OFFSET + 0xB1] = 2;
-        ticket[TICKET_DATA_OFFSET + 0x1BF..TICKET_DATA_OFFSET + 0x1CF].copy_from_slice(&[0x5A; 16]);
-        let parsed = parse_ticket(&ticket).expect("ticket parses");
+    fn ticket_fields_are_at_the_3dbrew_offsets() {
+        let key = *b"RikuKH3**RikuKH3";
+        let retail = ticket(0x0001_0004, 0x140, &key);
+        // the title key sits at ticket + 0x1BF in an RSA-2048 ticket (Moon's placeholder)
+        assert_eq!(&retail[0x1BF..0x1CF], &key);
+        let parsed = parse_ticket(&retail).expect("ticket parses");
         assert_eq!(parsed.title_id(), 0x0004_0000_0017_5E00);
         assert_eq!(parsed.common_key_index(), 2);
+        assert_eq!(parsed.encrypted_title_key, key);
+        for (signature, block) in [(0x0001_0003, 0x240), (0x0001_0005, 0x80)] {
+            let other = parse_ticket(&ticket(signature, block, &key)).expect("any signature");
+            assert_eq!(
+                other.encrypted_title_key, key,
+                "signature 0x{signature:08X}"
+            );
+            assert_eq!(other.common_key_index(), 2);
+        }
         assert!(matches!(
-            parse_ticket(&ticket[..0x100]),
+            parse_ticket(&retail[..0x100]),
             Err(CiaError::TicketTooShort { .. })
+        ));
+        let mut unknown = retail;
+        unknown[0..4].copy_from_slice(&0x0002_0000u32.to_be_bytes());
+        assert!(matches!(
+            parse_ticket(&unknown),
+            Err(CiaError::UnknownSignature { .. })
+        ));
+    }
+
+    /// A TMD signed with `signature` (block length `block`), naming `title_id`
+    /// and the records (index, type, size) in that order.
+    fn tmd(signature: u32, block: usize, title_id: u64, records: &[(u16, u16, u64)]) -> Vec<u8> {
+        let mut out = signature.to_be_bytes().to_vec();
+        out.resize(block, 0);
+        let header = out.len();
+        out.resize(header + TMD_CONTENT_RECORDS_AFTER_SIGNATURE, 0);
+        out[header + 0x4C..header + 0x54].copy_from_slice(&title_id.to_be_bytes());
+        out[header + 0x9E..header + 0xA0].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        for (n, &(index, kind, size)) in records.iter().enumerate() {
+            let mut record = vec![0u8; TMD_CONTENT_RECORD_SIZE];
+            record[..4].copy_from_slice(&(n as u32).to_be_bytes());
+            record[4..6].copy_from_slice(&index.to_be_bytes());
+            record[6..8].copy_from_slice(&kind.to_be_bytes());
+            record[8..16].copy_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(&record);
+        }
+        out
+    }
+
+    /// A CIA prefix: the header with `bitmap` byte 0, a ticket, the TMD, padded to the contents.
+    fn prefix_with(bitmap: u8, ticket_bytes: &[u8], tmd_bytes: &[u8]) -> Vec<u8> {
+        let mut prefix = vec![0u8; 0x2020];
+        prefix[0..4].copy_from_slice(&0x2020u32.to_le_bytes());
+        prefix[0x0C..0x10].copy_from_slice(&(ticket_bytes.len() as u32).to_le_bytes());
+        prefix[0x10..0x14].copy_from_slice(&(tmd_bytes.len() as u32).to_le_bytes());
+        prefix[0x20] = bitmap;
+        prefix.resize(0x2040, 0);
+        prefix.extend_from_slice(ticket_bytes);
+        prefix.resize(align64(prefix.len() as u64) as usize, 0);
+        prefix.extend_from_slice(tmd_bytes);
+        prefix.resize(align64(prefix.len() as u64) as usize, 0);
+        prefix
+    }
+
+    #[test]
+    fn every_signature_type_and_content_order_locate_content_zero() {
+        let id = 0x0004_0000_0017_5E00u64;
+        let key = [0u8; 16];
+        for (signature, block) in [
+            (0x0001_0000, 0x240),
+            (0x0001_0004, 0x140),
+            (0x0001_0005, 0x80),
+        ] {
+            // content 1 (the manual) first in the TMD and present, content 0 after it
+            let t = tmd(signature, block, id, &[(1, 0, 0x1F9010), (0, 0, 0x2600)]);
+            let prefix = prefix_with(0xC0, &ticket(signature, block, &key), &t);
+            let start = prefix.len() as u64;
+            let cia = CiaFormat::parse_layout(&prefix, start + 0x400000).expect("parses");
+            assert_eq!(cia.title_id(), id, "signature 0x{signature:08X}");
+            assert_eq!(cia.content0_offset(), start + align64(0x1F9010));
+            assert_eq!(cia.content_size(), 0x2600);
+            // content 1 absent from the bitmap: content 0 starts the contents
+            let absent = prefix_with(0x80, &ticket(signature, block, &key), &t);
+            let cia = CiaFormat::parse_layout(&absent, start + 0x400000).expect("parses");
+            assert_eq!(cia.content0_offset(), start);
+        }
+    }
+
+    #[test]
+    fn a_short_or_unsigned_tmd_is_an_error_not_a_panic() {
+        let t = tmd(0x0001_0004, 0x140, 0x0004_0000_0017_5E00, &[(0, 0, 0x2600)]);
+        for cut in [0, 3, 0x100, 0x1D0, t.len() - 1] {
+            assert!(
+                matches!(parse_tmd(&t[..cut]), Err(CiaError::TmdTooShort { .. })),
+                "cut at {cut}"
+            );
+        }
+        let mut unsigned = t;
+        unsigned[0..4].copy_from_slice(&[0; 4]);
+        assert!(matches!(
+            parse_tmd(&unsigned),
+            Err(CiaError::UnknownSignature { section: "TMD", .. })
         ));
     }
 
@@ -640,9 +853,10 @@ mod tests {
         let mut prefix = header();
         prefix.resize(0x2040, 0);
         prefix.resize(0x2A40, 0);
-        prefix.extend(vec![0u8; 0x350]);
+        prefix.extend(ticket(0x0001_0004, 0x140, &[0u8; 16]));
         prefix.resize(0x2DC0, 0);
         let mut tmd = vec![0u8; 0xB64];
+        tmd[0..4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
         tmd[0x18C..0x194].copy_from_slice(&title_id.to_be_bytes());
         tmd[0x1DE..0x1E0].copy_from_slice(&1u16.to_be_bytes());
         tmd[0xB04 + 4..0xB04 + 6].copy_from_slice(&0u16.to_be_bytes());
@@ -670,13 +884,14 @@ mod tests {
     #[test]
     fn content_records_use_the_pinned_offset_and_big_endian_fields() {
         let mut tmd = vec![0u8; TMD_CONTENT_RECORDS_OFFSET + TMD_CONTENT_RECORD_SIZE];
+        tmd[0..4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
         tmd[0x1DE..0x1E0].copy_from_slice(&1u16.to_be_bytes());
         let offset = TMD_CONTENT_RECORDS_OFFSET;
         tmd[offset..offset + 4].copy_from_slice(&7u32.to_be_bytes());
         tmd[offset + 4..offset + 6].copy_from_slice(&7u16.to_be_bytes());
         tmd[offset + 6..offset + 8].copy_from_slice(&1u16.to_be_bytes());
         tmd[offset + 8..offset + 16].copy_from_slice(&0xBEDD7000u64.to_be_bytes());
-        let records = parse_content_records(&tmd).expect("records parse");
+        let (_, records) = parse_tmd(&tmd).expect("records parse");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, 7);
         assert_eq!(records[0].index, 7);
@@ -686,7 +901,7 @@ mod tests {
         let mut short = tmd;
         short.truncate(0x1D0);
         assert!(matches!(
-            parse_content_records(&short),
+            parse_tmd(&short),
             Err(CiaError::TmdTooShort { .. })
         ));
     }

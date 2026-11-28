@@ -315,7 +315,7 @@ fn fixed_key_and_no_crypto_need_no_keygen() {
 
 #[test]
 fn secondary_slot_mapping_selects_the_key_x() {
-    for slot in [0u8, 2, 3] {
+    for slot in [0x00u8, 0x01, 0x0A, 0x0B] {
         let fixture = build(Options {
             secondary_slot: slot,
             ..Options::default()
