@@ -203,7 +203,9 @@ pub struct Objs {
     pub buf: HashMap<u64, Buffer>,
     pub img: HashMap<u64, Image>,
     pub view: HashMap<u64, View>,
-    pub sampler: HashMap<u64, u32>,
+    /// the worker's sampler and whether it compares (`compareEnable`): a binding WebGPU types as comparison or not
+    /// takes a twin of the other kind (WEB-W10e)
+    pub sampler: HashMap<u64, (u32, bool)>,
     pub module: HashMap<u64, ShaderModule>,
     pub dsl: HashMap<u64, Dsl>,
     pub playout: HashMap<u64, PipelineLayout>,

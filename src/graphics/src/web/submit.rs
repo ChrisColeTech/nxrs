@@ -4,6 +4,7 @@
 //! (by linear-memory address), the read-backs it owes host-visible memory, and the values to signal when done. One
 //! ring packet (`op::SUBMIT_BEGIN`) carries the whole submission; objects it needs are created by packets before it.
 
+use super::bind::{take_dynamic, twin_for, Twin, DYN_UNIFORMS};
 use super::cmd::{Attachment, Cmd, Dyn};
 use super::fmt;
 use super::obj::{self, objs, op, Desc, Objs, Pipeline};
@@ -44,7 +45,8 @@ struct Cache {
     dummy_buf: u32,
     dummy_tex: HashMap<(&'static str, &'static str, bool), u32>,
     dummy_sampler: [u32; 2],
-    nearest: HashMap<u32, u32>,
+    /// samplers' twins by (sampler, how they differ) (`sampler_twin`)
+    twins: HashMap<(u32, Twin), u32>,
     /// views narrowed to the mips a pass does not render into, by (view, base mip, mips) (WEB-W10c)
     narrowed: HashMap<(u32, u32, u32), u32>,
 }
@@ -53,7 +55,8 @@ struct Cache {
 /// when a new layout is made.
 #[derive(Hash)]
 enum LayEnt {
-    Buffer(u32, u32, &'static str),
+    /// type, dynamic offset (WEB-W10e: `DYN_UNIFORMS`)
+    Buffer(u32, u32, &'static str, bool),
     /// sample type, view dimension, multisampled
     Texture(u32, u32, &'static str, &'static str, bool),
     /// access, format, view dimension
@@ -64,7 +67,9 @@ enum LayEnt {
 impl LayEnt {
     fn json(&self) -> serde_json::Value {
         match *self {
-            LayEnt::Buffer(b, v, ty) => serde_json::json!({ "binding": b, "visibility": v, "buffer": { "type": ty } }),
+            LayEnt::Buffer(b, v, ty, dynamic) => {
+                serde_json::json!({ "binding": b, "visibility": v, "buffer": { "type": ty, "hasDynamicOffset": dynamic } })
+            }
             LayEnt::Texture(b, v, st, dim, multi) => serde_json::json!({ "binding": b, "visibility": v,
                 "texture": { "sampleType": st, "viewDimension": dim, "multisampled": multi } }),
             LayEnt::StorageTexture(b, v, access, format, dim) => serde_json::json!({ "binding": b, "visibility": v,
@@ -200,6 +205,13 @@ pub fn release(id: u32) {
             obj::destroy(v);
         }
     }
+    if c.twins.keys().any(|k| k.0 == id) {
+        let gone: Vec<_> = c.twins.iter().filter(|(k, _)| k.0 == id).map(|(k, &v)| (*k, v)).collect();
+        for (k, v) in gone {
+            c.twins.remove(&k);
+            obj::destroy(v);
+        }
+    }
 }
 
 pub fn forget_pipeline(h: u64) {
@@ -282,10 +294,14 @@ impl DsAtt {
     }
 }
 
+/// Groups 0-2's dynamic offsets (by binding, `DYN_UNIFORMS` at most) and how many of them.
+type DynOffs = [([u32; DYN_UNIFORMS], u8); 3];
+
 #[derive(Default, Clone, PartialEq)]
 struct Bound {
     pipe: u32,
     groups: [u32; 4],
+    dynoffs: DynOffs,
     g3: (u32, u32, u32),
     vb: Vec<(u32, u32, u64, u64)>,
     ib: (u32, u32, u64),
@@ -317,6 +333,9 @@ struct Rs<'a> {
     last_uni: Option<([u8; 128], [u8; 16], [u32; 64], (u32, u32, u32))>,
     /// WEB-W10d: the bytes each storage binding of the groups being resolved was rounded down by (`wgsl::soff_slot`)
     soff: [u32; 64],
+    /// WEB-W10e: the dynamic offsets of the groups being resolved, and the dynamic uniforms the layout has left
+    dynoffs: DynOffs,
+    dyn_left: usize,
     /// WEB-W10d: compute storage bindings left out of the groups being resolved, read through another: (its module
     /// name, the other's)
     alias: Vec<(String, String)>,
@@ -357,6 +376,8 @@ impl<'a> Rs<'a> {
             bound: Bound::default(),
             last_uni: None,
             soff: [0; 64],
+            dynoffs: Default::default(),
+            dyn_left: DYN_UNIFORMS,
             alias: Vec::new(),
         }
     }
@@ -818,6 +839,8 @@ impl<'a> Rs<'a> {
         let mut entries: Vec<GrpEnt> = Vec::new();
         // WEB-W10d: the entries of writable storage buffers (clip_aliasing)
         let mut writable: Vec<usize> = Vec::new();
+        // WEB-W10e: the entries of uniforms with a dynamic offset
+        let mut dynamic_at: Vec<usize> = Vec::new();
         // storage buffers bound so far: (buffer, offset, module name, writable)
         let mut seen: Vec<(u32, u64, String, bool)> = Vec::new();
         // first pass: textures decide whether their paired samplers must be non-filtering
@@ -837,7 +860,13 @@ impl<'a> Rs<'a> {
                     } else {
                         "storage"
                     };
-                    layout.push(LayEnt::Buffer(b.binding, *vis, ty));
+                    // the layout's first uniforms take dynamic offsets (decided by position only: the layout is the
+                    // same for every draw of these bindings)
+                    let dynamic = uniform && self.dyn_left > 0;
+                    if dynamic {
+                        self.dyn_left -= 1;
+                    }
+                    layout.push(LayEnt::Buffer(b.binding, *vis, ty, dynamic));
                     let (id, off, size) = match desc {
                         Desc::Buf { buf, off, range } => {
                             let bsize = self.o.buf.get(&buf).map_or(0, |x| x.size);
@@ -885,8 +914,8 @@ impl<'a> Rs<'a> {
                             None => red_once(&format!("a storage buffer at an offset WebGPU cannot bind (group {g} binding {})", b.binding)),
                         }
                     }
-                    let name = format!("s{}b{}", b.set, b.binding);
                     if compute && !uniform {
+                        let name = format!("s{}b{}", b.set, b.binding);
                         // WEB-W10d: a compute module given one storage buffer at two bindings (or two buffers inside
                         // one 256-byte block): WebGPU refuses two writable bindings over the same bytes, so the second
                         // binding is left out and the module reads it through the first (cs_alias); its offset slot
@@ -900,6 +929,9 @@ impl<'a> Rs<'a> {
                     }
                     if ty == "storage" {
                         writable.push(entries.len());
+                    }
+                    if dynamic {
+                        dynamic_at.push(entries.len());
                     }
                     entries.push(GrpEnt::Buffer(b.binding, id, off, size));
                 }
@@ -973,13 +1005,38 @@ impl<'a> Rs<'a> {
                 _ => None,
             };
             let id = match s {
-                Some(id) if nonfilter => nearest_twin(id),
-                Some(id) => id,
+                Some((id, compares)) => match twin_for(compares, ty) {
+                    None => id,
+                    Some(t) => {
+                        if t.compare == Some(true) {
+                            red_once("a sampler without depth compare bound where the shader compares depth: its twin compares 'always'");
+                        }
+                        sampler_twin(id, t)
+                    }
+                },
                 None => cache().dummy_sampler[comparison as usize],
             };
             entries.push(GrpEnt::Sampler(b.binding, id));
         }
         clip_aliasing(&mut entries, &writable);
+        // the dynamic uniforms' offsets go to setBindGroup (in binding order, as the entries are); the group binds them
+        // at 0
+        let mut offs = [0u64; DYN_UNIFORMS];
+        let n = dynamic_at.len().min(DYN_UNIFORMS);
+        for (k, &i) in dynamic_at.iter().take(n).enumerate() {
+            if let GrpEnt::Buffer(_, _, off, _) = entries[i] {
+                if off > u32::MAX as u64 {
+                    red_once("a uniform buffer at an offset past 4 GiB: its dynamic offset is wrong");
+                }
+                offs[k] = off;
+            }
+        }
+        self.dynoffs[g as usize] = take_dynamic(&mut offs[..n], &[0, 1, 2, 3, 4][..n]);
+        for &i in dynamic_at.iter().take(n) {
+            if let GrpEnt::Buffer(_, _, off, _) = &mut entries[i] {
+                *off = 0;
+            }
+        }
         // WEB-W8: the caches are keyed by the entries' plain values; JSON is written only for a layout or group not
         // seen before (building and printing JSON for every draw's groups was most of the web replay's "sets" time)
         let lkey = h64(|h| layout.hash(h));
@@ -998,9 +1055,11 @@ impl<'a> Rs<'a> {
             bgl.hash(h);
             entries.hash(h);
         });
+        stat(ST_GROUPS, 1);
         let bg = match c.bg.get(&k) {
             Some(&id) => id,
             None => {
+                stat(ST_GROUPS_MADE, 1);
                 if c.bg.len() >= BG_CACHE_MAX {
                     self.retired.extend(c.bg.drain().map(|(_, id)| id));
                 }
@@ -1023,6 +1082,8 @@ impl<'a> Rs<'a> {
         let mut bgl = [eb; 3];
         let mut bg = [eg; 3];
         self.soff = [0; 64];
+        self.dynoffs = Default::default();
+        self.dyn_left = DYN_UNIFORMS;
         self.alias.clear();
         for g in 0..3 {
             if let Some((l, b)) = self.group(compute, stages, g) {
@@ -1073,10 +1134,15 @@ impl<'a> Rs<'a> {
     fn set_groups(&mut self, bg: [u32; 3], uni: (u32, u32, u32)) {
         let g3 = cache().g3_bg;
         for (i, &b) in bg.iter().enumerate() {
-            if self.bound.groups[i] != b {
+            let offs = self.dynoffs[i];
+            if self.bound.groups[i] != b || self.bound.dynoffs[i] != offs {
                 self.bound.groups[i] = b;
+                self.bound.dynoffs[i] = offs;
                 self.put(op::SET_BIND_GROUP, |p| {
-                    p.u32(i as u32).u32(b).u32(0);
+                    p.u32(i as u32).u32(b).u32(offs.1 as u32);
+                    for &o in &offs.0[..offs.1 as usize] {
+                        p.u32(o);
+                    }
                 });
             }
         }
@@ -1178,6 +1244,7 @@ impl<'a> Rs<'a> {
             stages.push((&fs.0, 2));
         }
         self.hits = [false; 2];
+        stat(ST_DRAWS, 1);
         let Some((bgl, bg)) = self.groups(false, &stages) else { return false };
         // what the draw does to the depth/stencil attachment (as the pipeline below declares it): WebGPU's
         // writesDepth / writesStencil
@@ -1193,10 +1260,11 @@ impl<'a> Rs<'a> {
         let layout = self.playout(bgl);
         // vertex buffers: one WebGPU slot per Vulkan binding the shader's inputs read; inputs no attribute names read
         // a zero stand-in (WebGPU requires every input be fed)
+        // WEB-W10e: the vertex layout as plain values (hashed into the pipeline's key; JSON only for a new pipeline)
         let mut slots: Vec<u32> = Vec::new();
-        let mut vbl: Vec<serde_json::Value> = Vec::new();
         let mut missing = Vec::new();
-        let mut per_slot: HashMap<u32, Vec<serde_json::Value>> = HashMap::new();
+        // (binding, location, format, offset)
+        let mut vattrs: Vec<(u32, u32, &'static str, u32)> = Vec::new();
         let mut packed = Vec::new();
         for &(loc, kind, n) in &g.vs.0.inputs {
             match d.vattr.iter().find(|a| a.0 == loc) {
@@ -1216,36 +1284,24 @@ impl<'a> Rs<'a> {
                     if !slots.contains(&binding) {
                         slots.push(binding);
                     }
-                    per_slot.entry(binding).or_default().push(serde_json::json!({ "shaderLocation": loc, "format": vf, "offset": off }));
+                    vattrs.push((binding, loc, vf, off));
                 }
                 None => missing.push((loc, kind, n)),
             }
         }
         slots.sort();
+        // (stride, per instance) of each slot
+        let mut vslots: Vec<(u32, bool)> = Vec::with_capacity(slots.len());
         for b in &slots {
             let (stride, inst) = d.vbind.iter().find(|x| x.0 == *b).map_or((0, false), |x| (x.1, x.2));
             if stride % 4 != 0 {
                 red_once(&format!("a vertex stride of {stride} (WebGPU: a multiple of 4): the draw is refused"));
                 return false;
             }
-            vbl.push(serde_json::json!({ "arrayStride": stride, "stepMode": if inst { "instance" } else { "vertex" },
-                "attributes": per_slot.remove(b).unwrap_or_default() }));
+            vslots.push((stride, inst));
         }
-        if !missing.is_empty() {
-            let attrs: Vec<serde_json::Value> = missing
-                .iter()
-                .map(|&(loc, k, _)| {
-                    let f = match k {
-                        'u' => "uint32x4",
-                        'i' => "sint32x4",
-                        _ => "float32x4",
-                    };
-                    serde_json::json!({ "shaderLocation": loc, "format": f, "offset": 0 })
-                })
-                .collect();
-            vbl.push(serde_json::json!({ "arrayStride": 0, "stepMode": "instance", "attributes": attrs }));
-        }
-        if vbl.len() > 8 {
+        let vbl_len = slots.len() + !missing.is_empty() as usize;
+        if vbl_len > 8 {
             red_once("more than 8 vertex buffers: the draw is refused");
             return false;
         }
@@ -1270,7 +1326,99 @@ impl<'a> Rs<'a> {
             let Some(s) = super::icd::vs_variant(&g.vs, v) else { return false };
             (s.1, s.0.entry.clone())
         };
-        let fs_outs: Vec<u32> = g.fs.as_ref().map_or(Vec::new(), |f| f.0.outputs.clone());
+        let fs_outs: &[u32] = g.fs.as_ref().map_or(&[], |f| &f.0.outputs);
+        let cull = if tri {
+            match d.cull {
+                vk::CullModeFlags::FRONT => "front",
+                vk::CullModeFlags::BACK => "back",
+                _ => "none",
+            }
+        } else {
+            "none"
+        };
+        // WEB-W10e: the pipeline's key from the values its descriptor is made of, the same conditions as the JSON
+        // below (building and printing that JSON for every draw to hash it was a third of the submission thread's
+        // time in MK8D's race, the thread the frame waited on)
+        let key = h64(|h| {
+            layout.hash(h);
+            vs_mod.0.hash(h);
+            vs_mod.1.hash(h);
+            vattrs.hash(h);
+            vslots.hash(h);
+            for &(loc, k, _) in &missing {
+                (loc, k).hash(h);
+            }
+            (topo, cull, d.front == vk::FrontFace::CLOCKWISE, samples, d.a2c && samples > 1, strip_fmt, d.depth_clamp)
+                .hash(h);
+            if let Some(fs) = &g.fs {
+                (fs.1, &fs.0.entry).hash(h);
+                for (i, c) in pass_colors.iter().enumerate() {
+                    let Some((f, int)) = c else {
+                        0u8.hash(h);
+                        continue;
+                    };
+                    let t = fmt::tex(*f);
+                    (1u8, t.map_or("rgba8unorm", |t| t.name)).hash(h);
+                    if fs_outs.contains(&(i as u32)) {
+                        d.mask[i.min(7)].as_raw().hash(h);
+                    }
+                    if d.blend[i.min(7)] && !int && t.is_some_and(|t| t.blend) {
+                        let e = d.eq[i.min(7)];
+                        (e.color_blend_op, e.src_color_blend_factor, e.dst_color_blend_factor).hash(h);
+                        (e.alpha_blend_op, e.src_alpha_blend_factor, e.dst_alpha_blend_factor).hash(h);
+                    }
+                }
+            }
+            if let Some(df) = pass_depth {
+                let t = fmt::tex(df);
+                let has_s = t.is_some_and(|t| t.stencil);
+                let has_d = t.is_some_and(|t| t.depth);
+                t.map(|t| t.name).hash(h);
+                if d.stencil_test && has_s {
+                    d.stencil_ops.hash(h);
+                }
+                (d.stencil_read[0] & 0xff, if d.stencil_test { d.stencil_write[0] & 0xff } else { 0 }).hash(h);
+                if has_d {
+                    (d.depth_test && d.depth_write, d.depth_test).hash(h);
+                    if d.depth_test {
+                        d.depth_compare.hash(h);
+                    }
+                    if d.bias_enable && tri {
+                        d.bias.map(f32::to_bits).hash(h);
+                    }
+                }
+            }
+        });
+        let cached = cache().rpipe.get(&key).copied();
+        let id = match cached {
+            Some(id) => id,
+            None => {
+        let mut vbl: Vec<serde_json::Value> = slots
+            .iter()
+            .zip(&vslots)
+            .map(|(b, &(stride, inst))| {
+                let attrs: Vec<serde_json::Value> = vattrs
+                    .iter()
+                    .filter(|a| a.0 == *b)
+                    .map(|&(_, loc, vf, off)| serde_json::json!({ "shaderLocation": loc, "format": vf, "offset": off }))
+                    .collect();
+                serde_json::json!({ "arrayStride": stride, "stepMode": if inst { "instance" } else { "vertex" }, "attributes": attrs })
+            })
+            .collect();
+        if !missing.is_empty() {
+            let attrs: Vec<serde_json::Value> = missing
+                .iter()
+                .map(|&(loc, k, _)| {
+                    let f = match k {
+                        'u' => "uint32x4",
+                        'i' => "sint32x4",
+                        _ => "float32x4",
+                    };
+                    serde_json::json!({ "shaderLocation": loc, "format": f, "offset": 0 })
+                })
+                .collect();
+            vbl.push(serde_json::json!({ "arrayStride": 0, "stepMode": "instance", "attributes": attrs }));
+        }
         let targets: Vec<serde_json::Value> = pass_colors
             .iter()
             .enumerate()
@@ -1304,7 +1452,7 @@ impl<'a> Rs<'a> {
             "vertex": { "module": vs_mod.0, "entryPoint": vs_mod.1, "buffers": vbl },
             "primitive": {
                 "topology": topo,
-                "cullMode": if tri { match d.cull { vk::CullModeFlags::FRONT => "front", vk::CullModeFlags::BACK => "back", _ => "none" } } else { "none" },
+                "cullMode": cull,
                 "frontFace": if d.front == vk::FrontFace::CLOCKWISE { "cw" } else { "ccw" },
             },
             "multisample": { "count": samples, "alphaToCoverageEnabled": d.a2c && samples > 1 },
@@ -1346,20 +1494,14 @@ impl<'a> Rs<'a> {
             }
             desc["depthStencil"] = ds;
         }
-        let dstr = desc.to_string();
-        let key = h64(|h| dstr.hash(h));
-        let id = {
-            let mut c = cache();
-            match c.rpipe.get(&key) {
-                Some(&id) => id,
-                None => {
-                    let id = obj::new_id();
-                    desc["id"] = id.into();
-                    obj::json(op::RPIPE, &desc);
-                    c.rpipe.insert(key, id);
-                    c.by_pipe.entry(self.gfx_h).or_default().push(key);
-                    id
-                }
+        let id = obj::new_id();
+        stat(ST_PIPES_MADE, 1);
+        desc["id"] = id.into();
+        obj::json(op::RPIPE, &desc);
+        let mut c = cache();
+        c.rpipe.insert(key, id);
+        c.by_pipe.entry(self.gfx_h).or_default().push(key);
+        id
             }
         };
         if self.bound.pipe != id {
@@ -1716,16 +1858,22 @@ fn dummy_texture(dim: &'static str, sample: &'static str, multi: bool) -> u32 {
     view
 }
 
-/// A sampler's nearest-filtering twin (a texture WebGPU cannot filter takes a non-filtering sampler).
-fn nearest_twin(id: u32) -> u32 {
+/// A sampler's twin (`twin_for`), made once per (sampler, kind).
+fn sampler_twin(id: u32, t: Twin) -> u32 {
     let mut c = cache();
-    if let Some(&t) = c.nearest.get(&id) {
-        return t;
+    if let Some(&s) = c.twins.get(&(id, t)) {
+        return s;
     }
-    let t = obj::new_id();
-    obj::json(op::SAMPLER, &serde_json::json!({ "id": t, "twinOf": id }));
-    c.nearest.insert(id, t);
-    t
+    let s = obj::new_id();
+    let mut j = serde_json::json!({ "id": s, "twinOf": id, "nearest": t.nearest });
+    match t.compare {
+        Some(true) => j["compare"] = "always".into(),
+        Some(false) => j["compare"] = serde_json::Value::Null,
+        None => {}
+    }
+    obj::json(op::SAMPLER, &j);
+    c.twins.insert((id, t), s);
+    s
 }
 
 fn factor(f: vk::BlendFactor) -> &'static str {
@@ -1796,7 +1944,40 @@ fn merge(v: &mut Vec<(u32, u64, u64, u64)>) {
 }
 
 /// `signals`: (done word, value, queued word) of each semaphore or fence the submission signals.
+/// (WEB-W10e) What the submissions translated, for the stats line every 300 submissions: draws and dispatches set
+/// up, bind groups looked up and made, render pipelines made, the translation's time (ns).
+static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+const ST_DRAWS: usize = 0;
+const ST_GROUPS: usize = 1;
+const ST_GROUPS_MADE: usize = 2;
+const ST_PIPES_MADE: usize = 3;
+const ST_NS: usize = 4;
+const ST_SUBS: usize = 5;
+
+fn stat(k: usize, n: u64) {
+    STATS[k].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn stats_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if STATS[ST_SUBS].load(Relaxed) < 300 {
+        return;
+    }
+    let v: Vec<u64> = STATS.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let n = v[ST_SUBS] as f64;
+    crate::vklog!(
+        "web replay, over the last {} submissions: {:.0} draws/dispatches, {:.0} bind groups looked up, {:.1} made, {:.2} render pipelines made, {:.2} ms translating a submission",
+        v[ST_SUBS],
+        v[ST_DRAWS] as f64 / n,
+        v[ST_GROUPS] as f64 / n,
+        v[ST_GROUPS_MADE] as f64 / n,
+        v[ST_PIPES_MADE] as f64 / n,
+        v[ST_NS] as f64 / n / 1e6
+    );
+}
+
 fn submit_one(cbs: &[vk::CommandBuffer], signals: &[(u64, u64, u64)]) {
+    let t0 = std::time::Instant::now();
     let o = objs();
     let mut rs = Rs::new(&o);
     for &c in cbs {
@@ -1815,6 +1996,9 @@ fn submit_one(cbs: &[vk::CommandBuffer], signals: &[(u64, u64, u64)]) {
     let retired = std::mem::take(&mut rs.retired);
     drop(rs);
     drop(o);
+    stat(ST_NS, t0.elapsed().as_nanos() as u64);
+    stat(ST_SUBS, 1);
+    stats_line();
     if uniforms.len() as u64 > obj::UNIFORM_RING_SIZE {
         red_once("a submission's per-draw uniforms exceed the uniform ring: later draws read wrong constants");
         uniforms.truncate(obj::UNIFORM_RING_SIZE as usize);

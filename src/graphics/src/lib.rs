@@ -21,6 +21,10 @@ pub mod web;
 #[cfg(all(test, not(target_os = "emscripten")))]
 #[path = "web/seg.rs"]
 mod web_seg;
+/// And its binding rules (WEB-W10e).
+#[cfg(all(test, not(target_os = "emscripten")))]
+#[path = "web/bind.rs"]
+mod web_bind;
 
 /// Where the game's translated shaders are (`<key>.spv` + `<key>.json`, lane C's output).
 pub fn set_shader_dir(p: std::path::PathBuf) {
