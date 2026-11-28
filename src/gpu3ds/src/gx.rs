@@ -505,6 +505,7 @@ impl Pica {
             alpha_test: (alpha & 1 != 0).then_some((alpha >> 4) & 7),
             lighting,
             fog,
+            w_buffer: r[regs::DEPTHMAP_ENABLE as usize] & 1 == 0,
         };
         // fixed function
         let corner = r[regs::VIEWPORT_CORNER as usize];

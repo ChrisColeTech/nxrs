@@ -87,6 +87,25 @@ pub fn describe(d: &gx::Draw) -> String {
             .map(|x| format!("{}{}{}", x.num, if x.directional { "d" } else { "p" }, if x.spot { "s" } else { "" }))
             .collect();
         let _ = write!(s, "; lighting config {} lights [{}] bump {} luts {:?}", l.config, slots.join(" "), l.bump_mode, l.luts.iter().map(|u| (u.enable as u8, u.input, u.scale)).collect::<Vec<_>>());
+        let light0 = shader::FRAG_LIGHTS as usize + shader::light::LIGHT_VEC4S as usize * l.slots[0].num as usize;
+        let v = |c: [f32; 4]| format!("({:.3} {:.3} {:.3} {:.3})", c[0], c[1], c[2], c[3]);
+        let _ = write!(
+            s,
+            "; light{} spec0 {} spec1 {} diffuse {} ambient {} pos {} spot {} atten {}; global {}; dist {} tables {:?}; vs map {:08x?} mask {:#x}",
+            l.slots[0].num,
+            v(d.frag[light0]),
+            v(d.frag[light0 + 1]),
+            v(d.frag[light0 + 2]),
+            v(d.frag[light0 + 3]),
+            v(d.frag[light0 + 4]),
+            v(d.frag[light0 + 5]),
+            v(d.frag[light0 + 6]),
+            v(d.frag[shader::FRAG_LIGHTS as usize + 8 * shader::light::LIGHT_VEC4S as usize]),
+            l.slots[0].dist,
+            d.tables.iter().map(|(id, t)| (*id, t.first().map(|e| e[0]).unwrap_or(0.0), t.get(64).map(|e| e[0]).unwrap_or(0.0))).collect::<Vec<_>>(),
+            d.vs.output_map,
+            d.vs.output_mask
+        );
     }
     if let Some(flip) = d.fs.fog {
         let _ = write!(s, "; fog flip {flip}");
@@ -105,10 +124,29 @@ pub fn describe(d: &gx::Draw) -> String {
     if let Some(f) = d.fs.alpha_test {
         let _ = write!(s, "; alpha test {f} ref {:.3}", d.frag[shader::FRAG_DEPTH as usize][2]);
     }
-    let _ = write!(s, "; depth {:?} write {}", r.depth_test, r.depth_write);
+    let dz = d.frag[shader::FRAG_DEPTH as usize];
+    let _ = write!(s, "; depth {:?} write {} scale {:.4} offset {:.4} w-buffer {}", r.depth_test, r.depth_write, dz[0], dz[1], d.fs.w_buffer);
     for (u, tex) in d.textures.iter().enumerate() {
         if let Some(tex) = tex {
-            let _ = write!(s, "; tex{u} {:#x} fmt {} {}x{}", tex.address, tex.format, tex.width, tex.height);
+            let mut sum = [0u64; 4];
+            for px in tex.rgba.chunks_exact(4) {
+                for c in 0..4 {
+                    sum[c] += px[c] as u64;
+                }
+            }
+            let n = (tex.rgba.len() / 4).max(1) as u64;
+            let _ = write!(
+                s,
+                "; tex{u} {:#x} fmt {} {}x{} avg {:02x}{:02x}{:02x}{:02x}",
+                tex.address,
+                tex.format,
+                tex.width,
+                tex.height,
+                sum[0] / n,
+                sum[1] / n,
+                sum[2] / n,
+                sum[3] / n
+            );
         }
     }
     s

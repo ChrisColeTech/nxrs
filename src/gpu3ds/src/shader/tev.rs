@@ -33,6 +33,8 @@ pub struct FsKey {
     pub lighting: Option<LightKey>,
     /// fog (`0x0E0` mode 5) with its flip bit (16)
     pub fog: Option<bool>,
+    /// W-buffered depth (`0x06D` bit 0 clear)
+    pub w_buffer: bool,
 }
 
 fn color_source(source: u32) -> &'static str {
@@ -187,7 +189,12 @@ pub fn fragment_glsl(key: &FsKey) -> String {
             None => {}
         }
     }
-    let _ = writeln!(out, "    vec4 depth = fc({FRAG_DEPTH}u);\n    float z_depth = gl_FragCoord.z * depth.x + depth.y;");
+    // the PICA depth (Azahar's SPIR-V generator): z/w is in [-1, 0] and the vertex stage negated z,
+    // so z/w = -gl_FragCoord.z; W-buffering (`0x06D` bit 0 clear) divides by gl_FragCoord.w
+    let _ = writeln!(out, "    vec4 depth = fc({FRAG_DEPTH}u);\n    float z_depth = -gl_FragCoord.z * depth.x + depth.y;");
+    if key.w_buffer {
+        out.push_str("    z_depth /= gl_FragCoord.w;\n");
+    }
     // fog (Azahar's generator): the depth indexes the 128-entry fog LUT, the colour mixes in
     if let Some(flip) = key.fog {
         let index = if flip { "(1.0 - z_depth) * 128.0" } else { "z_depth * 128.0" };

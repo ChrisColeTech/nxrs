@@ -230,8 +230,10 @@ fn tev_modulate_texture_with_vertex_colour_and_alpha_test() {
         alpha_test: Some(6),
         lighting: None,
         fog: None,
+        w_buffer: false,
     };
     let glsl = tev::fragment_glsl(&key);
+    assert!(glsl.contains("float z_depth = -gl_FragCoord.z * depth.x + depth.y;"), "the PICA z/w is -z");
     assert!(glsl.contains("tex0.rgb * v_color.rgb"), "{glsl}");
     assert!(glsl.contains("if (!(last.a > fc(7u).z)) { discard; }"));
     assert!(glsl.contains("next_buffer.rgb = last.rgb;"));
@@ -260,6 +262,7 @@ fn tev_every_operation_and_modifier_compiles() {
         alpha_test: Some(0),
         lighting: None,
         fog: None,
+        w_buffer: true,
     };
     let glsl = tev::fragment_glsl(&key);
     gpu3ds::shader::compile(&glsl, naga::ShaderStage::Fragment).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
@@ -298,6 +301,7 @@ fn lit_and_fogged_fragments_compile_for_every_lut_input_and_bump_mode() {
             alpha_test: None,
             lighting: Some(lighting),
             fog: Some(config == 8),
+            w_buffer: config == 4,
         };
         let glsl = tev::fragment_glsl(&key);
         assert!(glsl.contains("primary_.rgb") && glsl.contains("secondary_.rgb"), "{glsl}");
