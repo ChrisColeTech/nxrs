@@ -12,8 +12,8 @@
 //!   nxrs-build build <input> [-o <name>] [--outdir <dir>] [--jobs N (the CPU count)] [--update <pkg> | --no-update] [--keys <prod.keys>]
 //!        <input> is a Switch package or folder (.nsp, .nup, .xci, .nro, exefs/) or a 3DS dump
 //!        (.3ds .cia .cxi .app; encrypted dumps are decrypted with the built-in key set;
-//!        translate-only in the first waves: `--no-build` stages the C
-//!        and the data folder, a full build says what is not built yet)
+//!        a 3DS build links its code DLL with nxfront3ds.lib, the 3DS engine;
+//!        `--no-build` stages the C and the data folder only)
 //!   nxrs-build update-info [--game <game>] <package>...
 //!   nxrs-build dlc install|sync|remove|list --datadir <dir> [package or title id...]
 //!   nxrs-build profile <title id> [<main build id>]
@@ -403,8 +403,8 @@ struct PkgArgs {
 #[derive(Subcommand)]
 enum Cmd {
     /// Build a game: <outdir>\<name>.exe, <name>_code.dll and <name>_data\. Switch packages and
-    /// folders build and play; a 3DS dump (.3ds .cia .cxi .app, encrypted or not) translates and
-    /// stages its data folder (--no-build) until the 3DS engine runtime is built.
+    /// folders build and play; a 3DS dump (.3ds .cia .cxi .app, encrypted or not) builds the same
+    /// layout over the 3DS engine (nxfront3ds.lib).
     Build {
         input: PathBuf,
         #[arg(short = 'o', long = "out")]

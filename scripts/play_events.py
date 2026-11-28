@@ -13,6 +13,13 @@ Every event is (t, kind, count, frame, text). Kinds:
     fault        device loss, guest faults, stalls, panics
     capture      a fault-triggered frame capture (NXGFX_FAULT_SHOTS)
     red          any other red line
+3DS titles (front3ds's feed, once a second):
+    gap          a service, kernel or GPU request answered by a stand-in or refused, the first time it is met
+    gap-answers  every such answer, per period (periodic)
+    interp       interpreter block starts (code the recompiler left), per period (periodic)
+    missing-stage  draws run without a GPU stage the hardware has (geometry shader, fragment lighting), per
+                 period (periodic)
+    (guest faults are `fault` lines: `3ds guest fault: N new ...`)
 """
 import re
 from pathlib import Path
@@ -20,7 +27,10 @@ from pathlib import Path
 STAMP = re.compile(r'^\[\s*(?:[a-z]+\s+)?([\d.]+)\]\s*')
 FRAME = re.compile(r'\b(?:at |up to )?frame (\d+)')
 PRESENT = re.compile(r'\b(?:at |after )present (\d+)')
-SHOT = re.compile(r'\[vk\] screenshot: present (\d+) \(\d+x\d+\) written to (.+?\.png)')
+SHOT = re.compile(r'(?:\[vk\]|3ds) screenshot: present (\d+) \(\d+x\d+\) written to (.+?\.png)')
+TOTALS3DS = re.compile(r'3ds totals up to frame (\d+): gap answers (\d+), interpreted blocks (\d+), guest faults \d+, '
+                       r'draws missing a stage (\d+) \(in all\)')
+KINDS3DS = ('gap-answers', 'interp', 'missing-stage')
 FAULT = re.compile(r'DEVICE_LOST|device lost|\bstall|\bexception\b|panicked|\bfault\b|\babort(ed|ing)?\b', re.I)
 NOT_FAULT = ('if the GPU stops responding', 'init takeover:', 'fault capture', 'NXGFX_FAULT')
 REPLAY = re.compile(r'\[vk\] replay up to frame (\d+), .*?no shader (\d+), no pipeline (\d+), no target (\d+) in all\).*?'
@@ -32,9 +42,10 @@ HELD = re.compile(r'CPU writes held back a frame: ([\d.]+) MB under in-flight wr
 TARGETS = {0: '1D', 1: '2D', 2: '3D', 3: '1D array', 4: '2D array', 5: '2D multisample', 6: '2D multisample array',
            7: 'rectangle', 8: 'cube', 9: 'cube array', 10: 'buffer'}
 SKIPS = ('skip-no-shader', 'skip-no-pipeline', 'skip-no-target', 'dropped-work')
-PERIODIC = set(SKIPS) | {'gate', 'held-back-frame'}
+PERIODIC = set(SKIPS) | {'gate', 'held-back-frame'} | set(KINDS3DS)
 KIND_ORDER = ['fault', 'capture', 'stand-in', 'no-target', 'skip-no-target', 'skip-no-shader', 'skip-no-pipeline',
-              'dropped-work', 'pipeline', 'gate', 'held-back', 'held-back-frame', 'query', 'red']
+              'dropped-work', 'pipeline', 'gate', 'held-back', 'held-back-frame', 'query', 'red',
+              'gap', 'gap-answers', 'interp', 'missing-stage']
 NEAR_BEFORE, NEAR_AFTER = 5.0, 0.5  # seconds around a screenshot that count as "near" it
 
 
@@ -51,6 +62,8 @@ def classify(body):
         return 'capture'
     if body.startswith('[vk] fault captures to'):
         return None
+    if body.startswith('3ds gap: '):  # before the fault words: a gap line may quote them
+        return 'gap'
     if 'zero stand-in is bound' in body or 'storage stand-in' in body:
         return 'stand-in'
     if 'no render target bound' in body or body.startswith('[vk] no render target:'):
@@ -71,7 +84,7 @@ def classify(body):
 def parse(lines):
     """(events, shots): events sorted by time; shots {png name: (t, present)} from the engine's screenshot lines."""
     events, shots = [], {}
-    last_replay = None
+    last_replay = last_totals = None
     for line in lines:
         m = STAMP.match(line)
         if not m:
@@ -90,6 +103,15 @@ def parse(lines):
                     events.append((t, kind, max(n, 0), now[0], 'frames %d-%d: %d %s' % (
                         last_replay[0], now[0], n, kind.replace('skip-', 'draws skipped, ').replace('-', ' '))))
             last_replay = now
+            continue
+        r = TOTALS3DS.search(body)
+        if r:
+            now = [int(x) for x in r.groups()]
+            if last_totals:
+                for n, kind in zip([a - b for a, b in zip(now[1:], last_totals[1:])], KINDS3DS):
+                    events.append((t, kind, max(n, 0), now[0], 'frames %d-%d: %d %s' % (
+                        last_totals[0], now[0], n, kind.replace('-', ' '))))
+            last_totals = now
             continue
         gm = GATE.search(body)
         if gm:

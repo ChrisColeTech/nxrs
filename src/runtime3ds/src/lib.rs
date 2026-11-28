@@ -315,6 +315,22 @@ impl Process3ds {
         gaps.push((line.to_owned(), 1));
     }
 
+    /// the gap ledger so far (a running game's anomaly feed reads it once a second, 3DS-RUN)
+    pub fn gaps(&self) -> Vec<(String, u64)> {
+        self.gaps.lock().unwrap().clone()
+    }
+
+    /// the boot log's lines from index `from` on, and the index after the last
+    pub fn log_since(&self, from: usize) -> (Vec<String>, usize) {
+        let log = self.log.lock().unwrap();
+        (log.get(from..).map(<[String]>::to_vec).unwrap_or_default(), log.len())
+    }
+
+    /// how many guest threads were created (the control pipe's `threads` walks them)
+    pub fn thread_count(&self) -> usize {
+        self.kernel.lock().unwrap().threads.len()
+    }
+
     /// a fresh per-thread miss-log handle
     pub fn miss_log(&self) -> prof::Handle {
         prof::Handle::new(&self.recorder)

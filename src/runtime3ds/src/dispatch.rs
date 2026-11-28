@@ -24,6 +24,28 @@ impl Dll {
         Ok(Dll(module))
     }
 
+    /// the already loaded image that holds `address` (its reference count left alone: the
+    /// image is the caller's own and lives for the process)
+    fn containing(address: *const c_void) -> Result<Dll, String> {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        };
+        let mut module = std::ptr::null_mut();
+        // safe: a lookup by address; the out pointer is a local
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                address as *const u16,
+                &mut module,
+            )
+        };
+        if found == 0 || module.is_null() {
+            return Err(format!("no loaded image holds {address:?}"));
+        }
+        Ok(Dll(module))
+    }
+
     fn symbol(&self, name: &str) -> Result<*const c_void, String> {
         use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
         let cname = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
@@ -40,6 +62,9 @@ struct Dll;
 #[cfg(not(windows))]
 impl Dll {
     fn load(_path: &std::path::Path) -> Result<Dll, String> {
+        Err("the code library loads on Windows hosts".into())
+    }
+    fn containing(_address: *const c_void) -> Result<Dll, String> {
         Err("the code library loads on Windows hosts".into())
     }
     fn symbol(&self, _name: &str) -> Result<*const c_void, String> {
@@ -82,7 +107,16 @@ unsafe impl Sync for Library {}
 impl Library {
     /// loads a DLL a build compiled from the generated C
     pub fn open(path: &std::path::Path) -> Result<Library, String> {
-        let dll = Dll::load(path)?;
+        Library::from_dll(Dll::load(path)?)
+    }
+
+    /// the tables of the image that holds `address`: a built 3DS game links the generated C and
+    /// the engine into one `<name>_code.dll`, whose `recomp_*` exports are its own (3DS-RUN)
+    pub fn open_self(address: *const c_void) -> Result<Library, String> {
+        Library::from_dll(Dll::containing(address)?)
+    }
+
+    fn from_dll(dll: Dll) -> Result<Library, String> {
         let word = |name: &str| -> Result<u32, String> {
             let address = dll.symbol(name)?;
             // safe: recomp_abi and friends are const u32s

@@ -940,6 +940,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "front3ds"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "front",
+ "gpu3ds",
+ "os",
+ "os3ds",
+ "png",
+ "runtime3ds",
+ "translator3ds",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"

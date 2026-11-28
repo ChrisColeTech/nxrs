@@ -34,6 +34,17 @@ pub fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
 
+/// A present that is not NVN's (a 3DS title's LCD frame, front3ds): counted like one, so the front end's FPS, the
+/// control pipe's `status` and the per-second metrics rows read it the same way; returns its number. The frames-CSV
+/// row is the caller's (its columns are not graphics').
+pub fn note_external_present() -> u64 {
+    let n = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        crate::log!("first present (external), {:.3} s after start", crate::log::secs());
+    }
+    n
+}
+
 /// Called by whichever `nvnQueuePresentTexture` runs.
 pub fn note_present(window: u64, index: u32) {
     let n = PRESENTS.fetch_add(1, Ordering::Relaxed);
