@@ -48,3 +48,38 @@
                      ["cbufs"] = new JsonArray(), ["sbufs"] = new JsonArray(), ["textures"] = new JsonArray(), ["images"] = new JsonArray(),
                      ["geometry_stride"] = geometry ? ctx.GetResourceReservations().OutputSizePerInvocation : 0,
                      ["uses_frag_coord"] = p.Info.UsesFragCoord, ["frag_out_map"] = p.Info.FragmentOutputMap,
+--- ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
++++ ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
+@@ -978,11 +978,31 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             }
+         }
+
++        // FSWZADD Rd, Ra, Rc, mask: quad lane k (0 top left, 1 top right, 2 bottom left, 3 bottom right) takes the operation in mask bits 6-2k..7-2k, lane 0 in the high bits:
++        // 0 a + c, 1 a - c, 2 c - a, 3 c. nvdisasm's SM86 operand type NP spells the mask lane 0 first ("PN" = 1, "NP" = 2, "ZP" = 3, value 1 = "PPPPPPPN"); Mesa NAK
++        // (sm70_encode.rs, ops[i] at (3 - i) * 2, SubLeft = 1) and nouveau (CodeEmitterGV100::emitFSWZADD over QUADOP(UL, UR, LL, LR), UL in the high bits) encode the same.
++        // Mario Kart World's three masks confirm it: ddx 0x66 "PNNPPNNP" and ddy 0x5a "PNPNNPNP" on a SHFL.BFLY neighbour give a - c in the left / top lanes and c - a in the
++        // others, and 0xeb "ZPNPNPZP" on quad lane 0's value gives c - a in lanes 1 and 2, which the program reads back as ddx and ddy. FPSwizzleAdd implements Maxwell's
++        // order (lane k in bits 2k..2k+1; 0 a + c, 1 c - a, 2 a - c, 3 c), so the mask is rewritten into it: each lane's field moved, codes 1 and 2 exchanged. Taken raw,
++        // 0xeb's derivatives had their sign flipped (0x66 and 0x5a, symmetric under that rewrite, were right).
+         public static void AFswzadd(EmitterContext context)
+         {
+             AmpereOp x = new(context.CurrOp);
+
+-            ASet(context, x, context.FPSwizzleAdd(Register(x.Ra, RegisterType.Gpr), Register(x.Rc, RegisterType.Gpr), x.Bits(32, 40)));
++            ASet(context, x, context.FPSwizzleAdd(Register(x.Ra, RegisterType.Gpr), Register(x.Rc, RegisterType.Gpr), AFswzaddMaxwellMask(x.Bits(32, 40))));
++        }
++
++        public static int AFswzaddMaxwellMask(int mask)
++        {
++            int res = 0;
++
++            for (int lane = 0; lane < 4; lane++)
++            {
++                int op = (mask >> ((3 - lane) * 2)) & 3;
++                res |= (op == 1 || op == 2 ? op ^ 3 : op) << (lane * 2);
++            }
++
++            return res;
+         }
+
+         // ---- integer ----
