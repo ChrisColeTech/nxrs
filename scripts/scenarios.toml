@@ -89,6 +89,17 @@ steps = ["wait 40", "shot boot",
 grid = { about = "race start grid or racing (coin counter, place badge)", regions = "kart-hud" }
 pop_end = { about = "in the race (coin counter, place badge)", regions = "kart-hud" }
 
+[mkw-still]
+title = "Mario Kart World"
+about = "as mkw to the race, then no driving: the kart stops by the start line and the camera holds (the same view in every run, for picture A/B of scenery; MKW-FOLIAGE)"
+# the menu A presses that land after the start only creep the kart forward; 20 s later the camera is still
+seconds = 330
+window = [270, 320]
+steps = ["wait 40", "shot boot", "press A ; 6 * 16", "shot title", "press A ; 6 * 3", "shot menus",
+         "press A ; 6 * 15", "shot grid", "wait 20", "shot still ; 2 * 10", "shot still end"]
+[mkw-still.checks]
+grid = { about = "race start grid or racing (coin counter, place badge)", regions = "kart-hud" }
+
 [mkw180]
 title = "Mario Kart World v1.8.0"
 about = "as mkw, on the 1.8.0 build"
