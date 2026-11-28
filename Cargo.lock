@@ -1854,7 +1854,9 @@ dependencies = [
  "os",
  "png",
  "runtime3ds",
+ "sha2",
  "translator3ds",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

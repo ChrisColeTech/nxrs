@@ -14,7 +14,7 @@ fn main() {
     let (mut dump, mut out, mut dll, mut romfs, mut save, mut input) = (None, None, None, None, None, None);
     let (mut slice, mut seconds) = (200_000i32, 90u64);
     let mut ticks = runtime3ds::BootOptions::default().tick_cap;
-    let (mut gpu, mut shots) = (false, 1000u64);
+    let (mut gpu, mut shots, mut window) = (false, 1000u64, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dump" => dump = args.next(),
@@ -30,6 +30,12 @@ fn main() {
             // 3DS-W4: run the GPU (Vulkan on the NXGFX_GPU device) and capture both screens
             "--gpu" => gpu = true,
             "--shots" => shots = args.next().and_then(|v| v.parse().ok()).unwrap_or(shots),
+            // 3DS-W5b: opt-in, both screens in a real window (front::ds stacked layout) with the
+            // keyboard as the pad; implies --gpu. Agent runs stay windowless.
+            "--window" => {
+                window = true;
+                gpu = true;
+            }
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -47,7 +53,7 @@ fn main() {
         std::process::exit(2);
     }
     let capture = gpu.then_some(shots.max(100));
-    if let Err(error) = run(&dump, &out, dll.map(PathBuf::from), romfs.map(PathBuf::from), save.map(PathBuf::from), input.map(PathBuf::from), slice, seconds, ticks, capture) {
+    if let Err(error) = run(&dump, &out, dll.map(PathBuf::from), romfs.map(PathBuf::from), save.map(PathBuf::from), input.map(PathBuf::from), slice, seconds, ticks, capture, window) {
         eprintln!("boot3ds_os: {error}");
         std::process::exit(1);
     }
@@ -64,6 +70,7 @@ fn run(
     seconds: u64,
     ticks: u64,
     capture: Option<u64>,
+    window: bool,
 ) -> Result<(), String> {
     let say = |line: String| {
         println!("{line}");
@@ -121,6 +128,8 @@ fn run(
     // the input script: the named file, or the wave doc's default
     let script_text = match &input {
         Some(path) => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        // with the window the owner's keyboard is the pad: no scripted presses
+        None if window => "0 neutral\n".to_owned(),
         None => "0 neutral\n2500 start\n3500 neutral\n5000 a\n6000 neutral\n".to_owned(),
     };
     let steps = parse_input(&script_text)?;
@@ -240,8 +249,37 @@ fn run(
                 lines
             })
         });
+        // 3DS-W5b: the owner's window (opt-in), on its own thread for the run's length
+        let presenter = (window && host.gpu.get().is_some()).then(|| {
+            let (process, host, memory, done) = (&process, &host, &memory, &watch_stop);
+            say(format!("window: both screens, stacked; keys {}", present::KEY_MAP));
+            scope.spawn(move || {
+                let gpu = host.gpu.get().expect("the window needs the GPU");
+                let frame = || {
+                    let guest = os3ds::services::gsp::Phys(memory);
+                    let [top, bottom] = gpu.screens();
+                    [
+                        gpu3ds::lcd::read_screen(&guest, &top, gpu3ds::lcd::TOP_WIDTH).map(|i| i.rgba),
+                        gpu3ds::lcd::read_screen(&guest, &bottom, gpu3ds::lcd::BOTTOM_WIDTH).map(|i| i.rgba),
+                    ]
+                };
+                let pad = |buttons: u32, cx: i16, cy: i16| {
+                    let mut input = host.input.lock().unwrap();
+                    input.now.buttons = buttons;
+                    input.now.cx = cx;
+                    input.now.cy = cy;
+                };
+                let closed = || process.stop_boot("the window was closed".to_owned());
+                if let Err(error) = present::run(done, &frame, &pad, &closed) {
+                    process.say(format!("window: {error}"));
+                }
+            })
+        });
         let report = os3ds::nxos3ds_main(host.clone(), &process, program_id, image.entry, 0x1000_0000, 0x4000);
         watch_stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(presenter) = presenter {
+            let _ = presenter.join();
+        }
         (report, watcher.and_then(|w| w.join().ok()).unwrap_or_default())
     });
     let report = report?;
@@ -454,6 +492,25 @@ fn romfs_image_range(dump: &Path) -> Option<(u64, u64)> {
 
 /// the two-screen layout lives in `front::ds` (the window's present uses it); the headless harness
 /// compiles the same file rather than linking the whole front end (its Switch engine) for it
+/// the owner's opt-in window (`--window`)
+#[cfg(windows)]
+#[path = "window/present.rs"]
+mod present;
+
+/// the window is Win32 for now; elsewhere `--window` says so and the run goes on headless
+#[cfg(not(windows))]
+mod present {
+    pub const KEY_MAP: &str = "-";
+    pub fn run(
+        _done: &std::sync::atomic::AtomicBool,
+        _frame: &dyn Fn() -> [Option<Vec<u8>>; 2],
+        _pad: &dyn Fn(u32, i16, i16),
+        _closed: &dyn Fn(),
+    ) -> Result<(), String> {
+        Err("--window is Windows-only for now; the run goes on headless".to_owned())
+    }
+}
+
 #[path = "../../../front/src/ds/layout.rs"]
 #[allow(dead_code)]
 mod layout;
