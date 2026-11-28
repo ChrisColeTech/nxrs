@@ -25,6 +25,25 @@ D1–D7 (plan §10) run on their recorded recommendations until the owner says o
 | 3DS-W7 Web | pending W6 | wasm arms of runtime3ds/os3ds/gpu3ds, page two-screen layout + touch, WGSL shaders | title's menu and gameplay run in Chrome |
 | 3DS-W8 Validation + verify lane | pending W7 | library validation columns; recompiled-vs-interpreter differential as a build-time check | results named per title, failures listed |
 
+## 3DS CIA decrypt — 2026-11-28, opened (plan `docs/37-CIA-DECRYPT-PORT-PLAN.md`, branch `gameplay-harness`)
+
+**Owner directive 2026-11-28 supersedes docs/36 D2:** nxrs reads and decrypts retail `.cia`/`.3ds` in the normal
+pipeline; the 3DS key set ships **base64 in `src/cia3ds/src/builtin_keys.rs`** (owner-directed), overridable by
+`--3ds-keys`/`NXRS_3DS_KEYS`/`NXRS_3DS_SEEDDB`. This is a **second 3DS track**: the session above owns the
+game-port waves (`docs/36`, `docs/waves/3DS-W*`); this track owns `src/cia3ds`, the decrypt hooks
+(`translator3ds/src/rom.rs`, `title.rs`, `src/cli`) and `docs/waves/CIA-W*`. Waves branch from
+`gameplay-harness`; the lead adds each result here. Independent review 2026-11-28: verdict "fit with
+corrections" (hook in `from_ncch`, `DumpFiles` reader sharing, `--keys` split, launcher boundary, lockfiles,
+wording) - all applied to docs/37.
+
+| Wave | State | Scope | Exit evidence (plan §8) / lead result |
+|---|---|---|---|
+| CIA-W0 Plan + review | done 2026-11-28 (docs/37 + review) | plan the decrypt track, review against the architecture | docs/37 written; independent read-only review applied (crate placement, `from_ncch` hook, `ReadAt`/`DumpFiles` sharing, `--3ds-keys`, launcher no-dependency, lockfiles, R8 wording); no code |
+| CIA-W1 Crypto core | open 2026-11-28 | `src/cia3ds`: builtin base64 keys + generator, keybag/keygen, AES-128 CTR/CBC, seeddb; vectors | `cargo test -p cia3ds` green (NIST CTR, ctrtool-matching keygen pair, ticket vector, parsers, seeddb); root `Cargo.lock` updated; no consumer yet |
+| CIA-W2 CIA+NCCH source | pending W1 | CIA/TMD/ticket/NCCH parsers, region map, decrypt-on-read source, hash verification, synthetic + real Moon | Moon content 0 streamed: ExHeader/ExeFS/RomFS hashes verify, `.code`/`banner`/`icon` byte-identical to ctrtool's dump; bounded memory; seed/CBC fixtures |
+| CIA-W3 Engine integration | pending W2 | `rom.rs::from_ncch` hook, `ReadAt`, `Title::*_with`, `DumpFiles` sharing, CLI (`--3ds-keys`, keys line, wording), contract | encrypted `.cia`/`.3ds` `--no-build` stages the normal tree; wrong/no-key messages; `cargo test --workspace --exclude renhdrum --locked` green; Switch untouched |
+| CIA-W4 Verification + ledger | pending W3 | evidence, docs closure, remaining titles | `build/DS/CIA/` evidence; this table updated; D2 supersession noted |
+
 ## Current — 2026-11-24, gameplay harness reset (branch `gameplay-harness`)
 
 The owner removed the incident scaffolding: HWiNFO/thermal monitoring, the build supervisor and provenance, GPU
