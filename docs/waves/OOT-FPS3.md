@@ -113,6 +113,31 @@ with Navi at every shot, the walk through the house (colours as OOT-FIX left the
 99 `no-target` captures (the known empty pixel shader) and one `red`: four queues parked for 2 s at 50.6 s waiting on
 GPU events during the save's load (the ~5 s load frame; seen in this run only, load completed, picture right after).
 
+## After-runs with the baseline's diagnostics (`3eafe1d`; same switches and profile windows as the baseline)
+
+`20261128-143230-fps3-after` (`oot-saved`, profile 95-135 s) and `20261128-143634-fps3-after-walk` (`oot-saved-walk`,
+profile 180-220 s): both completed, 5/5 on route, every sheet read (Link in his house at every standing shot, the walks
+through the house, colours right). Load 71-94 % CPU throughout (Sonic Generations ran for another session; a few
+compilers at times), the same class as the baseline's quiet part and lighter than its loaded part.
+
+| | baseline (quiet [70, 95] / report) | after | target |
+|---|---|---|---|
+| standing FPS / 5 % low (report) | 53.4 quiet part; report 38.3 / 29.0 void (load) | **56.9 / 50.0** (profiler on 95-135 s); v3 without profiler **59.3 / 54.0** | 59 |
+| walking FPS / 5 % low (report) | report 29.1 / 20.0 void (load); OOT-LOAD's 43.5 / 29.5 | **53.4 / 46.2** | 59 |
+| frame ms standing (frames CSV) | 18.7 | 17.5 (v3 16.9) | <= 16.9 |
+| GPU ms a frame standing / walking | 8.2-8.5 / 9.2-9.6 | 8.1 / 8.2-8.8 | |
+| replay thread busy standing (pipelining line) | 15.4 | 14.6 (v3 13.4) | <= 15.8 |
+| pool sync standing (frames CSV) | 6.2-6.3 (quiet) | 5.2 (v3 4.4) | |
+| per-pool pass / write-watch scan (pools line) | 3.2 / 2.0 | 1.9 / 2.2 | |
+| completion thread's wait for the pool lock | 2.5-2.7 | 1.1-1.6 | |
+| profile (ms a frame): pool sync / `prehash` / per-pool pass (`upload_changed`) / `watch::take` | 9.16 / 2.32 / 2.38 (1.72) / 1.45 (loaded, 30 FPS) | 5.67 / 0.48 / 1.42 (0.84) / 1.24 | |
+| hashed same-byte pages a frame / GPU copies a frame | 37-57 MB / - | ~0 hashed from imported pools / 47 MB | |
+| peak memory | 29,285 MB (28,028 walk) | 30,506 MB standing run, 28,290 walk (v3 27,804, faults 28,688) | < 32,768 |
+
+The walk's draws differ run to run (`after-walk` [165, 233] 914 a frame, `after` 1,648): its FPS follows the draws
+(translation). At about the same draws the walk window moved from 28.5-28.9 FPS (baseline, ~1,400-1,600 draws, loaded)
+to 42.8 (`after`, 1,648 draws).
+
 Verification: after the work, `oot-saved` and `oot-saved-walk` against the baseline and its diagnostics (no switch-off
 controls), one `oot` full-route run, one `oot-saved --faults` run (white-flash count); every sheet read, report.md's
 anomalies and route checks. `cargo test --release -p graphics`. Numbers: FPS mean / 5 % low (standing, walking, route),
