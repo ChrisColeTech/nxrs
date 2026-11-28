@@ -189,6 +189,18 @@ pub const WEB_FLAGS: &[&str] = &[
     "-mtail-call",
 ];
 
+/// The web build's allocator: mimalloc (WEB-W10e). Emscripten's default dlmalloc has one lock for every thread; MK8D's
+/// translation lanes and replay thread spent most of their busy time waiting for it (`emscripten_futex_wake` under
+/// malloc/free), and the race went from ~24 to ~34 FPS with mimalloc's per-thread heaps. `NXRS_WEB_MALLOC=dlmalloc`
+/// (or another Emscripten `MALLOC` value) links that one instead.
+fn web_malloc(switch: Option<&str>) -> String {
+    let m = match switch {
+        Some(m) if !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => m,
+        _ => "mimalloc",
+    };
+    format!("-sMALLOC={m}")
+}
+
 /// The web build's boundary between generated code and Rust (asm.rs on the other hosts), compiled into each web link.
 const WEB_BOUNDARY: &str = include_str!("../../runtime/web/boundary.c");
 /// The engine's calls into the page (docs/35 W3), linked with `--js-library`.
@@ -1376,6 +1388,9 @@ pub fn link_web(
             "-sINITIAL_MEMORY=256MB",
             "-sMAXIMUM_MEMORY=16GB",
             "-sPTHREAD_POOL_SIZE=16",
+        ])
+        .arg(web_malloc(std::env::var("NXRS_WEB_MALLOC").ok().as_deref()))
+        .args([
             // guest calls nest on the host stack: as deep as the native build's 8 MiB thread stacks
             "-sSTACK_SIZE=8MB",
             "-sDEFAULT_PTHREAD_STACK_SIZE=8MB",
@@ -1480,6 +1495,14 @@ pub fn link_exe(clang: &Clang, obj_dir: &Path, exe: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_build_links_mimalloc_unless_told_otherwise() {
+        assert_eq!(web_malloc(None), "-sMALLOC=mimalloc");
+        assert_eq!(web_malloc(Some("")), "-sMALLOC=mimalloc");
+        assert_eq!(web_malloc(Some("dlmalloc")), "-sMALLOC=dlmalloc");
+        assert_eq!(web_malloc(Some("x -o y")), "-sMALLOC=mimalloc", "not a setting value: the default");
+    }
 
     #[test]
     fn emscripten_cache_is_the_worktrees_own() {
