@@ -5,6 +5,39 @@
 [`31-DELEGATION-PROTOCOL.md`](31-DELEGATION-PROTOCOL.md). This file retains prior assignments, evidence and
 resource decisions, but it no longer defines product milestones. Source root: `D:\Projects\RecompLauncherEngine`.
 
+## Switch issue list (owner, 2026-11-28): the one list the lead works from
+
+Rules (owner, 2026-11-28):
+- Every issue the lead tracks is a row here, with its **source**:
+  - **owner**: the owner saw it;
+  - **seen**: test pictures or a run showed it;
+  - **suspected**: code reading only, no symptom.
+- An issue is **closed only when verified**: the symptom is shown gone the way it was reported. A picture issue needs pictures of the same place; an owner-reported one needs the owner's own check. Until then a fix's status is "fixed, not verified".
+- A wave's side findings come in as rows (usually suspected). They don't become waves on their own. Owner issues come first, then seen ones; suspected rows wait.
+
+| # | Issue | Source | Status | Wave / evidence |
+|---|---|---|---|---|
+| O1 | OoT frame rate to 59 | owner (goal) | open: ~47-50 route, 56.6 standing in the house, 43.5 walking | OOT-FPS..OOT-WAIT merged; next after OOT-FLASH2 frees OoT |
+| O2 | OoT washed-out colours | owner | fixed, not verified by owner (lead read the house/Link/forest sheets) | OOT-FIX |
+| O3 | OoT fine grid on screen | owner (told the OOT-HOST agent) | open, never captured: no screenshot shows it; needs the owner's photo or a window capture of it | - |
+| O4 | OoT white house floor/shelves/props for one frame (Fault A; also a displaced-props form) | seen (fault captures) | open: 10-33 a house run | OOT-FLASH (not found), OOT-FLASH2 running |
+| O5 | OoT pure black/red frames at scene changes (Fault B) | seen | fixed, not verified by owner (no burst in 5 runs, 2026-11-26) | OOT-FLASH |
+| O6 | OoT missing pots/herbs/vines in the house (culling on zero light data) | seen | fixed, not verified by owner | OOT-FIX |
+| O7 | OoT white/black forest (NaN, E5B9G9R9 storage) | seen | fixed, not verified by owner | OOT-NAN, OOT-RGB9E5 |
+| O8 | OoT device loss loading a save | seen (lead, making the house save) | fixed: 5 loads clean in harness runs; not verified by owner | OOT-LOAD |
+| O9 | OoT peak memory 28-30 GB of 32 | seen (run numbers) | open, no failure since OOT-MEM | with O1 |
+| M1 | MKW frame rate to 60 | owner (goal) | open: ~53-58, one-frame hitches | after MKW-FLICK frees MKW |
+| M2 | MKW pop-in during races | owner | open: objects drawn in exactly one present (`20261128-112438-base-span`, `-120448-fix-span3`); P1/P2 measured 0; P3 race fixed, visible share unproven | MKW-TEXLIFE, MKW-FLICK running |
+| M3 | MKW missing textures, broken character screen | owner | fixed, not verified by owner since MKW-RENDER | MKW-RENDER |
+| M4 | MKW near-black roadside shrubs/cacti | seen | fixed, not verified by owner (lead compared `63-pop` before/after) | MKW-SHRUB2 |
+| M5 | MKW FSWZADD codes 1/2 swapped (37 programs) | suspected (audit; mkw-recomp `1bd32ff`) | in progress, no game runs | SM86-FIX (narrowed to this item) |
+| M6 | MKW peak memory 17.7 -> 18.5 GB after MKW-SHRUB2 | seen (run numbers) | open, untraced | with M1 |
+| S1 | `commit_rw` vs lazy write-back stale read | suspected (audit) | parked: untested work on branch `commitrw` `200175e` | COMMIT-RW stopped by owner |
+| S2 | Shadow sampler on colour texture, exit before barrier, NaN saturation, point size | suspected (audit) | parked | MKW-AUDIT |
+| S3 | GPU reset with `NXGFX_UPLOAD_UNLOCKED=1` (off by default) | seen once (MKW-SPIKE) | parked | - |
+| S4 | MKW-SHRUB2 on other sparse titles (Shadow, Sonic) | suspected (regression risk) | parked: no run | - |
+| L1 | Launcher dialogs (footer buttons, icons, titles) | owner | fixed, not verified by owner | DIALOGS |
+
 ## 3DS port — 2026-11-27, opened (plan `docs/36-3DS-PORT-PLAN.md`, branch `gameplay-harness`)
 
 The owner directed a 3DS port plan: `.3ds`/`.cia` in, native + wasm out. The plan was written by wave 3DS-PLAN

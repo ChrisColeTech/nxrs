@@ -140,6 +140,13 @@ The lead merges a wave only when every line holds:
 
 Any unticked line sends the work back with the exact output and whether the product or the test is at fault.
 
+**The issue list (owner, 2026-11-28).** The lead tracks every Switch issue as one row of the issue list at the top
+of `32-REMAINING-WORK-PLAN.md`, with its source: owner, seen in runs, or suspected from code. A wave's side findings
+are added there as rows; they don't become waves on their own. Waves go to owner issues first, then seen ones;
+suspected rows wait. An issue closes only when it is verified the way it was reported. A merge alone makes it
+"fixed, not verified". (The lead had turned report side notes into open issues and started agents on suspected
+items, for example COMMIT-RW, and lost track of what the owner had actually reported.)
+
 ## 8. Agents: reuse, fresh, size
 
 - **Send-backs** for a wave go to that wave's agent while its context is healthy.
