@@ -13,6 +13,13 @@ pub const ENABLE_NOTIFICATION: u32 = 0x0002;
 pub const REGISTER_CLIENT: u32 = 0x0001;
 /// SRV:IsServiceRegistered
 pub const IS_SERVICE_REGISTERED: u32 = 0x000E;
+/// SRV:Subscribe (0x00090040: notification id) and Unsubscribe (0x000A0040)
+pub const SUBSCRIBE: u32 = 0x0009;
+pub const UNSUBSCRIBE: u32 = 0x000A;
+/// SRV:ReceiveNotification (0x000B0000 -> result, notification id)
+pub const RECEIVE_NOTIFICATION: u32 = 0x000B;
+/// SRV:PublishToSubscriber (0x000C0080: notification id, flags)
+pub const PUBLISH_TO_SUBSCRIBER: u32 = 0x000C;
 
 /// the 8-byte UTF-8 name in request words 1-2 (the caller's `params[0..2]`), NUL-terminated
 pub fn name_of(request: &Request) -> String {
@@ -60,6 +67,20 @@ pub fn command(
             let name = name_of(request);
             let known = host.service_known(&name);
             Reply::new(vec![R_OK, known as u32], 0)
+        }
+        // the notification subscriptions (3dbrew SRV): nothing on this host publishes system
+        // notifications (home button, sleep, shutdown), so a subscription is kept as a log line,
+        // the EnableNotification semaphore is never signaled, and ReceiveNotification (only
+        // called after that semaphore fires) has none to hand out: id 0, as Azahar answers
+        SUBSCRIBE | UNSUBSCRIBE => {
+            let verb = if request.cmd == SUBSCRIBE { "Subscribe" } else { "Unsubscribe" };
+            host.say(format!("srv: {verb} {:#x}", request.word(0)));
+            Reply::ok()
+        }
+        RECEIVE_NOTIFICATION => Reply::new(vec![R_OK, 0], 0),
+        PUBLISH_TO_SUBSCRIBER => {
+            host.say(format!("srv: PublishToSubscriber {:#x} flags {:#x}", request.word(0), request.word(1)));
+            Reply::ok()
         }
         other => {
             host.gap(format!("srv: command {other:#010x} not implemented"));
@@ -118,5 +139,27 @@ mod tests {
             translated: vec![0, 0],
         };
         assert_eq!(name_of(&request), "fs:USER");
+    }
+
+    /// 3DS-MOON: Moon subscribes to system notifications at boot; Subscribe was refused and the
+    /// title threw a fatal err:f
+    #[test]
+    fn notification_subscriptions_answer() {
+        let host = Host::new(std::env::temp_dir(), Vec::new());
+        let memory = std::sync::Arc::new(runtime3ds::mem::Memory::new().unwrap());
+        // safe: an empty code table, nothing is called
+        let library = unsafe {
+            runtime3ds::dispatch::Library::linked(runtime3ds::context::ABI, [].as_ptr(), 0, std::ptr::null(), 0, std::ptr::null(), 0)
+        };
+        let process = Process3ds::new(library, memory, Default::default());
+        let call = |cmd: u32, params: Vec<u32>| {
+            let request = Request { cmd, normal: params.len(), translate: 0, params, translated: vec![] };
+            command(&host, &process, 0, 0, &request).words
+        };
+        assert_eq!(call(SUBSCRIBE, vec![0x100]), vec![R_OK]);
+        assert_eq!(call(RECEIVE_NOTIFICATION, vec![]), vec![R_OK, 0], "nothing published");
+        assert_eq!(call(PUBLISH_TO_SUBSCRIBER, vec![0x100, 0]), vec![R_OK]);
+        assert_eq!(call(UNSUBSCRIBE, vec![0x100]), vec![R_OK]);
+        assert!(host.gaps().is_empty());
     }
 }
