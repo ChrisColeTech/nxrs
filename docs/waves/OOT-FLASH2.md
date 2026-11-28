@@ -75,6 +75,12 @@ disagreement logged and noted as a fault (a capture at that present). Test
 `counters::tests::a_condition_sees_the_record_as_queued_not_the_next_frames_write` replays OoT's order (the old rule
 reads 1, "clear again", the asserted failure mode; the queued counters read 0).
 
+**Disproved** by `build/play/20261128-102651-rclog-faults` (`NXGFX_RC_QUEUED=log`, `NXGFX_PASS_RING=1`): 7 flashes
+(presents 5049-6650) and **not one** condition decided differently by the two rules over the whole run. The conditional
+clears are decided the same either way; the change is taken out (it moved nothing). The pass ring halved the frame
+rate (29.6 FPS standing) and its 16x9 grids on the 1600x1600 D16 cascades are too coarse to call a cascade empty (per
+submission coverage 0-30 texels, varying with the walking camera in frames without a flash as well).
+
 Diagnostic kept: `NXGFX_PASS_RING=1` (a 16x9 texel grid of every pass's colour and depth targets and every texture
 copy's destination, written per fault capture to `fault-NN-passes.txt`).
 
