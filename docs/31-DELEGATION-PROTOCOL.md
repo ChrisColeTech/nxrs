@@ -134,8 +134,8 @@ The lead merges a wave only when every line holds:
       into the main checkout's `build\play\` (`build/` is not in git: removing the worktree deletes the runs, as
       happened to every wave run of 2026-11-27 before this line). A next wave branches from the merged
       `gameplay-harness`, not from an unmerged wave branch.
-- [ ] Push only when the owner asks, and to the feature branch (`git push origin gameplay-harness`), where CI builds
-      and tests. `main` changes only by merging a green feature branch (a pull request) when the owner says so; a push
+- [ ] Push to the feature branch (`git push origin gameplay-harness`) after each merge, once the checks CI runs pass
+      locally (owner, 2026-11-28: 85 merged commits had sat unpushed); CI builds and tests it there. `main` changes only by merging a green feature branch (a pull request) when the owner says so; a push
       to `main` is what builds and publishes the release (owner, 2026-11-26).
 
 Any unticked line sends the work back with the exact output and whether the product or the test is at fault.
