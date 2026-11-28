@@ -963,11 +963,7 @@ impl Vk {
             };
             device.cmd_set_scissor(cmd, 0, &[scissor]);
             device.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
-            device.cmd_set_cull_mode(cmd, match r.cull {
-                1 => vk::CullModeFlags::BACK,
-                2 => vk::CullModeFlags::FRONT,
-                _ => vk::CullModeFlags::NONE,
-            });
+            device.cmd_set_cull_mode(cmd, cull_mode(r.cull));
             let compare = |f: u32| match f & 7 {
                 0 => vk::CompareOp::NEVER,
                 1 => vk::CompareOp::ALWAYS,
@@ -1067,6 +1063,34 @@ impl Vk {
         for slot in &mut self.slots {
             slot.sets.clear();
         }
+    }
+}
+
+/// the PICA cull mode (`0x040`: 0/3 keep all, 1 keep clockwise, 2 keep counter-clockwise) with
+/// the front face counter-clockwise. The vertex stage negates y (the image lands upright, PICA row
+/// 0 is the bottom), a vertical mirror of the PICA's window, which is Azahar's `flip_viewport`
+/// case (`pica_to_vk.h`: cull front, front face CCW for keep-CW and CW for keep-CCW). 3DS-W5d:
+/// the unflipped mapping culled the faces the title keeps: Green Hill's sky dome (seen from
+/// inside) never drew and the near ground was thin.
+pub fn cull_mode(pica: u32) -> vk::CullModeFlags {
+    match pica & 3 {
+        1 => vk::CullModeFlags::FRONT,
+        2 => vk::CullModeFlags::BACK,
+        _ => vk::CullModeFlags::NONE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn culling_follows_the_flipped_viewport() {
+        // keep clockwise: with the front face CCW in the mirrored image, the front faces go
+        assert_eq!(cull_mode(1), vk::CullModeFlags::FRONT);
+        assert_eq!(cull_mode(2), vk::CullModeFlags::BACK);
+        assert_eq!(cull_mode(0), vk::CullModeFlags::NONE);
+        assert_eq!(cull_mode(3), vk::CullModeFlags::NONE);
     }
 }
 
