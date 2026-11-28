@@ -118,6 +118,8 @@ pub struct Process3ds {
     pub stats: Stats3ds,
     cache_ops: AtomicU64,
     tick_counter: AtomicU64,
+    /// how far the guest tick runs ahead of the instruction count to keep up with wall time
+    tick_offset: AtomicU64,
     /// the bump pointer in the LINEAR window (0x14000000..0x1C000000), for addr0 = 0 requests
     linear_next: AtomicU64,
     /// the hot-set / miss recorder
@@ -216,6 +218,7 @@ impl Process3ds {
             stats: Stats3ds::default(),
             cache_ops: AtomicU64::new(0),
             tick_counter: AtomicU64::new(0),
+            tick_offset: AtomicU64::new(0),
             linear_next: AtomicU64::new(0x1400_0000),
             recorder: Arc::new(prof::Recorder::new()),
             gaps: Mutex::new(Vec::new()),
@@ -236,9 +239,17 @@ impl Process3ds {
         self.scheduler = scheduler;
     }
 
-    /// the guest tick clock: one tick per instruction, claimed in slice windows
+    /// the guest tick clock: one tick per instruction, claimed in slice windows, never behind
+    /// the 3DS system clock. 3DS-W5b: GetSystemTick is the 268,111,856 Hz hardware counter
+    /// (3dbrew `SVC` 0x28, Azahar `Timing::GetTicks`), wall time; counting instructions only, a
+    /// host running fewer than 268M guest instructions a second made every tick-paced wait (the
+    /// title's frame limiter at 0x436968, its logo timer) run slower than real time. A slice's
+    /// window starts at the later of the two and runs on with the instructions inside it.
     pub fn tick_claim(&self, slice: u64) -> u64 {
-        self.tick_counter.fetch_add(slice, Ordering::Relaxed)
+        let counted = self.tick_counter.fetch_add(slice, Ordering::Relaxed);
+        let wall = system_ticks(self.began.elapsed());
+        let offset = self.tick_offset.fetch_max(wall.saturating_sub(counted), Ordering::Relaxed);
+        counted + offset.max(wall.saturating_sub(counted))
     }
 
     /// svcControlMemory LINEAR with addr0 = 0: bump inside the 0x14000000..0x1C000000 window
@@ -1023,6 +1034,14 @@ impl Process3ds {
             run.waiting = Waiting::None;
         }
     }
+}
+
+/// the 3DS system tick rate (3dbrew: the ARM11's 268,111,856 Hz)
+pub const SYSTEM_TICK_HZ: u64 = 268_111_856;
+
+/// wall time as 3DS system ticks
+pub fn system_ticks(elapsed: std::time::Duration) -> u64 {
+    (elapsed.as_nanos() * SYSTEM_TICK_HZ as u128 / 1_000_000_000) as u64
 }
 
 /// `Process3ds::try_acquire` under a kernel lock the caller holds

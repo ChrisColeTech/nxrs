@@ -155,6 +155,24 @@ unsafe extern "C" fn signaler_entry(ctx: *mut Context) -> u32 {
     0
 }
 
+/// 3DS-W5b: the guest tick never falls behind the 3DS system clock (wall time at 268,111,856
+/// Hz) however few instructions ran, and never goes backwards
+#[test]
+fn the_tick_keeps_up_with_wall_time() {
+    let memory = Arc::new(Memory::new().unwrap());
+    // safe: no entries, the process only answers tick claims
+    let library = unsafe { Library::linked(context::ABI, [].as_ptr(), 0, std::ptr::null(), 0, std::ptr::null(), 0) };
+    let process = Process3ds::new(library, memory, BootOptions::default());
+    let first = process.tick_claim(1000);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let second = process.tick_claim(1000);
+    assert!(second >= first + 1000, "monotonic: {first} then {second}");
+    let thirty_ms = runtime3ds::system_ticks(std::time::Duration::from_millis(30));
+    assert!(second >= thirty_ms, "{second} ticks after 30 ms of wall time ({thirty_ms} expected at least)");
+    let third = process.tick_claim(1000);
+    assert!(third >= second + 1000);
+}
+
 #[test]
 fn the_kernel_wakes_the_right_thread() {
     BEGAN.set(Instant::now()).ok();
