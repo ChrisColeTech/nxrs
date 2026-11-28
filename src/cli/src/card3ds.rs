@@ -88,7 +88,12 @@ mod tests {
         std::env::set_var("NXRS_DATA_DIR", r"D:\somewhere\data");
         assert_eq!(
             seeddb_path(),
-            Some((PathBuf::from(r"D:\somewhere\data\keys\seeddb.bin"), false))
+            Some((
+                PathBuf::from(r"D:\somewhere\data")
+                    .join("keys")
+                    .join("seeddb.bin"),
+                false
+            ))
         );
         std::env::set_var("NXRS_3DS_SEEDDB", r"E:\seeds.bin");
         assert_eq!(seeddb_path(), Some((PathBuf::from(r"E:\seeds.bin"), true)));
