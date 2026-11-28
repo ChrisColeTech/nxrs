@@ -45,6 +45,29 @@ Expected files: `src/graphics/src/vk/mem.rs` (the import beside the buffer, the 
 rule and its tests), `src/graphics/src/vk/upskip.rs` (only if `forget` is not enough), `docs/env_switches.tsv`, this
 document.
 
+## Baseline (`build/play/20261128-134306-fps3-base`, `-134738-fps3-base-walk`; `b20ae48`'s code, OoT relinked with a PDB)
+
+`oot-saved` / `oot-saved-walk`, GPU 0, `NXRS_WAIT_ACCT=1`, `NXGFX_POOL_LOG=1`, host profile of `vk replay` with stacks
+(95-135 s standing, 180-220 s walking). Both completed, on route. **Both ruined by load from ~100 s on**: another
+session's cargo started at 13:44:47 (run time ~100 s; ~20 rustc, link.exe, cl.exe), Mario Kart World ran throughout on
+GPU 1, machine at 96 % CPU when checked at 13:48. The report's numbers (standing 38.3 / 29.0, walking 29.1 / 20.0) are
+void as FPS. The quiet part before the load, from the frames CSV:
+
+| [70, 90] s, standing, 690 draws | FPS | frame ms | GPU ms | replay | prep | pool sync |
+|---|---|---|---|---|---|---|
+| base (quiet) | 53.4 | 18.7 | 8.2-8.5 | 6.5-6.7 | 6.4-6.5 | 6.2-6.3 |
+
+Profile of the replay thread (loaded, 1,220 frames in 40 s; ms a frame): pool sync `begin_submit_ex` 9.16, of it the
+per-pool pass (`upload_changed` 1.72 inside it) 2.38, `prehash` 2.32 (`page_hash` 1.90), `watch::take` 1.45, the pool
+lock 0.33, `land_first` 0.32; translation `record` 6.94 (`par::work` 5.31, `bind_sets` 4.55); `par::run` 2.80;
+`submit_sub` 1.84. Pools line: 37-57 MB a frame of CPU-written pages left out as the GPU copy's bytes.
+
+**Why walking is slower.** Standing in `oot-saved` draws ~690 a frame (the camera by the bed); the walk's frames draw
+1,000-3,100 (frames CSV, 160-240 s). Replay (translation) grows with the draws: 6.5 ms at 690, 14-16 at ~1,000-1,200,
+20-25 at 2,000-3,100, while prep / pool sync stays 7.5-9 ms. So the walk is slower for its draws (translation), not
+for the pool costs this wave cuts. (The walk's profile could not be symbolized: the DLL and PDB were relinked before
+it was read.)
+
 Verification: after the work, `oot-saved` and `oot-saved-walk` against the baseline and its diagnostics (no switch-off
 controls), one `oot` full-route run, one `oot-saved --faults` run (white-flash count); every sheet read, report.md's
 anomalies and route checks. `cargo test --release -p graphics`. Numbers: FPS mean / 5 % low (standing, walking, route),
