@@ -1212,6 +1212,15 @@ impl Vk {
         device.cmd_begin_rendering(cmd, &rendering);
         let mut bound_pipeline = vk::Pipeline::null();
         let mut bound_set = vk::DescriptorSet::null();
+        // 3DS-W5e: dynamic state is set when it changes (most draws of a pass share it); each is
+        // set once at the pass's first draw
+        device.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
+        let mut last_viewport: Option<[u32; 4]> = None;
+        let mut last_scissor: Option<vk::Rect2D> = None;
+        let mut last_cull: Option<vk::CullModeFlags> = None;
+        let mut last_depth: Option<(bool, bool, Option<u32>)> = None;
+        let mut last_stencil: Option<Option<[u32; 7]>> = None;
+        let mut last_blend: Option<[u32; 4]> = None;
         for (i, d) in draws.iter().enumerate() {
             let (Some(pipeline), Some(offsets)) = (pipelines[i], offsets[i]) else { continue };
             if pipeline != bound_pipeline {
@@ -1222,11 +1231,19 @@ impl Vk {
                 device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[sets[i]], &[]);
                 bound_set = sets[i];
             }
-            let push: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut push = [0u8; 16];
+            for (slot, v) in push.chunks_exact_mut(4).zip(offsets) {
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
             device.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &push);
             let r = &d.raster;
             let [vx, vy, vw, vh] = r.viewport;
-            device.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: vx, y: h as f32 - vy - vh, width: vw.max(1.0), height: vh.max(1.0), min_depth: 0.0, max_depth: 1.0 }]);
+            let viewport = vk::Viewport { x: vx, y: h as f32 - vy - vh, width: vw.max(1.0), height: vh.max(1.0), min_depth: 0.0, max_depth: 1.0 };
+            let viewport_bits = [viewport.x, viewport.y, viewport.width, viewport.height].map(f32::to_bits);
+            if last_viewport != Some(viewport_bits) {
+                device.cmd_set_viewport(cmd, 0, &[viewport]);
+                last_viewport = Some(viewport_bits);
+            }
             let scissor = match r.scissor {
                 Some([x0, y0, x1, y1]) => {
                     let (x1, y1) = (x1.min(w - 1), y1.min(h - 1));
@@ -1235,9 +1252,14 @@ impl Vk {
                 }
                 None => area,
             };
-            device.cmd_set_scissor(cmd, 0, &[scissor]);
-            device.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
-            device.cmd_set_cull_mode(cmd, cull_mode(r.cull));
+            if last_scissor != Some(scissor) {
+                device.cmd_set_scissor(cmd, 0, &[scissor]);
+                last_scissor = Some(scissor);
+            }
+            if last_cull != Some(cull_mode(r.cull)) {
+                device.cmd_set_cull_mode(cmd, cull_mode(r.cull));
+                last_cull = Some(cull_mode(r.cull));
+            }
             let compare = |f: u32| match f & 7 {
                 0 => vk::CompareOp::NEVER,
                 1 => vk::CompareOp::ALWAYS,
@@ -1249,11 +1271,17 @@ impl Vk {
                 _ => vk::CompareOp::GREATER_OR_EQUAL,
             };
             let depth_on = r.depth_test.is_some() || r.depth_write;
-            device.cmd_set_depth_test_enable(cmd, depth_on);
-            device.cmd_set_depth_write_enable(cmd, r.depth_write);
-            device.cmd_set_depth_compare_op(cmd, r.depth_test.map_or(vk::CompareOp::ALWAYS, compare));
+            if last_depth != Some((depth_on, r.depth_write, r.depth_test)) {
+                device.cmd_set_depth_test_enable(cmd, depth_on);
+                device.cmd_set_depth_write_enable(cmd, r.depth_write);
+                device.cmd_set_depth_compare_op(cmd, r.depth_test.map_or(vk::CompareOp::ALWAYS, compare));
+                last_depth = Some((depth_on, r.depth_write, r.depth_test));
+            }
             let face = vk::StencilFaceFlags::FRONT_AND_BACK;
+            let stencil_changed = last_stencil != Some(r.stencil);
+            last_stencil = Some(r.stencil);
             match r.stencil {
+                _ if !stencil_changed => {}
                 Some([func, reference, input, write, fail, zfail, zpass]) => {
                     let op = |o: u32| vk::StencilOp::from_raw(o.min(7) as i32);
                     device.cmd_set_stencil_test_enable(cmd, true);
@@ -1270,7 +1298,11 @@ impl Vk {
                     device.cmd_set_stencil_reference(cmd, face, 0);
                 }
             }
-            device.cmd_set_blend_constants(cmd, &r.blend_color);
+            let blend_bits = r.blend_color.map(f32::to_bits);
+            if last_blend != Some(blend_bits) {
+                device.cmd_set_blend_constants(cmd, &r.blend_color);
+                last_blend = Some(blend_bits);
+            }
             device.cmd_draw(cmd, (d.vertices.len() / 16) as u32, 1, 0, 0);
             self.draws += 1;
         }

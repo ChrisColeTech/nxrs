@@ -450,10 +450,11 @@ steps = ["wait 8", "shot logos", "wait 14", "shot title", "shot window title scr
          "wait 30", "shot menu", "wait 15", "shot menu later", "threads", "gfx", "press A ; 5", "shot play game",
          "wait 40", "shot loading", "wait 60", "shot green hill", "gaps",
          # Green Hill under scripted input (scripts/inputs/sonic3ds_run.txt). 3DS-W5e: every move an attack,
-         # so the route does not depend on the frame rate (D21): spin charge 0.5-2.3 s, spin dash, run right
-         # with a jump every 0.8 s 4.5-10 s, boost 10-13 s, run on with jumps to the end shot (46 s)
+         # and the run ends where it began, so the route does not depend on the frame rate (D21): spin charge
+         # 0.5-2.3 s, spin dash, run right with a jump every 0.8 s 4.5-10 s, back left with jumps 10-24 s (a
+         # boost 13-16 s) to the act's start, then standing there
          "replay sonic3ds_run.txt ; 1.5", "shot spin charge ; 1.5", "shot spin dash ; 3", "shot run ; 2",
-         "shot jump ; 3.5", "shot boost ; 4.5", "shot after run ; 15", "shot running on ; 15", "shot end"]
+         "shot jump ; 6.5", "shot boost ; 10", "shot after run ; 12", "shot standing ; 18", "shot end"]
 [sonic3ds.checks]
 # references: build/play/20261128-133121-sonic3ds (sheets read: logos, title, menu, Green Hill HUD)
 title = "the title screen: SONIC GENERATIONS logo over Press START"
