@@ -99,6 +99,23 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 
 const DUMMY_BUF_SIZE: u64 = 65536;
 
+/// WEB-W10d: the compute module with storage bindings read through others (`shaders::wgsl::alias_storage`), made
+/// once per (module, aliases).
+fn cs_alias(cs: &obj::Stage, alias: &[(String, String)]) -> u32 {
+    use std::sync::{Mutex, OnceLock};
+    static MADE: OnceLock<Mutex<HashMap<(u32, Vec<(String, String)>), u32>>> = OnceLock::new();
+    let key = (cs.1, alias.to_vec());
+    let mut m = MADE.get_or_init(Default::default).lock().unwrap();
+    if let Some(&id) = m.get(&key) {
+        return id;
+    }
+    let id = obj::new_id();
+    obj::json(op::SHADER, &serde_json::json!({ "id": id, "code": shaders::wgsl::alias_storage(&cs.0.code, alias) }));
+    crate::log::red_once(&format!("web: a compute module reads storage {alias:?} through one binding each (WebGPU refuses writable bindings over the same bytes)"));
+    m.insert(key, id);
+    id
+}
+
 /// WEB-W10d: a storage binding spans from its address to the end of its pool (exec.rs: Vulkan reads past a short
 /// range), so two storage buffers of one pool overlap; WebGPU refuses overlapping bindings of one buffer in a group
 /// when one of them is writable. A binding that starts below another of the same buffer ends where that one starts
@@ -300,6 +317,9 @@ struct Rs<'a> {
     last_uni: Option<([u8; 128], [u8; 16], [u32; 64], (u32, u32, u32))>,
     /// WEB-W10d: the bytes each storage binding of the groups being resolved was rounded down by (`wgsl::soff_slot`)
     soff: [u32; 64],
+    /// WEB-W10d: compute storage bindings left out of the groups being resolved, read through another: (its module
+    /// name, the other's)
+    alias: Vec<(String, String)>,
     /// bind groups dropped from the cache while this submission was resolved: destroyed only after it is in the ring
     /// (it may have bound them already; destroyed before it, its draws found no group: WEB-WPAGE)
     retired: Vec<u32>,
@@ -337,6 +357,7 @@ impl<'a> Rs<'a> {
             bound: Bound::default(),
             last_uni: None,
             soff: [0; 64],
+            alias: Vec::new(),
         }
     }
 
@@ -797,6 +818,8 @@ impl<'a> Rs<'a> {
         let mut entries: Vec<GrpEnt> = Vec::new();
         // WEB-W10d: the entries of writable storage buffers (clip_aliasing)
         let mut writable: Vec<usize> = Vec::new();
+        // storage buffers bound so far: (buffer, offset, module name, writable)
+        let mut seen: Vec<(u32, u64, String, bool)> = Vec::new();
         // first pass: textures decide whether their paired samplers must be non-filtering
         let mut unfilterable: Vec<u32> = Vec::new();
         for (b, vis) in &binds {
@@ -861,6 +884,19 @@ impl<'a> Rs<'a> {
                             }
                             None => red_once(&format!("a storage buffer at an offset WebGPU cannot bind (group {g} binding {})", b.binding)),
                         }
+                    }
+                    let name = format!("s{}b{}", b.set, b.binding);
+                    if compute && !uniform {
+                        // WEB-W10d: a compute module given one storage buffer at two bindings (or two buffers inside
+                        // one 256-byte block): WebGPU refuses two writable bindings over the same bytes, so the second
+                        // binding is left out and the module reads it through the first (cs_alias); its offset slot
+                        // keeps its own rest above the shared base
+                        if let Some(x) = seen.iter().find(|s| s.0 == id && s.1 == off && (s.3 || ty == "storage")) {
+                            layout.pop();
+                            self.alias.push((name, x.2.clone()));
+                            continue;
+                        }
+                        seen.push((id, off, name, ty == "storage"));
                     }
                     if ty == "storage" {
                         writable.push(entries.len());
@@ -987,6 +1023,7 @@ impl<'a> Rs<'a> {
         let mut bgl = [eb; 3];
         let mut bg = [eg; 3];
         self.soff = [0; 64];
+        self.alias.clear();
         for g in 0..3 {
             if let Some((l, b)) = self.group(compute, stages, g) {
                 if l == 0 {
@@ -1071,9 +1108,11 @@ impl<'a> Rs<'a> {
         }
         let Some((bgl, bg)) = self.groups(true, &[(&cs.0, 4)]) else { return false };
         let layout = self.playout(bgl);
+        let module = if self.alias.is_empty() { cs.1 } else { cs_alias(&cs, &self.alias) };
         let key = h64(|h| {
             self.cmp_h.hash(h);
             layout.hash(h);
+            module.hash(h);
         });
         let id = {
             let mut c = cache();
@@ -1081,7 +1120,7 @@ impl<'a> Rs<'a> {
                 Some(&id) => id,
                 None => {
                     let id = obj::new_id();
-                    obj::json(op::CPIPE, &serde_json::json!({ "id": id, "layout": layout, "module": cs.1, "entry": cs.0.entry }));
+                    obj::json(op::CPIPE, &serde_json::json!({ "id": id, "layout": layout, "module": module, "entry": cs.0.entry }));
                     c.cpipe.insert(key, id);
                     c.by_pipe.entry(self.cmp_h).or_default().push(key);
                     id

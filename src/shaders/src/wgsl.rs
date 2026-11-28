@@ -94,7 +94,9 @@ fn storage_offsets(arrays: &[(String, u32, u32)], code: String) -> String {
             while e < b.len() && ident(b[e]) {
                 e += 1;
             }
-            let hit = arrays.iter().find(|a| a.0.as_bytes() == &b[i..e]);
+            // naga's writer ends a name that ends in a digit with `_` (`s1b33` is written `s1b33_`)
+            let word = &code[i..e];
+            let hit = arrays.iter().find(|a| word == a.0 || word.strip_suffix('_') == Some(a.0.as_str()));
             if let (Some((_, slot, stride)), Some(b'.')) = (hit, b.get(e)) {
                 let mut f = e + 1;
                 while f < b.len() && ident(b[f]) {
@@ -134,6 +136,52 @@ fn storage_offsets(arrays: &[(String, u32, u32)], code: String) -> String {
         );
     }
     code
+}
+
+/// WEB-W10d: a module whose storage buffer `y` is read through `x` instead (for each pair): `y`'s declaration goes,
+/// its uses name `x` (with `y`'s offset slot, already in the indexes). Names as reflected (`sXbY`; naga writes them
+/// with a `_` after the digit).
+pub fn alias_storage(code: &str, alias: &[(String, String)]) -> String {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(code.len());
+    let mut lines = code.lines().peekable();
+    while let Some(line) = lines.next() {
+        // `@group(g) @binding(b)` and the `var` on the next line, or both on one
+        let decl = |l: &str| {
+            alias.iter().any(|(y, _)| {
+                l.contains("var<storage") && (l.contains(&format!(" {y}_:")) || l.contains(&format!(" {y}:")))
+            })
+        };
+        if line.trim_start().starts_with("@group(") && lines.peek().is_some_and(|n| decl(n)) && !line.contains("var") {
+            lines.next();
+            continue;
+        }
+        if decl(line) {
+            continue;
+        }
+        // identifiers
+        let mut rest = line;
+        while !rest.is_empty() {
+            let start = rest.find(|c: char| ident(c)).unwrap_or(rest.len());
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let end = rest.find(|c: char| !ident(c)).unwrap_or(rest.len());
+            let word = &rest[..end];
+            let base = word.strip_suffix('_').unwrap_or(word);
+            match alias.iter().find(|(y, _)| y == base) {
+                Some((_, x)) if !out.ends_with(|c: char| ident(c)) => {
+                    out.push_str(x);
+                    if word.ends_with('_') {
+                        out.push('_');
+                    }
+                }
+                _ => out.push_str(word),
+            }
+            rest = &rest[end..];
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// The bind group a descriptor set goes to: a stage set (0 vertex, 1 fragment, 5 compute) or the pool set (6) of the
@@ -1185,15 +1233,27 @@ mod tests {
         assert_eq!(soff_slot(0, 35), Some(3));
         assert_eq!(soff_slot(2, 33), None);
         let arrays = vec![("s1b33".to_string(), 33, 4)];
-        let code = "let a = s1b33.data[s1b33.data[i] + 1u];\nlet n = arrayLength(&s1b33.data);\nlet c = xs1b33.data[2];\n";
+        // naga writes the name `s1b33` as `s1b33_` (it ends in a digit)
+        let code = "let a = s1b33_.data[s1b33_.data[i] + 1u];\nlet n = arrayLength(&s1b33_.data);\nlet c = xs1b33_.data[2];\n";
         let out = storage_offsets(&arrays, code.to_string());
         let o = "(nx_soff.s[8u][1u] / 4u)";
         assert!(out.starts_with("struct NxSoff { s: array<vec4u, 16> }\n@group(3) @binding(2) var<uniform> nx_soff: NxSoff;\n"), "{out}");
-        assert!(out.contains(&format!("let a = s1b33.data[{o} + u32(s1b33.data[{o} + u32(i)] + 1u)];")), "{out}");
-        assert!(out.contains(&format!("let n = (arrayLength(&s1b33.data) - {o});")), "{out}");
-        assert!(out.contains("let c = xs1b33.data[2];"), "{out}");
+        assert!(out.contains(&format!("let a = s1b33_.data[{o} + u32(s1b33_.data[{o} + u32(i)] + 1u)];")), "{out}");
+        assert!(out.contains(&format!("let n = (arrayLength(&s1b33_.data) - {o});")), "{out}");
+        assert!(out.contains("let c = xs1b33_.data[2];"), "{out}");
         // a module without such buffers is unchanged
         assert_eq!(storage_offsets(&[], code.to_string()), code);
+    }
+
+    /// WEB-W10d: a storage buffer bound twice is read through its first binding.
+    #[test]
+    fn an_aliased_storage_buffer_is_read_through_the_other() {
+        let code = "@group(0) @binding(33) \nvar<storage, read_write> s5b33_: type_13;\n@group(0) @binding(36) \nvar<storage, read_write> s5b36_: type_13;\nfn main() {\n    s5b36_.member[(nx_soff.s[0u][4u] / 4u) + u32(1i)] = s5b33_.member[0i];\n    let q = xs5b36_;\n}\n";
+        let out = alias_storage(code, &[("s5b36".into(), "s5b33".into())]);
+        assert!(!out.contains("@binding(36)") && !out.contains("var<storage, read_write> s5b36_"), "{out}");
+        assert!(out.contains("@group(0) @binding(33) \nvar<storage, read_write> s5b33_: type_13;"), "{out}");
+        assert!(out.contains("    s5b33_.member[(nx_soff.s[0u][4u] / 4u) + u32(1i)] = s5b33_.member[0i];"), "{out}");
+        assert!(out.contains("let q = xs5b36_;"), "{out}");
     }
 
     fn spv(b: &[u8]) -> Vec<u32> {
