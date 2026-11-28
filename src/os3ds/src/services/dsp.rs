@@ -75,6 +75,8 @@ pub struct DspHost {
     /// interrupt events: type 0, type 1, then the 8 pipes
     events: Mutex<[u32; 2 + dsp::PIPES]>,
     running: AtomicBool,
+    /// the frames are ticked by the caller (unit tests: no clock thread, no sound card)
+    pub manual_clock: AtomicBool,
     /// the sound card's line for this run (device, played, underruns), filled at the end
     pub sink_report: Mutex<Vec<String>>,
     pub sent_frames: Mutex<u64>,
@@ -105,7 +107,7 @@ impl DspHost {
 
     /// the frame clock: from the first Initialize to the end of the run
     fn start(self: &Arc<Self>, process: &Process3ds) {
-        if self.running.swap(true, Ordering::SeqCst) {
+        if self.manual_clock.load(Ordering::Acquire) || self.running.swap(true, Ordering::SeqCst) {
             return;
         }
         let host = Arc::clone(self);

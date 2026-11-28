@@ -127,6 +127,17 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
                     let kind = if op & 0x10000 != 0 { Kind::Linear } else { Kind::Heap };
                     ctx.r[0] = map_result(process, addr0, size, Perm::Rw, state, kind);
                 }
+                // FREE of nothing inside the heap or a linear window succeeds (Azahar
+                // `Process::HeapFree`/`LinearFree`: `R_SUCCEED_IF(size == 0)` after the range
+                // check). Sonic frees 0 bytes at the end of each heap before its first draw
+                // (3DS-W5).
+                1 if size == 0 => {
+                    let in_range = (0x0800_0000..0x1000_0000).contains(&addr0)
+                        || (0x1400_0000..=0x1C00_0000).contains(&addr0)
+                        || (0x3000_0000..=0x3800_0000).contains(&addr0);
+                    ctx.r[1] = addr0;
+                    ctx.r[0] = if in_range { R_OK } else { R_INVALID };
+                }
                 1 => {
                     let freed = process.memory.unmap(addr0, size).is_ok();
                     ctx.r[1] = addr0;

@@ -60,6 +60,11 @@ fn a_config_block_lands_in_the_mapped_buffer_and_unknown_ones_are_refused() {
     let country = request(cfg::GET_CONFIG_INFO_BLK2, vec![4, 0x000B_0000], vec![(4 << 4) | 0xC, HEAP]);
     cfg::command(&host, &process, TLS, &country);
     assert_eq!(process.memory.read8(HEAP + 3), cfg::COUNTRY_USA);
+    // the stereo camera settings (Sonic reads them before its first draw; 3DS-W5)
+    let stereo = request(cfg::GET_CONFIG_INFO_BLK2, vec![32, 0x0005_0005], vec![(32 << 4) | 0xC, HEAP]);
+    assert_eq!(cfg::command(&host, &process, TLS, &stereo).words[0], R_OK);
+    assert_eq!(f32::from_bits(process.memory.read32(HEAP)), 62.0);
+    assert_eq!(f32::from_bits(process.memory.read32(HEAP + 28)), 21.57);
     let unknown = request(cfg::GET_CONFIG_INFO_BLK2, vec![4, 0x0099_0000], vec![(4 << 4) | 0xC, HEAP]);
     assert_ne!(cfg::command(&host, &process, TLS, &unknown).words[0], R_OK);
     assert!(host.gaps().iter().any(|(line, _)| line.contains("0x00990000")));
@@ -112,13 +117,36 @@ fn gsp_runs_cpu_gx_commands_and_refuses_gpu_ones() {
 }
 
 #[test]
-fn dsp_converts_dram_addresses_and_refuses_the_pipe() {
+fn dsp_converts_dram_addresses_and_answers_the_audio_pipe() {
     let host = Host::new(staged("dsp"), Vec::new());
+    host.dsp.manual_clock.store(true, std::sync::atomic::Ordering::Release);
     let process = process();
+    process
+        .memory
+        .map(0x1FF0_0000, 0x8_0000, runtime3ds::mem::Perm::Rw, runtime3ds::mem::State::Locked, runtime3ds::mem::Kind::Dsp)
+        .unwrap();
     let convert = request(dsp::CONVERT_PROCESS_ADDRESS_FROM_DSP_DRAM, vec![0x8000], vec![]);
     assert_eq!(dsp::command(&host, &process, TLS, &convert).words, vec![R_OK, 0x1FF5_0000]);
-    let pipe = request(dsp::WRITE_PROCESS_PIPE, vec![2, 4], vec![]);
-    assert_eq!(dsp::command(&host, &process, TLS, &pipe).words[0], R_INVALID_CMD);
+    // the Audio pipe's Initialize, with stack garbage in bytes 2-3 (the service zeroes them)
+    process.memory.write_bytes(HEAP, &[0, 0, 0xAA, 0xBB]);
+    let pipe = request(dsp::WRITE_PROCESS_PIPE, vec![2, 4], vec![(4 << 14) | 2, HEAP]);
+    assert_eq!(dsp::command(&host, &process, TLS, &pipe).words[0], R_OK);
+    let size = request(dsp::GET_PIPE_READABLE_SIZE, vec![2, 0], vec![]);
+    assert_eq!(dsp::command(&host, &process, TLS, &size).words, vec![R_OK, 32]);
+    // the reply lands in the thread's static buffer 0 (TLS+0x184)
+    process.memory.write32(TLS + 0x184, HEAP + 0x100);
+    let read = request(dsp::READ_PIPE_IF_POSSIBLE, vec![2, 0, 2], vec![]);
+    let reply = dsp::command(&host, &process, TLS, &read);
+    assert_eq!(reply.words, vec![R_OK, 2, (2 << 14) | 2, HEAP + 0x100]);
+    assert_eq!(process.memory.read16(HEAP + 0x100), 15);
+    // a read larger than what is held answers 0 bytes (ReadPipeIfPossible)
+    let too_much = request(dsp::READ_PIPE_IF_POSSIBLE, vec![2, 0, 64], vec![]);
+    assert_eq!(dsp::command(&host, &process, TLS, &too_much).words[1], 0);
+    let recv = request(dsp::RECV_DATA, vec![0], vec![]);
+    assert_eq!(dsp::command(&host, &process, TLS, &recv).words, vec![R_OK, 0], "the DSP is on");
+    // a pipe the firmware does not serve is refused with a gap line
+    let binary = request(dsp::WRITE_PROCESS_PIPE, vec![3, 4], vec![(4 << 14) | 2, HEAP]);
+    assert_eq!(dsp::command(&host, &process, TLS, &binary).words[0], R_INVALID_CMD);
     assert!(!host.gaps().is_empty());
 }
 

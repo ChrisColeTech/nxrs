@@ -43,6 +43,12 @@ pub fn block(block_id: u32) -> Option<Vec<u8>> {
         0x0003_0001 => vec![0; 8],
         // backlight controls: power saving off, brightness 3
         0x0005_0001 => vec![0, 3],
+        // stereo camera settings: 8 f32, the factory values (Azahar `cfg_defaults.cpp`
+        // DEFAULT_STEREO_CAMERA_SETTINGS); stereoscopic titles read them for the 3D slider
+        0x0005_0005 => [62.0f32, 289.0, 76.80000305175781, 46.08000183105469, 10.0, 5.0, 55.58000183105469, 21.56999969482422]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect(),
         // sound output mode: stereo
         0x0007_0001 => vec![1],
         // username: "NXRS" (UTF-16LE, 0x1C bytes incl. the NUL) + the ng-word version
