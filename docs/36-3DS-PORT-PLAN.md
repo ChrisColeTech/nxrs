@@ -311,6 +311,138 @@ rect), or two canvases if the layout setting wants independent scaling — one c
 gains pointer/touch forwarding into the input block's touch fields; the menu (`menu.js`) stays over both screens;
 saves/audio/io workers are untouched.
 
+### 6.1 Split screens (separate windows)
+
+**Status: design (wave 3DS-SPLIT, 2026-11-28; findings, citations and the unproven list in
+`docs/waves/3DS-SPLIT.md`).** The player can put the bottom screen in a window of its own, beside the top screen's
+window or on another monitor, fullscreen on each, with one hotkey and one setting, in the native exe and the web
+build.
+
+**One layout model, shared.** The setting is the game ini's `ds_layout` (`[Display]`, already parsed by
+`front::ds::layout::Arrangement::parse` but not yet read by the exe: 3DS-RUN presents a constant `Stacked`). Its
+values: `stacked` (default) | `side` | `top` | `bottom` | `split`. `front::ds::layout` gains a `Layout` enum (the
+four `Arrangement`s plus `Split`) and one pure function, `windows(layout) -> [(Surface, Arrangement); 1 or 2]`:
+`Split` is two surfaces, the main window with `TopOnly` and the screen window with `BottomOnly`; every other layout
+is the main window alone with that arrangement. Viewports, composition and the touch mapping (`viewports`,
+`compose`, front3ds `pad::touch_at`) stay per surface and unchanged, so `Split` adds no new geometry. The cycle order
+is fixed in the same module (`next(layout)`): stacked → side → top → bottom → split → stacked; where a second window
+cannot be made (Linux until its winit arm is written, a browser without the popup path) `split` is left out of the
+cycle and refused in the ini with a log line, never shown as a dead choice. The web page mirrors the enum, the cycle
+and `viewports` in `menu.js`/`gpu.js`; a node test checks the page's rectangles against a table the Rust test writes,
+so the two cannot drift.
+
+**Hotkey: F9** (cycle forward; Shift+F9 back). F7 is taken: it is the recorder on both native fronts
+(`front/src/window.rs:457,488`, `window_linux.rs`, `rec.rs`, F1 table `help.rs:61`), and in Chrome and Firefox F7
+is caret browsing. Free on native: F2, F9, F10, F12; F10 is the Win32 menu key (arrives as `WM_SYSKEYDOWN` and
+opens the system menu by default) and F12 is reserved for the debugger by Windows (RegisterHotKey docs), so F9.
+In the browser F9 is not a Chrome shortcut and the page's `input.js` lets only F5/F11/F12 through (`PASS`), so F9
+reaches the page there too. The key is 3DS-only: the Switch front never sees `ds_layout`. Each press logs
+`F9: screens <layout>` and the new value is written to the ini (`nxconfig::set`, kept as `fullscreen` is). The
+owner may prefer another key (question Q1 in the wave doc).
+
+**Native (front + front3ds).** Today (3DS-RUN, `front3ds/src/present.rs`): on each guest buffer swap both LCDs are
+read back from guest memory, composed with `layout::compose(Stacked, ..)` and blitted with GDI `StretchDIBits` into
+`nxfront::window::hwnd()`; the title renders on gpu3ds's device (`NXGFX_GPU`), the window has no swapchain. Split:
+
+- *Second window.* `front/src/window.rs` gets a second window, "the screen window" (class `NxrsScreenWindow`,
+  title `<game> - bottom screen - nxrs`), created and destroyed **on the existing window thread** (a
+  `WM_APP_SCREENS` message posted to the main window), so the one `GetMessageW` loop serves both and no new thread
+  pumps messages. It is an **owned** window (`hWndParent` = the main window): it minimises and restores with the
+  game, has no taskbar button of its own and is never left behind when the game quits. `HWND_` gains a sibling
+  `SCREEN_HWND_` and `pub fn screen_hwnd()`.
+- *Present.* `present.rs` asks `layout::windows(current)` each iteration and blits each surface's composition into
+  its window: `compose(TopOnly, ..)` at 400x240 into the main window, `compose(BottomOnly, ..)` at 320x240 into the
+  screen window, in the same iteration after the same swap check, so both windows show the same guest frame. GDI
+  blits go through DWM, which composes both windows at the display's refresh: no tearing and no second vsync to
+  manage. The FPS count, `frames-*.csv` and fault captures stay keyed to the swap, not to the window count; the
+  fault capture and `fullres` keep composing the stacked canvas, so the harness's route references do not change
+  with the player's layout.
+- *If the present moves to Vulkan later* (the GDI blit is 3DS-RUN's choice, not a rule): the screen window gets its
+  own `VkSurfaceKHR` + `VkSwapchainKHR` on the same gpu3ds `VkDevice`; one `vkQueuePresentKHR` carries both
+  swapchains (`VkPresentInfoKHR::swapchainCount` = 2). The top screen's swapchain is FIFO; the screen window's is
+  MAILBOX where offered (else FIFO): two FIFO swapchains on monitors with different refresh rates make the slower
+  one pace both. A monitor driven by the other GPU is presented through DWM's cross-adapter copy, as the main window
+  already is today. No second device, no blit to a second surface by another API.
+- *Focus and keys.* Both windows' window procedures share the key handling (`keys::HELD`, the hotkeys), so the
+  controller keys and F1-F11 work from whichever is in front. `window::focused()` becomes "the foreground window is
+  the main window **or** the screen window" (`GetForegroundWindow()` against both); `WM_KILLFOCUS` clears
+  `keys::HELD` only when the window gaining the focus (its `wParam`) is not the other game window; the oe/apt focus
+  state and the keep-awake request follow the same rule. `mouse_capture` clips to the window in front.
+- *Touch.* front3ds's `mouse_touch` (today: cursor in the main window's client area through `touch_at(Stacked..)`)
+  checks the screen window first when split: the cursor in its client area maps through
+  `touch_at(BottomOnly, its client size, ..)`; the main window (top only) gives no touch. The click that brings the
+  screen window to the front is also a touch (`WM_MOUSEACTIVATE` left at `MA_ACTIVATE`), as on a touch screen. The
+  control pipe's `touch` is unaffected (bottom-screen coordinates).
+- *Closing.* Closing the screen window (its close box, Alt+F4 while it is in front) **re-merges**: the layout goes
+  back to the one before `split` (kept in memory; `stacked` when the game started split) and the ini is updated;
+  closing the main window quits the game as today (`WM_CLOSE` → `crate::quit`), and the owned screen window goes
+  with it. (Q2 asks the owner whether closing either should quit.)
+- *DPI, size, position.* The process is already per-monitor-DPI-aware v2 (`window.rs:538`); both windows handle
+  `WM_DPICHANGED` by taking the suggested rectangle, and the blit scales to each client area, so DPI only decides the
+  first size: the screen window opens at the main window's current screen scale (a 320x240 multiple), placed to the
+  right of the main window on the same monitor, or on another monitor when one is attached. Its placement is kept
+  in the ini on `WM_EXITSIZEMOVE` and close: `ds_screen_window = x y w h` (virtual-desktop pixels) and
+  `ds_screen_fullscreen = 0|1`; at the next start a kept rectangle is used only if `MonitorFromRect(..,
+  MONITOR_DEFAULTTONULL)` finds a monitor for it (an unplugged monitor gives the default placement).
+- *Fullscreen per window.* `set_fullscreen(on)` becomes `set_fullscreen(hwnd, on)` with a placement and a flag per
+  window; F11 / Alt+Enter act on the window in front; `monitor_rect(h)` already takes the window's own monitor, so
+  "top fullscreen on monitor 1, bottom fullscreen on monitor 2" is: drag the screen window to monitor 2, F11 there.
+  The main window's state stays `fullscreen`; the screen window's is `ds_screen_fullscreen`.
+- *Control pipe.* `layout <stacked|side|top|bottom|split>` (sets and reports it) and `shot` with the split windows
+  writes both windows' pictures (`shot`, `shot-screen`), so a scenario can drive and capture the split without
+  keys; the F1 page lists F9 and shows a fifth option, "Screens", for 3DS titles.
+- *Linux* (`window_linux.rs`, winit): the single-window layouts and F9 are the same code; the second winit window is
+  the same design on the same event loop and comes in the same wave only if it is verified there; until then
+  `split` is out of the cycle on Linux.
+
+**Where the setting lives and how it reaches the exe.** The game's own ini is the per-game settings store both sides
+already share: the engine writes changed keys back (`nxconfig::set`, flushed once a second) and the launcher's
+Properties window writes its keys into the same file (`src/launcher/src/services/ini_file.rs::write_key`) and has
+**Open INI**. So: `ds_layout`, `ds_screen_window` and `ds_screen_fullscreen` join `src/config/src/options.rs`'s
+`[Display]` table (help text: "3DS titles only"); the exe reads them at start and F9/F1/`layout` change them live.
+**No launcher contract change**: the contract already says the launcher writes the game's settings into
+`<name>.ini` (`docs/LAUNCHER_CONTRACT.md` §outputs). The launcher gets one optional Properties row for 3DS entries,
+"Screens" (a select over the five values, written with `write_key`), in the native split wave; nothing the engine
+needs.
+
+**Web (3DS-W7 page).** Detailed options, citations and what is unproven: `docs/waves/3DS-SPLIT.md` §3. Summary:
+
+- *Single-window layouts (W7).* The page's one canvas carries the layout's viewports (stacked, side, top, bottom),
+  sized to the layout's canvas aspect instead of 16:9; F9 / Shift+F9 on the page (not in `input.js`'s `PASS`, not a
+  Chrome shortcut) and a "Screens" row in `menu.js`'s Picture group, stored per game in
+  `localStorage['nxrs-settings/<titleId>']` like `docked`.
+- *Split, recommended (W7b): a same-origin popup, `screen.html`, rendered by the same GPU worker and device.* F9 or
+  the menu's click calls `window.open('screen.html', 'nxrs-screen', 'popup,left=..,top=..,width=..,height=..')`
+  inside the key/click handler: `keydown` (except Esc and UA-reserved keys) is an activation-triggering event, so the
+  popup is not blocked. Every response of the launcher's server and `dev_server.py` already carries COOP
+  `same-origin` + COEP `require-corp`, so the popup is same-origin with the same opener policy: it stays in the
+  opener's browsing context group, keeps the `opener` link, and is itself cross-origin isolated. Its canvas is
+  `transferControlToOffscreen()`'d and posted to the existing GPU worker, which configures a second
+  `GPUCanvasContext` with the **same `GPUDevice`** (one device configuring many canvases is the WebGPU sample
+  `multipleCanvases`; the spec sets no per-document limit); both contexts present at the worker's same rendering
+  update, so both windows get the same frame. The popup's `screen.js` forwards `keydown`/`keyup`, pointer events
+  (→ bottom-screen touch, through the same viewport function), focus/blur and `pagehide` to the opener
+  (`opener.NxrsInput`, same agent); `input.js`'s focus becomes "either document has the focus", and keys are released
+  only when neither has it. Esc in the popup opens the menu in the main window. F11 stays the browser's own
+  fullscreen, per window, with no permission; `requestFullscreen` from the menu needs a gesture in that window.
+  Closing the popup (`pagehide`, or `popup.closed` seen by the opener) re-merges; the page's `pagehide` closes the
+  popup. The popup's `screenX/screenY/outerWidth/outerHeight` are kept per game and reused for the next
+  `window.open`. A reload of a game kept in `split` starts in the previous layout and opens the popup at the first
+  key or click the page already waits for (the sound gesture).
+- *Fallback 1, same popup, relay instead of a second context:* if probe E1 shows the worker cannot present into the
+  popup's canvas, the worker draws the bottom screen into its own `OffscreenCanvas`, `transferToImageBitmap()`s it
+  each frame and posts it (transferred) to the page, which hands it to the popup canvas's `bitmaprenderer` context —
+  nothing cross-document from WebGPU, one small 320x240 bitmap a frame.
+- *Fallback 2, in-page only:* if popups are unavailable (blocked by the user, a browser where E1 and the relay both
+  fail), `split` leaves the page's cycle and the menu says why; the four single-window layouts stay.
+- *Not chosen:* Document Picture-in-Picture (always on top, the site cannot place it, it **cannot enter fullscreen**
+  by spec, one per tab; Chrome/Edge 116+, Firefox 151+, no Safari) — it cannot be "the bottom screen fullscreen on
+  monitor 2". The Window Management API (`getScreenDetails`, `requestFullscreen({screen})`) is Chrome/Edge-only
+  behind a permission prompt; it is an optional later button over the popup (owner question Q4), not the path.
+- *Other browsers:* popups and `transferControlToOffscreen` exist in Firefox (105+) and Safari (16.4+); WebGPU ships
+  in Firefox 141+ (Windows) and Safari 26. A 3DS title's ~0.5 GiB guest may fit wasm32 (R10), which would open
+  those browsers to 3DS builds; the split design uses nothing Chrome-only.
+
 ## 7. Pipeline
 
 `nxrs-build build game.3ds` and `... --target web` — the exact changes:
@@ -372,11 +504,22 @@ exit criteria:
 | **3DS-W4 Graphics (native)** | First pixels on Vulkan | gpu3ds processes command lists, VS/GS + TEV → SPIR-V, render targets + present of both screens in the `front::ds` layout; the title's menu drawn correctly (sheets read) |
 | **3DS-W5 Audio + the rest** | Title into first gameplay, native | dsp audio audible through the media sink (underruns counted), y2r/soc per table; first controllable gameplay per the repo's bar (first controllable gameplay, short run) |
 | **3DS-W6 Pipeline polish + profiles** | A second title builds and plays native | `profile.rs` 3DS table, per-title overrides, doctor line; second title to gameplay; contract unchanged (launcher untouched except W1's import) |
-| **3DS-W7 Web** | The title plays in Chrome | os3ds/runtime3ds/gpu3ds `cfg` wasm arms; page two-screen layout + touch; PICA shaders through WGSL; command ring → GPU worker; the title's menu and gameplay in Chrome with data streaming (docs/35 W3 patterns); websplit hot-set optional, off by default |
+| **3DS-W6b Screens (native)** | The player picks the screen layout, including the bottom screen in its own window (§6.1) | `ds_layout` read from the ini and changed live by F9 / the F1 page / ctl `layout`; the five layouts presented (window captures of each read); split: two windows, the same frame in both, keys from either window, a click in the screen window is a touch (HID ring shows it), closing the screen window re-merges, each window fullscreen on its own monitor (two-monitor capture), placement kept across a restart; Switch front unchanged (a Switch title's regression run); launcher Properties "Screens" row (launcher `cargo test` + clippy) |
+| **3DS-W7 Web** | The title plays in Chrome | os3ds/runtime3ds/gpu3ds `cfg` wasm arms; page two-screen layout + touch; PICA shaders through WGSL; command ring → GPU worker; the title's menu and gameplay in Chrome with data streaming (docs/35 W3 patterns); websplit hot-set optional, off by default; the single-window layouts and F9 on the page (§6.1) |
+| **3DS-W7b Screens (web)** | The bottom screen in a second browser window (§6.1) | probe E1 first (popup canvas → GPU worker → second WebGPU context, `crossOriginIsolated` in both; can run on any web build before W7); then the split popup from F9 / the menu, both windows presenting the same frame, keys and pointer from the popup reaching the game, popup close re-merges, F11 per window, placement kept; the relay fallback shown working by forcing it; Chrome on GPU 1 |
 | **3DS-W8 Validation + verify lane** | The 3DS library gets its own columns | `docs/34-LIBRARY-VALIDATION.md`-style results for the owner's 3DS titles; the donor's verify idea (recompiled vs interpreter differential) runs as a build-time check on translated functions; results and failures named |
 
 Dependencies: W0 → W1 → W2 → W3 → W4/W5 (W4 can start at W3's menu evidence) → W6 → W7 → W8. W1 and W2 are the
 natural split point if a wave must split (docs/31 §8).
+
+The screen layouts (§6.1) are two small waves of their own, not rows inside W6 and W7: W6's exit is a second title
+playing and W7's the title playing in Chrome, both judged on game runs, while the layouts are judged on window and
+page behaviour; folding them in would hold one merge on the other (docs/31 §8: split when a part verifies alone).
+**3DS-W6b** needs only 3DS-RUN's merged `front3ds` (the present loop and window it extends) and touches
+`front`/`front3ds`/`config`/the launcher's Properties, none of which W6 changes, so it can run beside W6 on Sonic
+(the title must then belong to one of them at a time, docs/31 §2). **3DS-W7b** needs W7's page present; its probe E1
+needs only the existing Switch web host and can run any time on GPU 1. The single-window layouts on the page stay in
+W7 (they are the page's two-screen layout W7 already owes).
 
 ## 9. The complete file list
 
@@ -471,9 +614,24 @@ credits to the README.)
 | File | What |
 |---|---|
 | `src/front/src/ds/mod.rs` | the ds module root (entered when the built title is 3DS) |
-| `src/front/src/ds/layout.rs` | screen arrangement settings + viewport computation |
-| `src/front/src/ds/touch.rs` | pointer→touch mapping through the bottom viewport |
+| `src/front/src/ds/layout.rs` | screen arrangement settings + viewport computation; **3DS-W6b**: `Layout` (the four arrangements + `Split`), `windows(layout)`, `next`/`prev` (the F9 cycle, `split` left out where unavailable), the viewport table the web node test reads |
+| `src/front/src/ds/touch.rs` | pointer→touch mapping through the bottom viewport (3DS-RUN put it in `front3ds/src/pad.rs::touch_at`; stays there) |
 | `src/front/src/lib.rs` | module wiring |
+| `src/front/src/window.rs` | **3DS-W6b**: the screen window (class, create/destroy on the window thread via `WM_APP_SCREENS`, owned by the main window), `screen_hwnd()`, focus = either game window, `WM_KILLFOCUS` between the two keeps the keys, per-window fullscreen, placement kept on `WM_EXITSIZEMOVE`/close, `WM_DPICHANGED`, F9/Shift+F9 (3DS only) |
+| `src/front/src/window_linux.rs` | **3DS-W6b**: F9 and the single-window layouts; the second winit window only if verified on Linux in the wave, else `split` out of the cycle |
+| `src/front/src/help.rs` | **3DS-W6b**: F9 in the hotkey table; a "Screens" option for 3DS titles |
+| `src/front/src/ctl.rs` | **3DS-W6b**: `layout <name>`; `shot` writes the screen window too when split |
+| `src/front3ds/src/present.rs` | **3DS-W6b**: the layout read from the ini (no `ARRANGEMENT` constant), one blit per surface from `layout::windows`; the stacked canvas kept for fault captures and `fullres`; touch from the screen window when split |
+| `src/front3ds/src/pad.rs` | **3DS-W6b**: `touch_at` called per surface (unchanged function) |
+| `src/config/src/options.rs` | **3DS-W6b**: `[Display]` `ds_layout`, `ds_screen_window`, `ds_screen_fullscreen` (3DS titles only) |
+| `src/launcher/src/ui/windows/properties_tabs.rs` (+ `constants/words_*.rs`, `model/ini_text.rs`) | **3DS-W6b**: a "Screens" row for 3DS entries, written with `ini_file::write_key`; no contract change |
+| `src/front/web/page/gpu.js` | **3DS-W7**: the two-screen viewports on the one canvas; **3DS-W7b**: the screen window's canvas handed to the GPU worker (or the relay fallback) |
+| `src/front/web/page/gpu-worker.js` | **3DS-W7b**: a second `GPUCanvasContext` on the same device for the bottom screen; the relay fallback (`transferToImageBitmap`) |
+| `src/front/web/page/screen.html`, `screen.js` (new, `HOST_FILES`) | **3DS-W7b**: the popup page: one canvas, key/pointer/focus/pagehide forwarding to the opener, F11 left to the browser |
+| `src/front/web/page/input.js` | **3DS-W7**: pointer → touch fields; **3DS-W7b**: events from the popup, focus = either document, F9 |
+| `src/front/web/page/menu.js` | **3DS-W7**: a "Screens" row (per game, `nxrs-settings/<titleId>`); **3DS-W7b**: `split` in it and the popup opened from its click |
+| `src/front/web/tests/*.test.js` | **3DS-W7/W7b**: the layout table against the Rust one; popup message handling |
+| `src/cli/src/webhost.rs` | **3DS-W7b**: the two new page files in `HOST_FILES` |
 
 **CLI updates** (`src/cli/src`):
 
@@ -521,13 +679,20 @@ makes.
 | R8 | Contract risk: the launcher's build-success check expects `<name>.exe` + `<name>_code.dll` + `<name>_data` | Unchanged by design (section 7); verify with a real launcher build in W1's evidence |
 | R9 | `os` input/media extraction (the leaf-crate question in section 9) touches Switch code | Keep the extraction minimal and test-covered (`cargo test -p os`); it is the only `os` change this port makes (D7: approve the extraction if the feature-split proves ugly) |
 | R10 | wasm memory model: page tables point into Emscripten linear memory; 4 GiB-scale reservations do not exist there | The page-table model is the mitigation (tables are arrays of offsets; uncommitted pages are null → callbacks). Proven or refuted in W0's emcc object + W7's run, like docs/35 W0 proved the Switch lane's |
+| R11 | Web split: whether Chrome lets the GPU worker configure a WebGPU context on a canvas whose placeholder lives in the popup's document, and whether a COOP/COEP popup stays `crossOriginIsolated` and scriptable by the opener, is not settled by the specs alone (`docs/waves/3DS-SPLIT.md`) | Probe E1 before W7b builds anything; if the direct transfer fails, the relay fallback (worker `transferToImageBitmap` → page → popup `ImageBitmapRenderingContext`) needs nothing cross-document from WebGPU; if popups themselves fail, `split` is out of the page's cycle (in-page layouts only) and the menu says why |
+| R12 | Web split needs a user gesture (`window.open`, fullscreen); a reload of a game kept in `split` cannot reopen the popup by itself | The page starts in the layout before `split` and opens the popup at the first key or click it already waits for (boot.js's sound gesture); never a blocked-popup error at load |
+| R13 | Native split: focus handling between two windows (keys released on the switch, the oe/apt focus state flapping, mouse clip) is where a second window breaks a game that worked with one | Focus = either game window, `WM_KILLFOCUS` between them keeps the keys; W6b verifies keys held across a switch and the title's focus state in the log |
+| R14 | Two vsync'd swapchains (only if the native present moves to Vulkan) on monitors with different refresh rates pace each other | One FIFO (top) + MAILBOX (bottom) in one `vkQueuePresentKHR`; today's GDI present has no such coupling |
+| R15 | The harness and route references assume the stacked picture | `fullres` and fault captures keep composing stacked whatever the player's layout; window `shot` per window |
 
 Owner decisions this plan needs before or during the waves: **D1** the first 3DS title (recommendation: a donor-proven
 title the owner owns decrypted); **D2** 3DS key policy (settled 2026-11-28: built-in retail key set, `docs/37`; no key-file override); **D3** whether DLC CIAs are ever in scope (recommendation: out of scope, launcher shows the
 empty state); **D4** absorb the donor as a vendored crate (recommendation: yes, as section 3 argues); **D5** the
 DSP interpreter's budget (recommendation: its own wave inside W5, teakra-class scope); **D6** stereoscopy
 (recommendation: defer, slider 0); **D7** the `os` input/media leaf extraction (recommendation: allow it, minimal
-and tested).
+and tested); **D8** split screens (§6.1, `docs/waves/3DS-SPLIT.md` Q1-Q4): hotkey F9 instead of the suggested F7
+(the recorder), closing the screen window re-merges while closing the game window quits, the screen window owned
+by the game window, no Window Management button in the first web wave.
 
 UNVERIFIED items in this doc, to pin in the waves: the full 3DS SVC numbering and service command surfaces
 (3DS-W2/W3, against 3dbrew); the PICA200 register/combiner/DVLE specifics (3DS-W4); the 3DS guest clock rate for
