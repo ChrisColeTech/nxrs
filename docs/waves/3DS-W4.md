@@ -131,3 +131,105 @@ Sources: 3dbrew `GPU/Internal Registers`, `GPU/Shader Instruction Set`, `GPU/Ext
 4. os3ds wiring (GX 1/3/4, register writes, SetBufferSwap, VBlank framebuffer info), interrupts.
 5. `front::ds` layout + composition; harness captures + sheet; boot Sonic on GPU 1; read frames.
 6. Outcome below, checkpoint commits throughout.
+
+## Outcome
+
+### Built
+
+- **`src/gpu3ds`** (new crate, the files of the table above except `web.rs`, which is W7's):
+  the command processor (pairs, byte masks, extra words, consecutive writes, the two jump
+  channels, P3D on `0x010`), shader-unit uploads (code, descriptors, f24/f32 uniforms, fixed
+  attributes), vertex gather (12 loaders, 4 formats, padding components, fixed attributes, u8/u16
+  indices, list/strip/fan), the vertex program -> GLSL (every instruction of the ISA including
+  the MAD/MADI, CMP, inverted and flow forms; the PICA control stack as local arrays), TEV ->
+  fragment GLSL (all operations and modifiers, scales, delayed combiner buffer, alpha test,
+  depth scale/offset), naga GLSL -> SPIR-V, the 14 texture formats + ETC1/ETC1A4, colour-buffer
+  encode/decode, display transfer (tiled/linear both ways, format conversion, flip, 2x1/2x2
+  scaling, crop) and texture copy, the LCD read-out, and the Vulkan 1.3 executor (dynamic
+  rendering, dynamic depth/stencil/cull/viewport/scissor/blend constants, pipelines keyed by
+  shaders + blend + write mask, guest-memory render targets per pass, depth cleared by fills).
+- **`src/os3ds`** (gsp): GX 1 process command list (P3D per finalize), GX 3 display transfer
+  and GX 4 texture copy (PPF), memory fills told to the GPU (depth clears), `WriteHWRegs` /
+  `WithMask` / `RegRepeat` / `ReadHWRegs` into gpu3ds's external register file (the PDC
+  framebuffer registers set the LCDs), `SetBufferSwap`, and the GSP's VBlank application of the
+  shared framebuffer info. Virtual <-> physical for VRAM and the linear heap. Without a GPU in the
+  run, the old gap refusals stay (the W3 tests run that way).
+- **`src/front/src/ds`**: the two-screen layout (stacked default, side by side, top, bottom;
+  letterboxed viewports; composition). The headless harness compiles the same file (`#[path]`)
+  instead of linking the front end's Switch engine.
+- **Harness** (`boot3ds_os`): `--gpu` (refuses to start without `NXGFX_GPU`), `--shots <ms>`:
+  both LCDs read back from guest memory every N ms, composed in the `front::ds` layout, written to
+  `frames/frame-<ms>.png`, contact sheet `sheet-1.png`; the boot log gains a `gpu3ds` section.
+- **runtime3ds (a blocking defect, named):** the interpreter did not run the ARMv6 parallel
+  add/subtract family; Sonic's `strcmp` at `0x323BB0` uses `UQSUB8` (`0x323BC0`), so once the GX
+  completion arrived the main thread re-entered the interpreter at `0x323BC0` 110,000+ times
+  with unchanged registers (the miss is `Step::Unsupported`, the run loop retries). Added the whole
+  family (S/Q/SH/U/UQ/UH x ADD16/ASX/SAX/SUB16/ADD8/SUB8, GE bits) and `SEL`
+  (`interp/arm.rs`).
+
+### Tests
+
+- `cargo test --release -p gpu3ds`: 15 CPU tests (`tests/pica.rs`): float24 + packed uniforms;
+  header decode/masks/framebuffer size; a command list uploading code, descriptor, an f24 uniform
+  through consecutive writes, a byte-masked write and P3D; the jump channel replacing the list; a
+  draw gathering float attributes through loader + input map; strip/fan expansion; a vertex
+  program translated and compiled to SPIR-V (magic checked); every ALU opcode + IFU/LOOP/CALLU/
+  JMPU/BREAKC/CMP/MAD/MADI compiled; TEV modulate + alpha test + buffer update (text and SPIR-V);
+  every TEV operation/modifier/source compiled; morton + RGB565/RGBA8/IA8/A4; ETC1 individual,
+  negated and differential blocks; colour-buffer round trip for all 5 formats; display transfer
+  (tiled RGBA8 -> linear RGB8) and texture copy with gaps; the LCD read-out orientation. The TEV
+  "never" alpha test failed first (naga rejects code after a bare `discard`) and was fixed in
+  `tev.rs`.
+- `tests/vulkan.rs` (opt-in: `GPU3DS_VK_TEST=1 NXGFX_GPU=1`): a PICA command list (vertex program,
+  3 attributes, 1 loader, TEV, an RGB565 texture, an RGBA8 target in VRAM) draws a vertex-coloured
+  triangle and a textured one on the RTX 5090 device 1; the pixels read back from guest memory are
+  checked: blue lower-left, red where t is near 1 (texture top rows), green where t is near 0.
+  Passed first run (0.47 s); the target is `build/DS/W4/vk-triangles.png` (read: correct).
+- runtime3ds `interp::arm::tests`: `UQSUB8` on strcmp's operands, UADD8/SSUB16 GE bits, QADD8
+  saturation, UHADD16, SASX. `cargo test --release -p runtime3ds -p os3ds -p gpu3ds`: all pass
+  (runtime3ds 52, os3ds 23, gpu3ds 15 + 1 opt-in).
+- `cargo test --release -p front --lib ds::`: the layout tests (stacked default/centring,
+  letterbox and side by side, composition).
+
+### Verified - the Sonic boot on GPU 1
+
+`build/DS/W4/sonic/boot.log` (+ `frames/`, `sheet-1.png`, `gaps.txt`), same DLL and input as
+W3, `NXGFX_GPU=1`, 20 s.
+
+- **The W3 wait is gone.** The main thread no longer parks at `0x2A7B24`: the GX command list
+  runs (`command list 0x20306b20 (0x7480 bytes): 0 draws, 1 P3D`), the display transfer runs
+  (`0x185f8000 128x128 fmt 4 -> 0x20316d20`, PPF), 68 `WriteHWRegs`/`WithMask` set the PDC
+  registers (both LCDs at `0x18300000`, RGBA8), the title turns the LCDs on
+  (`gsp: SetLcdForceBlack 0`), loads its data from RomFS, creates its worker threads (8 threads
+  ran) and initialises the DSP.
+- **The boundary is the DSP (W5).** `dsp::DSP` `LoadComponent` is accepted, then
+  `WriteProcessPipe` (0x000D), `0x0007` and `ReadPipeIfPossible` (0x0010) are refused (no DSP
+  firmware runs). The title then builds its audio structures from the pipe answer it never got
+  (`0x39E8C8` loop), signals the handle stored in them (`svc SignalEvent handle 0x1ff6cff2 thread 0
+  at 0x39e954` -> `0xF8C007F4`) and reports a fatal error (`err:f Throw: type 0, result
+  0xf8c007f4`). Thread 0 parks at `0x32D91C`. Answering the pipe without a running DSP would be a
+  faked service result (plan R4, the real-I/O rule), so it stays W5's.
+- **Frames:** 20 captures, `sheet-1.png` read: every frame is black on both screens. That is the
+  truth of the run: the title issued no draw (draws assembled 0) before the fatal error, and the
+  LCD framebuffer at `0x18300000` was never written. No menu pixels exist yet.
+- **Input:** the HID ring was published 1,191 times and all 5 script steps applied, but the title
+  stops before any loop that reads the pad: **unproven** (as in W3).
+
+### Gaps (remaining)
+
+- **DSP pipe/firmware (W5)**: the next blocker of the boot (above).
+- Not built in gpu3ds, named per draw in the ledger when a title asks for them: geometry shaders,
+  fragment lighting, fog/gas, procedural texture (unit 3), cube/shadow textures, exclusive
+  scissor, logic ops other than copy, custom border colours, depth read-back (a title sampling a
+  depth buffer), immediate-mode vertex submission (fixed attribute index 15).
+- The window present: the screens reach PNGs through `front::ds::layout`; a windowed swapchain
+  present of the two rects is not wired (the 3DS build is not linked into a game exe until W6).
+- `front/src/ds/touch.rs` (pointer -> touch) not built.
+- Performance: one synchronous submit per pass, guest memory through byte reads.
+- AppletUtility 0x7/0x4 (W3's two lines).
+
+### Next
+
+W5's DSP (the plan's teakra-class interpreter or the HLE audio pipe with real output), then this
+wave's Sonic boot again with `--gpu`: the first draws will go through the path the Vulkan test
+proves.

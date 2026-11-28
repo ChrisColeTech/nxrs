@@ -14,3 +14,7 @@ crate-type = ["rlib", "staticlib"]
 ash = "0.38"
 # PICA shaders and TEV combiners are generated as GLSL at run time and compiled to SPIR-V in process
 naga = { version = "30.0.2", default-features = false, features = ["glsl-in", "spv-out"] }
+
+[dev-dependencies]
+# the opt-in Vulkan test writes what it rendered as a PNG
+png = "0.18"
