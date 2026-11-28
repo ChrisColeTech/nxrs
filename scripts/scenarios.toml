@@ -409,6 +409,23 @@ steps = ["wait 40", "shot boot", "press A ; 8 * 7", "wait 3", "shot character se
          "wait 100", "shot results", "wait 60", "shot second fight", "wait 60", "shot second fight later",
          "wait 60", "shot second fight end"]
 
+[sonic3ds]
+title = "Sonic Generations"
+about = "3DS: logos, title, Start, main menu, A on Play Game, the Green Hill ACT 1 load"
+# A 3DS title (front3ds): shots are both screens stacked (400x480). The built exe shows the title by ~20 s
+# (build/play/20261128-131612-sonic3ds-smoke); Start (Plus) -> the Mii data / save -> the main menu, A on Play
+# Game -> the Green Hill ACT 1 card. Plus is the 3DS Start, A is A. Run on the second GPU: --env NXGFX_GPU=1.
+seconds = 300
+window = [60, 280]
+fps = 60
+steps = ["wait 8", "shot logos", "wait 14", "shot title", "shot window title screen", "press Plus ; 5", "shot start",
+         "wait 30", "shot menu", "wait 15", "shot menu later", "threads", "gfx", "press A ; 5", "shot play game",
+         "wait 40", "shot loading", "wait 60", "shot green hill", "gaps", "wait 60", "shot end"]
+[sonic3ds.checks]
+# references: build/play/20261128-133121-sonic3ds (sheets read: logos, title, menu, Green Hill HUD)
+title = "the title screen: SONIC GENERATIONS logo over Press START"
+menu_later = "the main menu: logo over Play Game ... Options"
+
 [smoke]
 title = "Super Mario Bros Wonders"
 about = "any title (use --exe): boot, two pictures"

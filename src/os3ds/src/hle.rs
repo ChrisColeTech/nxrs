@@ -583,6 +583,13 @@ impl Host {
         self.log.lock().unwrap().clone()
     }
 
+    /// the log's lines from index `from` on, and the index after the last (a running game
+    /// streams them, 3DS-RUN)
+    pub fn log_since(&self, from: usize) -> (Vec<String>, usize) {
+        let log = self.log.lock().unwrap();
+        (log.get(from..).map(<[String]>::to_vec).unwrap_or_default(), log.len())
+    }
+
     pub fn elapsed_ms(&self) -> u64 {
         self.began.elapsed().as_millis() as u64
     }

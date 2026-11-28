@@ -150,38 +150,8 @@ fn run(
         library.generation
     ));
     let memory = Arc::new(runtime3ds::mem::Memory::new().map_err(|e| e.to_string())?);
-    let rounded = |bytes: u32| bytes.next_multiple_of(0x1000);
-    for (base, bytes, perm) in [
-        (image.text.base, &image.text.bytes, runtime3ds::mem::Perm::R),
-        (image.rodata.base, &image.rodata.bytes, runtime3ds::mem::Perm::R),
-    ] {
-        memory
-            .map(base, rounded(bytes.len() as u32).max(0x1000), perm, runtime3ds::mem::State::Code, runtime3ds::mem::Kind::Exe)
-            .map_err(|e| format!("{base:#x}: {e}"))?;
-        memory.load_bytes(base, bytes);
-    }
-    let data_span = rounded(image.data.bytes.len() as u32 + bss);
-    memory
-        .map(image.data.base, data_span, runtime3ds::mem::Perm::Rw, runtime3ds::mem::State::Private, runtime3ds::mem::Kind::Exe)
-        .map_err(|e| format!("{:#x}: {e}", image.data.base))?;
-    memory.write_bytes(image.data.base, &image.data.bytes);
-    for (base, size, perm, state, kind) in [
-        (0x0800_0000, 0x0400_0000, runtime3ds::mem::Perm::Rw, runtime3ds::mem::State::Private, runtime3ds::mem::Kind::Heap),
-        (0x1400_0000, 0x0800_0000, runtime3ds::mem::Perm::Rw, runtime3ds::mem::State::Continuous, runtime3ds::mem::Kind::Linear),
-        (0x0FF0_0000, 0x0010_0000, runtime3ds::mem::Perm::Rw, runtime3ds::mem::State::Private, runtime3ds::mem::Kind::Stack),
-        (0x1F00_0000, 0x0060_0000, runtime3ds::mem::Perm::Rw, runtime3ds::mem::State::Locked, runtime3ds::mem::Kind::Vram),
-        (0x1EC0_0000, 0x0040_0000, runtime3ds::mem::Perm::Rw, runtime3ds::mem::State::Io, runtime3ds::mem::Kind::Mmio),
-        (0x1FF0_0000, 0x0008_0000, runtime3ds::mem::Perm::Rw, runtime3ds::mem::State::Locked, runtime3ds::mem::Kind::Dsp),
-        (0x1FF8_0000, 0x0000_1000, runtime3ds::mem::Perm::R, runtime3ds::mem::State::Static, runtime3ds::mem::Kind::Config),
-        (0x1FF8_1000, 0x0000_1000, runtime3ds::mem::Perm::R, runtime3ds::mem::State::Static, runtime3ds::mem::Kind::SharedConfig),
-    ] {
-        memory.map(base, size, perm, state, kind).map_err(|e| format!("{base:#x}: {e}"))?;
-    }
-    let poke = |address: u32, value: u32| memory.load_bytes(address, &value.to_le_bytes());
-    poke(0x1FF8_0030, 0);
-    poke(0x1FF8_0040, 0x0400_0000);
-    poke(0x1FF8_0044, 0x02C0_0000);
-    poke(0x1FF8_0048, 0x0140_0000);
+    os3ds::launch::map_image(&memory, &image, bss)?;
+    os3ds::launch::map_regions(&memory)?;
     let stale = library.check(0, 0, |address, out| {
         let offset = (address - image.text.base) as usize;
         for (i, byte) in out.iter_mut().enumerate() {
@@ -199,7 +169,7 @@ fn run(
         say(format!("interpreter forced for {forced} funcs in {lo:#x}..{hi:#x}"));
     }
     let host = Host::new_with(&romfs, &save, out.join("sdmc"), steps.clone());
-    match romfs_image_range(dump) {
+    match os3ds::launch::romfs_image_range(dump) {
         Some((base, size)) => {
             host.set_romfs_image(dump, base, size);
             say(format!("romfs image: dump + {base:#x}, {size:#x} bytes"));
@@ -453,44 +423,6 @@ fn run(
     ));
     say(format!("artifacts: {}", out.join("boot.log").display()));
     Ok(())
-}
-
-
-/// the RomFS IVFC level-3 image: (offset in the dump, size). A cart's exe is partition 0; a bare
-/// NCCH/CXI sits at 0. Mirrors 3dbrew `RomFS` (header 0x5C, level-3 logical offset/size at
-/// 0x3C/0x44, block log2 at 0x4C) and translator3ds's `read_romfs`.
-fn romfs_image_range(dump: &Path) -> Option<(u64, u64)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(dump).ok()?;
-    let mut head = [0u8; 0x200];
-    file.read_exact(&mut head).ok()?;
-    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-    let ncch = if &head[0x100..0x104] == b"NCSD" {
-        word(&head, 0x120) as u64 * 0x200
-    } else if &head[0x100..0x104] == b"NCCH" {
-        0
-    } else {
-        return None;
-    };
-    let mut ncch_header = [0u8; 0x200];
-    file.seek(SeekFrom::Start(ncch)).ok()?;
-    file.read_exact(&mut ncch_header).ok()?;
-    if &ncch_header[0x100..0x104] != b"NCCH" {
-        return None;
-    }
-    let romfs_offset = ncch + word(&ncch_header, 0x1B0) as u64 * 0x200;
-    let mut ivfc = [0u8; 0x5C];
-    file.seek(SeekFrom::Start(romfs_offset)).ok()?;
-    file.read_exact(&mut ivfc).ok()?;
-    if &ivfc[..4] != b"IVFC" {
-        return None;
-    }
-    let u64_at = |at: usize| u64::from_le_bytes(ivfc[at..at + 8].try_into().unwrap());
-    let master_hash = word(&ivfc, 0x08) as u64;
-    let block = 1u64 << word(&ivfc, 0x4C).min(31);
-    let level3 = romfs_offset + (0x60 + master_hash).next_multiple_of(block);
-    let size = u64_at(0x44);
-    (size > 0).then_some((level3, size))
 }
 
 /// the two-screen layout lives in `front::ds` (the window's present uses it); the headless harness

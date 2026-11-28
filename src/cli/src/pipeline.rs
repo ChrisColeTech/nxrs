@@ -852,9 +852,9 @@ fn three_ds_seeddb() -> Result<Option<translator3ds::cia3ds::seeddb::SeedDb>> {
 const HINTS_FILE: &str = "discovered.tsv";
 
 /// `nxrs-build build <game>.3ds|.cia|.cxi`: open, translate (exe + CRO programs as C), stage the
-/// data folder (programs, romfs/, control.smdh, romfs.source). W1 stops there: compile and link
-/// wait for the 3DS engine runtime (3DS-W2/W3), so without `--no-build` the build says exactly
-/// that and exits without faking a game.
+/// data folder (programs, romfs/, control.smdh, romfs.source), then (without `--no-build`) compile
+/// the C at the 3DS flags and link `<name>_code.dll` with nxfront3ds.lib and the loader
+/// `<name>.exe` (3DS-RUN).
 fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     let mut timings = vec![];
     if a.web {
@@ -1012,12 +1012,97 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
             timings,
         });
     }
-    bail!(
-        "{} translated and its data folder is staged, but nxrs cannot run 3DS games yet: the \
-         3DS engine runtime is a later wave (3DS-W2/W3), so there is nothing to compile against. \
-         Build with --no-build until then.",
-        a.input.display()
-    );
+    // ---- compile and link (docs/36 §7): the generated C at the 3DS flag set, one object per file kept under its
+    // content key, then `<name>_code.dll` = the objects + the 3DS engine (nxfront3ds.lib) + nxrs_game_main, and the
+    // same loader `<name>.exe` the Switch games have
+    let clang = cc::find_clang(a.cc.as_deref())?;
+    let engine = cc::find_engine3ds(clang.gnu)?;
+    let (exe, dll) = (with(".exe"), with(&format!("_code.{}", dll_ext())));
+    let t = Instant::now();
+    let units = units3ds(&clang, &gen, &obj)?;
+    out.say(&format!(
+        "Compiling with {} {} ({}, {} at a time)...",
+        clang.path.file_name().unwrap().to_string_lossy(),
+        clang.version.trim_start_matches("clang version "),
+        cc::GEN3DS_FLAGS[..3].join(" "),
+        a.jobs.max(1)
+    ));
+    let total = units.len();
+    let rep = cc::compile(&clang, &units, &with("_build"), a.jobs.max(1), &|line: &str| {
+        out.say(line);
+        if let Some((d, n)) = line
+            .trim()
+            .strip_prefix("compiled ")
+            .and_then(|r| r.split_once(' '))
+            .and_then(|(dn, _)| dn.split_once('/'))
+        {
+            out.progress("compile", d.parse().unwrap_or(0), n.parse().unwrap_or(total));
+        }
+    })?;
+    cc::remove_stale_objects(&obj, &units);
+    out.say(&format!(
+        "  compile: {} of {} units compiled, the rest reused ({:.1}s)",
+        rep.compiled, rep.units, rep.seconds
+    ));
+    timings.push(("compile", t.elapsed().as_secs_f64()));
+    let t = Instant::now();
+    out.say(&format!("Linking {} ...", dll.file_name().unwrap().to_string_lossy()));
+    out.progress("link", 0, 0);
+    out.say(&format!(
+        "  with {} (nxfront3ds_main)",
+        engine.lib.file_name().unwrap().to_string_lossy()
+    ));
+    let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
+    cc::link_dll(&clang, &objs, &engine, &obj, &dll)?;
+    cc::link_exe(&clang, &obj, &exe)?;
+    out.progress("link", 1, 1);
+    timings.push(("link", t.elapsed().as_secs_f64()));
+    out.say(&format!("Built {}", exe.display()));
+    Ok(Built { exe, data, timings })
+}
+
+/// the code library's extension on this host
+fn dll_ext() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "so"
+    } else {
+        "dll"
+    }
+}
+
+/// The compile units of a generated 3DS tree: every `.c` translator3ds wrote under `gen` (its headers are the
+/// objects' shared key) and the entry file `nxrs_main3ds.c`, each into `obj` at the 3DS flags.
+fn units3ds(clang: &cc::Clang, gen: &Path, obj: &Path) -> Result<Vec<cc::Unit>> {
+    let mut sources: Vec<PathBuf> = vec![];
+    let mut headers: Vec<PathBuf> = vec![];
+    for e in std::fs::read_dir(gen).with_context(|| format!("{}", gen.display()))?.flatten() {
+        let p = e.path();
+        match p.extension().and_then(|x| x.to_str()) {
+            Some("c") => sources.push(p),
+            Some("h") => headers.push(p),
+            _ => {}
+        }
+    }
+    sources.sort();
+    headers.sort();
+    let main = obj.join("nxrs_main3ds.c");
+    crate::write_if_changed(&main, cc::main3ds_c(cfg!(windows)).as_bytes())?;
+    sources.push(main);
+    let key = cc::headers_key(clang, &headers)?;
+    let flags: Vec<String> = clang
+        .gen3ds_flags()
+        .into_iter()
+        .chain([format!("-I{}", gen.display())])
+        .collect();
+    Ok(sources
+        .into_iter()
+        .map(|src| cc::Unit {
+            obj: obj.join(src.file_name().unwrap()).with_extension("o"),
+            src,
+            flags: flags.clone(),
+            headers: key.clone(),
+        })
+        .collect())
 }
 
 pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {

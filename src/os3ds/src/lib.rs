@@ -10,6 +10,7 @@ pub mod boot;
 pub mod dsp;
 pub mod hle;
 pub mod kernel;
+pub mod launch;
 pub mod services;
 
 pub use hle::{parse_input, Host, InputScript, InputStep, PadState};

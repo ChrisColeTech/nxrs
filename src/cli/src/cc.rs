@@ -66,6 +66,72 @@ pub const GEN_FLAGS: &[&str] = &[
     "-w",
 ];
 
+/// The 3DS game-code flags (docs/36 §7): the generated code is the 3dsrecomp donor's C, compiled at the donor's
+/// measured set (translator3ds compile.rs: floats round exactly like the interpreter, nothing fused into a
+/// multiply-add), with the MSVC CRT the Rust engine links.
+pub const GEN3DS_FLAGS: &[&str] = &[
+    "-O2",
+    "-ffp-contract=off",
+    "-fno-math-errno",
+    "-fms-runtime-lib=dll",
+    "-w",
+];
+
+impl Clang {
+    /// [`GEN3DS_FLAGS`] for this toolchain (the CRT choice only on the MSVC target; Linux objects position-independent)
+    pub fn gen3ds_flags(&self) -> Vec<String> {
+        let linux = cfg!(target_os = "linux");
+        let mut v: Vec<String> = GEN3DS_FLAGS
+            .iter()
+            .filter(|f| !((self.gnu || linux) && f.starts_with("-fms-runtime-lib")))
+            .map(|s| s.to_string())
+            .collect();
+        if linux {
+            v.push("-fPIC".into());
+        }
+        v
+    }
+}
+
+/// The 3DS code library's entry file: `nxrs_game_main` (what the loader calls) enters the 3DS engine.
+pub fn main3ds_c(windows: bool) -> String {
+    let export = if windows {
+        "__declspec(dllexport)"
+    } else {
+        "__attribute__((visibility(\"default\")))"
+    };
+    format!(
+        "int nxfront3ds_main(int argc, char **argv);\n{export} int nxrs_game_main(int argc, char **argv) {{ return nxfront3ds_main(argc, argv); }}\n"
+    )
+}
+
+/// The 3DS engine library a 3DS title's code DLL links (docs/36 §7): `NXRS_ENGINE3DS_LIB`, else `nxfront3ds.lib`
+/// beside nxrs-build (`gnu\libnxfront3ds.a` for llvm-mingw, `libnxfront3ds.a` on Linux), the whole engine with
+/// the front end (so the system libraries are the Switch engine's).
+pub fn find_engine3ds(gnu: bool) -> Result<Engine> {
+    if let Some(p) = std::env::var_os("NXRS_ENGINE3DS_LIB") {
+        let p = PathBuf::from(p);
+        return if p.is_file() {
+            Ok(Engine { lib: p, front: true })
+        } else {
+            Err(anyhow!("NXRS_ENGINE3DS_LIB={} does not exist", p.display()))
+        };
+    }
+    let here = std::env::current_exe()?.parent().unwrap().to_path_buf();
+    let p = if cfg!(target_os = "linux") {
+        here.join("libnxfront3ds.a")
+    } else if gnu {
+        gnu_lib_dir()?.join("libnxfront3ds.a")
+    } else {
+        here.join("nxfront3ds.lib")
+    };
+    if p.is_file() {
+        Ok(Engine { lib: p, front: true })
+    } else {
+        bail!("the 3DS engine library {} is missing (cargo build --release -p front3ds, or set NXRS_ENGINE3DS_LIB)", p.display())
+    }
+}
+
 /// The web build's optimization level for the game code (`gen_flags`), in place of `GEN_FLAGS`' -O1.
 const WEB_GEN_OPT: &str = "-O2";
 
