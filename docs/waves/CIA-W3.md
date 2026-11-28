@@ -160,7 +160,7 @@ marker-less file ignored).
   ctrtool's `--exheader` output's first 0x400 (ctrtool also writes the 0x400 access
   descriptor, so its file is 0x800).
 - A foreign/marker-valid `--3ds-keys` set: exit 1 with the named
-  `the 3DS keys cannot decrypt this title (the ExHeader SHA-256 does not verify …)` and the
+  `the 3DS keys cannot decrypt this title (ExHeader hash mismatch)` and the
   `--3ds-keys`/`NXRS_3DS_KEYS` hint; no staging folder was created.
 
 **Deviations, each deliberate:**

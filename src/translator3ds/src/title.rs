@@ -379,17 +379,21 @@ mod tests {
         assert_eq!(opened.kind, DsKind::Cart);
         assert!(opened.title.is_encrypted());
         assert_eq!(opened.title.code().unwrap(), code);
-        let data = std::env::temp_dir().join(format!(
-            "translator3ds-stage-ncsd-{}",
-            std::process::id()
-        ));
+        let data =
+            std::env::temp_dir().join(format!("translator3ds-stage-ncsd-{}", std::process::id()));
         std::fs::remove_dir_all(&data).ok();
         std::fs::create_dir_all(&data).unwrap();
         opened.write_data(&data, &|_| {}).unwrap();
         assert_eq!(std::fs::read(data.join("exefs/code")).unwrap(), code);
-        assert_eq!(std::fs::read(data.join("romfs/static.crs")).unwrap(), b"crs");
+        assert_eq!(
+            std::fs::read(data.join("romfs/static.crs")).unwrap(),
+            b"crs"
+        );
         let record = std::fs::read_to_string(data.join("romfs.source")).unwrap();
-        assert!(record.lines().any(|row| row.starts_with("keys ")), "{record}");
+        assert!(
+            record.lines().any(|row| row.starts_with("keys ")),
+            "{record}"
+        );
         drop(opened);
         std::fs::remove_dir_all(&data).unwrap();
         assert!(open(path.path()).is_err());

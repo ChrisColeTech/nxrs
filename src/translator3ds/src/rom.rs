@@ -619,13 +619,17 @@ fn exheader_matches(source: &dyn ReadAt, ncch: u64, header: &[u8]) -> Result<boo
     Ok(Sha256::digest(&exheader)[..] == expected)
 }
 
-/// an encrypted dump the keys cannot open: the donor's line, the crate's reason, and the key flag
+/// an encrypted dump the keys cannot open: the donor's line, which hash failed, and the key flag
 fn open_error(error: SourceError) -> Error {
-    match &error {
-        SourceError::HashMismatch { .. } | SourceError::Key(_) => Error(format!(
+    let line = |reason: String| {
+        Error(format!(
             "the dump is encrypted, it has to be decrypted first; the 3DS keys cannot decrypt this \
-             title ({error}); pass --3ds-keys <aes_keys.txt|boot9.bin> or set NXRS_3DS_KEYS"
-        )),
+             title ({reason}); pass --3ds-keys <aes_keys.txt|boot9.bin> or set NXRS_3DS_KEYS"
+        ))
+    };
+    match &error {
+        SourceError::HashMismatch { region, .. } => line(format!("{region} hash mismatch")),
+        SourceError::Key(_) => line(error.to_string()),
         _ => Error(error.to_string()),
     }
 }
