@@ -186,8 +186,16 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
                     let number = state.ctx.svc;
                     process.svc_exec(state, number);
                 }
+                context::EXIT_BUDGET if spent == 0 && before < slice => {
+                    // 3DS-W5b: the block did not fit what is left of the slice: the slice ends
+                    // here and the next one runs the whole block in the code. (It used to step
+                    // the interpreter to the budget's end, so every slice resumed mid-block in
+                    // the interpreter; Sonic's CRILAYLA output differed in 363,561 bytes that
+                    // way and was exact with 20M-instruction slices.)
+                    break;
+                }
                 context::EXIT_BUDGET if spent == 0 => {
-                    // the block did not fit the budget: one instruction through the interpreter
+                    // a block larger than a whole slice: one instruction through the interpreter
                     interpreter_step(process, state);
                     state.ctx.budget -= 1;
                 }
