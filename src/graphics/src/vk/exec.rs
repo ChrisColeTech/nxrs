@@ -10214,7 +10214,7 @@ pub fn run_segmented(
     seg_stats::SEGMENTS.fetch_add(segs.len() as u64, Relaxed);
     let t1 = std::time::Instant::now();
     let n = segs.len();
-    if translate_lanes() > 1 && n > 1 && (!rare || rare_split()) {
+    if translate_lanes() > 1 && n > 1 && (!rare || rare_split()) && par_stream_allowed() {
         let mut q = if rare {
             run_mixed(g, sub, stream, segs, child)
         } else {
@@ -10264,6 +10264,34 @@ pub fn run_segmented(
     }
     seg_stats::RUN_NS.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
     Some(park)
+}
+
+/// `NXGFX_PAR_STREAMS=<mask>` (diagnosis, OOT-FLASH2): only the segmented streams of a frame whose place in it (0 the
+/// frame's first segmented stream, 1 the second, ...; 63 and on share bit 63) has its bit set are translated in
+/// parallel; the others take the serial segment path (`NXGFX_TRANSLATE_THREADS=1`'s). Unset: every stream.
+fn par_stream_allowed() -> bool {
+    static MASK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(mask) = *MASK.get_or_init(|| {
+        std::env::var("NXGFX_PAR_STREAMS").ok().and_then(|v| {
+            let v = v.trim();
+            match v.strip_prefix("0x") {
+                Some(h) => u64::from_str_radix(h, 16).ok(),
+                None => v.parse().ok(),
+            }
+        })
+    }) else {
+        return true;
+    };
+    // (frame, segmented streams of it so far): only the replay thread asks
+    static AT: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+    let f = super::present::frames();
+    let mut a = AT.lock().unwrap();
+    if a.0 != f {
+        *a = (f, 0);
+    }
+    let k = a.1.min(63);
+    a.1 += 1;
+    mask >> k & 1 != 0
 }
 
 /// Whether `stream` holds a record that is translated on the replay thread only (DLSS, a downsample, a depth resolve:
