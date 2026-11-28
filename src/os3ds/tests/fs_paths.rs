@@ -13,8 +13,16 @@ fn request(cmd: u32, params: Vec<u32>, translated: Vec<u32>) -> Request {
     Request { cmd, normal: params.len(), translate: translated.len(), params, translated }
 }
 
-/// OpenArchive(id) with an empty path; the archive handle
+/// OpenArchive(id) with an empty path; the archive handle. Save data is formatted first when it never
+/// was (a fresh save does not open until the title formats it, as on the hardware)
 fn open_archive(host: &Host, process: &runtime3ds::Process3ds, id: u32) -> u32 {
+    if id == fs::ARCHIVE_SAVEDATA {
+        let info = fs::command(host, process, TLS, &request(fs::GET_FORMAT_INFO, vec![id, 1, 0], vec![0, 0]));
+        if info.words[0] == fs::R_NOT_FORMATTED {
+            let format = vec![id, 1, 0, 0x80, 10, 20, 10, 20, 0];
+            assert_eq!(fs::command(host, process, TLS, &request(fs::FORMAT_SAVEDATA, format, vec![0, 0])).words[0], R_OK);
+        }
+    }
     let reply = fs::command(host, process, TLS, &request(fs::OPEN_ARCHIVE, vec![id, 1, 0], vec![0, 0]));
     assert_eq!(reply.words[0], R_OK);
     reply.words[1]
@@ -146,6 +154,9 @@ fn save_data_formats_and_tells_its_format() {
     std::fs::create_dir_all(host.save_dir.join("extdata")).unwrap();
     let info = |call: &dyn Fn(u32, Vec<u32>) -> Vec<u32>| call(fs::GET_FORMAT_INFO, vec![fs::ARCHIVE_SAVEDATA, 1, 0]);
     assert_eq!(info(&call), vec![fs::R_NOT_FORMATTED, 0, 0, 0, 0]);
+    // neither opens before the title formats/creates it
+    assert_eq!(call(fs::OPEN_ARCHIVE, vec![fs::ARCHIVE_SAVEDATA, 1, 0])[0], fs::R_NOT_FORMATTED);
+    assert_eq!(call(fs::OPEN_ARCHIVE, vec![fs::ARCHIVE_EXTDATA, 2, 12])[0], os3ds::hle::R_PATH_NOT_FOUND);
     std::fs::write(host.save_dir.join("old"), b"stale").unwrap();
     // archive, path type empty, size 0, 0x80 blocks, 10 dirs, 20 files, buckets, duplicate data
     let format = vec![fs::ARCHIVE_SAVEDATA, 1, 0, 0x80, 10, 20, 10, 20, 1];

@@ -280,9 +280,19 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
                 host.gap(format!("fs: OpenArchive id {kind:#x} is not served"));
                 return Reply::err(R_INVALID_ARCHIVE);
             }
-            if let Some(root) = archive_root(host, kind) {
-                let _ = std::fs::create_dir_all(&root);
+            // save data never formatted and ExtData never created do not open (Azahar's SaveData
+            // and ExtSaveData factories: NotFormatted, NotFound); the title formats/creates them
+            // first. One written before the format file counts as made (save_format). 3DS-MOON2
+            let root = archive_root(host, kind).unwrap_or_default();
+            if kind == ARCHIVE_SAVEDATA && save_format(&root).is_none() {
+                host.say("fs: OpenArchive save data: not formatted".to_string());
+                return Reply::err(R_NOT_FORMATTED);
             }
+            if kind == ARCHIVE_EXTDATA && save_format(&root).is_none() {
+                host.say("fs: OpenArchive ExtData: not created".to_string());
+                return Reply::err(R_PATH_NOT_FOUND);
+            }
+            let _ = std::fs::create_dir_all(&root);
             let path_type = request.word(1);
             let path_size = request.word(2);
             let path_ptr = request.translated.get(1).copied().unwrap_or(0);
