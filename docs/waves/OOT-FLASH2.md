@@ -103,26 +103,28 @@ worktree's `build/play/`; flashes = one-frame white captures, each Fault A, all 
 So the fault needs segments translated **at the same time** (threads = 1 is clean at the same frame rate): a race on
 shared state between translation lanes, not the segmenting itself, the seeds, the lanes' caches or the entry states.
 
-**Cause.** The texture pool (bindless slots) is read by OoT's shaders through a per-submission snapshot of the pool's
-descriptor buffer (`Tables::snapshot`, made in `exec::bind_sets` after `prepare_pool_images`). A texture registered
-lazily (`reg_tex`: every frame's new shadow-map object, a new texture object over the same storage) has its slot name
-the zero stand-in until its image is made (`materialize` / `materialize_all`, then `reg_tex_now` writes the real view).
-`materialize_all` takes every waiting registration in one batch under `lazy::make_lock` and makes them one by one. Its
-fast path returned at once when nothing waited (`lazy::waiting() == 0`), and `take_all` sets that count to 0 as soon as
-a batch takes the registrations. So when lane A's segment made the frame's batch, lane B's segment (another part of the
-same stream, at the same time) found nothing waiting, went straight on and snapshotted the pool while A was still
-making the images: the new shadow-map object's slot still named the zero stand-in, and B's draws (the lighting of some
-of the house) sampled a shadow map of zeros. Unshadowed sun on every upward-facing surface, Link's own shadow (another
-map) intact; the next frame's snapshot was right again. OOT-FLASH fixed the same race for a bound use (`materialize`
-waits for a running batch) but not for the pool snapshot. Serial translation never overlaps a batch with a snapshot.
+**A candidate built and disproved: the pool snapshot during a lazy-image batch.** OoT's shaders read the texture pool
+through a per-submission snapshot (`Tables::snapshot`, in `exec::bind_sets` after `prepare_pool_images`). A lazily
+registered texture's slot names the zero stand-in until its image is made, and `materialize_all` returned at once when
+nothing waited (`take_all` sets the count to 0 as soon as another lane's batch takes the registrations, before it has
+made them), so a lane could snapshot slots still naming the stand-in. `010f5f4` made `materialize_all` wait for such a
+batch (`lazy::settle`, with a unit test). Run `-113936-fix1-faults` (that build): **5 flashes**, as before. Taken out
+(`78fc74c`). The race is real in the code but is not Fault A's cause (or not alone).
 
-**Fix** (`vk/image.rs`): `lazy::settle()` — whether registrations wait, and when none does but a batch is being made
-(`making()`), wait for it (`make_lock`) before returning; `materialize_all` asks it instead of `waiting() == 0`, so
-`bind_sets`' snapshot after `prepare_pool_images` has every slot taken so far naming its image. The waiting count's
-stores are Release and its load Acquire, so a lane that sees the count at 0 also sees the batch's `MAKERS` raise. No
-draw is skipped and nothing is hidden. Test `image::lazy::tests::nothing_waiting_still_waits_for_a_batch_being_made`
-(another thread's batch took everything; `settle` returns only after it is made; the old `waiting() == 0` return
-would not wait).
+More bisection (the same scenario; all in this worktree's `build/play/`):
+
+| run | switch | flashes | standing FPS | reading |
+|---|---|---|---|---|
+| `-113936-fix1-faults` | `lazy::settle` built in | 5 | 42.7 | not the snapshot/batch race |
+| `-114441-min400-faults` | `NXGFX_TRANSLATE_MIN=400` | 3 | 32.7 | the 32-draw stream stayed parallel: no discrimination |
+| `-115240-par4-faults` | `NXGFX_PAR_STREAMS=4` (only the frame's 3rd segmented stream parallel) | **4** | 43.3 | the race is in the frame's third segmented stream |
+| `-120215-imgev-faults` | the same + `NXGFX_IMG_EVENTS=1` | 11 | | no image made, aliased or reused differently in flash frames |
+| `-120657-midcut0-faults` | the same + `NXGFX_TRANSLATE_MIDCUT=0` | 3 | 44.8 | not the cuts inside a pass |
+| `-121249-watch2-faults` | the same + shadow-map address watch | 9 | | bound textures over that storage resolve to the same images and views in flash frames |
+
+What the pictures add: Link's own upward-facing parts (his hat) and the lanterns are not white, so the sun lighting is
+not broken as a whole: the environment's draws of some segment of the third stream read a wrong input in that frame
+(the floor keeps a Link-shaped shadow, which a character shadow map gives).
 
 Diagnostic kept: `NXGFX_PASS_RING=1` (a 16x9 texel grid of every pass's colour and depth targets and every texture
 copy's destination, written per fault capture to `fault-NN-passes.txt`).
