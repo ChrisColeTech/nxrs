@@ -3883,6 +3883,16 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
     let want = target_of(ty);
     let probe = storage && storage_probe_due(id);
     if g.tables.placeholder_at(id) {
+        // the slot's image went (`image.rs` `scrub_slots`): counted and logged as the stand-in it binds (MKW-TEXLIFE)
+        super::image::texlife::PLACEHOLDER_STAND_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_stand_in(id, want, storage, || match g.tables.tex_at(id) {
+            Some((serial, _)) => format!(
+                "its slot names texture ser{serial}, whose image went (a placeholder: {}){}",
+                g.images.lock().unwrap().whereabouts(serial),
+                super::image::textrace::dump(serial)
+            ),
+            None => "a placeholder with nothing registered".to_string(),
+        });
         return dummy_view(g, sub, want, storage);
     }
     g.materialize(id);
@@ -4040,33 +4050,37 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
     if probe {
         crate::vklog!("storage probe ID {id}: ZERO storage stand-in, writes do not reach the registered texture");
     }
-    {
-        // each ID logged at most once every 600 frames, with what its slot holds (no registration, or a texture whose
-        // image is gone: Mario Kart 8 Deluxe's black stretches are a tone-mapping input bound as the stand-in)
-        static LAST: std::sync::Mutex<Option<std::collections::HashMap<i32, u64>>> =
-            std::sync::Mutex::new(None);
-        let f = super::present::frames();
-        let mut l = LAST.lock().unwrap();
-        let m = l.get_or_insert_with(Default::default);
-        let due = m.get(&id).is_none_or(|&at| f >= at + 600 || super::image::textrace::on() && at != f);
-        if due && m.len() < 4096 {
-            m.insert(id, f);
-            let what = match g.tables.tex_at(id) {
-                Some((serial, _)) => format!(
-                    "its slot names texture ser{serial}, which has no image now ({}){}",
-                    g.images.lock().unwrap().whereabouts(serial),
-                    super::image::textrace::dump(serial)
-                ),
-                None => "nothing is registered there".to_string(),
-            };
-            crate::vklog!(
-                "texture ID {id} (target {want}{}) at frame {f}: {what}: a zero stand-in is bound",
-                if storage { ", image" } else { "" }
-            );
-            super::shot::fault::note("stand-in", &format!("texture ID {id} (target {want}) at frame {f}: {what}"));
-        }
-    }
+    note_stand_in(id, want, storage, || match g.tables.tex_at(id) {
+        Some((serial, _)) => format!(
+            "its slot names texture ser{serial}, which has no image now ({}){}",
+            g.images.lock().unwrap().whereabouts(serial),
+            super::image::textrace::dump(serial)
+        ),
+        None => "nothing is registered there".to_string(),
+    });
     dummy_view(g, sub, want, storage)
+}
+
+/// A bound use of texture ID `id` that binds the zero stand-in: logged (the harness counts these lines) and noted for a
+/// fault capture, each ID at most once every 600 frames, with what its slot holds (no registration, or a texture whose
+/// image is gone: Mario Kart 8 Deluxe's black stretches are a tone-mapping input bound as the stand-in).
+fn note_stand_in(id: i32, want: i32, storage: bool, what: impl FnOnce() -> String) {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<i32, u64>>> =
+        std::sync::Mutex::new(None);
+    let f = super::present::frames();
+    let mut l = LAST.lock().unwrap();
+    let m = l.get_or_insert_with(Default::default);
+    let due = m.get(&id).is_none_or(|&at| f >= at + 600 || super::image::textrace::on() && at != f);
+    if due && m.len() < 4096 {
+        m.insert(id, f);
+        drop(l);
+        let what = what();
+        crate::vklog!(
+            "texture ID {id} (target {want}{}) at frame {f}: {what}: a zero stand-in is bound",
+            if storage { ", image" } else { "" }
+        );
+        super::shot::fault::note("stand-in", &format!("texture ID {id} (target {want}) at frame {f}: {what}"));
+    }
 }
 
 /// 1x1 zero images standing in for unbound textures, one per view type.
@@ -9097,12 +9111,25 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
     emulate_storage(g, &mut m, &emulated);
     let [cs] = m;
     super::queue::wait_diag::phase("dispatch: compute pipeline");
-    let Some(pipe) = g.compute_pipeline(&cs) else {
+    // a first-invocation counter reset run as one workgroup of its own before the rest, behind a barrier (`spvfix::
+    // first_store`, mkw-recomp 00ae28b): in one dispatch nothing orders workgroup 0 ahead of the others, and a workgroup
+    // that appended before the reset lost its entries (MKW's scenery lists: trees and bushes in and out frame to frame).
+    // Direct dispatches only, of the shape the form's test covers (form 1: one row; form 2: one deep)
+    let split = (d.ind == 0)
+        .then(|| g.shaders.first_store_parts(g.dev(), &cs))
+        .flatten()
+        .filter(|(form, _, _)| d.z == 1 && (*form == 2 || d.y == 1))
+        .and_then(|(_, first, rest)| Some((g.compute_pipeline(&first)?, g.compute_pipeline(&rest)?)));
+    let pre = split.map(|s| s.0);
+    let Some(pipe) = split.map(|s| s.1).or_else(|| g.compute_pipeline(&cs)) else {
         return;
     };
     unsafe {
-        g.dev()
-            .cmd_bind_pipeline(sub.main, vk::PipelineBindPoint::COMPUTE, pipe)
+        g.dev().cmd_bind_pipeline(
+            sub.main,
+            vk::PipelineBindPoint::COMPUTE,
+            pre.unwrap_or(pipe),
+        )
     };
     super::queue::wait_diag::phase("dispatch: descriptor sets");
     // NXGFX_INDIRECT_C0=0 (diagnosis): the CPU-side counts (0) as before
@@ -9159,6 +9186,15 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
                 g.dev().cmd_dispatch_indirect(sub.main, b, o);
             }
         } else {
+            if pre.is_some() {
+                // the reset alone (one workgroup: the dispatch's first invocation), then the program without it; the
+                // sets and push constants stay (the same pipeline layout)
+                g.dev().cmd_dispatch(sub.main, 1, 1, 1);
+                barrier(g, sub);
+                g.dev()
+                    .cmd_bind_pipeline(sub.main, vk::PipelineBindPoint::COMPUTE, pipe);
+                FIRST_STORE_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             g.dev().cmd_dispatch(
                 sub.main,
                 d.x.max(0) as u32,
@@ -9169,6 +9205,9 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
     }
     barrier(g, sub);
 }
+
+/// Dispatches split by `spvfix::first_store` (their reset run first, on its own), since start (MKW-TEXLIFE).
+pub static FIRST_STORE_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn clear_rect(qs: &QState) -> vk::ClearRect {
     let full = vk::Rect2D {

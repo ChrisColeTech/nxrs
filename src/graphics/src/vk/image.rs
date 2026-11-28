@@ -907,6 +907,78 @@ mod remade {
     }
 }
 
+/// (MKW-TEXLIFE) Texture-lifetime counters since start, printed with the image census: bound uses of a slot whose
+/// image went (a placeholder, `exec::tex_view_uncached`) that bound the zero stand-in or had their image made again;
+/// GPU-written images destroyed; images made new over the identity (storage and description) of a GPU-written image
+/// destroyed within `GONE_WINDOW` frames, whose drawn content was therefore lost.
+pub mod texlife {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Mutex;
+
+    pub static PLACEHOLDER_STAND_IN: AtomicU64 = AtomicU64::new(0);
+    /// pool slots pointed at the zero stand-in because the image they name went (`scrub_slots`): what a shader that
+    /// indexes the pool itself would read there, unseen by the bound-use count
+    pub static SCRUBBED: AtomicU64 = AtomicU64::new(0);
+    static GPU_DESTROYED: AtomicU64 = AtomicU64::new(0);
+    static MADE_OVER_GPU: AtomicU64 = AtomicU64::new(0);
+    /// Frames a destroyed GPU-written image's identity is remembered.
+    pub const GONE_WINDOW: u64 = 600;
+    const GONE_MAX: usize = 1 << 14;
+    static GONE: Mutex<Option<HashMap<u128, u64>>> = Mutex::new(None);
+
+    /// A GPU-written image with identity `key` destroyed at `frame`.
+    pub fn gpu_gone(key: u128, frame: u64) {
+        GPU_DESTROYED.fetch_add(1, Relaxed);
+        let mut g = GONE.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= GONE_MAX {
+            m.retain(|_, f| f.saturating_add(GONE_WINDOW) > frame);
+            if m.len() >= GONE_MAX {
+                m.clear();
+            }
+        }
+        m.insert(key, frame);
+    }
+
+    /// An image made new with identity `key` at `frame`: whether it replaces a GPU-written image destroyed within the
+    /// window (counted).
+    pub fn made_new(key: u128, frame: u64) -> bool {
+        let mut g = GONE.lock().unwrap();
+        let Some(at) = g.as_mut().and_then(|m| m.remove(&key)) else {
+            return false;
+        };
+        let hit = at.saturating_add(GONE_WINDOW) > frame;
+        if hit {
+            MADE_OVER_GPU.fetch_add(1, Relaxed);
+        }
+        hit
+    }
+
+    pub fn line() -> String {
+        format!(
+            "texture lifetime: placeholder binds {} (zero stand-in), pool slots scrubbed {}, GPU-written images destroyed {}, made new over a GPU-written image destroyed within {GONE_WINDOW} frames {}",
+            PLACEHOLDER_STAND_IN.load(Relaxed),
+            SCRUBBED.load(Relaxed),
+            GPU_DESTROYED.load(Relaxed),
+            MADE_OVER_GPU.load(Relaxed)
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_new_image_over_a_destroyed_gpu_written_one_is_counted_within_the_window() {
+        let before = MADE_OVER_GPU.load(Relaxed);
+        gpu_gone(0x7e11fe_0001, 1000);
+        gpu_gone(0x7e11fe_0002, 1000);
+        assert!(made_new(0x7e11fe_0001, 1000 + GONE_WINDOW - 1), "within the window");
+        assert!(!made_new(0x7e11fe_0001, 1001), "counted once");
+        assert!(!made_new(0x7e11fe_0002, 1000 + GONE_WINDOW), "past the window");
+        assert!(!made_new(0x7e11fe_0003, 1001), "never GPU-written");
+        assert!(MADE_OVER_GPU.load(Relaxed) > before);
+    }
+}
+
 /// Generations of `release_after_use`: each make of a finalized texture's image takes the next for its serial, and its
 /// deferred release applies only while it is still the newest (the entry goes with it).
 mod release_gen {
@@ -2288,7 +2360,12 @@ impl Gpu {
             h(5),
             cb >> 20,
             top.join(", ")
-        )
+        ) + "; "
+            + &texlife::line()
+            + &format!(
+                "; first-invocation resets dispatched first {}",
+                super::exec::FIRST_STORE_SPLITS.load(std::sync::atomic::Ordering::Relaxed)
+            )
     }
 
     pub fn ensure_image(&self, imgs: &mut Images, t: &tex_t) -> bool {
@@ -2414,6 +2491,12 @@ impl Gpu {
         };
         if imgs.released.contains_key(&t.serial) {
             how_inc(9);
+        }
+        if how.get() == "made new" && !t.mem.is_null() && texlife::made_new(key, super::present::frames()) {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                crate::vklog!("texture ser{} {}x{}x{} format {:#x} flags {:#x} at {:#x}: made new over a GPU-written image of the same storage and description destroyed {} frames ago or less (its drawn content lost)", t.serial, t.d.width, t.d.height, t.d.depth, t.d.format, t.d.flags, t.mem as u64, texlife::GONE_WINDOW);
+            }
         }
         how_inc(match how.get() {
             "made new" => 0,
@@ -4071,6 +4154,7 @@ impl Gpu {
             self.tables.write_image(&self.d, id, view, sview, false);
             n += 1;
         }
+        texlife::SCRUBBED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
             crate::vklog!("texture pool: {n} slot(s) of an image that goes now name the zero stand-in (NXGFX_SCRUB_SLOTS=0 off)");
@@ -4079,6 +4163,9 @@ impl Gpu {
 
     fn destroy_released(&self, im: Image) {
         how_inc(5);
+        if im.gpu_owned && !im.tex.mem.is_null() {
+            texlife::gpu_gone(tex_identity(&im.tex), super::present::frames());
+        }
         life_log(&im.tex, || {
             format!("destroyed (after its last use): {}", img_desc(&im))
         });
