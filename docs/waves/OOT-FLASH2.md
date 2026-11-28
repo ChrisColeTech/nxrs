@@ -81,6 +81,49 @@ clears are decided the same either way; the change is taken out (it moved nothin
 rate (29.6 FPS standing) and its 16x9 grids on the 1600x1600 D16 cascades are too coarse to call a cascade empty (per
 submission coverage 0-30 texels, varying with the walking camera in frames without a flash as well).
 
+**Bisection by diagnostic runs** (`oot-saved --faults`, GPU 0; each run a switch to test a hypothesis, all in this
+worktree's `build/play/`; flashes = one-frame white captures, each Fault A, all gone at the next present):
+
+| run | switch | flashes | standing FPS | reading |
+|---|---|---|---|---|
+| `20261128-101823-base-faults` | (baseline) | 5 | 56.0 / 50.1 | |
+| `-102651-rclog-faults` | `NXGFX_RC_QUEUED=log`, pass ring | 7 | 29.6 | render conditions: never decided differently |
+| `-103203-watch-faults` | shadow-map address life log | 5 | | the cascade map keeps one Vulkan image, taken over each frame |
+| `-103706-skip0-faults` | `NXGFX_UPLOAD_SKIP=0` | 3 | 41.5 | not the upload skip |
+| `-104139-tt0-faults` | `NXGFX_TRANSLATE_THREADS=0` | **0** | 45.5 | needs segmented translation |
+| `-104605-seed0-faults` | `NXGFX_SET_SEED=0` | 1 | 43.5 | not segment seeding |
+| `-105059-gateall-faults` | `NXGFX_TRANSLATE_GATE=all` | 0 | 23.8 | nearly all redone serially: no discrimination |
+| `-105555-tt1-faults` | `NXGFX_TRANSLATE_THREADS=1` | **0** | **54.6** | segments one after another: clean at the baseline's pace |
+| `-110009-lanecache0-faults` | `NXGFX_LANE_CACHES=0` | 7 | 39.6 | not the lanes' memos |
+| `-110530-tcheck-faults` | `NXGFX_TRANSLATE_CHECK=1` | 3 | 42.0 | 0 entry-state differences: forks are right |
+| `-111311-runring-faults` | run ring, draw ring | 3 | 44.1 | takeovers ping-pong between this and next frame's object |
+| `-111822-addrcache0-faults` | `NXGFX_ADDR_CACHE=0` | 8 | 47.4 | not the address memos |
+| `-112454-gatetake-faults` | `NXGFX_GATE_TAKEOVER=1` | 0 | 11.3 | OFF-ROUTE, nearly all redone: no discrimination |
+
+So the fault needs segments translated **at the same time** (threads = 1 is clean at the same frame rate): a race on
+shared state between translation lanes, not the segmenting itself, the seeds, the lanes' caches or the entry states.
+
+**Cause.** The texture pool (bindless slots) is read by OoT's shaders through a per-submission snapshot of the pool's
+descriptor buffer (`Tables::snapshot`, made in `exec::bind_sets` after `prepare_pool_images`). A texture registered
+lazily (`reg_tex`: every frame's new shadow-map object, a new texture object over the same storage) has its slot name
+the zero stand-in until its image is made (`materialize` / `materialize_all`, then `reg_tex_now` writes the real view).
+`materialize_all` takes every waiting registration in one batch under `lazy::make_lock` and makes them one by one. Its
+fast path returned at once when nothing waited (`lazy::waiting() == 0`), and `take_all` sets that count to 0 as soon as
+a batch takes the registrations. So when lane A's segment made the frame's batch, lane B's segment (another part of the
+same stream, at the same time) found nothing waiting, went straight on and snapshotted the pool while A was still
+making the images: the new shadow-map object's slot still named the zero stand-in, and B's draws (the lighting of some
+of the house) sampled a shadow map of zeros. Unshadowed sun on every upward-facing surface, Link's own shadow (another
+map) intact; the next frame's snapshot was right again. OOT-FLASH fixed the same race for a bound use (`materialize`
+waits for a running batch) but not for the pool snapshot. Serial translation never overlaps a batch with a snapshot.
+
+**Fix** (`vk/image.rs`): `lazy::settle()` — whether registrations wait, and when none does but a batch is being made
+(`making()`), wait for it (`make_lock`) before returning; `materialize_all` asks it instead of `waiting() == 0`, so
+`bind_sets`' snapshot after `prepare_pool_images` has every slot taken so far naming its image. The waiting count's
+stores are Release and its load Acquire, so a lane that sees the count at 0 also sees the batch's `MAKERS` raise. No
+draw is skipped and nothing is hidden. Test `image::lazy::tests::nothing_waiting_still_waits_for_a_batch_being_made`
+(another thread's batch took everything; `settle` returns only after it is made; the old `waiting() == 0` return
+would not wait).
+
 Diagnostic kept: `NXGFX_PASS_RING=1` (a 16x9 texel grid of every pass's colour and depth targets and every texture
 copy's destination, written per fault capture to `fault-NN-passes.txt`).
 
