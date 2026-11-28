@@ -1293,12 +1293,18 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
     // every GPU-write note of this recording is made: its landing re-arms the pages stamped with this epoch
     let epoch = super::upskip::next_epoch();
     let presents = std::mem::take(&mut s.present);
-    if presents.len() == 1 {
+    let threaded = presents.len() == 1 && super::present::present_thread_on();
+    if presents.len() == 1 && !threaded {
         super::present::queue_present(g, presents.into_iter().next().unwrap());
     } else if !presents.is_empty() {
-        // generated frames: spaced over the game's frame interval by frame generation's presenting thread
         drop(_vq);
-        super::framegen::schedule(g, presents);
+        if threaded {
+            // the present call (the display's wait) on the present thread, not this one (docs/38 H-03)
+            super::present::hand_over(g, presents.into_iter().next().unwrap());
+        } else {
+            // generated frames: spaced over the game's frame interval by frame generation's presenting thread
+            super::framegen::schedule(g, presents);
+        }
         start_completion(g);
         q.inflight.lock().unwrap().push_back(Inflight {
             value,

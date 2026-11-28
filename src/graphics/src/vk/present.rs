@@ -13,7 +13,8 @@ use super::queue::Sub;
 use super::Gpu;
 use crate::nvn::obj::tex_t;
 use ash::vk;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 pub struct PendingPresent {
@@ -37,7 +38,6 @@ pub struct Presenter {
     rendered_sems: Vec<vk::Semaphore>,
     next_sem: usize,
     stale: bool,
-    pub presented: u64,
     /// the swap chain waits for the display's refresh (forced_vsync)
     vsync: bool,
     /// made with room for frame generation's extra images
@@ -232,6 +232,7 @@ pub fn window_resized() {
 pub fn close_window() {
     let Some(g) = Gpu::try_get() else { return };
     super::queue::finish();
+    drain_presents();
     unsafe { g.dev().device_wait_idle() }.ok();
     let mut p = g.present.lock().unwrap();
     destroy_swapchain(g, &mut p);
@@ -317,7 +318,9 @@ fn create_swapchain(g: &Gpu, p: &mut Presenter, srgb: bool) -> Result<(), String
             caps.max_image_count
         });
     if p.swapchain != vk::SwapchainKHR::null() {
-        // the old chain's semaphores and images may still be in use: let everything submitted finish first
+        // the old chain's semaphores and images may still be in use: let everything submitted finish first, and
+        // every present handed to the present thread be made (it names this chain)
+        drain_presents();
         super::queue::wait_fence(g.q.last_fence(), u64::MAX);
         destroy_swapchain(g, p);
     }
@@ -546,6 +549,9 @@ fn present_image(
     let mut p = g.present.lock().unwrap();
     let done = g.q.completed();
     let fg = super::framegen::wanted();
+    if STALE_AT_PRESENT.swap(false, Ordering::AcqRel) {
+        p.stale = true;
+    }
     if p.swapchain == vk::SwapchainKHR::null()
         || p.stale
         || p.srgb != srgb
@@ -705,6 +711,12 @@ fn present_image(
     true
 }
 
+/// Presents handed to the display so far (`queue_present`), counted without the presenter's lock: a present made on
+/// the present thread must not wait for that lock, which `present_image` holds while it acquires the next image.
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+/// A present found the swap chain out of date or suboptimal: `present_image` makes it again (read and cleared there).
+static STALE_AT_PRESENT: AtomicBool = AtomicBool::new(false);
+
 /// After the present's submission: hands the image to the display (queue lock held by the caller).
 pub fn queue_present(g: &Gpu, p: PendingPresent) {
     let sems = [p.rendered];
@@ -714,15 +726,97 @@ pub fn queue_present(g: &Gpu, p: PendingPresent) {
         .wait_semaphores(&sems)
         .swapchains(&scs)
         .image_indices(&idx);
-    match unsafe { g.d.swapchain.queue_present(g.d.queue, &pi) } {
-        Ok(false) => {}
-        Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => g.present.lock().unwrap().stale = true,
-        Err(e) => {
+    let t = std::time::Instant::now();
+    let r = unsafe { g.d.swapchain.queue_present(g.d.queue, &pi) };
+    PRESENT_CALL_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if present_outcome(r) {
+        STALE_AT_PRESENT.store(true, Ordering::Release);
+    }
+    if let Err(e) = r {
+        if e != vk::Result::ERROR_OUT_OF_DATE_KHR {
             super::lost::check(g, e, "vkQueuePresentKHR");
             crate::log::red_once(&format!("vkQueuePresentKHR: {e}"))
         }
     }
-    g.present.lock().unwrap().presented += 1;
+    PRESENTED.fetch_add(1, Ordering::Release);
+}
+
+/// Time inside `vkQueuePresentKHR`, on whichever thread presents (the pipelining line reads it: `take_present_call_ms`).
+static PRESENT_CALL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The present call's ns since the last take (diagnosis: what the present costs the thread that makes it).
+pub fn take_present_call_ns() -> u64 {
+    PRESENT_CALL_NS.swap(0, Ordering::Relaxed)
+}
+
+/// Whether a present's result asks for the swap chain to be made again (suboptimal or out of date).
+fn present_outcome(r: Result<bool, vk::Result>) -> bool {
+    matches!(r, Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR))
+}
+
+// ---------- the present thread (docs/38 H-03) ----------
+// `vkQueuePresentKHR` waits (for the display, in the driver) on the thread that calls it. Called by the replay thread
+// inside `submit_sub`, that wait was the replay thread's, the thread every frame is bound by. The present thread makes
+// the call instead, on the same queue under the same queue lock, in the order the presents were handed over; the
+// replay thread goes on translating the next frame. `NXGFX_PRESENT_THREAD=0`: presented on the replay thread as before.
+
+/// Presents handed to the present thread and not yet made.
+static HANDED: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+static PRESENTER_TX: Mutex<Option<std::sync::mpsc::Sender<PendingPresent>>> = Mutex::new(None);
+
+/// `NXGFX_PRESENT_THREAD` (default on; `0`: off).
+pub fn present_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("NXGFX_PRESENT_THREAD").ok().as_deref()))
+}
+
+/// A switch that is on unless set to `0`.
+fn switch_on(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+/// Hands a present to the present thread (started at the first one). The caller holds no queue lock.
+pub fn hand_over(g: &'static Gpu, p: PendingPresent) {
+    let mut tx = PRESENTER_TX.lock().unwrap();
+    if tx.is_none() {
+        let (s, r) = std::sync::mpsc::channel::<PendingPresent>();
+        let started = std::thread::Builder::new()
+            .name("vk present".into())
+            .spawn(move || {
+                while let Ok(pp) = r.recv() {
+                    {
+                        let _vq = g.q.vkq_lock();
+                        queue_present(g, pp);
+                    }
+                    let (n, cv) = &HANDED;
+                    *n.lock().unwrap() -= 1;
+                    cv.notify_all();
+                }
+            });
+        if started.is_err() {
+            drop(tx);
+            let _vq = g.q.vkq_lock();
+            queue_present(g, p);
+            return;
+        }
+        *tx = Some(s);
+    }
+    *HANDED.0.lock().unwrap() += 1;
+    if let Err(e) = tx.as_ref().unwrap().send(p) {
+        *HANDED.0.lock().unwrap() -= 1;
+        drop(tx);
+        let _vq = g.q.vkq_lock();
+        queue_present(g, e.0);
+    }
+}
+
+/// Waits until every present handed over has been made (before the swap chain they name goes).
+pub fn drain_presents() {
+    let (n, cv) = &HANDED;
+    let mut left = n.lock().unwrap();
+    while *left > 0 {
+        left = cv.wait(left).unwrap();
+    }
 }
 
 // ---------- a picture made on the CPU ----------
@@ -1028,6 +1122,43 @@ pub fn precise_sleep(ns: u64) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_present_thread_is_on_unless_set_to_zero() {
+        assert!(super::switch_on(None));
+        assert!(super::switch_on(Some("1")));
+        assert!(super::switch_on(Some("")));
+        assert!(!super::switch_on(Some("0")));
+        assert!(!super::switch_on(Some(" 0 ")));
+    }
+
+    #[test]
+    fn a_suboptimal_or_out_of_date_present_remakes_the_chain() {
+        use ash::vk::Result as R;
+        assert!(!super::present_outcome(Ok(false)));
+        assert!(super::present_outcome(Ok(true)));
+        assert!(super::present_outcome(Err(R::ERROR_OUT_OF_DATE_KHR)));
+        assert!(!super::present_outcome(Err(R::ERROR_DEVICE_LOST)));
+    }
+
+    #[test]
+    fn drain_returns_once_every_handed_present_is_made() {
+        // the bookkeeping the present thread keeps: a drain waits while a present is handed over and not yet made
+        let (n, cv) = &super::HANDED;
+        *n.lock().unwrap() += 1;
+        let t = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let (n, cv) = &super::HANDED;
+            *n.lock().unwrap() -= 1;
+            cv.notify_all();
+        });
+        let t0 = std::time::Instant::now();
+        super::drain_presents();
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(25), "returned before the present was made");
+        assert_eq!(*n.lock().unwrap(), 0);
+        let _ = cv;
+        t.join().unwrap();
+    }
+
+    #[test]
     fn pacing_line_matches_the_parser() {
         let mut v: Vec<f64> = (0..60).map(|i| if i == 10 { 40.0 } else { 16.6 }).collect();
         let l = super::pacing_line(&mut v, 1.0);
@@ -1072,7 +1203,5 @@ mod tests {
 
 /// Presents handed to the display so far.
 pub fn presented() -> u64 {
-    Gpu::try_get()
-        .map(|g| g.present.lock().unwrap().presented)
-        .unwrap_or(0)
+    PRESENTED.load(Ordering::Acquire)
 }

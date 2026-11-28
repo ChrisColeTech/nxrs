@@ -564,6 +564,11 @@ pub fn frame(frame: u64) {
             d(C::Chained, &p) as f64 / df,
             d(C::PresentsLean, &p) as f64 / df
         );
+        crate::vklog!(
+            "presents up to frame {frame}: {:.2} ms per frame inside vkQueuePresentKHR, on the {} thread (NXGFX_PRESENT_THREAD)",
+            super::present::take_present_call_ns() as f64 / 1e6 / df,
+            if super::present::present_thread_on() { "present" } else { "replay" }
+        );
     }
     crate::vklog!(
         "replay up to frame {frame}, per frame: {:.1} draws ({:.1} skipped: no shader {}, no pipeline {}, no target {} in all), {:.1} passes, {:.1} dispatches, {:.1} clears, {:.1} texture copies, {:.1} buffer copies, {:.1} descriptor sets ({:.1} reused, {:.1} patched, {:.1} of them from a seed, {:.1} seeds stale), {:.1} vertex inputs unchanged, {:.1} dynamic states / set offsets unchanged, {:.1} write-backs, {:.1} uniform updates ({:.1} ending a pass), {:.1} written storage buffers with no size; {} graphics + {} compute pipelines ({:.1} ms creating, worst {:.1} ms; {} linked from parts, {} of them optimized since, {} shader parts made ahead); dropped work {}",
