@@ -21,6 +21,7 @@ pub mod exec;
 pub mod framegen;
 pub mod gate;
 pub mod gmem;
+pub mod hotcopy;
 pub mod image;
 pub mod indlog;
 pub mod layout;

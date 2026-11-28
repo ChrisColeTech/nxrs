@@ -85,6 +85,12 @@ pub struct Pool {
     /// CPU-written ranges uploaded outside a sync (`sync_range`): the next sync hands them to the texture check, which
     /// never saw them otherwise (their watch bits are gone)
     pub tex_dirty: Vec<(u64, u64)>,
+    /// (`hotcopy`) a hot mirror's guest pages imported beside its buffer, and the import's offset of `base`: the sync
+    /// copies its CPU-written ranges from there on the GPU instead of staging them
+    pub imp: Option<Buf>,
+    pub imp_off: u64,
+    /// (`hotcopy`) how long the CPU has written it frame after frame
+    pub hot: super::hotcopy::Hot,
     /// (web: no write watch) the sync (`Pools::gen`) each page of [page_lo, ...) was last compared with the snapshot
     /// in: a use compares only the pages of its range not compared in this sync yet (`compare_unseen`)
     #[cfg(target_os = "emscripten")]
@@ -831,6 +837,9 @@ pub fn pool_add(p: &pool_t) {
         gran: None,
         deferred: Vec::new(),
         tex_dirty: Vec::new(),
+        imp: None,
+        imp_off: 0,
+        hot: Default::default(),
         #[cfg(target_os = "emscripten")]
         web_seen: Vec::new(),
         #[cfg(target_os = "emscripten")]
@@ -901,6 +910,11 @@ fn release(g: &Gpu, p: Pool) {
         super::lost::ring::note_free(2, b.addr, b.size, vk::Handle::as_raw(b.buf), g.q.last_fence());
     }
     for b in p.wins {
+        g.q.defer_after_use(Box::new(move |g: &Gpu| g.free_buffer(b)));
+    }
+    // (`hotcopy`) the import goes after the last submission that copies from it
+    if let Some(b) = p.imp {
+        super::lost::ring::note_free(2, b.addr, b.size, vk::Handle::as_raw(b.buf), g.q.last_fence());
         g.q.defer_after_use(Box::new(move |g: &Gpu| g.free_buffer(b)));
     }
     if let Some(gr) = p.gran {
@@ -4082,9 +4096,14 @@ pub fn begin_submit_ex(
     // (OOT-DESC): the scan's pages and the pages the pools hold pending (most of OoT's arrive through the pool walker's
     // walks, drained into `pending`, with no scan of the sync's own)
     if super::upskip::on() {
-        let mut pages: Vec<u64> = taken.values().flatten().copied().collect();
+        // (not a hot mirror's: its ranges are copied by the GPU, never hashed, `hotcopy`)
+        let mut pages: Vec<u64> = taken
+            .iter()
+            .filter(|(b, _)| !m.by_base.get(b).is_some_and(|p| p.imp.is_some()))
+            .flat_map(|(_, v)| v.iter().copied())
+            .collect();
         let mut pend = |p: &Pool| {
-            if p.buf.is_some() && p.placement == Placement::Mirror {
+            if p.buf.is_some() && p.placement == Placement::Mirror && p.imp.is_none() {
                 for &(a, n) in &p.pending {
                     let mut pg = a & !(PAGE - 1);
                     while pg < a + n {
@@ -4195,7 +4214,30 @@ pub fn begin_submit_ex(
             p.bind_written(g, sub, &ranges);
             // pages left out as a lazy write-back's return, unchanged by the CPU since (`upskip::brought_back`)
             let mut back = Vec::new();
+            // (`hotcopy`) a hot mirror's ranges copied by the GPU from its import (one buffer, no granules: an import
+            // is made only for such a pool); a range with a page held on the device goes the staged way below (the
+            // buffer has that page's newest bytes, the guest page is stale or being brought back)
+            let imp = p.imp.as_ref().map(|b| b.buf);
+            let mut copies: Vec<vk::BufferCopy> = Vec::new();
             for &(a, n) in &ranges {
+                if imp.is_some() {
+                    if !super::lazy::holds_any(a, n) {
+                        // (a pool backed in granules: only its bound granules; the others take the guest bytes when
+                        // they are bound, as for the staged uploads)
+                        for (qa, qn) in p.bound_parts(a, n) {
+                            copies.push(vk::BufferCopy {
+                                src_offset: p.imp_off + (qa - p.base),
+                                dst_offset: p.buf_off + (qa - p.base),
+                                size: qn,
+                            });
+                        }
+                        // the upload skip's hashes of these pages no longer describe the GPU copy
+                        super::upskip::forget(a, n);
+                        super::hotcopy::COPIED_B.fetch_add(n, Ordering::Relaxed);
+                        continue;
+                    }
+                    super::hotcopy::STAGED_B.fetch_add(n, Ordering::Relaxed);
+                }
                 if !budget_fits(n) {
                     p.deferred.push((a, n));
                     DEFERRED_BYTES.fetch_add(n, Ordering::Relaxed);
@@ -4215,6 +4257,12 @@ pub fn begin_submit_ex(
                     n
                 };
                 budget_charge(sent);
+            }
+            if let (Some(src), Some(dst)) = (imp, p.buf.as_ref().map(|b| b.buf)) {
+                if !copies.is_empty() {
+                    let _pre = super::gate::pre_lock();
+                    sub.copy_in(g, src, dst, &copies);
+                }
             }
             if deferred_now {
                 // resolves of this pool cached before must look at the deferred ranges
@@ -4253,6 +4301,37 @@ pub fn begin_submit_ex(
                 }
             }
             p.dirty_frame = f;
+            // (`hotcopy`) a mirror the CPU writes frame after frame gets an import of its guest pages beside its buffer:
+            // from the next sync its writes are copied by the GPU. Only a pool of one buffer (backed whole or in
+            // granules); tried once
+            if super::hotcopy::on()
+                && p.imp.is_none()
+                && p.placement == Placement::Mirror
+                && p.watched
+                && p.win == 0
+                && p.buf.is_some()
+                && p.hot.note(f, ranges.iter().map(|r| r.1).sum(), p.size)
+            {
+                p.hot.tried = true;
+                match import(g, p.base, p.size) {
+                    Ok((b, off)) => {
+                        crate::vklog!(
+                            "hot copy: pool {:#x} (+{:#x}, flags {:#x}) imported beside its buffer at frame {f}",
+                            p.base,
+                            p.size,
+                            p.flags
+                        );
+                        p.imp = Some(b);
+                        p.imp_off = off;
+                        super::hotcopy::POOLS.fetch_add(1, Ordering::Relaxed);
+                        super::hotcopy::POOLS_B.fetch_add(p.size, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        crate::vklog!("hot copy: pool {:#x} (+{:#x}) not imported ({e}): staged as before", p.base, p.size);
+                        super::hotcopy::REFUSED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
         }
         all.extend(ranges);
     };
@@ -4983,6 +5062,7 @@ pub fn summary(g: &Gpu, frames: u64) -> String {
         sb >> 20
     ) + &super::seal::summary(f)
         + &super::lazy::summary(f)
+        + &super::hotcopy::summary(f)
         + &(if super::uptrace::on() { super::uptrace::report(f) } else { String::new() })
         + &super::upskip::report(f)
         + &super::wbdiff::report(f)
@@ -5255,6 +5335,9 @@ mod seal_tests {
             gran: None,
             deferred: Vec::new(),
             tex_dirty: Vec::new(),
+            imp: None,
+            imp_off: 0,
+            hot: Default::default(),
             #[cfg(target_os = "emscripten")]
             web_seen: Vec::new(),
             #[cfg(target_os = "emscripten")]
