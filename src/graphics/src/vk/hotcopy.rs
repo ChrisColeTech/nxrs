@@ -13,8 +13,8 @@
 //! ranges, write-backs in flight hold their ranges back, landings bring the GPU's writes into guest memory, pages held
 //! on the device are not copied (`mem`'s sync sends a range touching one the staged way, as before).
 //!
-//! The rule (`Hot`): a pool written by the CPU (at least `MIN_BYTES` in a sync) on `HOT_FRAMES` frames in a row, a gap
-//! of one frame allowed (double-buffered pools are written every other frame), and of `MIN_SIZE` or more (small per-draw
+//! The rule (`Hot`): a pool written by the CPU (at least `MIN_BYTES` over a frame's syncs) on `HOT_FRAMES` frames in a
+//! row, gaps of up to two frames allowed (double-buffered pools are written every other frame), and of `MIN_SIZE` or more (small per-draw
 //! constant pools stay as they are). An import is tried once per pool. `NXGFX_HOT_COPY=0`: off.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,22 +29,34 @@ pub const HOT_FRAMES: u32 = 60;
 /// Per pool: how long the CPU has written it frame after frame, and whether its import was tried.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hot {
+    /// the last frame counted, and how many counted frames in a row
     last: u64,
     run: u32,
+    /// the frame `acc` adds up (a pool's writes may reach several syncs of a frame: pieces under a write-back in
+    /// flight wait for a later sync)
+    cur: u64,
+    acc: u64,
     pub tried: bool,
 }
 
 impl Hot {
     /// A sync of frame `frame` found `bytes` CPU-written in the pool of `size`: true when the pool has just become hot
-    /// (its import is to be made now; the caller sets `tried` whatever the import gives).
+    /// (its import is to be made now; the caller sets `tried` whatever the import gives). A frame counts once its
+    /// syncs found `MIN_BYTES` in all.
     pub fn note(&mut self, frame: u64, bytes: u64, size: u64) -> bool {
-        if self.tried || bytes < MIN_BYTES || size < MIN_SIZE {
+        if self.tried || size < MIN_SIZE {
             return false;
         }
-        if self.run > 0 && frame == self.last {
+        if frame != self.cur {
+            self.cur = frame;
+            self.acc = 0;
+        }
+        let before = self.acc;
+        self.acc = self.acc.saturating_add(bytes);
+        if before >= MIN_BYTES || self.acc < MIN_BYTES {
             return false;
         }
-        self.run = if self.run > 0 && frame > self.last && frame - self.last <= 2 { self.run + 1 } else { 1 };
+        self.run = if self.run > 0 && frame > self.last && frame - self.last <= 3 { self.run + 1 } else { 1 };
         self.last = frame;
         self.run >= HOT_FRAMES
     }
@@ -109,9 +121,15 @@ mod tests {
         for f in 1..HOT_FRAMES as u64 {
             assert!(!h.note(f, MB, 8 * MB));
         }
-        assert!(!h.note(HOT_FRAMES as u64 + 3, MB, 8 * MB), "a gap of two frames starts the run again");
+        assert!(!h.note(HOT_FRAMES as u64 + 3, MB, 8 * MB), "a gap of three frames starts the run again");
         let mut h = Hot::default();
         assert!(!(1..=200).any(|f| h.note(f, MIN_BYTES - 1, 8 * MB)), "small writes");
+        // a frame's writes add up over its syncs
+        let mut h = Hot::default();
+        let hot: Vec<u64> = (1..=HOT_FRAMES as u64)
+            .filter(|&f| h.note(f, MIN_BYTES / 2, 8 * MB) | h.note(f, MIN_BYTES / 2, 8 * MB))
+            .collect();
+        assert_eq!(hot, vec![HOT_FRAMES as u64], "two half syncs a frame");
         let mut h = Hot::default();
         assert!(!(1..=200).any(|f| h.note(f, MB, MIN_SIZE - 1)), "small pool");
         let mut h = Hot { tried: true, ..Hot::default() };
