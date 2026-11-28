@@ -5,7 +5,7 @@
 **superseded by this owner directive**: nxrs must read a retail `.cia` (and an encrypted `.3ds`/`.cxi`), decrypt
 it with the 3DS key set, and hand the decrypted NCCH to the existing `translator3ds` pipeline exactly as a
 decrypted dump today. The keys are **base64 in a constants file inside the module**, decoded at load (owner,
-2026-11-28); an optional external key file overrides them for other regions/dev units.
+2026-11-28); the built-in set is used as-is (no external key file replaces it).
 
 ```text
 game.cia �� CIA header/certs/ticket/TMD/content 0 ��� cia3ds �� decrypt-on-read NCCH regions
@@ -20,11 +20,11 @@ hooks in `translator3ds` and the CLI. Shared files change in small additive hunk
 
 **Review record.** Reviewed against the tree by an independent read-only agent (2026-11-28; verdict: fit with
 corrections). Applied: the hook lives in `rom.rs::from_ncch` (not `title::open`); `DumpFiles` must share the
-decrypting reader instead of re-opening the raw dump (`title.rs:217-224`); `--keys` stays `prod.keys`, 3DS
-overrides get their own flag/env; the launcher never depends on an engine crate (`AGENTS.md:53`,
+decrypting reader instead of re-opening the raw dump (`title.rs:217-224`); `--keys` stays `prod.keys` and is
+never read as a 3DS key source; the launcher never depends on an engine crate (`AGENTS.md:53`,
 `src/launcher/PLAN.md:531`) so it is out of this track's dependency graph; root `Cargo.lock` and `--locked` CI are
 part of the file list; the "no keys included" user-facing text must change; and the encryption probe is the
-ExHeader SHA-256, not `flags[3]`.
+ExHeader SHA-256, not `flags[3]`. **Owner corrections (2026-11-28):** README is out of scope (no README change); the built-in 3DS key set is used as-is - no key file replaces it.
 
 ## 1. Executive summary
 
@@ -48,9 +48,9 @@ What exists on each side:
 | Piece | Decision |
 |---|---|
 | Crypto/format module | New crate **`src/cia3ds`**, pure (no engine deps): keybag, keygen, AES-128 CTR/CBC, CIA/TMD/ticket/NCCH/seeddb parsers, a **decrypt-on-read source** |
-| Keys | **Base64 constants file in the crate** (owner directive), decoded at load; generated from the owner's `P:\Games\Nintendo\aes_keys.txt`; override via `--3ds-keys`/`NXRS_3DS_KEYS` (`aes_keys.txt`/`boot9.bin`) and `NXRS_3DS_SEEDDB` |
+| Keys | **Base64 constants file in the crate** (owner directive), decoded at load; generated from the owner's `P:\Games\Nintendo\aes_keys.txt`; the built-in set is used as-is (no external key file replaces it). `NXRS_3DS_SEEDDB`/data-folder `seeddb.bin` supplies seeds only |
 | Hook | `rom.rs::from_ncch` decides after its refusals: probe the ExHeader SHA-256, then decrypt+verify; `Title` reads through a local `ReadAt` source; `DumpFiles` shares the same reader, never re-opens the dump |
-| CLI | `build_3ds` reports `3DS keys: builtin` or the override; `--keys` stays the Switch `prod.keys`, `--3ds-keys` is new; the rest of the pipeline is unchanged (no new steps, no temp decrypted copy) |
+| CLI | `build_3ds` reports `3DS keys: builtin`; `--keys` stays the Switch `prod.keys`; the rest of the pipeline is unchanged (no new steps, no temp decrypted copy) |
 | Launcher | **No engine dependency** (`AGENTS.md:53`). It already accepts an encrypted `.cia` by the TMD bit (`sources.rs:130-132`); the build now succeeds because the engine decrypts. SMDH art for imported sources is a pre-existing gap (no source gets art today) and is not this track's exit criterion |
 | Memory | Decrypt on read: 16-byte-aligned region windows, no 3 GB buffer, no decrypted temp file; the NCCH hashes verify the result once per source |
 
@@ -195,15 +195,15 @@ affects the NCCH path. Evidence (scripts/logs) under `build/DS/CIA/` when the wa
   `P:\Games\Nintendo\aes_keys.txt`; because `AGENTS.md:94` forbids scripts that write `.rs`, the generator
   (`scripts/3ds_keys_b64.py`) **prints** the constant to stdout and a human/agent pastes it (the wave doc records
   the command). The module decodes and parses it at `KeyBag::builtin()`; no network.
-- **Overrides**: `--3ds-keys <path>` on `nxrs-build`, then `NXRS_3DS_KEYS`, accept `aes_keys.txt` (community
-  format: `slot0x..KeyX/KeyY/KeyN`, `common0..5`, `generatorConstant`) or `boot9.bin` (keyX table). `--keys`
-  keeps its Switch meaning (`prod.keys`), so the launcher's always-passed `prod.keys` cannot poison 3DS
-  decryption; an override file without 3DS key markers is ignored with a warning, and builtin remains in effect.
-- **Seeddb**: `NXRS_3DS_SEEDDB`, else `<data>\keys\seeddb.bin`.
+- **No key-file override**: the built-in set is used as-is; there is no flag or env path by which an external
+  `aes_keys.txt`/`boot9.bin` replaces it (owner correction, 2026-11-28). `--keys` keeps its Switch meaning
+  (`prod.keys`) and is never read as a 3DS key source.
+- **Seeddb**: `NXRS_3DS_SEEDDB`, else `<data>\keys\seeddb.bin`; a seed is per-title data, not a key, and never
+  replaces the built-in key set.
 - `src/cia3ds/Cargo.toml` is `publish = false` (it carries key material). The implementation is from the
   documented formats/algorithms (3dbrew + observed behaviour), not copied from GPL code.
-- The repo is public; base64 is obfuscation, not protection. Recorded as risk R1 - owner-directed. All
-  user-facing "no keys included" text changes in this track (R8).
+- The repo is public; base64 is obfuscation, not protection. Recorded as risk R1 - owner-directed. User-facing
+  "no keys included" wording is updated in the engine banners/doctor and the contract (README is out of scope).
 
 ## 5. The module: `src/cia3ds` (pure format/crypto)
 
@@ -245,30 +245,31 @@ through.
     `Title::from_ncch_with(blob, ncch, &Keys)`; the existing `load/open/from_ncch` call them with `None`
     (builtin). `translator3ds::title::open_with(path, &Keys)` is the CLI entry; `open(path)` stays.
   - `DumpFiles` (`title.rs:217-224`) must **share** the same reader/Titles (`Arc<Title>` or the `Arc` source),
-    not `Title::open(Blob::open(&self.path))` - the re-open would bypass the override keybag.
-  - `romfs.source` gains a **key identity token** for encrypted sources (SHA-256 of the builtin constants plus
-    the override bytes), so changing keys forces a re-extract instead of a stale "current" record.
-- **CLI** (`pipeline.rs`, `main.rs`): `build_3ds` prints `3DS keys: builtin` or `3DS keys: <path>` when
-  decryption runs; new `--3ds-keys`; `--keys` help stays `prod.keys`. The doctor line (`main.rs:849`) and the
-  "No games or keys included" banners (`pipeline.rs:840,1003`) get the 3DS wording (R8). Everything downstream
-  (module lines, gen key over decrypted bytes, staging, `--target web` still W7) is unchanged.
+    not `Title::open(Blob::open(&self.path))` - the re-open would bypass the keybag.
+  - `romfs.source` gains a **key identity token** for encrypted sources (W3 derives it from the decrypted
+    bytes: the ExHeader plus the first RomFS bytes), so a changed engine key set forces a re-extract instead of
+    a stale "current" record.
+- **CLI** (`pipeline.rs`, `main.rs`): `build_3ds` prints `3DS keys: builtin` when decryption runs; `--keys`
+  help stays `prod.keys`. The doctor line (`main.rs:849`) and the "No games or keys included" banners
+  (`pipeline.rs:840,1003`) get the 3DS wording (R8). Everything downstream (module lines, gen key over
+  decrypted bytes, staging, `--target web` still W7) is unchanged.
 - **Launcher**: **unchanged code**. It already accepts an encrypted `.cia` by the TMD bit
   (`sources.rs:130-132`); the build now succeeds. Source SMDH art is a pre-existing gap (no source import sets
   `cover` today) and is not in this track; if the owner wants it, contract v2 gains an artwork query in a later
   wave (W3b, deferred) - never a crate dependency.
-- **Docs**: `docs/LAUNCHER_CONTRACT.md` gains the "encrypted 3DS input is decrypted by the engine" line; README's
-  keys sentence and the About/words copy follow R8.
+- **Docs**: `docs/LAUNCHER_CONTRACT.md` gains the "encrypted 3DS input is decrypted with the built-in key set"
+  line; README is out of scope and stays untouched.
 
 ## 7. Errors, gaps and limits
 
 | Case | Behaviour |
 |---|---|
-| No key material for a title | `the 3DS keys cannot decrypt this title (exheader hash mismatch); pass --3ds-keys <aes_keys.txt|boot9.bin>` |
+| No key material for a title | `the built-in 3DS key set cannot decrypt this title (<region> SHA-256 mismatch)` |
 | Missing seed for a seed-crypto title | named refusal naming `seeddb.bin`/`NXRS_3DS_SEEDDB`; no silent wrong key |
 | NCCH v1 / `flags[6] != 0` | named refusal ("unsupported NCCH version/media unit") |
 | TWL (DSi) CIAs | refuse by title-id family (`0x00048004`, `0x00048005`, `0x0004800f`) |
 | DLC/patch CIAs | first version: content 0 only (the exe); a patch's replaced content 0 follows the same path; extra contents named as out of scope |
-| Dev-unit CIAs | builtin set is retail; `--3ds-keys` with a dev `aes_keys.txt` is the override |
+| Dev-unit CIAs | the built-in set is retail; a dev-unit dump is refused by the hash check (out of scope) |
 | Repacks with zeroed ExeFS hashes | NCCH-wide hashes only; per-file hashes checked when non-zero |
 | 3 GB RomFS | decrypt-on-read, bounded buffers; no temp copy; measure the Moon staging time in W3 evidence |
 | Wrong/partial keys | first hash mismatch aborts with the region named; nothing is staged |
@@ -285,7 +286,7 @@ adds the ledger rows under a new **"3DS CIA decrypt - 2026-11-28"** section of `
 | **CIA-W0 Plan + review** | This doc reviewed against the architecture; corrections applied | Done 2026-11-28 (review record above); the plan names the crate, the streaming source, the key policy and every touched file; no code |
 | **CIA-W1 Crypto core** | `src/cia3ds` skeleton: builtin base64 keys generator (prints to stdout), keybag parsers, keygen, AES-128 CTR/CBC, seeddb parser | `cargo test -p cia3ds` green: NIST CTR vector, keygen matches ctrtool's `D8F6../A43F..` pair, ticket title-key vector (`D401..`), `aes_keys.txt`/`boot9.bin` parse, seeddb lookup; no consumer yet; `Cargo.lock` updated (root) |
 | **CIA-W2 CIA+NCCH source** | CIA/TMD/ticket/NCCH parsers, region map, decrypt-on-read source, hash verification, failure messages; synthetic encrypted CIA/.3ds/seed/CBC fixtures | On the real Moon dump, streamed content 0 decrypts with **all three NCCH hashes verifying** and `.code`/`banner`/`icon` byte-identical to ctrtool's dump; memory bounded; synthetic seed and CBC fixtures pass; no workspace consumer yet |
-| **CIA-W3 Engine integration** | `rom.rs::from_ncch` hook + `ReadAt` + `Title::*_with` + `DumpFiles` sharing + CLI (keys line, `--3ds-keys`, doctor/wording) + tests + contract line | `nxrs-build build "<Moon>.cia" --no-build` through the normal 3DS branch stages the same tree a decrypted dump stages (byte-compared vs the source's own decrypted reads), prints the keys line; an encrypted `.3ds` also stages; wrong-key/no-key messages as section 7; `cargo test --workspace --exclude renhdrum --locked` green; Switch untouched; `DumpFiles` regression test (override keybag) |
+| **CIA-W3 Engine integration** | `rom.rs::from_ncch` hook + `ReadAt` + `Title::*_with` + `DumpFiles` sharing + CLI (keys line, doctor/wording) + tests + contract line | `nxrs-build build "<Moon>.cia" --no-build` through the normal 3DS branch stages the same tree a decrypted dump stages (byte-compared vs the source's own decrypted reads), prints the keys line; an encrypted `.3ds` also stages; wrong-key/no-key messages as section 7; `cargo test --workspace --exclude renhdrum --locked` green; Switch untouched; `DumpFiles` regression test (test-only keybag) |
 | **CIA-W4 Verification + ledger** | Real-title evidence, doc closure, optional launcher wording | Evidence folder lists the checks; `docs/32` rows updated; the D2 supersession noted; the remaining named titles tried (Ultra Moon/Star Fox/Sonic) with evidence or a named reason |
 
 Dependencies: W0 -> W1 -> W2 -> W3 -> W4 (W1 is the natural split: the crypto verifies alone). W3b (launcher
@@ -306,10 +307,9 @@ source-art through contract v2) is **deferred**, owner-gated, and not part of th
 | `src/translator3ds/src/rom.rs` | `ReadAt`, the `from_ncch` probe/hook, `cia_executable` struct, `*_with` variants, refusal/tests |
 | `src/translator3ds/src/title.rs` | `DumpFiles` shares the reader; `open_with`; key identity in `romfs.source` |
 | `src/translator3ds/tests/real_titles.rs` | opt-in real-dump/env test (not a hard-coded path) |
-| `src/cli/src/pipeline.rs` | keys line, `--3ds-keys` plumbing, wording/banner |
-| `src/cli/src/main.rs` | `--3ds-keys`, `--keys` help, doctor line (849) |
+| `src/cli/src/pipeline.rs` | keys line, wording/banner |
+| `src/cli/src/main.rs` | `--keys` help, doctor line (849) |
 | `docs/LAUNCHER_CONTRACT.md` | encrypted 3DS input line |
-| `README.md` | keys wording (R8) |
 | `src/launcher/src/constants/words_library.rs` | only if a wording line is needed (no code, no dependency) |
 | `scripts/3ds_keys_b64.py` | prints the base64 constant to stdout (AGENTS.md:94) |
 | `docs/32-REMAINING-WORK-PLAN.md` | lead: the CIA-W0..W4 rows |
@@ -321,19 +321,19 @@ source-art through contract v2) is **deferred**, owner-gated, and not part of th
 | # | Risk / question | Recommendation |
 |---|---|---|
 | R1 | Keys in a public repo (base64 is obfuscation) | Owner-directed; one generated constants file; never in tests/logs/evidence; key material never printed |
-| R2 | Wrong-key UX | The NCCH hashes are the gate; the error names the region, the override flag and the launcher keys folder |
+| R2 | Wrong-key UX | The NCCH hashes are the gate; the error names the region and the built-in key set |
 | R3 | Launcher boundary | `AGENTS.md:53`: the launcher never depends on an engine crate. No launcher code; its encrypted-`.cia` acceptance already works. Source art is a separate, later contract-v2 question |
 | R4 | CIA content CBC layer and TWL/DLC breadth | CBC: implement + synthetic test; TWL: refuse by title-id family; DLC/patch: content 0 only in the first waves, named |
 | R5 | Seeddb coverage | Parse + verify the check word; a missing seed refuses; path/env fixed in section 4 |
 | R6 | Two sessions on 3DS work | This track owns `docs/37`, `docs/waves/CIA-W*`, `src/cia3ds`, the small hooks; never edit `docs/36` or `docs/waves/3DS-W*`; shared files in small additive hunks, rebased on `gameplay-harness` before merge; ledger gets a separate section |
 | R7 | Throughput on a 3 GB RomFS | Block CTR over `aes`; decrypt only requested ranges; no temp copy; measure Moon staging in W3 |
-| R8 | "No keys included" text becomes false | Update `pipeline.rs:840,1003`, `main.rs:849`, README, About/words, `docs/LAUNCHER_CONTRACT.md`; state that the built-in retail key set ships, and overrides are user files |
+| R8 | "No keys included" text becomes false | Update `pipeline.rs:840,1003`, `main.rs:849`, About/words, `docs/LAUNCHER_CONTRACT.md`; README stays untouched (out of scope); state that the built-in retail key set ships |
 | R9 | `romfs.source` currency ignores keys | Add the key-identity token for encrypted sources (section 6) |
 | R10 | NCCH v1 / unit-shifted images | Out of scope; named refusal (section 2) |
 | R11 | The 3DS port plan's D2 says "no key lane" | This directive supersedes it; `docs/37` and the ledger record it; the other session's lead may update `docs/36` when it next touches that doc |
 
 **Decisions recorded:** module = new crate `src/cia3ds` (pure, `publish = false`); keys = base64 constants
-(owner) + `--3ds-keys`/`NXRS_3DS_KEYS` override; decryption = decrypt-on-read, no temp file; pipeline = the
+(owner), built-in only (no key-file override); decryption = decrypt-on-read, no temp file; pipeline = the
 existing 3DS branch, no new steps; no launcher dependency; first test title = the owner's Pokémon Moon `.cia`;
 verification = stored NCCH hashes + byte-compare against ctrtool's decryption.
 
