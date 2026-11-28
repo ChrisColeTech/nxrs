@@ -41,6 +41,8 @@ pub const HOST_FILES: &[(&str, &str)] = &[
     ("hid-rumble.js", include_str!("../../front/web/page/hid-rumble.js")),
     // WEB-PADBRIDGE: rumble and lights through the launcher's pad bridge
     ("pad-bridge.js", include_str!("../../front/web/page/pad-bridge.js")),
+    // WEB-W10d: the movie decoders' H.264 through WebCodecs
+    ("media-worker.js", include_str!("../../front/web/page/media-worker.js")),
 ];
 
 /// The engine's version for `build.json`: a release's `engine.json` beside nxrs-build (its commit), else

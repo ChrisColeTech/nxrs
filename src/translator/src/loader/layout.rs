@@ -16,7 +16,8 @@ pub const WEB_FIRST_BASE: u64 = 0x1_D000_0000;
 /// blocks) and with this layout. The library carries it as bytes (`os::web::HOST_PROTOCOL`); `nxrs-build --target
 /// web` refuses a library without the one it was built with (WEB-W10-MK8D: a library from before the I/O worker was
 /// linked with a newer page, and every game died at its first read). Bump the number when that interface changes.
-pub const WEB_HOST_PROTOCOL: &str = "nxrs-web-host-protocol=2;";
+/// 3 (WEB-W10d): the library calls `nxweb_media_start` (the media worker).
+pub const WEB_HOST_PROTOCOL: &str = "nxrs-web-host-protocol=3;";
 pub const ALIGN: u64 = 0x20_0000;
 pub const ADDRESS_LIMIT: u64 = 1 << 39;
 

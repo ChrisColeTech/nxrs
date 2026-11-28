@@ -211,6 +211,12 @@ impl H264 {
         Err("the H.264 decoder takes no more input".into())
     }
 
+    /// Pictures still to arrive for units already sent: none (they come out as units go in; see `webcodec.rs`).
+    pub fn owed(&self) -> bool {
+        false
+    }
+    pub fn poll(&mut self) {}
+
     /// End of stream: every picture still held comes out (and the decoder takes a new stream after it).
     pub fn drain(&mut self) {
         unsafe { nxff_send(self.d, std::ptr::null(), 0, 0) };

@@ -226,6 +226,13 @@ impl H264 {
         Err("the H.264 decoder takes no more input".into())
     }
 
+    /// Pictures still to arrive for units already sent: none (they come out while the next unit goes in; the web's
+    /// asynchronous decoder has some, `webcodec.rs`).
+    pub fn owed(&self) -> bool {
+        false
+    }
+    pub fn poll(&mut self) {}
+
     /// End of stream: every picture still held comes out.
     pub fn drain(&mut self) {
         unsafe {

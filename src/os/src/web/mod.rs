@@ -8,9 +8,11 @@
 //! | I/O slots (`io.rs`) | engine threads (requests), the I/O worker (results) | the other side |
 //! | audio ring (`audio.rs`) | the engine's audio device thread | the AudioWorklet |
 //! | input block (`input/web.rs`) | the page (keyboard, gamepads) | the engine's input thread |
+//! | media slots (`media.rs`) | the movie decoders (requests), the media worker (results, pictures) | the other side |
 
 pub mod audio;
 pub mod io;
+pub mod media;
 pub mod saves;
 
 use std::sync::atomic::AtomicU32;
@@ -35,6 +37,7 @@ extern "C" {
     pub(crate) fn nxweb_io_start(table: *const u32);
     pub(crate) fn nxweb_audio_publish(ring: *const u32, frames: u32);
     pub(crate) fn nxweb_input_publish(block: *const u32, words: u32);
+    pub(crate) fn nxweb_media_start(table: *const u32);
     // Emscripten's futex on a word of linear memory; JS's Atomics.notify / waitAsync meet it on the same word
     fn emscripten_futex_wait(addr: *const u32, val: u32, max_wait_ms: f64) -> i32;
     fn emscripten_futex_wake(addr: *const u32, count: i32) -> i32;
