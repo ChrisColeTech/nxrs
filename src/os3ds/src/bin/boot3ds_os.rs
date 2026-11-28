@@ -274,6 +274,30 @@ fn run(
             log.push('\n');
         }
     }
+    // 3DS-W5: the DSP's frames and what the sound card did with them
+    log.push_str("\n-- dsp audio --\n");
+    let sent = *host.dsp.sent_frames.lock().unwrap();
+    if sent > 0 {
+        // the DSP thread writes the sink's numbers once the process has stopped
+        for _ in 0..50 {
+            if !host.dsp.sink_report.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    let stats = host.dsp.stats();
+    log.push_str(&format!(
+        "frames {} ({} sent to the sink, {} with sound, {} with a voice on, at most {} voices), buffers started {}\n",
+        stats.frames, sent, stats.frames_with_sound, stats.voice_frames, stats.max_voices, stats.buffers_started
+    ));
+    match stats.rms_dbfs() {
+        Some(db) => log.push_str(&format!("final mix RMS {db:.1} dBFS, peak {} ({:.1} dBFS)\n", stats.peak, 20.0 * (stats.peak.max(1) as f64 / 32768.0).log10())),
+        None => log.push_str("final mix: no frame was produced (the DSP never ran)\n"),
+    }
+    for line in host.dsp.sink_report.lock().unwrap().iter() {
+        log.push_str(&format!("{line}\n"));
+    }
     log.push_str("\n-- input --\n");
     let (applied, serves, updates) = {
         let input = host.input.lock().unwrap();

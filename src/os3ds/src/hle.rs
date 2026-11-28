@@ -512,6 +512,8 @@ pub struct Host {
     romfs_image: Mutex<Option<(PathBuf, u64, u64)>>,
     /// the GPU behind gsp::Gpu (3DS-W4); without one the GX payloads stay gap-refused
     pub gpu: std::sync::OnceLock<Arc<gpu3ds::Gpu>>,
+    /// the DSP behind dsp::DSP (3DS-W5: the HLE audio firmware and its frame clock)
+    pub dsp: Arc<crate::services::dsp::DspHost>,
 }
 impl Host {
     pub fn new(data_dir: impl AsRef<Path>, script: Vec<InputStep>) -> Arc<Host> {
@@ -548,6 +550,7 @@ impl Host {
             caller_thread: AtomicUsize::new(0),
             romfs_image: Mutex::new(None),
             gpu: std::sync::OnceLock::new(),
+            dsp: Arc::default(),
         })
     }
 
