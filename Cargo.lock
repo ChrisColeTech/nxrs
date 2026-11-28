@@ -1029,6 +1029,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpu3ds"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "naga",
+ "png",
+]
+
+[[package]]
 name = "graphics"
 version = "0.1.0"
 dependencies = [
@@ -1366,6 +1375,7 @@ dependencies = [
  "num-traits",
  "once_cell",
  "petgraph",
+ "pp-rs",
  "rustc-hash",
  "spirv",
  "thiserror 2.0.21",
@@ -1831,6 +1841,8 @@ dependencies = [
 name = "os3ds"
 version = "0.1.0"
 dependencies = [
+ "gpu3ds",
+ "png",
  "runtime3ds",
  "translator3ds",
 ]
@@ -1947,6 +1959,15 @@ dependencies = [
  "pin-project-lite",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pp-rs"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb458bb7f6e250e6eb79d5026badc10a3ebb8f9a15d1fff0f13d17c71f4d6dee"
+dependencies = [
+ "unicode-xid",
 ]
 
 [[package]]
@@ -2679,6 +2700,12 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "unicode-xid"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "utf8parse"

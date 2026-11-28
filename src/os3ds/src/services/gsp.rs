@@ -1,10 +1,10 @@
 //! gsp::Gpu: the handshake, the shared memory and the GX command queue (3dbrew `GSPGPU`,
-//! `GSP Shared Memory`). `RegisterInterruptRelayQueue` returns a real shared block and the
-//! client index; the frame clock pushes VBlank0/VBlank1 into the client's interrupt queue.
-//! GX commands the CPU can do for real are done for real (DMA request: a copy, then the DMA
-//! interrupt; memory fill: the fill, then PSC0/PSC1; flush cache regions: nothing to do on a
-//! coherent host). The GPU commands (process command list, display transfer, texture copy) are
-//! refused in the gap ledger and raise no completion interrupt: W4 owns the PICA path.
+//! `GSP Shared Memory`, `GX Shared Memory`). `RegisterInterruptRelayQueue` returns a real shared
+//! block and the client index; the frame clock pushes VBlank0/VBlank1 into the client's interrupt
+//! queue and applies the shared framebuffer info to the LCDs. GX commands run for real: DMA (a
+//! copy, then DMA), memory fill (the fill, then PSC0/PSC1), and through gpu3ds (3DS-W4) process
+//! command list (P3D per finalize), display transfer and texture copy (PPF). Register writes go
+//! to gpu3ds's external register file (the LCD framebuffer registers among them).
 
 use crate::hle::{push_interrupt, Host, Reply, Request, SharedKind, CLIENT_ID, R_INVALID_CMD, R_OK};
 use runtime3ds::Process3ds;
@@ -34,6 +34,8 @@ pub const SHARED_SIZE: u32 = 0x1000;
 pub const COMMAND_QUEUE: u32 = 0x800 + CLIENT_ID * 0x200;
 /// the queue holds 15 commands of 0x20 bytes from +0x20
 pub const QUEUE_COMMANDS: u32 = 15;
+/// the framebuffer info blocks: top at +0x200, bottom at +0x240 (client * 0x80)
+pub const FRAMEBUFFER_INFO: u32 = 0x200 + CLIENT_ID * 0x80;
 /// 3dbrew: RegisterInterruptRelayQueue's result for the first client (success level)
 pub const R_FIRST_INITIALIZATION: u32 = 0x2A07;
 
@@ -42,7 +44,47 @@ pub const IRQ_PSC0: u8 = 0;
 pub const IRQ_PSC1: u8 = 1;
 pub const IRQ_DMA: u8 = 6;
 
-pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) -> Reply {
+/// the largest register block one WriteHWRegs carries (3dbrew: 0x80 bytes)
+const HW_BLOCK: u32 = 0x80;
+
+/// guest memory by physical address (VRAM 0x18000000 = 0x1F000000, FCRAM 0x20000000 = the
+/// linear heap at 0x14000000)
+pub struct Phys<'a>(pub &'a runtime3ds::mem::Memory);
+
+pub fn phys_to_virt(address: u32) -> Option<u32> {
+    match address {
+        0x1800_0000..=0x185F_FFFF => Some(address - 0x1800_0000 + 0x1F00_0000),
+        0x2000_0000..=0x27FF_FFFF => Some(address - 0x2000_0000 + 0x1400_0000),
+        _ => None,
+    }
+}
+
+/// the GSP's virtual -> physical conversion for the addresses a GX command carries
+pub fn virt_to_phys(address: u32) -> u32 {
+    match address {
+        0x1F00_0000..=0x1F5F_FFFF => address - 0x1F00_0000 + 0x1800_0000,
+        0x1400_0000..=0x1BFF_FFFF => address - 0x1400_0000 + 0x2000_0000,
+        0x3000_0000..=0x37FF_FFFF => address - 0x3000_0000 + 0x2000_0000,
+        other => other,
+    }
+}
+
+impl gpu3ds::Guest for Phys<'_> {
+    fn read(&self, address: u32, out: &mut [u8]) {
+        match phys_to_virt(address) {
+            Some(v) => self.0.read_bytes(v, out),
+            None => out.fill(0),
+        }
+    }
+    fn write(&self, address: u32, bytes: &[u8]) {
+        if let Some(v) = phys_to_virt(address) {
+            self.0.write_bytes(v, bytes);
+        }
+    }
+}
+
+pub fn command(host: &Host, process: &Process3ds, tls: u32, request: &Request) -> Reply {
+    let gpu = host.gpu.get();
     match request.cmd {
         REGISTER_INTERRUPT_RELAY_QUEUE => {
             // word 1 = flags; translate = copy-handle descriptor + the client's KEvent
@@ -85,16 +127,52 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
         }
         // no system applet shares VRAM headless: nothing to save or restore
         SAVE_VRAM_SYS_AREA | RESTORE_VRAM_SYS_AREA => Reply::ok(),
-        SET_BUFFER_SWAP => {
-            host.gap("gsp: SetBufferSwap recorded, nothing is displayed (3DS-W4)");
+        SET_BUFFER_SWAP if gpu.is_some() => {
+            // word 0 = screen; words 1-7 = active fb, left, right, stride, format, select, attribute
+            let screen = (request.word(0) & 1) as usize;
+            let address = virt_to_phys(request.word(2));
+            gpu.unwrap().set_screen(screen, address, request.word(4), request.word(5));
             Reply::ok()
         }
-        WRITE_HW_REGS | WRITE_HW_REGS_WITH_MASK | WRITE_HW_REG_REPEAT | READ_HW_REGS
+        WRITE_HW_REGS | WRITE_HW_REGS_WITH_MASK | WRITE_HW_REG_REPEAT if gpu.is_some() => {
+            let gpu = gpu.unwrap();
+            let (offset, size) = (request.word(0), request.word(1).min(HW_BLOCK));
+            // the static-buffer descriptors ((size << 14) | 2 [| index << 10]) and their pointers
+            // after the offset and size: the data, then (WithMask) the mask
+            let words: Vec<u32> = request.params.iter().skip(2).chain(&request.translated).copied().collect();
+            let buffers: Vec<u32> = words
+                .windows(2)
+                .filter(|pair| pair[0] & 0xF == 2 && pair[0] >> 14 != 0)
+                .map(|pair| pair[1])
+                .collect();
+            let data = buffers.first().copied().unwrap_or(0);
+            let mask = buffers.get(1).copied().unwrap_or(0);
+            for i in 0..size / 4 {
+                let value = process.memory.read32(data + 4 * i);
+                let register = if request.cmd == WRITE_HW_REG_REPEAT { offset } else { offset + 4 * i };
+                let value = if request.cmd == WRITE_HW_REGS_WITH_MASK {
+                    let m = process.memory.read32(mask + 4 * i);
+                    (gpu.read_hw(register) & !m) | (value & m)
+                } else {
+                    value
+                };
+                gpu.write_hw(register, value);
+            }
+            Reply::ok()
+        }
+        READ_HW_REGS if gpu.is_some() => {
+            let gpu = gpu.unwrap();
+            let (offset, size) = (request.word(0), request.word(1).min(HW_BLOCK));
+            // the reply's static buffer: the receiving thread's static buffer 0 (TLS+0x184)
+            let buffer = process.memory.read32(tls.wrapping_add(0x184));
+            for i in 0..size / 4 {
+                process.memory.write32(buffer + 4 * i, gpu.read_hw(offset + 4 * i));
+            }
+            Reply::new(vec![R_OK, (size << 14) | 2, buffer], 2)
+        }
+        SET_BUFFER_SWAP | WRITE_HW_REGS | WRITE_HW_REGS_WITH_MASK | WRITE_HW_REG_REPEAT | READ_HW_REGS
         | IMPORT_DISPLAY_CAPTURE_INFO => {
-            host.gap(format!(
-                "gsp: command {:#06x} (GPU registers/display) refused (3DS-W4)",
-                request.cmd
-            ));
+            host.gap(format!("gsp: command {:#06x} (GPU registers/display) refused (no GPU in this run)", request.cmd));
             Reply::err(R_INVALID_CMD)
         }
         other => {
@@ -112,12 +190,14 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
     let mut index = memory.read8(queue) as u32 % QUEUE_COMMANDS;
     let total = memory.read8(queue + 1) as u32;
     let interrupts = shared + CLIENT_ID * 0x40;
+    let gpu = host.gpu.get();
+    let phys = Phys(memory);
     for _ in 0..total {
         let at = queue + 0x20 + index * 0x20;
         let word = |i: u32| memory.read32(at + 4 * i);
-        match word(0) & 0xFF {
+        match (word(0) & 0xFF, gpu) {
             // DMA request: source, destination, size
-            0 => {
+            (0, _) => {
                 let (source, destination, size) = (word(1), word(2), word(3).min(0x0100_0000));
                 let mut bytes = vec![0u8; size as usize];
                 memory.read_bytes(source, &mut bytes);
@@ -125,8 +205,15 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                 host.say(format!("gsp: GX DMA {source:#x} -> {destination:#x} ({size:#x} bytes)"));
                 push_interrupt(process, interrupts, IRQ_DMA);
             }
+            // process command list: address, size (3dbrew GX command 1)
+            (1, Some(gpu)) => {
+                let irqs = gpu.process_command_list(&phys, virt_to_phys(word(1)), word(2));
+                for irq in irqs {
+                    push_interrupt(process, interrupts, irq.gsp_id());
+                }
+            }
             // memory fill: two buffers (start, value, end) and their control halfwords
-            2 => {
+            (2, _) => {
                 let control = word(7);
                 for (buffer, start, value, end, ctl) in [
                     (0, word(1), word(2), word(3), control & 0xFFFF),
@@ -136,20 +223,40 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                         continue;
                     }
                     fill(process, start, end, value, (ctl >> 8) & 3);
+                    if let Some(gpu) = gpu {
+                        gpu.note_fill(&phys, virt_to_phys(start), virt_to_phys(end), value);
+                    }
                     host.say(format!("gsp: GX memory fill {buffer}: {start:#x}..{end:#x} = {value:#x}"));
                     push_interrupt(process, interrupts, if buffer == 0 { IRQ_PSC0 } else { IRQ_PSC1 });
                 }
             }
+            // display transfer: input, output, input dims, output dims, flags
+            (3, Some(gpu)) => {
+                let t = gpu3ds::transfer::DisplayTransfer {
+                    input: virt_to_phys(word(1)),
+                    output: virt_to_phys(word(2)),
+                    input_dims: word(3),
+                    output_dims: word(4),
+                    flags: word(5),
+                };
+                let irq = gpu.display_transfer(&phys, &t);
+                push_interrupt(process, interrupts, irq.gsp_id());
+            }
+            // texture copy: input, output, size, input width/gap, output width/gap, flags
+            (4, Some(gpu)) => {
+                let irq = gpu.texture_copy(&phys, virt_to_phys(word(1)), virt_to_phys(word(2)), word(3), word(4), word(5));
+                push_interrupt(process, interrupts, irq.gsp_id());
+            }
             // flush cache regions: coherent host, nothing to do
-            5 => {}
-            id => {
+            (5, _) => {}
+            (id, _) => {
                 let name = match id {
                     1 => "process command list",
                     3 => "display transfer",
                     4 => "texture copy",
                     _ => "an unknown GX command",
                 };
-                host.gap(format!("gsp: GX {name} ({id}) not executed (PICA is 3DS-W4)"));
+                host.gap(format!("gsp: GX {name} ({id}) not executed (no GPU in this run)"));
             }
         }
         index = (index + 1) % QUEUE_COMMANDS;
@@ -159,6 +266,25 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
     let event = host.gsp_event.load(std::sync::atomic::Ordering::Acquire);
     if total > 0 && event != 0 {
         process.signal_event(event);
+    }
+}
+
+/// on VBlank the GSP applies each screen's framebuffer info whose update flag the title set
+/// (shared +0x200 top / +0x240 bottom: byte 0 index, byte 1 update flag, entries of 0x1C bytes
+/// from +4: active fb, left address, right address, stride, format, select, attribute)
+pub fn vblank_framebuffers(host: &Host, process: &Process3ds, shared: u32) {
+    let Some(gpu) = host.gpu.get() else { return };
+    let memory = &process.memory;
+    for screen in 0..2u32 {
+        let info = shared + FRAMEBUFFER_INFO + screen * 0x40;
+        if memory.read8(info + 1) == 0 {
+            continue;
+        }
+        let index = (memory.read8(info) & 1) as u32;
+        let entry = info + 4 + index * 0x1C;
+        let address = virt_to_phys(memory.read32(entry + 4));
+        gpu.set_screen(screen as usize, address, memory.read32(entry + 0xC), memory.read32(entry + 0x10));
+        memory.write8(info + 1, 0);
     }
 }
 

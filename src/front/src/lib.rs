@@ -11,6 +11,7 @@
 
 pub mod capture;
 pub mod ctl;
+pub mod ds;
 pub mod help;
 pub mod keys;
 pub mod lsfg;
