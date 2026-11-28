@@ -9,6 +9,7 @@ pub mod gs;
 pub mod gx;
 pub mod lcd;
 pub mod regs;
+pub mod resident;
 pub mod shader;
 pub mod tex;
 pub mod transfer;
@@ -152,6 +153,120 @@ pub fn describe(d: &gx::Draw) -> String {
     s
 }
 
+/// `GPU3DS_DEBUG_STALL=<every>:<ms>` (debug only, unset in every normal run): every `every`-th
+/// command list holds its guest thread `ms` longer, the shape of the first-pipeline stalls that
+/// exposed the GSP interrupt-queue deadlock (3DS-W5d)
+fn debug_stall() {
+    static STALL: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    static LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stall = STALL.get_or_init(|| {
+        let v = std::env::var("GPU3DS_DEBUG_STALL").ok()?;
+        let (every, ms) = v.split_once(':')?;
+        Some((every.trim().parse().ok()?, ms.trim().parse().ok()?))
+    });
+    if let Some((every, ms)) = *stall {
+        let n = LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if every > 0 && n % every == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+}
+
+/// guest memory as the command processor sees it while resident targets hold newer bytes: a read
+/// of a range a target owns reads that target back first (a texture sampled from a render target,
+/// a vertex buffer drawn by the GPU); a write makes the targets there upload at their next pass
+struct Coherent<'a, 'b> {
+    guest: &'a dyn Guest,
+    vk: &'a std::cell::RefCell<&'b mut vk::Vk>,
+}
+
+impl Guest for Coherent<'_, '_> {
+    fn read(&self, address: u32, out: &mut [u8]) {
+        let end = address.saturating_add(out.len() as u32);
+        self.vk.borrow_mut().sync_read(self.guest, address, end, vk::WHY_TEXTURE);
+        self.guest.read(address, out);
+    }
+    fn write(&self, address: u32, bytes: &[u8]) {
+        self.guest.write(address, bytes);
+        self.vk.borrow_mut().written(address, address.saturating_add(bytes.len() as u32));
+    }
+}
+
+/// the GPU's own counters beside the executor's (cumulative)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Profile {
+    pub lists: u64,
+    pub list_us: u64,
+    pub transfers: u64,
+    pub transfer_us: u64,
+    pub vk: vk::Profile,
+}
+
+/// one line of what the GPU did between two profiles (the feed's `3ds gpu profile:` line)
+pub fn profile_line(a: &Profile, b: &Profile) -> String {
+    let (x, y) = (&a.vk, &b.vk);
+    let ms = |p: u64, q: u64| q.saturating_sub(p) as f64 / 1000.0;
+    let why: Vec<String> = vk::WHY
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| y.why[*i] > x.why[*i])
+        .map(|(i, name)| format!("{name} {}", y.why[i] - x.why[i]))
+        .collect();
+    format!(
+        "lists {} ({:.1} ms), passes {} (draws {}; keep {} clear {} upload {} {:.1} ms; record {:.1} ms, pipelines {:.1} ms), submits {}, waits {} ({:.1} ms), read-backs {} ({} KB, {:.1} ms: {}), transfers+copies {} ({:.1} ms), sets {} new {} reused",
+        b.lists - a.lists,
+        ms(a.list_us, b.list_us),
+        y.passes - x.passes,
+        y.draws - x.draws,
+        y.keeps - x.keeps,
+        y.clears - x.clears,
+        y.uploads - x.uploads,
+        ms(x.upload_us, y.upload_us),
+        ms(x.record_us, y.record_us),
+        ms(x.pipeline_us, y.pipeline_us),
+        y.submits - x.submits,
+        y.waits - x.waits,
+        ms(x.wait_us, y.wait_us),
+        y.readbacks - x.readbacks,
+        (y.readback_bytes - x.readback_bytes) / 1024,
+        ms(x.readback_us, y.readback_us),
+        if why.is_empty() { "-".to_owned() } else { why.join(", ") },
+        b.transfers - a.transfers,
+        ms(a.transfer_us, b.transfer_us),
+        y.sets_written - x.sets_written,
+        y.sets_reused - x.sets_reused
+    )
+}
+
+/// notes a draw whose shape (target, stages, blend, textures' formats, geometry, lighting) was not
+/// seen, and a seen shape again with other constants up to `SHAPE_REPEATS` times
+fn note_draw(shapes: &mut std::collections::HashMap<u64, u32>, notes: &Notes, draw: &gx::Draw) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    draw.target.hash(&mut h);
+    draw.fs.hash(&mut h);
+    draw.raster.blend.hash(&mut h);
+    draw.raster.color_mask.hash(&mut h);
+    draw.topology.hash(&mut h);
+    draw.gs.map(|g| g.0).hash(&mut h);
+    for t in draw.textures.iter().flatten() {
+        (t.format, t.width, t.height).hash(&mut h);
+    }
+    let shape = h.finish();
+    let seen = shapes.entry(shape).or_insert(0);
+    let first = *seen == 0;
+    *seen += 1;
+    if !first && *seen > SHAPE_REPEATS {
+        return;
+    }
+    if first {
+        if let (Some((mode, _)), Some(line)) = (draw.gs, &draw.gs_line) {
+            notes.push(format!("draw shape {shape:016x}: geometry mode {mode}; {line}"));
+        }
+    }
+    notes.push(format!("draw shape {shape:016x}{}: {}", if first { "" } else { " (again)" }, describe(draw)));
+}
+
 struct Inner {
     pica: gx::Pica,
     vk: Option<vk::Vk>,
@@ -167,6 +282,9 @@ struct Inner {
     screens: [lcd::Screen; 2],
     transfers: u64,
     copies: u64,
+    profile: Profile,
+    /// the profile the last `profile_since_last` line started from
+    profile_said: Profile,
 }
 
 pub struct Gpu {
@@ -189,33 +307,21 @@ impl Inner {
         self.notes.push(line);
     }
 
-    /// notes a draw whose shape (target, stages, blend, textures' formats, geometry, lighting) was
-    /// not seen, and a seen shape again with other constants up to `SHAPE_REPEATS` times
-    fn note_draw(&mut self, draw: &gx::Draw) {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        draw.target.hash(&mut h);
-        draw.fs.hash(&mut h);
-        draw.raster.blend.hash(&mut h);
-        draw.raster.color_mask.hash(&mut h);
-        draw.topology.hash(&mut h);
-        draw.gs.map(|g| g.0).hash(&mut h);
-        for t in draw.textures.iter().flatten() {
-            (t.format, t.width, t.height).hash(&mut h);
+    /// the executor's errors and slow work into the ledger, the notes and the log
+    fn drain_vk(&mut self) {
+        let Some(vk) = self.vk.as_mut() else { return };
+        let errors: Vec<String> = vk.shader_errors.drain(..).collect();
+        let slow_pipelines: Vec<String> = vk.slow_pipelines.drain(..).collect();
+        let slow: Vec<String> = vk.slow.drain(..).collect();
+        for e in errors {
+            self.gaps.push((format!("gpu3ds: {e}"), 1));
         }
-        let shape = h.finish();
-        let seen = self.shapes.entry(shape).or_insert(0);
-        let first = *seen == 0;
-        *seen += 1;
-        if !first && *seen > SHAPE_REPEATS {
-            return;
+        for line in slow_pipelines {
+            self.notes.push(line);
         }
-        if first {
-            if let (Some((mode, _)), Some(line)) = (draw.gs, &draw.gs_line) {
-                self.note(format!("draw shape {shape:016x}: geometry mode {mode}; {line}"));
-            }
+        for line in slow {
+            self.say(line);
         }
-        self.note(format!("draw shape {shape:016x}{}: {}", if first { "" } else { " (again)" }, describe(draw)));
     }
 
     fn say(&mut self, line: String) {
@@ -253,6 +359,8 @@ impl Gpu {
             screens: Default::default(),
             transfers: 0,
             copies: 0,
+            profile: Profile::default(),
+            profile_said: Profile::default(),
         };
         if let Some(gap) = gap {
             inner.gap(gap);
@@ -262,89 +370,179 @@ impl Gpu {
 
     /// GX command 1: runs a command list; returns the interrupts it raised (P3D per `0x010`)
     pub fn process_command_list(&self, guest: &dyn Guest, address: u32, bytes: u32) -> Vec<Irq> {
-        let mut inner = self.inner.lock().unwrap();
-        let inner = &mut *inner;
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
         let mut irqs = Vec::new();
-        let mut draws = Vec::new();
+        let mut missing: Vec<&'static str> = Vec::new();
+        let mut count = 0usize;
         let began = std::time::Instant::now();
-        inner.pica.run_list(guest, address, bytes, &mut |event| match event {
-            gx::Event::Draw(d) => draws.push(d),
-            gx::Event::Finalize => irqs.push(Irq::P3d),
-        });
-        let parsed = began.elapsed();
-        let count = draws.len();
-        for draw in draws {
-            for missing in &draw.missing {
-                inner.gap(format!("gpu3ds: draw needs {missing} (not built, drawn without it)"));
+        let (shapes, notes) = (&mut inner.shapes, &inner.notes);
+        // 3DS-W5d: each draw goes to the executor as it is assembled (a texture read of a target
+        // drawn earlier in the same list then sees its pixels), through the coherent guest view
+        match inner.vk.as_mut() {
+            Some(vk) => {
+                vk.list += 1;
+                let cell = std::cell::RefCell::new(vk);
+                let coherent = Coherent { guest, vk: &cell };
+                inner.pica.run_list(&coherent, address, bytes, &mut |event| match event {
+                    gx::Event::Draw(d) => {
+                        count += 1;
+                        missing.extend(d.missing.iter().copied());
+                        note_draw(shapes, notes, &d);
+                        cell.borrow_mut().draw(guest, *d);
+                    }
+                    gx::Event::Finalize => irqs.push(Irq::P3d),
+                });
+                cell.into_inner().end_list(guest);
             }
-            inner.note_draw(&draw);
-            match inner.vk.as_mut() {
-                Some(vk) => vk.draw(guest, *draw),
-                None => inner.gap("gpu3ds: draw not executed (no Vulkan executor)".to_owned()),
+            None => {
+                let mut dropped = 0u64;
+                inner.pica.run_list(guest, address, bytes, &mut |event| match event {
+                    gx::Event::Draw(d) => {
+                        count += 1;
+                        dropped += 1;
+                        missing.extend(d.missing.iter().copied());
+                        note_draw(shapes, notes, &d);
+                    }
+                    gx::Event::Finalize => irqs.push(Irq::P3d),
+                });
+                for _ in 0..dropped {
+                    inner.gap("gpu3ds: draw not executed (no Vulkan executor)".to_owned());
+                }
             }
         }
-        if let Some(vk) = inner.vk.as_mut() {
-            vk.flush(guest);
-            for e in vk.shader_errors.drain(..) {
-                inner.gaps.push((format!("gpu3ds: {e}"), 1));
-            }
-            for line in vk.slow_pipelines.drain(..) {
-                inner.notes.push(line);
-            }
-            let slow: Vec<String> = vk.slow.drain(..).collect();
-            for line in slow {
-                inner.say(line);
-            }
+        for m in missing {
+            inner.gap(format!("gpu3ds: draw needs {m} (not built, drawn without it)"));
         }
+        inner.drain_vk();
         inner.say(format!("command list {address:#x} ({bytes:#x} bytes): {count} draws, {} P3D", irqs.len()));
-        // 3DS-W5b: where a slow list's time went (the list holds the calling guest thread)
+        // 3DS-W5b: a slow list holds the calling guest thread
         let total = began.elapsed();
+        inner.profile.lists += 1;
+        inner.profile.list_us += total.as_micros() as u64;
         if total.as_millis() >= 10 {
-            let line = format!(
-                "command list {address:#x}: {} ms, {count} draws (parse + vertex/texture decode + geometry {} ms, Vulkan {} ms)",
-                total.as_millis(),
-                parsed.as_millis(),
-                (total - parsed).as_millis()
-            );
+            let line = format!("command list {address:#x}: {} ms, {count} draws", total.as_millis());
             if total.as_millis() >= SLOW_LIST_NOTE_MS {
                 inner.note(line.clone());
             }
             inner.say(line);
         }
+        debug_stall();
         irqs
     }
 
-    /// GX command 3 (display transfer) or a texture-copy-flagged transfer
+    /// GX command 3 (display transfer) or a texture-copy-flagged transfer: a resident target it
+    /// reads is read back first; the targets its output covers upload at their next pass
     pub fn display_transfer(&self, guest: &dyn Guest, t: &transfer::DisplayTransfer) -> Irq {
         let mut inner = self.inner.lock().unwrap();
+        let began = std::time::Instant::now();
+        let ((is, ie), (os, oe)) = (t.input_range(), t.output_range());
         if let Some(vk) = inner.vk.as_mut() {
             vk.flush(guest);
+            vk.sync_read(guest, is, ie, vk::WHY_TRANSFER);
+            vk.sync_read(guest, os, oe, vk::WHY_WRITE);
         }
         let line = transfer::display_transfer(guest, t);
+        if let Some(vk) = inner.vk.as_mut() {
+            vk.written(os, oe);
+        }
         inner.transfers += 1;
+        inner.profile.transfers += 1;
+        inner.profile.transfer_us += began.elapsed().as_micros() as u64;
+        inner.drain_vk();
         inner.say(line);
         Irq::Ppf
     }
 
-    /// GX command 4: texture copy
+    /// GX command 4: texture copy (the same coherency as a display transfer)
     pub fn texture_copy(&self, guest: &dyn Guest, input: u32, output: u32, size: u32, in_wg: u32, out_wg: u32) -> Irq {
         let mut inner = self.inner.lock().unwrap();
+        let began = std::time::Instant::now();
+        let ((is, ie), (os, oe)) = transfer::texture_copy_ranges(input, output, size, in_wg, out_wg);
         if let Some(vk) = inner.vk.as_mut() {
             vk.flush(guest);
+            vk.sync_read(guest, is, ie, vk::WHY_TRANSFER);
+            vk.sync_read(guest, os, oe, vk::WHY_WRITE);
         }
         let line = transfer::texture_copy(guest, input, output, size, in_wg, out_wg);
+        if let Some(vk) = inner.vk.as_mut() {
+            vk.written(os, oe);
+        }
         inner.copies += 1;
+        inner.profile.transfers += 1;
+        inner.profile.transfer_us += began.elapsed().as_micros() as u64;
+        inner.drain_vk();
         inner.say(line);
         Irq::Ppf
     }
 
-    /// a memory fill the GSP ran over [start, end): pending draws land first, depth targets clear
+    /// before a memory fill over [start, end) is written: pending draws land, and resident targets
+    /// it covers only in part are read back (their other bytes must survive the fill)
+    pub fn before_fill(&self, guest: &dyn Guest, start: u32, end: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(vk) = inner.vk.as_mut() {
+            vk.sync_partial(guest, start, end);
+        }
+        inner.drain_vk();
+    }
+
+    /// a memory fill the GSP ran over [start, end): depth targets clear, colour targets it covers
+    /// whole clear at their next pass (no read-back, no upload)
     pub fn note_fill(&self, guest: &dyn Guest, start: u32, end: u32, value: u32) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(vk) = inner.vk.as_mut() {
             vk.flush(guest);
-            vk.note_fill(start, end, value);
+            vk.note_fill(guest, start, end, value);
         }
+    }
+
+    /// the guest is about to read [start, end) of guest memory (a GX DMA's source, a cache
+    /// invalidate before a CPU read): resident targets with newer bytes there are read back
+    pub fn sync_read(&self, guest: &dyn Guest, start: u32, end: u32, why: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(vk) = inner.vk.as_mut() {
+            vk.sync_read(guest, start, end, why);
+        }
+        inner.drain_vk();
+    }
+
+    /// guest memory in [start, end) is about to be written by the guest's own copy (a GX DMA):
+    /// targets with newer bytes there are read back first (a partial write must merge)
+    pub fn before_write(&self, guest: &dyn Guest, start: u32, end: u32) {
+        self.sync_read(guest, start, end, vk::WHY_WRITE);
+    }
+
+    /// guest memory in [start, end) was written: the targets there upload at their next pass
+    pub fn written(&self, start: u32, end: u32) {
+        if let Some(vk) = self.inner.lock().unwrap().vk.as_mut() {
+            vk.written(start, end);
+        }
+    }
+
+    /// both LCDs' framebuffers as the scan-out reads them (resident targets over them read back
+    /// first), upright RGBA
+    pub fn read_screens(&self, guest: &dyn Guest) -> [Option<lcd::Image>; 2] {
+        let screens = self.screens();
+        let widths = [lcd::TOP_WIDTH, lcd::BOTTOM_WIDTH];
+        for (s, &width) in screens.iter().zip(&widths) {
+            if s.address != 0 {
+                let (start, end) = lcd::range(s, width);
+                self.sync_read(guest, start, end, vk::WHY_LCD);
+            }
+        }
+        [lcd::read_screen(guest, &screens[0], widths[0]), lcd::read_screen(guest, &screens[1], widths[1])]
+    }
+
+    /// what the GPU did since the last call (the feed's once-a-second line)
+    pub fn profile_since_last(&self) -> String {
+        let mut inner = self.inner.lock().unwrap();
+        let mut now = inner.profile;
+        if let Some(vk) = inner.vk.as_ref() {
+            now.vk = vk.profile;
+        }
+        let line = profile_line(&inner.profile_said, &now);
+        inner.profile_said = now;
+        line
     }
 
     /// a GPU external register write (offset relative to 0x1EB00000, as WriteHWRegs gives it)

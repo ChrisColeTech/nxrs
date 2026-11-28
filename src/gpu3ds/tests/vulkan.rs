@@ -158,7 +158,11 @@ fn renders_a_coloured_and_a_textured_triangle() {
         eprintln!("gap [{count}x] {gap}");
     }
     assert_eq!(irqs, vec![Irq::P3d]);
+    // 3DS-W5d: the target stays on the GPU after the list (no read-back) until the guest reads it
     let mut target = vec![0u8; (SIZE * SIZE * 4) as usize];
+    guest.read(COLOR, &mut target);
+    assert_eq!(target, black, "no read-back at the end of the list");
+    gpu.sync_read(&guest, COLOR, COLOR + SIZE * SIZE * 4, gpu3ds::vk::WHY_CACHE);
     guest.read(COLOR, &mut target);
     let rgba = tex::decode_color_buffer(0, SIZE, SIZE, &target);
     if let Ok(path) = std::env::var("GPU3DS_VK_OUT") {

@@ -41,6 +41,38 @@ impl DisplayTransfer {
     pub fn scaling(&self) -> u32 {
         (self.flags >> 24) & 3
     }
+
+    /// the guest bytes the transfer reads: [start, end)
+    pub fn input_range(&self) -> (u32, u32) {
+        let (w, h) = dims(self.input_dims);
+        (self.input, self.input.saturating_add(w * h * lcd_bpp(self.input_format())))
+    }
+
+    /// the guest bytes the transfer writes (the output size is the size before the downscale)
+    pub fn output_range(&self) -> (u32, u32) {
+        let (w, h) = dims(self.output_dims);
+        let (sx, sy) = match self.scaling() {
+            1 => (2, 1),
+            2 => (2, 2),
+            _ => (1, 1),
+        };
+        (self.output, self.output.saturating_add((w / sx) * (h / sy) * lcd_bpp(self.output_format())))
+    }
+}
+
+/// the guest bytes a texture copy reads and writes: ([start, end) in, [start, end) out), the gaps
+/// between lines included
+pub fn texture_copy_ranges(input: u32, output: u32, size: u32, in_wg: u32, out_wg: u32) -> ((u32, u32), (u32, u32)) {
+    let span = |base: u32, wg: u32| {
+        let (width, gap) = ((wg & 0xFFFF) * 16, (wg >> 16) * 16);
+        let size = size & !0xF;
+        if width == 0 {
+            return (base, base);
+        }
+        let lines = size.div_ceil(width);
+        (base, base.saturating_add(lines.saturating_mul(width + gap).saturating_sub(gap)))
+    };
+    (span(input, in_wg), span(output, out_wg))
 }
 
 fn dims(word: u32) -> (u32, u32) {

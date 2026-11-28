@@ -1,27 +1,42 @@
 //! The native Vulkan executor: Vulkan 1.3 with dynamic rendering and the core dynamic states. A
-//! pass is a run of draws into one colour/depth address pair: the colour buffer is uploaded from
-//! guest memory (detiled + converted to RGBA8), the draws run, and the result is read back and
-//! written to guest memory (tiled + converted) when the pass ends. Depth lives in a host image per
-//! address, cleared by the memory fills that cover it. Synchronous (submit + wait per pass).
+//! pass is a run of draws into one colour/depth address pair.
+//!
+//! 3DS-W5d: colour targets are GPU-resident. Each is a host image kept across passes and command
+//! lists (`resident.rs` tracks which guest range it owns and whether the GPU or guest memory holds
+//! the newer bytes). A pass uploads guest memory only when the guest wrote the range since the last
+//! sync, clears when a fill covered it, and otherwise loads the image; it never reads back. Passes
+//! are recorded into a batch (one of two slots: command buffer, fence, descriptor pool, and its half
+//! of the data and staging buffers), submitted at the end of a command list without waiting. A
+//! read-back (`flush_target`: copy, submit, wait, encode into guest memory) runs only when the
+//! guest needs the bytes: a transfer/copy/DMA reading or partly overwriting the range, a texture
+//! sampled from it, the LCD scan-out, a cache invalidate, another target drawn over it. Depth lives
+//! in a host image per address, cleared by the memory fills that cover it.
 //!
 //! The device: `NXGFX_GPU=<index>` (the graphics crate's variable), else the first discrete GPU.
 
 use crate::gx::{Draw, Target, Texture};
+use crate::resident::{self, Start, Table};
 use crate::shader::{self, pica, tev};
 use crate::{tex, Guest};
 use ash::vk;
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::time::Instant;
 
 const DATA_BYTES: u64 = 64 << 20;
 const STAGING_BYTES: u64 = 64 << 20;
 const READBACK_BYTES: u64 = 8 << 20;
+/// each batch slot owns this share of the data and staging buffers
+const SLOTS: usize = 2;
+const SLOT_SETS: u32 = 4096;
 const COLOR: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
 /// texture images kept across passes before the idle ones are dropped
 const TEXTURE_IMAGES: usize = 768;
 /// a texture image no pass used for this many passes is idle
 const TEXTURE_IDLE_PASSES: u64 = 240;
+/// resident colour targets kept before the least recently used one is read back and dropped
+const TARGETS: usize = 24;
 
 struct Buffer {
     buffer: vk::Buffer,
@@ -41,35 +56,99 @@ struct DepthTarget {
     clear: Option<(f32, u32)>,
 }
 
+/// a resident colour target's host image
+struct ColorImage {
+    image: Image,
+    /// in COLOR_ATTACHMENT_OPTIMAL (it was laid out once)
+    initialized: bool,
+    last_pass: u64,
+}
+
+/// a batch slot
+struct Slot {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    descriptors: vk::DescriptorPool,
+    /// submitted, its fence not waited yet
+    pending: bool,
+    /// descriptor sets by (views, samplers) for this batch (3DS-W5d: a set per draw cost an
+    /// allocate + 7 writes; most draws repeat their textures)
+    sets: HashMap<([vk::ImageView; 3], [vk::Sampler; 3]), vk::DescriptorSet>,
+    sets_used: u32,
+}
+
+/// what the executor did (cumulative; the front end's feed prints the per-second differences)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Profile {
+    pub passes: u64,
+    pub draws: u64,
+    pub submits: u64,
+    pub waits: u64,
+    pub uploads: u64,
+    pub clears: u64,
+    pub keeps: u64,
+    pub readbacks: u64,
+    pub readback_bytes: u64,
+    pub record_us: u64,
+    pub wait_us: u64,
+    pub readback_us: u64,
+    pub upload_us: u64,
+    pub pipeline_us: u64,
+    pub sets_written: u64,
+    pub sets_reused: u64,
+    /// read-backs by why: transfer/copy input, DMA, texture, LCD, cache, fill/write merge, alias,
+    /// eviction
+    pub why: [u64; 8],
+}
+
+pub const WHY: [&str; 8] = ["transfer", "dma", "texture", "lcd", "cache", "write", "alias", "evict"];
+pub const WHY_TRANSFER: usize = 0;
+pub const WHY_DMA: usize = 1;
+pub const WHY_TEXTURE: usize = 2;
+pub const WHY_LCD: usize = 3;
+pub const WHY_CACHE: usize = 4;
+pub const WHY_WRITE: usize = 5;
+const WHY_ALIAS: usize = 6;
+const WHY_EVICT: usize = 7;
+
 pub struct Vk {
     _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
     queue: vk::Queue,
     pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
+    slots: Vec<Slot>,
+    /// the slot being recorded, and whether it is open
+    slot: usize,
+    recording: bool,
+    data_used: u64,
+    staging_used: u64,
     memory_types: vk::PhysicalDeviceMemoryProperties,
     data: Buffer,
     staging: Buffer,
     readback: Buffer,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    descriptors: vk::DescriptorPool,
     modules: HashMap<u64, vk::ShaderModule>,
     pipelines: HashMap<u64, vk::Pipeline>,
     samplers: HashMap<u32, vk::Sampler>,
     dummy: Image,
     depths: HashMap<(u32, u32, u32), DepthTarget>,
+    colors: HashMap<resident::Key, ColorImage>,
+    /// which guest ranges the colour images own
+    pub table: Table,
     /// sampled textures by (address, format, width, height, content hash), with the pass that
     /// last used each
     images: HashMap<(u32, u32, u32, u32, u64), (Image, u64)>,
     /// memory fills seen before their depth target existed: (start, end, value)
     fills: Vec<(u32, u32, u32)>,
     pass: Vec<Draw>,
+    /// the command list being run (resident targets check guest bytes once a list)
+    pub list: u64,
     pub name: String,
     pub passes: u64,
     pub draws: u64,
+    pub profile: Profile,
     pub shader_errors: Vec<String>,
     /// slow passes, named (3DS-W5b)
     pub slow: Vec<String>,
@@ -83,6 +162,14 @@ unsafe impl Send for Vk {}
 
 fn vkerr(what: &str) -> impl Fn(vk::Result) -> String + '_ {
     move |e| format!("{what}: {e}")
+}
+
+fn us(since: Instant) -> u64 {
+    since.elapsed().as_micros() as u64
+}
+
+fn key_of(t: &Target) -> resident::Key {
+    (t.color, t.color_format, t.width, t.height)
 }
 
 impl Vk {
@@ -138,15 +225,13 @@ impl Vk {
                 None,
             )
             .map_err(vkerr("pool"))?;
-        let cmd = device
+        let cmds = device
             .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),
+                &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(SLOTS as u32),
             )
-            .map_err(vkerr("command buffer"))?[0];
-        let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vkerr("fence"))?;
+            .map_err(vkerr("command buffer"))?;
         let memory_types = instance.get_physical_device_memory_properties(physical);
-        let host = |usage| make_buffer(&device, &memory_types, DATA_BYTES, usage);
-        let data = host(vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let data = make_buffer(&device, &memory_types, DATA_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         let staging = make_buffer(&device, &memory_types, STAGING_BYTES, vk::BufferUsageFlags::TRANSFER_SRC)?;
         let readback = make_buffer(&device, &memory_types, READBACK_BYTES, vk::BufferUsageFlags::TRANSFER_DST)?;
         let mut bindings = vec![vk::DescriptorSetLayoutBinding::default()
@@ -184,67 +269,142 @@ impl Vk {
             )
             .map_err(vkerr("pipeline layout"))?;
         let sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 4096 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 3 * 4096 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 3 * 4096 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: SLOT_SETS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 3 * SLOT_SETS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 3 * SLOT_SETS },
         ];
-        let descriptors = device
-            .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4096).pool_sizes(&sizes), None)
-            .map_err(vkerr("descriptor pool"))?;
+        let mut slots = Vec::new();
+        for cmd in cmds {
+            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vkerr("fence"))?;
+            let descriptors = device
+                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(SLOT_SETS).pool_sizes(&sizes), None)
+                .map_err(vkerr("descriptor pool"))?;
+            slots.push(Slot { cmd, fence, descriptors, pending: false, sets: HashMap::new(), sets_used: 0 });
+        }
         let dummy = make_image(&device, &memory_types, 1, 1, COLOR, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageAspectFlags::COLOR)?;
-        let vk = Vk {
+        let mut vk = Vk {
             _entry: entry,
             instance,
             device,
             queue,
             pool,
-            cmd,
-            fence,
+            slots,
+            slot: 0,
+            recording: false,
+            data_used: 0,
+            staging_used: 0,
             memory_types,
             data,
             staging,
             readback,
             set_layout,
             layout,
-            descriptors,
             modules: HashMap::new(),
             pipelines: HashMap::new(),
             samplers: HashMap::new(),
             dummy,
             depths: HashMap::new(),
+            colors: HashMap::new(),
+            table: Table::default(),
             images: HashMap::new(),
             fills: Vec::new(),
             pass: Vec::new(),
+            list: 0,
             name,
             passes: 0,
             draws: 0,
+            profile: Profile::default(),
             shader_errors: Vec::new(),
             slow: Vec::new(),
             slow_pipelines: Vec::new(),
         };
         // the dummy texture: one transparent black texel, shader-readable
         vk.begin()?;
-        let dummy_image = vk.dummy.image;
-        barrier(&vk.device, vk.cmd, dummy_image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        vk.submit()?;
+        let (cmd, dummy_image) = (vk.cmd(), vk.dummy.image);
+        barrier(&vk.device, cmd, dummy_image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        vk.submit(true)?;
         Ok(vk)
     }
 
-    unsafe fn begin(&self) -> Result<(), String> {
-        self.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr("reset"))?;
-        self.device
-            .begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-            .map_err(vkerr("begin"))
+    fn cmd(&self) -> vk::CommandBuffer {
+        self.slots[self.slot].cmd
     }
 
-    unsafe fn submit(&self) -> Result<(), String> {
-        self.device.end_command_buffer(self.cmd).map_err(vkerr("end"))?;
-        let cmds = [self.cmd];
+    /// the slot's share of a buffer: (base, size)
+    fn share(total: u64, slot: usize) -> (u64, u64) {
+        let size = total / SLOTS as u64;
+        (size * slot as u64, size)
+    }
+
+    /// opens the current slot's batch (waiting for its previous submission first)
+    unsafe fn begin(&mut self) -> Result<(), String> {
+        if self.recording {
+            return Ok(());
+        }
+        let device = self.device.clone();
+        let slot = &mut self.slots[self.slot];
+        if slot.pending {
+            let t = Instant::now();
+            device.wait_for_fences(&[slot.fence], true, 10_000_000_000).map_err(vkerr("wait"))?;
+            device.reset_fences(&[slot.fence]).map_err(vkerr("reset fence"))?;
+            slot.pending = false;
+            self.profile.waits += 1;
+            self.profile.wait_us += us(t);
+        }
+        device.reset_descriptor_pool(slot.descriptors, vk::DescriptorPoolResetFlags::empty()).map_err(vkerr("pool reset"))?;
+        slot.sets.clear();
+        slot.sets_used = 0;
+        device.reset_command_buffer(slot.cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr("reset"))?;
+        device
+            .begin_command_buffer(slot.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+            .map_err(vkerr("begin"))?;
+        self.data_used = 0;
+        self.staging_used = 0;
+        self.recording = true;
+        Ok(())
+    }
+
+    /// submits the open batch; `wait`: and waits for it (and with it everything before it)
+    unsafe fn submit(&mut self, wait: bool) -> Result<(), String> {
+        if !self.recording {
+            if wait {
+                self.wait_all()?;
+            }
+            return Ok(());
+        }
+        let slot = &mut self.slots[self.slot];
+        self.device.end_command_buffer(slot.cmd).map_err(vkerr("end"))?;
+        let cmds = [slot.cmd];
         self.device
-            .queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)
+            .queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], slot.fence)
             .map_err(vkerr("submit"))?;
-        self.device.wait_for_fences(&[self.fence], true, 10_000_000_000).map_err(vkerr("wait"))?;
-        self.device.reset_fences(&[self.fence]).map_err(vkerr("reset fence"))
+        slot.pending = true;
+        self.recording = false;
+        self.profile.submits += 1;
+        if wait {
+            self.wait_all()?;
+        } else {
+            self.slot = (self.slot + 1) % SLOTS;
+        }
+        Ok(())
+    }
+
+    /// waits for every submitted batch (fence signals cover the work submitted before them)
+    unsafe fn wait_all(&mut self) -> Result<(), String> {
+        let t = Instant::now();
+        let mut waited = false;
+        for slot in self.slots.iter_mut().filter(|s| s.pending) {
+            self.device.wait_for_fences(&[slot.fence], true, 10_000_000_000).map_err(vkerr("wait"))?;
+            self.device.reset_fences(&[slot.fence]).map_err(vkerr("reset fence"))?;
+            slot.pending = false;
+            waited = true;
+        }
+        if waited {
+            self.profile.waits += 1;
+            self.profile.wait_us += us(t);
+        }
+        self.evict_textures();
+        Ok(())
     }
 
     /// queues a draw; a draw into another target ends the current pass first
@@ -263,8 +423,10 @@ impl Vk {
         }
     }
 
-    /// a memory fill: a depth target it covers is cleared to the fill value
-    pub fn note_fill(&mut self, start: u32, end: u32, value: u32) {
+    /// a memory fill (already written to guest memory): a depth target it covers is cleared to the
+    /// fill value; a colour target it covers whole clears at its next pass, one it covers in part
+    /// was read back before the fill (`sync_partial`) and is now stale
+    pub fn note_fill(&mut self, guest: &dyn Guest, start: u32, end: u32, value: u32) {
         self.fills.retain(|&(s, _, _)| s != start);
         self.fills.push((start, end, value));
         if self.fills.len() > 32 {
@@ -276,9 +438,10 @@ impl Vk {
                 depth.clear = Some(((value & 0xFF_FFFF) as f32 / 16_777_215.0, value >> 24));
             }
         }
+        self.table.filled(start, end, |key| uniform_color(guest, key));
     }
 
-    /// runs the queued pass and writes the colour buffer back to guest memory
+    /// ends the current pass (records it into the batch; nothing is read back)
     pub fn flush(&mut self, guest: &dyn Guest) {
         if self.pass.is_empty() {
             return;
@@ -287,6 +450,95 @@ impl Vk {
         if let Err(e) = unsafe { self.run_pass(guest, &draws) } {
             self.shader_errors.push(format!("pass: {e}"));
         }
+    }
+
+    /// the end of a command list: the pass is recorded and the batch submitted, not waited for
+    pub fn end_list(&mut self, guest: &dyn Guest) {
+        self.flush(guest);
+        if let Err(e) = unsafe { self.submit(false) } {
+            self.shader_errors.push(format!("submit: {e}"));
+        }
+    }
+
+    /// the guest is about to read [start, end): the resident targets there with newer bytes are
+    /// read back into guest memory first
+    pub fn sync_read(&mut self, guest: &dyn Guest, start: u32, end: u32, why: usize) {
+        if self.pass.first().is_some_and(|d| {
+            let (s, e) = Table::range(key_of(&d.target), tex::color_buffer_bpp(d.target.color_format));
+            s < end && start < e
+        }) {
+            self.flush(guest);
+        }
+        for key in self.table.dirty_in(start, end, None) {
+            self.flush_target(guest, key, why);
+        }
+    }
+
+    /// a fill over [start, end) is about to be written: targets it covers only in part are read
+    /// back first (their other bytes must survive); whole ones are cleared by `note_fill`
+    pub fn sync_partial(&mut self, guest: &dyn Guest, start: u32, end: u32) {
+        self.flush(guest);
+        for key in self.table.dirty_in(start, end, None) {
+            let s = self.table.targets[&key];
+            if !(start <= s.start && s.end <= end) {
+                self.flush_target(guest, key, WHY_WRITE);
+            }
+        }
+    }
+
+    /// guest memory in [start, end) was written (a transfer, copy or DMA output): the targets
+    /// there upload at their next pass
+    pub fn written(&mut self, start: u32, end: u32) {
+        self.table.written(start, end);
+    }
+
+    /// reads a resident target back into guest memory (submit + wait), when the GPU holds newer
+    /// bytes than guest memory
+    fn flush_target(&mut self, guest: &dyn Guest, key: resident::Key, why: usize) {
+        if !self.table.targets.get(&key).is_some_and(|s| s.dirty) {
+            return;
+        }
+        if let Err(e) = unsafe { self.read_back(guest, key, why) } {
+            self.shader_errors.push(format!("read back: {e}"));
+            // the bytes cannot come back: the guest's copy is the truth from here on
+            self.table.written(key.0, key.0 + 1);
+        }
+    }
+
+    unsafe fn read_back(&mut self, guest: &dyn Guest, key: resident::Key, why: usize) -> Result<(), String> {
+        let (address, format, w, h) = key;
+        let Some(color) = self.colors.get(&key) else { return Err("no image".into()) };
+        let image = color.image.image;
+        let began = Instant::now();
+        self.begin()?;
+        let cmd = self.cmd();
+        let device = self.device.clone();
+        barrier(&device, cmd, image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.readback.buffer, &[region]);
+        barrier(&device, cmd, image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        self.submit(true)?;
+        let waited = Instant::now();
+        let bytes = (w * h * 4) as usize;
+        // one sequential copy out of the mapped memory, then the per-pixel encode on host memory
+        let out = std::slice::from_raw_parts(self.readback.ptr, bytes).to_vec();
+        let mut encoded = vec![0u8; (w * h * tex::color_buffer_bpp(format)) as usize];
+        guest.read(address, &mut encoded);
+        tex::encode_color_buffer(format, w, h, &out, &mut encoded);
+        guest.write(address, &encoded);
+        self.table.synced(key, resident::fast_hash(&encoded));
+        let p = &mut self.profile;
+        p.readbacks += 1;
+        p.readback_bytes += encoded.len() as u64;
+        p.readback_us += us(waited);
+        p.why[why.min(7)] += 1;
+        let total = began.elapsed();
+        if total.as_millis() >= 10 && self.slow.len() < 40 {
+            self.slow.push(format!("gpu3ds read back {w}x{h} at {address:#x} ({}): {} ms", WHY[why.min(7)], total.as_millis()));
+        }
+        Ok(())
     }
 
     fn module(&mut self, key: u64, glsl: impl FnOnce() -> String, stage: naga::ShaderStage) -> Option<vk::ShaderModule> {
@@ -322,7 +574,7 @@ impl Vk {
         if let Some(&p) = self.pipelines.get(&key) {
             return (p != vk::Pipeline::null()).then_some(p);
         }
-        let began = std::time::Instant::now();
+        let began = Instant::now();
         let vs = self.module(vs_key, || pica::vertex_glsl(&draw.vs), naga::ShaderStage::Vertex);
         let vs_ms = began.elapsed().as_millis();
         let fsm = self.module(fs_key, || tev::fragment_glsl(&draw.fs), naga::ShaderStage::Fragment);
@@ -332,10 +584,12 @@ impl Vk {
             _ => None,
         };
         let total = began.elapsed().as_millis();
+        self.profile.pipeline_us += us(began);
         if total >= 50 && self.slow_pipelines.len() < 200 {
             self.slow_pipelines.push(format!(
-                "pipeline {key:016x}: {total} ms (vertex GLSL->SPIR-V {vs_ms} ms for {} words, fragment {fs_ms} ms{}, driver {} ms)",
+                "pipeline {key:016x}: {total} ms (vertex GLSL->SPIR-V {vs_ms} ms for {} words{}, fragment {fs_ms} ms{}, driver {} ms)",
                 draw.vs.code.len(),
+                if pica::structured(&draw.vs).is_some() { " structured" } else { " switch" },
                 if draw.fs.lighting.is_some() { " lit" } else { "" },
                 total - vs_ms - fs_ms
             ));
@@ -414,8 +668,9 @@ impl Vk {
         self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).ok().map(|p| p[0])
     }
 
-    fn sampler(&mut self, texture: &Texture) -> vk::Sampler {
-        let key = (texture.mag_linear as u32) | ((texture.min_linear as u32) << 1) | (texture.wrap_s << 4) | (texture.wrap_t << 8);
+    fn sampler(&mut self, texture: Option<&Texture>) -> vk::Sampler {
+        let (mag, min, ws, wt) = texture.map_or((false, false, 0, 0), |t| (t.mag_linear, t.min_linear, t.wrap_s, t.wrap_t));
+        let key = (mag as u32) | ((min as u32) << 1) | (ws << 4) | (wt << 8);
         if let Some(&s) = self.samplers.get(&key) {
             return s;
         }
@@ -427,10 +682,10 @@ impl Vk {
         };
         let filter = |l: bool| if l { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let info = vk::SamplerCreateInfo::default()
-            .mag_filter(filter(texture.mag_linear))
-            .min_filter(filter(texture.min_linear))
-            .address_mode_u(wrap(texture.wrap_s))
-            .address_mode_v(wrap(texture.wrap_t))
+            .mag_filter(filter(mag))
+            .min_filter(filter(min))
+            .address_mode_u(wrap(ws))
+            .address_mode_v(wrap(wt))
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK)
             .max_lod(0.0);
@@ -439,54 +694,114 @@ impl Vk {
         sampler
     }
 
+    /// the resident colour image of a target, made (and an old one read back and dropped) when new
+    unsafe fn color_image(&mut self, guest: &dyn Guest, key: resident::Key) -> Result<(), String> {
+        if self.colors.contains_key(&key) {
+            return Ok(());
+        }
+        if self.colors.len() >= TARGETS {
+            if let Some(old) = self.colors.iter().min_by_key(|(_, c)| c.last_pass).map(|(k, _)| *k) {
+                self.flush_target(guest, old, WHY_EVICT);
+                self.submit(true)?;
+                if let Some(c) = self.colors.remove(&old) {
+                    destroy_image(&self.device, c.image);
+                }
+                self.table.forget(old);
+            }
+        }
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        let image = make_image(&self.device, &self.memory_types, key.2, key.3, COLOR, usage, vk::ImageAspectFlags::COLOR)?;
+        self.colors.insert(key, ColorImage { image, initialized: false, last_pass: self.passes });
+        Ok(())
+    }
+
     unsafe fn run_pass(&mut self, guest: &dyn Guest, draws: &[Draw]) -> Result<(), String> {
-        let pass_began = std::time::Instant::now();
+        let pass_began = Instant::now();
         let target: Target = draws[0].target;
         let (w, h) = (target.width, target.height);
-        let color_bytes = (w * h * 4) as u64;
-        if color_bytes > READBACK_BYTES {
+        let key = key_of(&target);
+        let bpp = tex::color_buffer_bpp(target.color_format);
+        let (start, end) = Table::range(key, bpp);
+        if (w * h * 4) as u64 > READBACK_BYTES {
             return Err(format!("target {w}x{h} too large"));
         }
+        // another target over these bytes with newer ones on the GPU lands in guest memory first
+        for other in self.table.dirty_in(start, end, Some(key)) {
+            self.flush_target(guest, other, WHY_ALIAS);
+        }
+        self.color_image(guest, key)?;
         // pipelines first (they may compile)
         let pipelines: Vec<Option<vk::Pipeline>> = draws.iter().map(|d| self.pipeline(d)).collect();
-        let samplers: Vec<[vk::Sampler; 3]> = draws
+        let samplers: Vec<[vk::Sampler; 3]> =
+            draws.iter().map(|d| [0, 1, 2].map(|unit| self.sampler(d.textures[unit].as_ref()))).collect();
+        // room in this batch: textures to upload, the colour upload, the data blocks, the sets
+        let texture_bytes: u64 = draws
             .iter()
-            .map(|d| {
-                let mut s = [vk::Sampler::null(); 3];
-                for unit in 0..3 {
-                    s[unit] = match &d.textures[unit] {
-                        Some(t) => self.sampler(t),
-                        None => self.sampler(&Texture {
-                            address: 0,
-                            format: 0,
-                            width: 1,
-                            height: 1,
-                            hash: 0,
-                            rgba: Default::default(),
-                            mag_linear: false,
-                            min_linear: false,
-                            wrap_s: 0,
-                            wrap_t: 0,
-                        }),
-                    };
-                }
-                s
-            })
-            .collect();
-        let device = self.device.clone();
-        let cmd = self.cmd;
+            .flat_map(|d| d.textures.iter().flatten())
+            .filter(|t| !self.images.contains_key(&(t.address, t.format, t.width, t.height, t.hash)))
+            .map(|t| (t.rgba.len() as u64).next_multiple_of(16))
+            .sum();
+        let data_bytes: u64 = draws.iter().map(|d| ((d.vertices.len() + d.uniforms.len() + d.frag.len()) * 16) as u64).sum::<u64>()
+            + draws.iter().flat_map(|d| d.tables.iter()).map(|(_, t)| (t.len() * 16) as u64).sum::<u64>();
+        let (_, data_share) = Self::share(DATA_BYTES, 0);
+        let (_, staging_share) = Self::share(STAGING_BYTES, 0);
+        let need_staging = texture_bytes.min(staging_share / 2) + (w * h * 4) as u64;
+        if self.recording
+            && (self.data_used + data_bytes > data_share
+                || self.staging_used + need_staging > staging_share
+                || self.slots[self.slot].sets_used + draws.len() as u32 > SLOT_SETS)
+        {
+            self.submit(false)?;
+        }
         self.begin()?;
-        // the colour target: guest memory -> staging -> image
-        let color = make_image(&device, &self.memory_types, w, h, COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC, vk::ImageAspectFlags::COLOR)?;
-        let bpp = tex::color_buffer_bpp(target.color_format);
-        let mut guest_color = vec![0u8; (w * h * bpp) as usize];
-        guest.read(target.color, &mut guest_color);
-        let rgba = tex::decode_color_buffer(target.color_format, w, h, &guest_color);
-        std::ptr::copy_nonoverlapping(rgba.as_ptr(), self.staging.ptr, rgba.len());
-        let mut staging_used = rgba.len() as u64;
-        barrier(&device, cmd, color.image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        copy_to_image(&device, cmd, self.staging.buffer, 0, color.image, w, h, vk::ImageAspectFlags::COLOR);
-        barrier(&device, cmd, color.image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let device = self.device.clone();
+        let cmd = self.cmd();
+        let (data_base, data_size) = Self::share(DATA_BYTES, self.slot);
+        let (staging_base, staging_size) = Self::share(STAGING_BYTES, self.slot);
+        // the colour target: kept, cleared, or uploaded from guest memory
+        let list = self.list;
+        let mut guest_color: Option<Vec<u8>> = None;
+        let start_how = self.table.begin_pass(key, start, end, list, || {
+            let mut bytes = vec![0u8; (end - start) as usize];
+            guest.read(start, &mut bytes);
+            let h = resident::fast_hash(&bytes);
+            guest_color = Some(bytes);
+            h
+        });
+        let color = self.colors.get_mut(&key).unwrap();
+        color.last_pass = self.passes;
+        let (color_image, color_view) = (color.image.image, color.image.view);
+        let first_layout = if color.initialized { vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
+        color.initialized = true;
+        let mut clear_color = None;
+        match start_how {
+            Start::Upload => {
+                let t = Instant::now();
+                let bytes = guest_color.take().unwrap_or_else(|| {
+                    let mut b = vec![0u8; (end - start) as usize];
+                    guest.read(start, &mut b);
+                    b
+                });
+                let rgba = tex::decode_color_buffer(target.color_format, w, h, &bytes);
+                let at = staging_base + self.staging_used;
+                std::ptr::copy_nonoverlapping(rgba.as_ptr(), self.staging.ptr.add(at as usize), rgba.len());
+                self.staging_used = (self.staging_used + rgba.len() as u64).next_multiple_of(16);
+                barrier(&device, cmd, color_image, vk::ImageAspectFlags::COLOR, first_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                copy_to_image(&device, cmd, self.staging.buffer, at, color_image, w, h, vk::ImageAspectFlags::COLOR);
+                barrier(&device, cmd, color_image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                self.profile.uploads += 1;
+                self.profile.upload_us += us(t);
+            }
+            Start::Clear(c) => {
+                barrier(&device, cmd, color_image, vk::ImageAspectFlags::COLOR, first_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                clear_color = Some(c);
+                self.profile.clears += 1;
+            }
+            Start::Keep => {
+                barrier(&device, cmd, color_image, vk::ImageAspectFlags::COLOR, first_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                self.profile.keeps += 1;
+            }
+        }
         // the depth target
         let depth_key = (target.depth, w, h);
         if !self.depths.contains_key(&depth_key) {
@@ -499,65 +814,63 @@ impl Vk {
         let depth_view = depth.image.view;
         let depth_clear = depth.clear.take();
         let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-        if !depth.initialized {
-            barrier(&device, cmd, depth.image.image, ds, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-            depth.initialized = true;
-        }
-        // textures: decoded RGBA -> staging -> images, kept across passes per content (3DS-W5c:
-        // every pass re-created and re-uploaded every texture it sampled)
-        let transient: Vec<Image> = Vec::new();
+        let depth_from = if depth.initialized { vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
+        barrier(&device, cmd, depth.image.image, ds, depth_from, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        depth.initialized = true;
+        // textures: decoded RGBA -> staging -> images, kept across passes per content
         let mut views: Vec<[vk::ImageView; 3]> = Vec::new();
         let pass_number = self.passes;
         for d in draws {
             let mut v = [self.dummy.view; 3];
             for unit in 0..3 {
                 let Some(t) = &d.textures[unit] else { continue };
-                let key = (t.address, t.format, t.width, t.height, t.hash);
-                if let Some((image, used)) = self.images.get_mut(&key) {
+                let tkey = (t.address, t.format, t.width, t.height, t.hash);
+                if let Some((image, used)) = self.images.get_mut(&tkey) {
                     *used = pass_number;
                     v[unit] = image.view;
                     continue;
                 }
                 let bytes = t.rgba.len() as u64;
-                if staging_used + bytes > STAGING_BYTES {
+                if self.staging_used + bytes > staging_size {
                     continue;
                 }
                 let image = make_image(&device, &self.memory_types, t.width, t.height, COLOR, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageAspectFlags::COLOR)?;
-                std::ptr::copy_nonoverlapping(t.rgba.as_ptr(), self.staging.ptr.add(staging_used as usize), t.rgba.len());
+                let at = staging_base + self.staging_used;
+                std::ptr::copy_nonoverlapping(t.rgba.as_ptr(), self.staging.ptr.add(at as usize), t.rgba.len());
                 barrier(&device, cmd, image.image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                copy_to_image(&device, cmd, self.staging.buffer, staging_used, image.image, t.width, t.height, vk::ImageAspectFlags::COLOR);
+                copy_to_image(&device, cmd, self.staging.buffer, at, image.image, t.width, t.height, vk::ImageAspectFlags::COLOR);
                 barrier(&device, cmd, image.image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-                staging_used = (staging_used + bytes).next_multiple_of(16);
+                self.staging_used = (self.staging_used + bytes).next_multiple_of(16);
                 v[unit] = image.view;
-                self.images.insert(key, (image, pass_number));
+                self.images.insert(tkey, (image, pass_number));
             }
             views.push(v);
         }
-        // the data buffer: the lookup tables (each distinct one once a pass), then per draw
-        // vertices, uniforms, fragment constants (with the tables' offsets patched in)
-        let mut used = 0u64;
+        // the data buffer (this slot's share): the lookup tables (each distinct one once a pass),
+        // then per draw vertices, uniforms, fragment constants (with the tables' offsets patched in)
+        let mut used = self.data_used;
         let mut table_at: HashMap<*const Vec<[f32; 4]>, u32> = HashMap::new();
         for d in draws {
             for (_, table) in &d.tables {
-                let key = std::sync::Arc::as_ptr(table);
+                let tkey = std::sync::Arc::as_ptr(table);
                 let bytes = (table.len() * 16) as u64;
-                if table_at.contains_key(&key) || used + bytes > DATA_BYTES / 4 {
+                if table_at.contains_key(&tkey) || used + bytes > data_size {
                     continue;
                 }
-                std::ptr::copy_nonoverlapping(table.as_ptr() as *const u8, self.data.ptr.add(used as usize), bytes as usize);
-                table_at.insert(key, (used / 16) as u32);
+                std::ptr::copy_nonoverlapping(table.as_ptr() as *const u8, self.data.ptr.add((data_base + used) as usize), bytes as usize);
+                table_at.insert(tkey, ((data_base + used) / 16) as u32);
                 used += bytes;
             }
         }
         let mut offsets = Vec::new();
         for d in draws {
             let need = ((d.vertices.len() + d.uniforms.len() + d.frag.len()) * 16) as u64;
-            if used + need > DATA_BYTES {
+            if used + need > data_size {
                 offsets.push(None);
                 continue;
             }
-            let base = (used / 16) as u32;
-            let mut at = used as usize;
+            let base = ((data_base + used) / 16) as u32;
+            let mut at = (data_base + used) as usize;
             for block in [&d.vertices, &d.uniforms, &d.frag] {
                 std::ptr::copy_nonoverlapping(block.as_ptr() as *const u8, self.data.ptr.add(at), block.len() * 16);
                 at += block.len() * 16;
@@ -570,39 +883,26 @@ impl Vk {
                 }
             }
             offsets.push(Some([base, base + d.vertices.len() as u32, base + (d.vertices.len() + d.uniforms.len()) as u32, 0]));
-            used = at as u64;
+            used = at as u64 - data_base;
         }
-        // descriptor sets
-        device.reset_descriptor_pool(self.descriptors, vk::DescriptorPoolResetFlags::empty()).map_err(vkerr("pool reset"))?;
-        let layouts = vec![self.set_layout; draws.len()];
-        let sets = device
-            .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.descriptors).set_layouts(&layouts))
-            .map_err(vkerr("sets"))?;
-        let buffer_info = [vk::DescriptorBufferInfo { buffer: self.data.buffer, offset: 0, range: DATA_BYTES }];
-        for (i, set) in sets.iter().enumerate() {
-            let images: Vec<[vk::DescriptorImageInfo; 1]> = (0..3)
-                .map(|u| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: views[i][u], image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }])
-                .collect();
-            let sampler_infos: Vec<[vk::DescriptorImageInfo; 1]> = (0..3)
-                .map(|u| [vk::DescriptorImageInfo { sampler: samplers[i][u], image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }])
-                .collect();
-            let mut writes = vec![vk::WriteDescriptorSet::default()
-                .dst_set(*set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&buffer_info)];
-            for u in 0..3 {
-                writes.push(vk::WriteDescriptorSet::default().dst_set(*set).dst_binding(1 + u as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[u]));
-                writes.push(vk::WriteDescriptorSet::default().dst_set(*set).dst_binding(4 + u as u32).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler_infos[u]));
-            }
-            device.update_descriptor_sets(&writes, &[]);
+        self.data_used = used;
+        // descriptor sets: one per distinct (textures, samplers) in this batch
+        let mut sets = Vec::with_capacity(draws.len());
+        for i in 0..draws.len() {
+            sets.push(self.descriptor_set(views[i], samplers[i])?);
         }
         // render
-        let color_attachment = [vk::RenderingAttachmentInfo::default()
-            .image_view(color.view)
+        let mut color_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(color_view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
+            .store_op(vk::AttachmentStoreOp::STORE);
+        if let Some(c) = clear_color {
+            color_attachment = color_attachment
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: c } });
+        }
+        let color_attachment = [color_attachment];
         let mut depth_attachment = vk::RenderingAttachmentInfo::default()
             .image_view(depth_view)
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
@@ -621,10 +921,18 @@ impl Vk {
             .depth_attachment(&depth_attachment)
             .stencil_attachment(&depth_attachment);
         device.cmd_begin_rendering(cmd, &rendering);
+        let mut bound_pipeline = vk::Pipeline::null();
+        let mut bound_set = vk::DescriptorSet::null();
         for (i, d) in draws.iter().enumerate() {
             let (Some(pipeline), Some(offsets)) = (pipelines[i], offsets[i]) else { continue };
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[sets[i]], &[]);
+            if pipeline != bound_pipeline {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                bound_pipeline = pipeline;
+            }
+            if sets[i] != bound_set {
+                device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[sets[i]], &[]);
+                bound_set = sets[i];
+            }
             let push: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
             device.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &push);
             let r = &d.raster;
@@ -682,52 +990,80 @@ impl Vk {
             self.draws += 1;
         }
         device.cmd_end_rendering(cmd);
-        // read back
-        barrier(&device, cmd, color.image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-        device.cmd_copy_image_to_buffer(cmd, color.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.readback.buffer, &[region]);
-        let recorded = pass_began.elapsed();
-        let result = self.submit();
-        let waited = pass_began.elapsed();
-        if result.is_ok() {
-            // one sequential copy out of the mapped memory, then the per-pixel encode on host memory
-            let out = std::slice::from_raw_parts(self.readback.ptr, color_bytes as usize).to_vec();
-            let mut encoded = guest_color;
-            tex::encode_color_buffer(target.color_format, w, h, &out, &mut encoded);
-            guest.write(target.color, &encoded);
-            self.passes += 1;
-        }
-        // 3DS-W5b: where a slow pass's time goes (bounded)
+        self.passes += 1;
+        self.profile.passes += 1;
+        self.profile.draws += draws.len() as u64;
+        self.profile.record_us += us(pass_began);
         let total = pass_began.elapsed();
         if total.as_millis() >= 10 && self.slow.len() < 40 {
-            self.slow.push(format!(
-                "gpu3ds pass {w}x{h}, {} draws: {} ms (record {} ms, submit+wait {} ms, read back {} ms)",
-                draws.len(),
-                total.as_millis(),
-                recorded.as_millis(),
-                (waited - recorded).as_millis(),
-                (total - waited).as_millis()
-            ));
+            self.slow.push(format!("gpu3ds pass {w}x{h}, {} draws: {} ms recorded ({:?})", draws.len(), total.as_millis(), start_how));
         }
-        destroy_image(&device, color);
-        for image in transient {
-            destroy_image(&device, image);
+        Ok(())
+    }
+
+    /// this batch's descriptor set for a draw's textures and samplers (made once a batch)
+    unsafe fn descriptor_set(&mut self, views: [vk::ImageView; 3], samplers: [vk::Sampler; 3]) -> Result<vk::DescriptorSet, String> {
+        let slot = &mut self.slots[self.slot];
+        if let Some(&set) = slot.sets.get(&(views, samplers)) {
+            self.profile.sets_reused += 1;
+            return Ok(set);
         }
-        // the texture images no pass used for a while go when there are many (the pass waited, so
-        // none is in flight)
-        if self.images.len() > TEXTURE_IMAGES {
-            let keep_from = pass_number.saturating_sub(TEXTURE_IDLE_PASSES);
-            let stale: Vec<_> = self.images.iter().filter(|(_, (_, used))| *used < keep_from).map(|(k, _)| *k).collect();
-            for key in stale {
-                if let Some((image, _)) = self.images.remove(&key) {
-                    destroy_image(&device, image);
-                }
+        let layouts = [self.set_layout];
+        let set = self
+            .device
+            .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(slot.descriptors).set_layouts(&layouts))
+            .map_err(vkerr("sets"))?[0];
+        slot.sets_used += 1;
+        let buffer_info = [vk::DescriptorBufferInfo { buffer: self.data.buffer, offset: 0, range: DATA_BYTES }];
+        let images: Vec<[vk::DescriptorImageInfo; 1]> = (0..3)
+            .map(|u| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: views[u], image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }])
+            .collect();
+        let sampler_infos: Vec<[vk::DescriptorImageInfo; 1]> = (0..3)
+            .map(|u| [vk::DescriptorImageInfo { sampler: samplers[u], image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }])
+            .collect();
+        let mut writes = vec![vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buffer_info)];
+        for u in 0..3 {
+            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1 + u as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[u]));
+            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(4 + u as u32).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler_infos[u]));
+        }
+        self.device.update_descriptor_sets(&writes, &[]);
+        slot.sets.insert((views, samplers), set);
+        self.profile.sets_written += 1;
+        Ok(set)
+    }
+
+    /// the texture images no pass used for a while go when there are many; only when nothing is in
+    /// flight (after a wait), and the batches' set caches forget them
+    fn evict_textures(&mut self) {
+        if self.images.len() <= TEXTURE_IMAGES || self.recording || self.slots.iter().any(|s| s.pending) {
+            return;
+        }
+        let keep_from = self.passes.saturating_sub(TEXTURE_IDLE_PASSES);
+        let stale: Vec<_> = self.images.iter().filter(|(_, (_, used))| *used < keep_from).map(|(k, _)| *k).collect();
+        for key in stale {
+            if let Some((image, _)) = self.images.remove(&key) {
+                unsafe { destroy_image(&self.device, image) };
             }
         }
-        result
+        for slot in &mut self.slots {
+            slot.sets.clear();
+        }
     }
+}
+
+/// the colour a whole-target fill left, when every pixel of the target's first tile decodes to
+/// the same colour (a fill pattern of the format's own size), as the clear value
+fn uniform_color(guest: &dyn Guest, key: resident::Key) -> Option<[f32; 4]> {
+    let bpp = tex::color_buffer_bpp(key.1);
+    let mut tile = vec![0u8; (64 * bpp) as usize];
+    guest.read(key.0, &mut tile);
+    let rgba = tex::decode_color_buffer(key.1, 8, 8, &tile);
+    let first = &rgba[..4];
+    rgba.chunks_exact(4).all(|p| p == first).then(|| [0, 1, 2, 3].map(|c| first[c] as f32 / 255.0))
 }
 
 impl Drop for Vk {
@@ -736,6 +1072,9 @@ impl Drop for Vk {
             let _ = self.device.device_wait_idle();
             for (_, d) in self.depths.drain() {
                 destroy_image(&self.device, d.image);
+            }
+            for (_, c) in self.colors.drain() {
+                destroy_image(&self.device, c.image);
             }
             for (_, (image, _)) in self.images.drain() {
                 destroy_image(&self.device, image);
@@ -755,10 +1094,12 @@ impl Drop for Vk {
                 self.device.destroy_buffer(b.buffer, None);
                 self.device.free_memory(b.memory, None);
             }
-            self.device.destroy_descriptor_pool(self.descriptors, None);
+            for slot in &self.slots {
+                self.device.destroy_descriptor_pool(slot.descriptors, None);
+                self.device.destroy_fence(slot.fence, None);
+            }
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);
-            self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

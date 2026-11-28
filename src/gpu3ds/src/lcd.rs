@@ -36,13 +36,27 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+fn stride_of(screen: &Screen) -> u32 {
+    let bpp = lcd_bpp(screen.format);
+    if screen.stride >= HEIGHT * bpp {
+        screen.stride
+    } else {
+        HEIGHT * bpp
+    }
+}
+
+/// the guest bytes the scan-out of a screen reads: [start, end)
+pub fn range(screen: &Screen, width: u32) -> (u32, u32) {
+    (screen.address, screen.address.saturating_add(stride_of(screen) * width))
+}
+
 /// reads a screen out of guest memory, upright (`width` = 400 top / 320 bottom)
 pub fn read_screen(guest: &dyn Guest, screen: &Screen, width: u32) -> Option<Image> {
     if screen.address == 0 {
         return None;
     }
     let bpp = lcd_bpp(screen.format);
-    let stride = if screen.stride >= HEIGHT * bpp { screen.stride } else { HEIGHT * bpp };
+    let stride = stride_of(screen);
     let mut raw = vec![0u8; (stride * width) as usize];
     guest.read(screen.address, &mut raw);
     let mut rgba = vec![0u8; (width * HEIGHT * 4) as usize];

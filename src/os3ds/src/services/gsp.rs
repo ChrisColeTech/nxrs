@@ -117,10 +117,20 @@ pub fn command(host: &Host, process: &Process3ds, tls: u32, request: &Request) -
             }
             Reply::ok()
         }
-        // one client: the right is always granted; the bus priority and the cache need no host
-        // action (the host's view of guest memory is coherent)
+        // InvalidateDataCache (address, size) precedes the CPU's read of what the GPU wrote: a
+        // GPU-resident render target over the range lands in guest memory first (3DS-W5d)
+        INVALIDATE_DATA_CACHE => {
+            if let Some(gpu) = gpu {
+                let start = virt_to_phys(request.word(0));
+                gpu.sync_read(&Phys(&process.memory), start, start.saturating_add(request.word(1)), gpu3ds::vk::WHY_CACHE);
+            }
+            Reply::ok()
+        }
+        // one client: the right is always granted; the bus priority needs no host action, and a
+        // cache flush/store needs none either (a CPU write a resident target missed is caught by
+        // its guest-byte check at the next pass)
         ACQUIRE_RIGHT | RELEASE_RIGHT | SET_AXI_CONFIG_QOS_MODE | SET_INTERNAL_PRIORITIES
-        | FLUSH_DATA_CACHE | INVALIDATE_DATA_CACHE | STORE_DATA_CACHE => Reply::ok(),
+        | FLUSH_DATA_CACHE | STORE_DATA_CACHE => Reply::ok(),
         SET_LCD_FORCE_BLACK => {
             host.say(format!("gsp: SetLcdForceBlack {}", request.word(0) & 1));
             Reply::ok()
@@ -200,9 +210,18 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
             // DMA request: source, destination, size
             (0, _) => {
                 let (source, destination, size) = (word(1), word(2), word(3).min(0x0100_0000));
+                // a GPU-resident target the copy reads or partly overwrites lands first (3DS-W5d)
+                let (src, dst) = (virt_to_phys(source), virt_to_phys(destination));
+                if let Some(gpu) = gpu {
+                    gpu.sync_read(&phys, src, src.saturating_add(size), gpu3ds::vk::WHY_DMA);
+                    gpu.before_write(&phys, dst, dst.saturating_add(size));
+                }
                 let mut bytes = vec![0u8; size as usize];
                 memory.read_bytes(source, &mut bytes);
                 memory.write_bytes(destination, &bytes);
+                if let Some(gpu) = gpu {
+                    gpu.written(dst, dst.saturating_add(size));
+                }
                 // 3DS-W5c: how much of the copy is data (textures in VRAM sampled as all zero)
                 let nonzero = bytes.iter().filter(|&&b| b != 0).count();
                 host.say(format!("gsp: GX DMA {source:#x} -> {destination:#x} ({size:#x} bytes, {nonzero} non-zero)"));
@@ -224,6 +243,9 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                 ] {
                     if start == 0 {
                         continue;
+                    }
+                    if let Some(gpu) = gpu {
+                        gpu.before_fill(&phys, virt_to_phys(start), virt_to_phys(end));
                     }
                     fill(process, start, end, value, (ctl >> 8) & 3);
                     if let Some(gpu) = gpu {

@@ -182,7 +182,7 @@ fn key(code: Vec<u32>) -> VsKey {
 #[test]
 fn vertex_program_translates_and_compiles() {
     let k = key(vec![mov(0, 0), mov(1, 1), mov(2, 2), END]);
-    let glsl = pica::vertex_glsl(&k);
+    let glsl = pica::switch_glsl(&k);
     assert!(glsl.contains("case 0: { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } pc = 1; break; }"), "{glsl}");
     assert!(glsl.contains("sem[8] = o[1].x;"));
     assert!(glsl.contains("sem[13] = o[2].y;"));
@@ -210,10 +210,41 @@ fn control_flow_and_every_alu_opcode_compile() {
     code.push((0x2D << 26) | ((n + 10) << 10));
     code.push(mov(1, 0));
     code.push(END);
-    let glsl = pica::vertex_glsl(&key(code));
+    // 3DS-W5d: the program nests, so it translates without the switch; the switch form of the
+    // same program still compiles (programs that do not nest use it)
+    let k = key(code);
+    let glsl = pica::vertex_glsl(&k);
     gpu3ds::shader::compile(&glsl, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
     assert!(glsl.contains("ivec4 li = ui(0); aL = li.y;"));
     assert!(glsl.contains("smul((v[1].xyzw), (uf(2).xyzw)) + (v[2].xyzw)"));
+    assert!(!glsl.contains("switch (pc)"), "{glsl}");
+    let body = pica::structured(&k).unwrap();
+    assert!(body.contains("if (ub(0)) {") && body.contains("} else {"), "IFU as if/else: {body}");
+    assert!(body.contains("for (int it = 0; it < 256; it++) {") && body.contains("if (it >= li.x) { break; } aL += li.z;"), "LOOP: {body}");
+    assert!(body.contains("{ break; }"), "BREAKC inside the loop: {body}");
+    assert!(body.contains("if (!((ub(0) == true))) {"), "JMPU forward as a skipped block: {body}");
+    assert!(body.ends_with("return; "), "END: {body}");
+    let switch = pica::switch_glsl(&k);
+    gpu3ds::shader::compile(&switch, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{switch}"));
+}
+
+#[test]
+fn a_program_that_does_not_nest_keeps_the_switch() {
+    // a backward JMPU (a hand-written loop) and a BREAK outside any loop do not nest
+    let back = key(vec![mov(0, 0), (0x2D << 26) | (0 << 10), END]);
+    assert!(pica::structured(&back).is_none());
+    assert!(pica::vertex_glsl(&back).contains("switch (pc)"));
+    let stray_break = key(vec![mov(0, 0), 0x20 << 26, END]);
+    assert!(pica::structured(&stray_break).is_none());
+    // an IF whose else block leaves the region of the CALL it is in
+    let leaves = key(vec![(0x24 << 26) | (2 << 10) | 2, END, (0x27 << 26) | (3 << 10) | 4, mov(0, 0), mov(1, 1), END]);
+    assert!(pica::structured(&leaves).is_none());
+    // a CALL to a subroutine: inlined at the call
+    let call = key(vec![(0x24 << 26) | (3 << 10) | 1, mov(1, 1), END, mov(0, 0)]);
+    let body = pica::structured(&call).unwrap();
+    assert!(body.starts_with("if (true) { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } } "), "{body}");
+    let glsl = pica::vertex_glsl(&call);
+    gpu3ds::shader::compile(&glsl, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
 }
 
 #[test]
@@ -323,7 +354,7 @@ fn only_reachable_instructions_are_translated_and_keyed() {
     code[10] = mov(2, 3);
     assert_eq!(pica::trim(&code, 0), a, "a change outside the reachable code keeps the key");
     assert_eq!(pica::trim(&code, 10)[10], mov(2, 3));
-    let glsl = pica::vertex_glsl(&key(code.clone()));
+    let glsl = pica::switch_glsl(&key(code.clone()));
     assert!(glsl.contains("case 3:") && !glsl.contains("case 4:") && !glsl.contains("case 10:"), "{glsl}");
 }
 
