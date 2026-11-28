@@ -450,6 +450,24 @@ function createView(j) {
   return false;
 }
 
+// WEB-W10d: the GPU subresource a colour attachment's view renders into (a format shadow is a texture of its own)
+function attKey(v) {
+  return `${v.real ? 'shadow ' + v.format : ''}|${v.tex}|${v.baseMip}|${v.baseLayer}`;
+}
+// a scratch colour target of a view's format, mip size and samples (kept for later passes of that shape)
+const scratch = new Map();
+function scratchView(v) {
+  const ti = info.get(v.tex) || {};
+  const w = Math.max(1, (ti.w || 1) >> v.baseMip), h = Math.max(1, (ti.h || 1) >> v.baseMip);
+  const k = `${v.format}|${w}|${h}|${ti.samples || 1}`;
+  let s = scratch.get(k);
+  if (!s) {
+    s = device.createTexture({ size: [w, h, 1], format: v.format, sampleCount: ti.samples || 1, usage: GPUTextureUsage.RENDER_ATTACHMENT }).createView();
+    scratch.set(k, s);
+  }
+  return s;
+}
+
 // a single-mip, single-layer 2D view of a view or texture, for render attachments
 const attViews = new Map();
 function attView(viewId) {
@@ -461,7 +479,10 @@ function attView(viewId) {
     const t = v.real || objs.get(v.tex);
     const ti = info.get(v.tex);
     const d = { format: v.format, dimension: '2d', baseMipLevel: v.baseMip, mipLevelCount: 1, aspect: v.aspect };
-    if (ti.dim !== '3d') {
+    // WEB-W10d: a slice of a 3D texture is attached through a 3D view of one mip (the slice is the attachment's
+    // depthSlice, PASS_BEGIN); a 2D view of a 3D texture is not allowed
+    if (ti.dim === '3d') d.dimension = '3d';
+    else {
       d.baseArrayLayer = v.baseLayer;
       d.arrayLayerCount = 1;
     }
@@ -552,6 +573,7 @@ function submit(p0, len) {
           const nc = u32(a);
           let q = a + 4;
           const colors = [];
+          const seen = new Map();
           passInfo = { formats: [], depth: null, samples: 1, written: [] };
           for (let i = 0; i < nc; i++) {
             const view = u32(q), resolve = u32(q + 4), clear = u32(q + 8), store = u32(q + 12), int = u32(q + 16);
@@ -560,6 +582,13 @@ function submit(p0, len) {
             if (!view) { colors.push(null); passInfo.formats.push(null); continue; }
             const vi = info.get(view);
             const c = { view: attView(view), loadOp: clear ? 'clear' : 'load', storeOp: store ? 'store' : 'discard' };
+            // WEB-W10d: one subresource attached twice (Vulkan leaves it to the draws' write masks; WebGPU refuses the
+            // pass): the later slot draws into a scratch texture of its format and size, the earlier one keeps it
+            const dup = vi && attKey(vi);
+            if (dup && seen.has(dup)) {
+              c.view = scratchView(vi);
+              once('dupatt' + vi.format, `texture ${vi.tex} (${vi.format}) attached as colour ${seen.get(dup)} and ${i} of one pass: colour ${i} draws into a scratch texture`);
+            } else if (dup) seen.set(dup, i);
             if (store) passInfo.written.push(view);
             if (resolve) passInfo.written.push(resolve);
             if (vi && info.get(vi.tex)?.dim === '3d') c.depthSlice = vi.baseLayer;
@@ -915,6 +944,11 @@ const BITS = {
   rgb10a2unorm: ['f32', 'dot(vec4u(round(clamp(v, vec4f(0.0), vec4f(1.0)) * vec4f(1023.0, 1023.0, 1023.0, 3.0))), vec4u(1u, 1024u, 1048576u, 1073741824u))',
     'vec4f(vec4u(b & 1023u, (b >> 10u) & 1023u, (b >> 20u) & 1023u, b >> 30u)) / vec4f(1023.0, 1023.0, 1023.0, 3.0)'],
   r32float: ['f32', 'bitcast<u32>(v.x)', 'vec4f(bitcast<f32>(b), 0.0, 0.0, 1.0)'],
+  // WEB-W10d (MK8D views an rgb10a2unorm target as rg11b10ufloat): the unsigned 11/11/10-bit floats are a half
+  // float's exponent and top mantissa bits, so they pass through pack2x16float / unpack2x16float exactly
+  rg11b10ufloat: ['f32',
+    '(((pack2x16float(vec2f(max(v.x, 0.0), 0.0)) & 32767u) >> 4u) | (((pack2x16float(vec2f(max(v.y, 0.0), 0.0)) & 32767u) >> 4u) << 11u) | (((pack2x16float(vec2f(max(v.z, 0.0), 0.0)) & 32767u) >> 5u) << 22u))',
+    'vec4f(unpack2x16float(((b & 2047u) << 4u) | (((b >> 11u) & 2047u) << 20u)), unpack2x16float(((b >> 22u) & 1023u) << 5u).x, 1.0)'],
   rg16float: ['f32', 'pack2x16float(v.xy)', 'vec4f(unpack2x16float(b), 0.0, 1.0)'],
   r32uint: ['u32', 'v.x', 'vec4u(b, 0u, 0u, 1u)'],
   r32sint: ['i32', 'bitcast<u32>(v.x)', 'vec4i(bitcast<i32>(b), 0, 0, 1)'],
@@ -1164,12 +1198,19 @@ struct U { c: vec4f, ci: vec4i, cu: vec4u, d: f32 }
 @fragment fn fu() -> @location(0) vec4u { return u.cu; }
 @fragment fn fd() {}
 `;
-let clearModule = null;
+const clearModules = new Map(); // output location -> module
 const clearPipes = new Map();
 function clearRect(pass, pi, a) {
   const att = u32(a), x = i32(a + 4), y = i32(a + 8), w = u32(a + 12), h = u32(a + 16);
-  if (!clearModule) clearModule = device.createShaderModule({ code: CLEAR_WGSL });
   const depthClear = att === 0xff;
+  // WEB-W10d: the fragment's output goes to the cleared attachment's location (a target with a non-zero write mask
+  // needs an output there; colour 1+ was cleared through location 0, an invalid pipeline and command buffer)
+  const loc = depthClear ? 0 : att;
+  let clearModule = clearModules.get(loc);
+  if (!clearModule) {
+    clearModule = device.createShaderModule({ code: CLEAR_WGSL.replaceAll('@location(0)', `@location(${loc})`) });
+    clearModules.set(loc, clearModule);
+  }
   const fmt = depthClear ? pi.depth : pi.formats[att];
   if (!fmt) return;
   const key = JSON.stringify([pi.formats, pi.depth, pi.samples, att, depthClear ? u32(a + 20) : 0]);

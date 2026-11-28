@@ -700,6 +700,23 @@ fn worker(d: Arc<Dec>) {
     loop {
         let mut st = d.st.lock().unwrap();
         while !st.work && st.reset.is_none() && !st.quit {
+            // the web's H.264 decoder is asynchronous: pictures owed for units already sent are collected every
+            // few ms (natively nothing is owed: they come out while the next unit goes in)
+            if let Codec::Avc(a) = &mut codec {
+                if a.owed() {
+                    st = d.cv.wait_timeout(st, Duration::from_millis(4)).unwrap().0;
+                    if st.work || st.reset.is_some() || st.quit {
+                        break;
+                    }
+                    drop(st);
+                    a.poll();
+                    st = d.st.lock().unwrap();
+                    if !a.out.is_empty() {
+                        st.work = true;
+                    }
+                    continue;
+                }
+            }
             st = d.cv.wait(st).unwrap();
         }
         if st.quit {
@@ -736,6 +753,9 @@ fn worker(d: Arc<Dec>) {
                             .unwrap_or(&"?"),
                         match d.ty {
                             T_VP9 | T_VP8 => format!("libvpx {}", vpx::version()),
+                            #[cfg(target_os = "emscripten")]
+                            T_AVC | T_AAC => mf::version(),
+                            #[cfg(not(target_os = "emscripten"))]
                             T_AVC | T_AAC => "Media Foundation".into(),
                             _ => "lewton".into(),
                         }

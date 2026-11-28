@@ -13,7 +13,9 @@ pub mod ff;
 pub use ff as mf;
 #[cfg(windows)]
 pub mod mf;
-// the web: the browser's WebCodecs, under the same name (not wired yet: the decoders refuse to open, with the reason)
+pub mod annexb;
+// the web: the browser's WebCodecs (H.264 in the page's media worker; AAC not wired: it refuses to open, with the
+// reason), under the same name
 #[cfg(target_os = "emscripten")]
 pub mod webcodec;
 #[cfg(target_os = "emscripten")]

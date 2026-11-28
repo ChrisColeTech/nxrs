@@ -13,6 +13,12 @@ addToLibrary({
   nxweb_audio_publish: (ring, frames) => {
     Module['nxrsHost'].audio(wasmMemory, Number(ring), frames);
   },
+  // WEB-W10d: the movie decoders' slots, to the media worker (WebCodecs)
+  nxweb_media_start__proxy: 'sync',
+  nxweb_media_start__sig: 'vp',
+  nxweb_media_start: (table) => {
+    Module['nxrsHost'].media(wasmMemory, Number(table));
+  },
   nxweb_input_publish__proxy: 'sync',
   nxweb_input_publish__sig: 'vpi',
   nxweb_input_publish: (block, words) => {
