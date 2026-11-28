@@ -409,6 +409,19 @@ steps = ["wait 40", "shot boot", "press A ; 8 * 7", "wait 3", "shot character se
          "wait 100", "shot results", "wait 60", "shot second fight", "wait 60", "shot second fight later",
          "wait 60", "shot second fight end"]
 
+[sonic3ds]
+title = "Sonic Generations"
+about = "3DS: logos, title, Start, main menu, A on Play Game, the Green Hill ACT 1 load"
+# A 3DS title (front3ds): shots are both screens stacked (400x480). Timings from 3DS-W5b's harness runs (title
+# ~65 s, menu after Start + the Mii data / save ~20-40 s later, Play Game -> the Green Hill card); Plus is the
+# 3DS Start, A is A. Run on the second GPU: --env NXGFX_GPU=1.
+seconds = 320
+window = [100, 300]
+fps = 60
+steps = ["wait 20", "shot logos", "wait 25", "shot logos later", "wait 30", "shot title", "press Plus ; 5",
+         "shot start", "wait 40", "shot menu", "wait 15", "shot menu later", "press A ; 5", "shot play game",
+         "wait 40", "shot loading", "wait 60", "shot green hill", "wait 60", "shot end"]
+
 [smoke]
 title = "Super Mario Bros Wonders"
 about = "any title (use --exe): boot, two pictures"

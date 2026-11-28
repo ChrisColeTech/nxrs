@@ -313,6 +313,15 @@ saves/audio/io workers are untouched.
 
 ## 7. Pipeline
 
+**Status (3DS-RUN, 2026-11-28): the native lane is built.** `build_3ds` compiles the generated C at the 3DS
+flags (`cc::GEN3DS_FLAGS`), links `<name>_code.dll` with `nxfront3ds.lib` (`cc::find_engine3ds`,
+`NXRS_ENGINE3DS_LIB`) and a generated `nxrs_game_main` -> `nxfront3ds_main`, and the unchanged loader `<name>.exe`.
+`nxfront3ds.lib` is one staticlib crate, `src/front3ds` (front + os3ds + gpu3ds + runtime3ds): two Rust staticlibs
+cannot share a link, so "runtime3ds/os3ds/gpu3ds build as staticlibs" below became one library. The code tables are
+read from the DLL's own exports (`Library::open_self`). Not built yet: `profile.rs` `find3ds` (no per-title 3DS
+profile is needed so far), the web lane (3DS-W7), the `ds_layout` ini setting (stacked only). See
+`docs/waves/3DS-RUN.md`.
+
 `nxrs-build build game.3ds` and `... --target web` — the exact changes:
 
 - **`src/cli/src/main.rs`**: doc-comment and help text name the new inputs (`.3ds .cia .cxi`); `doctor` gains a

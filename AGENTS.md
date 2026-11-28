@@ -28,6 +28,14 @@ held-back writes, red lines: counts per run/window and what happened in the 5 s 
 (a scenario's `[<name>.checks]` shots against `scripts/checkpoints.json`; **OFF-ROUTE** means the FPS is invalid)
 and, with `--faults`, the frames the engine captured at each anomaly or one-frame white/black flash.
 
+**3DS titles run the same way (3DS-RUN, 2026-11-28):** `nxrs-build build <game>.3ds` links `<name>.exe` +
+`<name>_code.dll` with `nxfront3ds.lib` (`cargo build --release -p front3ds`, beside nxrs-build) into the library
+entry's build folder; the exe has the front end's window (both screens stacked), keyboard/pads, control pipe,
+`run.log` and metrics. `py scripts/play.py sonic3ds --env NXGFX_GPU=1`: shots are both screens (400x480); `press
+Plus` is Start; `touch x y` is on the bottom screen (320x240); the anomaly table adds `gap`, `gap-answers`,
+`interp`, `missing-stage` and `3ds guest fault` lines. `boot3ds_os` stays a developer tool (probes, headless
+captures), not the way 3DS titles are tested.
+
 ```powershell
 py scripts/play.py --list                 # scenarios and their library titles
 py scripts/play.py wonder                 # run, then read report.md and sheet-*.png
