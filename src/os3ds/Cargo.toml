@@ -22,3 +22,15 @@ gpu3ds = { path = "../gpu3ds" }
 nxos = { package = "os", path = "../os" }
 # the harness writes the captured frames and the contact sheet
 png = "0.18"
+# cfg GenHashConsoleUnique (SHA-256, as the console computes it)
+sha2 = "0.10"
+
+# the harness's opt-in window (`boot3ds_os --window`, 3DS-W5b): Win32 + a GDI blit
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader",
+] }

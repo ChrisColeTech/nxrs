@@ -35,6 +35,107 @@ fn arm_data_processing() {
     assert_eq!(machine.ctx.z, 0);
 }
 
+/// 3DS-W5b: data processing with an immediate whose bits[7:4] look like the multiply/swap
+/// (1001) or extra load/store (1x11, 11x1) patterns; those spaces are bit 25 = 0 only. Sonic's
+/// GSP queue pop at 0x46DCC8 (`bic r1, r1, #0xFF`) was refused before the fix and its thread
+/// re-entered the interpreter at that pc 16M times.
+#[test]
+fn arm_immediates_are_not_the_extra_load_store_space() {
+    let mut machine = setup();
+    run_arm(
+        &mut machine,
+        &[
+            0xE3E0_1000, // mvn r1, #0              ; 0xFFFFFFFF
+            0xE3C1_10FF, // bic r1, r1, #0xFF        ; 0xFFFFFF00
+            0xE3A0_20FF, // mov r2, #0xFF
+            0xE202_3099, // and r3, r2, #0x99        ; bits[7:4] = 1001
+            0xE382_40BB, // orr r4, r2, #0xBB        ; 1011
+            0xE222_50DD, // eor r5, r2, #0xDD        ; 1101
+            0xE12F_FF1E, // bx lr
+        ],
+    );
+    assert_eq!(machine.ctx.r[1], 0xFFFF_FF00);
+    assert_eq!(machine.ctx.r[3], 0x99);
+    assert_eq!(machine.ctx.r[4], 0xFF);
+    assert_eq!(machine.ctx.r[5], 0x22);
+}
+
+/// 3DS-W5b: register-offset loads with any shift (an odd LSL amount and an LSR were refused:
+/// the gate was bits[7:4] == 0000) and a load into pc (`ldr pc, [sp], #4`, refused before)
+#[test]
+fn arm_shifted_register_loads_and_a_pop_into_pc() {
+    let mut machine = setup();
+    run_arm(
+        &mut machine,
+        &[
+            0xE3A0_1004, // mov r1, #4
+            0xE3A0_2055, // mov r2, #0x55
+            0xE580_2008, // str r2, [r0, #8]
+            0xE3A0_5066, // mov r5, #0x66
+            0xE580_5010, // str r5, [r0, #16]
+            0xE790_3081, // ldr r3, [r0, r1, lsl #1]   ; [r0 + 8]
+            0xE790_4101, // ldr r4, [r0, r1, lsl #2]   ; [r0 + 16]
+            0xE3A0_7020, // mov r7, #32
+            0xE790_6127, // ldr r6, [r0, r7, lsr #2]   ; [r0 + 8]
+            0xE52D_E004, // str lr, [sp, #-4]!
+            0xE49D_F004, // ldr pc, [sp], #4           ; returns
+        ],
+    );
+    assert_eq!(machine.ctx.r[3], 0x55);
+    assert_eq!(machine.ctx.r[4], 0x66);
+    assert_eq!(machine.ctx.r[6], 0x55);
+    assert_eq!(machine.ctx.r[13], STACK_TOP, "the pop wrote sp back");
+}
+
+/// 3DS-W5b: TST and TEQ set flags only. They wrote their result into Rd (0000 = r0), so
+/// Sonic's CGFX setup (`teq r7, #1` at 0x27EE00) lost its table pointer whenever a slice resumed
+/// mid-block in the interpreter.
+#[test]
+fn arm_tst_and_teq_write_no_register() {
+    let mut machine = setup();
+    run_arm(
+        &mut machine,
+        &[
+            0xE3A0_7000, // mov r7, #0
+            0xE337_0001, // teq r7, #1       ; Z = 0
+            0xE311_0101, // tst r1, #0x40000000
+            0xE137_0007, // teq r7, r7       ; Z = 1
+            0xE12F_FF1E, // bx lr
+        ],
+    );
+    assert_eq!(machine.ctx.r[0], HEAP, "r0 untouched");
+    assert_eq!(machine.ctx.z, 1);
+}
+
+/// 3DS-W5b: an immediate LSR #0 / ASR #0 is a shift by 32 (it was taken for a shift by 1), in
+/// data processing, in register-offset addressing and in Thumb
+#[test]
+fn shifts_by_immediate_zero_mean_thirty_two() {
+    let mut machine = setup();
+    run_arm(
+        &mut machine,
+        &[
+            0xE3A0_1102, // mov r1, #0x80000000
+            0xE1B0_2021, // movs r2, r1, lsr #32    ; 0, carry = bit 31
+            0xE1A0_3041, // mov r3, r1, asr #32     ; 0xFFFFFFFF
+            0xE3A0_5055, // mov r5, #0x55
+            0xE580_5000, // str r5, [r0]
+            0xE790_4021, // ldr r4, [r0, r1, lsr #32] ; offset 0
+            0xE12F_FF1E, // bx lr
+        ],
+    );
+    assert_eq!(machine.ctx.r[2], 0);
+    assert_eq!(machine.ctx.c, 1, "the carry out is bit 31");
+    assert_eq!(machine.ctx.r[3], 0xFFFF_FFFF);
+    assert_eq!(machine.ctx.r[4], 0x55);
+    let mut machine = setup();
+    machine.ctx.r[1] = 0x8000_0000;
+    // lsrs r2, r1, #32 ; asrs r3, r1, #32 ; bx lr  (Thumb: imm5 = 0)
+    run_thumb(&mut machine, &[0x080A, 0x100B, 0x4770]);
+    assert_eq!(machine.ctx.r[2], 0);
+    assert_eq!(machine.ctx.r[3], 0xFFFF_FFFF);
+}
+
 /// shifts: immediate forms with carry outs, register-controlled amounts, rrx
 #[test]
 fn arm_shifts_and_carry() {

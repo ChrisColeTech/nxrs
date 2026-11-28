@@ -8,6 +8,7 @@ use runtime3ds::Process3ds;
 
 pub const GET_CONFIG_INFO_BLK2: u32 = 0x0001;
 pub const SECURE_INFO_GET_REGION: u32 = 0x0002;
+pub const GEN_HASH_CONSOLE_UNIQUE: u32 = 0x0003;
 pub const GET_SYSTEM_MODEL: u32 = 0x0005;
 pub const GET_MODEL_NINTENDO_2DS: u32 = 0x0006;
 pub const TRANSLATE_COUNTRY_INFO: u32 = 0x0008;
@@ -34,6 +35,22 @@ pub const MODEL: u8 = 0;
 pub const COUNTRY_USA: u8 = 49;
 /// English (3dbrew `Config Savegame` block 0x000A0002)
 pub const LANGUAGE_ENGLISH: u8 = 1;
+
+/// this install's console unique ID (block 0x00090001): Azahar's format, a 32-bit random value in
+/// the low word and 0x00010000 above it (`GenerateConsoleUniqueId`)
+pub const CONSOLE_UNIQUE_ID: u64 = 0x0001_0000_4E58_5253;
+
+/// CFG GenHashConsoleUnique (3dbrew 0x00030040, Azahar `cfg.cpp`): SHA-256 over the console
+/// unique ID (8 bytes) and the 20-bit salt, the last 8 bytes of the digest as (low, high)
+pub fn hash_console_unique(salt: u32) -> (u32, u32) {
+    use sha2::Digest;
+    let mut buffer = [0u8; 12];
+    buffer[..8].copy_from_slice(&CONSOLE_UNIQUE_ID.to_le_bytes());
+    buffer[8..].copy_from_slice(&(salt & 0x000F_FFFF).to_le_bytes());
+    let digest = sha2::Sha256::digest(buffer);
+    let word = |at: usize| u32::from_le_bytes(digest[at..at + 4].try_into().unwrap());
+    (word(24), word(28))
+}
 
 /// a config-savegame block (3dbrew `Config Savegame`), as a fresh USA/English Old 3DS keeps it;
 /// `None` for a block this host does not hold
@@ -73,6 +90,10 @@ pub fn block(block_id: u32) -> Option<Vec<u8>> {
         0x000D_0000 => vec![0, 0, 1, 0],
         // system model: Old 3DS
         0x000F_0004 => vec![MODEL, 0, 0, 0],
+        // console unique ID 2 (3dbrew `Config Savegame` 0x00090001): this install's console
+        // identity. A real console's is random per unit (Azahar generates one at first boot);
+        // this host keeps one fixed value so per-console hashes stay stable across runs.
+        0x0009_0001 => CONSOLE_UNIQUE_ID.to_le_bytes().to_vec(),
         _ => return None,
     })
 }
@@ -93,6 +114,11 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             process.memory.write_bytes(output, &bytes);
             host.say(format!("cfg: block {block_id:#010x}, {size} bytes -> {output:#x}"));
             Reply::new(vec![R_OK, request.translated.first().copied().unwrap_or(0), output], 2)
+        }
+        GEN_HASH_CONSOLE_UNIQUE => {
+            let (low, high) = hash_console_unique(request.word(0));
+            host.say(format!("cfg: GenHashConsoleUnique salt {:#x}", request.word(0) & 0x000F_FFFF));
+            Reply::new(vec![R_OK, low, high], 0)
         }
         SET_CONFIG_INFO_BLK4 | UPDATE_CONFIG_NAND_SAVEGAME => {
             host.gap(format!("cfg: command {:#06x} (config write) refused: the config is read-only headless", request.cmd));
@@ -121,5 +147,29 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             host.gap(format!("cfg: command {other:#010x} not implemented"));
             Reply::err(R_INVALID_CMD)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 3DS-W5b: the console-unique hash is SHA-256(console id LE ++ 20-bit salt LE), its last 8
+    /// bytes; stable for a salt, the salt masked to 20 bits, different salts differ
+    #[test]
+    fn the_console_unique_hash_follows_the_salt() {
+        use sha2::Digest;
+        let mut buffer = [0u8; 12];
+        buffer[..8].copy_from_slice(&CONSOLE_UNIQUE_ID.to_le_bytes());
+        buffer[8..].copy_from_slice(&0x62300u32.to_le_bytes());
+        let digest = sha2::Sha256::digest(buffer);
+        let expected = (
+            u32::from_le_bytes(digest[24..28].try_into().unwrap()),
+            u32::from_le_bytes(digest[28..32].try_into().unwrap()),
+        );
+        assert_eq!(hash_console_unique(0x62300), expected);
+        assert_eq!(hash_console_unique(0xFFF6_2300), expected, "the salt is 20 bits");
+        assert_ne!(hash_console_unique(0x62301), expected);
+        assert_eq!(block(0x0009_0001).unwrap().len(), 8);
     }
 }

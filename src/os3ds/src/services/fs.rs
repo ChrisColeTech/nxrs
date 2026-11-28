@@ -26,6 +26,7 @@ pub const CREATE_DIRECTORY: u32 = 0x0809;
 pub const RENAME_DIRECTORY: u32 = 0x080A;
 pub const OPEN_DIRECTORY: u32 = 0x080B;
 pub const OPEN_ARCHIVE: u32 = 0x080C;
+pub const CONTROL_ARCHIVE: u32 = 0x080D;
 pub const CLOSE_ARCHIVE: u32 = 0x080E;
 pub const GET_FREE_BYTES: u32 = 0x0812;
 pub const GET_SDMC_ARCHIVE_RESOURCE: u32 = 0x0814;
@@ -217,6 +218,24 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             drop(state);
             host.say(format!("fs: OpenArchive id {kind:#x} {path:?} -> {handle:#x}"));
             Reply::new(vec![R_OK, handle, 0], 0)
+        }
+        CONTROL_ARCHIVE => {
+            // 3dbrew FS:ControlArchive (0x080D0144): archive handle (u64), action, input size,
+            // output size; action 0 commits the save data. Every save write here lands in the
+            // host file when it is made (FILE_WRITE), so a commit has nothing left to write.
+            let (handle, action) = (request.word(0), request.word(2));
+            let known = host.state.lock().unwrap().archives.contains_key(&handle);
+            match (known, action) {
+                (true, 0) => {
+                    host.say(format!("fs: ControlArchive {handle:#x} commit (writes already on disk)"));
+                    Reply::ok()
+                }
+                (false, _) => Reply::err(R_INVALID_ARCHIVE),
+                (true, other) => {
+                    host.gap(format!("fs: ControlArchive action {other} not implemented"));
+                    Reply::err(R_INVALID_CMD)
+                }
+            }
         }
         CLOSE_ARCHIVE => {
             let handle = request.word(0);
@@ -439,6 +458,11 @@ pub fn file_command(
             }
             let chunk = file.source.read(offset, size);
             process.memory.write_bytes(buffer, &chunk);
+            // 3DS-W5b: the reads are named (bounded) so loaded data can be traced to its bytes
+            static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+                host.say(format!("fs: read file {id:#x} offset {offset:#x} size {size:#x} -> {buffer:#x} ({} bytes)", chunk.len()));
+            }
             Reply::new(vec![R_OK, chunk.len() as u32], 0)
         }
         FILE_WRITE => {

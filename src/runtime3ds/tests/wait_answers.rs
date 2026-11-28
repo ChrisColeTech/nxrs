@@ -36,7 +36,9 @@ fn record(case: &'static str, ctx: &Context) {
     ANSWERS.lock().unwrap().push((case, ctx.r[0], ctx.r[1]));
 }
 
-/// WaitSynchronizationN(handles, waitAll = 0, ns)
+/// WaitSynchronizationN(handles, waitAll = 0, ns) in the kernel ABI (3dbrew `SVC` 0x25: r0
+/// timeout low, r1 handles, r2 count, r3 waitAll, r4 timeout high). r5 carries garbage, as the
+/// title's wrapper leaves it, so a host that reads the timeout from r4/r5 is caught.
 fn wait_n(ctx: *mut Context, handles: &[u32], ns: u64) {
     let context = unsafe { &mut *ctx };
     for (i, handle) in handles.iter().enumerate() {
@@ -44,11 +46,12 @@ fn wait_n(ctx: *mut Context, handles: &[u32], ns: u64) {
         let bytes = handle.to_le_bytes();
         MEMORY.get().unwrap().write_bytes(at, &bytes);
     }
+    context.r[0] = ns as u32;
     context.r[1] = HANDLES;
     context.r[2] = handles.len() as u32;
     context.r[3] = 0;
-    context.r[4] = ns as u32;
-    context.r[5] = (ns >> 32) as u32;
+    context.r[4] = (ns >> 32) as u32;
+    context.r[5] = 0;
     svc(ctx, 0x25);
 }
 
@@ -115,9 +118,10 @@ unsafe extern "C" fn main_entry(ctx: *mut Context) -> u32 {
 unsafe extern "C" fn child_entry(ctx: *mut Context) -> u32 {
     let context = unsafe { &mut *ctx };
     let event = context.r[0];
-    // sleep so the main thread is parked when the signal lands (5 s guest = 50 ms host)
-    context.r[0] = 5_000_000_000u64 as u32;
-    context.r[1] = (5_000_000_000u64 >> 32) as u32;
+    // sleep so the main thread is parked when the signal lands (guest ns are host ns: 80 ms,
+    // longer than the 4.3 s / 100 a misread infinite timeout used to give)
+    context.r[0] = 80_000_000;
+    context.r[1] = 0;
     svc(ctx, 0x0A);
     context.r[0] = event;
     svc(ctx, 0x18);

@@ -195,6 +195,7 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
     for _ in 0..total {
         let at = queue + 0x20 + index * 0x20;
         let word = |i: u32| memory.read32(at + 4 * i);
+        let began = std::time::Instant::now();
         match (word(0) & 0xFF, gpu) {
             // DMA request: source, destination, size
             (0, _) => {
@@ -257,6 +258,14 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                     _ => "an unknown GX command",
                 };
                 host.gap(format!("gsp: GX {name} ({id}) not executed (no GPU in this run)"));
+            }
+        }
+        // 3DS-W5b: a GX command that holds the calling guest thread for long is named (bounded)
+        let took = began.elapsed();
+        if took.as_millis() >= 4 {
+            static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                host.say(format!("gsp: GX command {} took {} ms", word(0) & 0xFF, took.as_millis()));
             }
         }
         index = (index + 1) % QUEUE_COMMANDS;

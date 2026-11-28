@@ -29,30 +29,71 @@ impl Scheduler for NoScheduler {}
 /// "switching guest threads only means switching what is in the context" both assume one guest
 /// thread runs at a time. A guest thread holds the core while it runs a slice and gives it back
 /// between slices and while it is parked; turns are taken in arrival order (a ticket lock), so a
-/// thread woken by an interrupt (the DSP's audio frame) waits at most one slice per runnable
-/// thread. Without it, two host threads both won a `strex` on Sonic's locks and corrupted its
-/// heap (zeroed GSP/APT event handles, a two-node list cycle, jumps below the text base).
+/// thread woken by an interrupt (the DSP's audio frame) waits at most one slice. Without it, two
+/// host threads both won a `strex` on Sonic's locks and corrupted its heap (zeroed GSP/APT event
+/// handles, a two-node list cycle, jumps below the text base).
+///
+/// 3DS-W5b: turns are handed out the way the 3DS kernel schedules the application core
+/// (3dbrew `Multi-threading`, Azahar `ThreadManager::PopNextReadyThread`): the ready thread with
+/// the highest priority (the lowest number, 0x00..0x3F) runs; threads of one priority take turns
+/// in the order they became ready. A running thread keeps the core between its slices until a
+/// thread of the same or a higher priority is waiting for it (`contended`), so a woken
+/// high-priority thread (the audio thread) preempts at the next slice boundary and a busy
+/// low-priority one never delays it by more than that slice.
 #[derive(Default)]
 pub struct Core {
-    turns: Mutex<(u64, u64)>, // (next ticket, now serving)
+    state: Mutex<CoreState>,
     cv: Condvar,
 }
 
+#[derive(Default)]
+struct CoreState {
+    /// a thread runs on the core
+    held: bool,
+    /// the next arrival number (round-robin order within a priority)
+    next: u64,
+    /// the threads waiting for the core: (priority, arrival)
+    ready: Vec<(i32, u64)>,
+}
+
+impl CoreState {
+    /// the waiter that runs next: the lowest (priority, arrival)
+    fn best(&self) -> Option<(i32, u64)> {
+        self.ready.iter().copied().min()
+    }
+}
+
 impl Core {
-    pub fn acquire(&self) {
-        let mut turns = self.turns.lock().unwrap();
-        let mine = turns.0;
-        turns.0 += 1;
-        while turns.1 != mine {
-            turns = self.cv.wait(turns).unwrap();
+    /// waits until this thread (of `priority`) is the best ready thread and the core is free,
+    /// then holds it
+    pub fn acquire(&self, priority: i32) {
+        let mut state = self.state.lock().unwrap();
+        let mine = (priority, state.next);
+        state.next += 1;
+        state.ready.push(mine);
+        while state.held || state.best() != Some(mine) {
+            state = self.cv.wait(state).unwrap();
         }
+        state.ready.retain(|&entry| entry != mine);
+        state.held = true;
     }
 
     pub fn release(&self) {
-        let mut turns = self.turns.lock().unwrap();
-        turns.1 += 1;
-        drop(turns);
+        let mut state = self.state.lock().unwrap();
+        state.held = false;
+        drop(state);
         self.cv.notify_all();
+    }
+
+    /// does a thread of the same or a higher priority than `priority` wait for the core (the
+    /// running thread then gives its turn up at the slice boundary)
+    pub fn contended(&self, priority: i32) -> bool {
+        self.state.lock().unwrap().ready.iter().any(|&(waiting, _)| waiting <= priority)
+    }
+
+    /// the threads waiting for the core right now
+    pub fn waiting(&self) -> usize {
+        self.state.lock().unwrap().ready.len()
     }
 }
 
@@ -243,4 +284,72 @@ pub type WakeGate = Arc<(Mutex<bool>, Condvar)>;
 /// a plain gate a waiter sleeps on (the boot uses one to wait for the boot to end)
 pub fn gate() -> WakeGate {
     Arc::new((Mutex::new(false), Condvar::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// waits until `n` threads queue for the core
+    fn until_waiting(core: &Core, n: usize) {
+        let began = std::time::Instant::now();
+        while core.waiting() < n {
+            assert!(began.elapsed().as_secs() < 5, "threads never queued");
+            std::thread::yield_now();
+        }
+    }
+
+    /// the core goes to the highest priority (lowest number) first, then by arrival within one
+    /// priority, not first-come first-served
+    #[test]
+    fn the_core_is_handed_out_by_priority_then_arrival() {
+        let core = Arc::new(Core::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        core.acquire(0x10);
+        let mut joins = Vec::new();
+        for (n, priority) in [(0, 0x30), (1, 0x20), (2, 0x30), (3, 0x18)] {
+            let (mine, order) = (Arc::clone(&core), Arc::clone(&order));
+            joins.push(std::thread::spawn(move || {
+                mine.acquire(priority);
+                order.lock().unwrap().push(n);
+                mine.release();
+            }));
+            until_waiting(&core, n + 1);
+        }
+        core.release();
+        for join in joins {
+            join.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![3, 1, 0, 2]);
+    }
+
+    /// a running thread gives its turn up only to the same or a higher priority
+    #[test]
+    fn contention_counts_only_equal_or_higher_priorities() {
+        let core = Arc::new(Core::default());
+        core.acquire(0x20);
+        assert!(!core.contended(0x20));
+        let low = {
+            let core = Arc::clone(&core);
+            std::thread::spawn(move || {
+                core.acquire(0x30);
+                core.release();
+            })
+        };
+        until_waiting(&core, 1);
+        assert!(!core.contended(0x20), "a lower priority does not preempt");
+        let high = {
+            let core = Arc::clone(&core);
+            std::thread::spawn(move || {
+                core.acquire(0x18);
+                core.release();
+            })
+        };
+        until_waiting(&core, 2);
+        assert!(core.contended(0x20), "a higher priority does");
+        core.release();
+        low.join().unwrap();
+        high.join().unwrap();
+        assert_eq!(core.waiting(), 0);
+    }
 }

@@ -79,13 +79,17 @@ fn unconditional(ctx: &mut Context, address: u32, opcode: u32, log: &mut dyn Mis
 
 /// the groups that decode below the data-processing ones
 fn special_or_data(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32, log: &mut dyn MissLog, _svc: SvcSink) -> Step {
-    if opcode >> 4 & 0xF == 0x9 {
+    // 3DS-W5b: the multiply/swap/exclusive and extra load/store spaces are bit 25 = 0 only
+    // (ARM ARM v6 A3.1); with bit 25 set bits[7:4] are the immediate's, so `BIC r1, r1, #0xFF`
+    // (Sonic's GSP queue pop at 0x46DCC8) was taken for a halfword transfer and refused forever
+    let immediate = opcode >> 25 & 1 != 0;
+    if !immediate && opcode >> 4 & 0xF == 0x9 {
         return exchange_group(ctx, mem, address, opcode, log);
     }
     // the extra load/store forms (halfword, signed byte/halfword, LDRD/STRD) live in this
     // group too: bits[7:4] = 1xx1 below the exchange pattern
     let bits74 = opcode >> 4 & 0xF;
-    if bits74 & 0b1001 == 0b1001 && bits74 & 0b0110 != 0 {
+    if !immediate && bits74 & 0b1001 == 0b1001 && bits74 & 0b0110 != 0 {
         return media_or_extend(ctx, mem, address, opcode, log);
     }
     // MRS rd, cpsr: cond 0001 0000 rd 0000 0000 1111 0000
@@ -297,10 +301,14 @@ fn data_processing(ctx: &mut Context, address: u32, opcode: u32, log: &mut dyn M
             }
         } else {
             let amount = opcode >> 7 & 0x1F;
+            // 3DS-W5b: LSR #0 and ASR #0 encode a shift by 32 (ARM ARM A5.1.7/A5.1.9); this
+            // took them for 1, and Sonic's CRILAYLA bit reader (`lsr rX, rY, #32` forms)
+            // decompressed garbage whenever a slice resumed in the interpreter
+            let wide = if amount == 0 { 32 } else { amount };
             match opcode >> 5 & 3 {
                 0 => Shift { kind: ShiftKind::Lsl, amount, by_register: false },
-                1 => Shift { kind: ShiftKind::Lsr, amount: amount.max(1), by_register: false },
-                2 => Shift { kind: ShiftKind::Asr, amount: amount.max(1), by_register: false },
+                1 => Shift { kind: ShiftKind::Lsr, amount: wide, by_register: false },
+                2 => Shift { kind: ShiftKind::Asr, amount: wide, by_register: false },
                 _ if amount == 0 => Shift { kind: ShiftKind::Rrx, amount: 0, by_register: false },
                 _ => Shift { kind: ShiftKind::Ror, amount, by_register: false },
             }
@@ -448,6 +456,14 @@ fn data_processing(ctx: &mut Context, address: u32, opcode: u32, log: &mut dyn M
             }
         }
     }
+    if matches!(opcode_name, 0x8 | 0x9) {
+        // 3DS-W5b: TST and TEQ only set flags; they wrote their result into Rd (encoded 0000),
+        // so `teq r7, #1` at Sonic's 0x27EE00 set r0 = 1 whenever a slice resumed mid-block in
+        // the interpreter, and the CGFX setup loop then walked from address 1 to its table end
+        // (85M faulting reads, stores through garbage pointers)
+        ctx.r[15] = address + 4;
+        return Step::Next;
+    }
     if rd == 15 {
         // a plain write to pc stays in ARM state, word aligned
         ctx.r[15] = result & !3;
@@ -500,8 +516,18 @@ fn transfer_word_byte(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32
 
     if load {
         if rd == 15 {
-            log.miss(address, opcode, "a load into pc");
-            return Step::Unsupported;
+            if byte {
+                log.miss(address, opcode, "a byte load into pc");
+                return Step::Unsupported;
+            }
+            // 3DS-W5b: `ldr pc, [sp], #4` (a one-register pop) and `ldr pc, [rn, rm, lsl #2]`
+            // (a jump table) were refused; ARMv5+ interworking on bit 0
+            let value = mem.read32(target);
+            if writeback || !pre_index {
+                ctx.r[rn] = offset_address;
+            }
+            jump_arm(ctx, value);
+            return Step::Taken;
         }
         ctx.r[rd] = if byte { mem.read8(target) as u32 } else { mem.read32(target) };
     } else if byte {
@@ -529,10 +555,12 @@ fn register_transfer_word_byte(ctx: &mut Context, mem: &Memory, address: u32, op
     let rm = (opcode & 0xF) as usize;
     let value = reg_read(ctx, rm, address, false);
     let amount = opcode >> 7 & 0x1F;
+    // LSR #0 / ASR #0 encode 32 (as in data processing)
+    let wide = if amount == 0 { 32 } else { amount };
     let shift = match opcode >> 5 & 3 {
         0 => Shift { kind: ShiftKind::Lsl, amount, by_register: false },
-        1 => Shift { kind: ShiftKind::Lsr, amount: amount.max(1), by_register: false },
-        2 => Shift { kind: ShiftKind::Asr, amount: amount.max(1), by_register: false },
+        1 => Shift { kind: ShiftKind::Lsr, amount: wide, by_register: false },
+        2 => Shift { kind: ShiftKind::Asr, amount: wide, by_register: false },
         _ if amount == 0 => Shift { kind: ShiftKind::Rrx, amount: 0, by_register: false },
         _ => Shift { kind: ShiftKind::Ror, amount, by_register: false },
     };
@@ -544,8 +572,18 @@ fn register_transfer_word_byte(ctx: &mut Context, mem: &Memory, address: u32, op
 
     if load {
         if rd == 15 {
-            log.miss(address, opcode, "a load into pc");
-            return Step::Unsupported;
+            if byte {
+                log.miss(address, opcode, "a byte load into pc");
+                return Step::Unsupported;
+            }
+            // 3DS-W5b: `ldr pc, [sp], #4` (a one-register pop) and `ldr pc, [rn, rm, lsl #2]`
+            // (a jump table) were refused; ARMv5+ interworking on bit 0
+            let value = mem.read32(target);
+            if writeback || !pre_index {
+                ctx.r[rn] = offset_address;
+            }
+            jump_arm(ctx, value);
+            return Step::Taken;
         }
         ctx.r[rd] = if byte { mem.read8(target) as u32 } else { mem.read32(target) };
     } else if byte {
@@ -568,8 +606,9 @@ fn media_or_extend(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32, l
     if opcode >> 25 & 0x7 != 3 && opcode >> 20 & 1 == 0 && matches!(bits74, 0xD | 0xF) {
         return pair_transfer(ctx, mem, address, opcode, log);
     }
-    // the plain register-offset word/byte transfer: bits[7:4] == 0000
-    if bits74 == 0 {
+    // the register-offset word/byte transfer: group 3 with bit 4 clear, any shift (3DS-W5b: the
+    // gate was bits[7:4] == 0000, so an odd LSL amount or an LSR/ASR/ROR offset was refused)
+    if opcode >> 25 & 0x7 == 3 && opcode >> 4 & 1 == 0 {
         return register_transfer_word_byte(ctx, mem, address, opcode, log);
     }
     // halfword / signed byte transfers: the group-0/1 space, bits[7:4] = 1SH1 with SH naming the
