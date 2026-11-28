@@ -150,6 +150,37 @@ fn dsp_converts_dram_addresses_and_answers_the_audio_pipe() {
     assert!(!host.gaps().is_empty());
 }
 
+/// 3DS-MOON: Moon's boot asks cfg GetRegionCanadaUSA and opens frd:u and boss:U; the region
+/// call was refused and the title threw a fatal err:f
+#[test]
+fn moon_boot_handshakes_answer_and_the_rest_stays_refused() {
+    use os3ds::services::misc;
+    let host = Host::new(staged("moon-handshakes"), Vec::new());
+    let process = process();
+    let region = cfg::command(&host, &process, TLS, &request(cfg::GET_REGION_CANADA_USA, vec![], vec![]));
+    assert_eq!(region.words, vec![R_OK, 1], "USA region, USA country");
+    assert_eq!(os3ds::hle::service_named("frd:u"), Some(os3ds::hle::Service::Misc("frd:u")));
+    let frd = request(misc::FRD_SET_CLIENT_SDK_VERSION, vec![0x7000_0C8], vec![0x20, 0]);
+    assert_eq!(misc::command(&host, &process, TLS, "frd:u", &frd).words, vec![R_OK]);
+    let boss = request(misc::BOSS_INITIALIZE_SESSION, vec![0, 0], vec![0x20, 0]);
+    assert_eq!(misc::command(&host, &process, TLS, "boss:U", &boss).words, vec![R_OK]);
+    // frd as Azahar answers it: no friend key, an empty presence, no friends; the outputs land in
+    // the receiving thread's static buffer 0 (TLS+0x184)
+    process.memory.write32(TLS + 0x184, HEAP);
+    process.memory.write_bytes(HEAP, &[0xAA; 0x200]);
+    let key = misc::command(&host, &process, TLS, "frd:u", &request(misc::FRD_GET_MY_FRIEND_KEY, vec![], vec![]));
+    assert_eq!(key.words, vec![R_OK, 0, 0, 0, 0]);
+    let presence = misc::command(&host, &process, TLS, "frd:u", &request(misc::FRD_GET_MY_PRESENCE, vec![], vec![]));
+    assert_eq!(presence.words, vec![R_OK, (0x12C << 14) | 2, HEAP]);
+    assert_eq!((process.memory.read8(HEAP + 0x12B), process.memory.read8(HEAP + 0x12C)), (0, 0xAA));
+    let list = request(misc::FRD_GET_FRIEND_KEY_LIST, vec![0, 4], vec![]);
+    assert_eq!(misc::command(&host, &process, TLS, "frd:u", &list).words, vec![R_OK, 0, (64 << 14) | 2, HEAP]);
+    assert!(host.gaps().is_empty());
+    let other = request(0x0009, vec![], vec![]);
+    assert_eq!(misc::command(&host, &process, TLS, "frd:u", &other).words, vec![R_INVALID_CMD]);
+    assert_eq!(host.gaps().len(), 1, "anything else is a named gap");
+}
+
 #[repr(C)]
 struct RawModule {
     name: *const c_char,
@@ -160,7 +191,7 @@ struct RawModule {
 }
 
 #[test]
-fn ldr_ro_writes_a_module_base_where_the_code_reads_it_and_refuses_loads() {
+fn ldr_ro_writes_a_module_base_where_the_code_reads_it_and_checks_its_calls() {
     let name = b"Battle.cro\0";
     let mut base: u32 = 0;
     let raw = RawModule { name: name.as_ptr() as *const c_char, base: &mut base, size: 0x1000, count: 0, entries: std::ptr::null() };
@@ -173,6 +204,17 @@ fn ldr_ro_writes_a_module_base_where_the_code_reads_it_and_refuses_loads() {
     assert!(!ldr_ro::place_module(&mut library, "Missing.cro", 0));
     let host = Host::new(staged("ldr"), Vec::new());
     let process = process();
-    let load = ldr_ro::command(&host, &process, TLS, &request(ldr_ro::LOAD_CRO, vec![], vec![]));
-    assert_eq!(load.words[0], R_INVALID_CMD, "no CRO mapping yet: refused, not faked");
+    // RO's own refusals (Azahar ldr_ro.cpp): LoadCRO before Initialize, with its size word
+    let load = ldr_ro::command(&host, &process, TLS, &request(ldr_ro::LOAD_CRO, vec![HEAP, 0x0050_0000, 0x1000], vec![]));
+    assert_eq!(load.words, vec![0xD961_2FF8, 0], "not initialized");
+    // Initialize(buffer, size, address): a misaligned mapping address, then a buffer nothing maps
+    let misaligned = request(ldr_ro::INITIALIZE, vec![HEAP, 0x1000, 0x0050_0010], vec![]);
+    assert_eq!(ldr_ro::command(&host, &process, TLS, &misaligned).words, vec![0xD901_2FF1]);
+    let unmapped = request(ldr_ro::INITIALIZE, vec![0x0700_0000, 0x1000, 0x0050_0000], vec![]);
+    assert_eq!(ldr_ro::command(&host, &process, TLS, &unmapped).words, vec![0xD8A1_2C08]);
+    // a CRS buffer that is not a CRS: mapped, the rebase refuses it, the mapping is undone
+    let bad = request(ldr_ro::INITIALIZE, vec![HEAP, 0x1000, 0x0050_0000], vec![]);
+    assert_eq!(ldr_ro::command(&host, &process, TLS, &bad).words, vec![0xD901_2C11], "format error 0x11");
+    assert_eq!(process.memory.query(0x0050_0000).state, runtime3ds::mem::State::Free, "unmapped again");
+    assert!(ldr_ro::command(&host, &process, TLS, &request(0x0042, vec![], vec![])).words[0] == R_INVALID_CMD);
 }

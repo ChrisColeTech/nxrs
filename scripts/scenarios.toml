@@ -460,6 +460,21 @@ menu_later = "the main menu: logo over Play Game ... Options"
 # 3DS-W5c reference: build/play/20261128-143756-sonic3ds (stage drawn: terrain, palms, Sonic; sky still black)
 green_hill = "Green Hill ACT 1 in play: checkered terrain, palms and flowers, the HUD timer, START->GOAL bar"
 
+[moon3ds]
+title = "Pokémon Moon"
+about = "3DS (.cia): boot, logos, title, Start/A into the new game (language, Kukui's opening), A through the text toward character creation"
+# 3DS-MOON. Moon loads its code as CROs (ldr:ro). A fresh save goes title -> new game -> language choice
+# -> the professor's opening -> character creation; A advances the text. Plus is the 3DS Start. GPU 1.
+seconds = 420
+window = [60, 400]
+fps = 30
+steps = ["wait 10", "shot boot", "wait 15", "shot logos", "wait 20", "shot title", "shot window title screen",
+         "threads", "gfx", "gaps", "press Plus ; 6", "shot after start", "press A ; 6", "shot menu",
+         "press A ; 6", "shot new game", "press A ; 4 * 10", "shot opening 1", "gaps",
+         "press A ; 4 * 10", "shot opening 2", "press A ; 4 * 10", "shot opening 3",
+         "press A ; 4 * 10", "shot opening 4", "threads", "gfx", "press A ; 4 * 10", "shot opening 5",
+         "press A ; 4 * 10", "shot opening 6", "gaps", "wait 10", "shot end"]
+
 [smoke]
 title = "Super Mario Bros Wonders"
 about = "any title (use --exe): boot, two pictures"

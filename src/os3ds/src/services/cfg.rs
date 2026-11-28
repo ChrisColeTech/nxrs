@@ -9,6 +9,9 @@ use runtime3ds::Process3ds;
 pub const GET_CONFIG_INFO_BLK2: u32 = 0x0001;
 pub const SECURE_INFO_GET_REGION: u32 = 0x0002;
 pub const GEN_HASH_CONSOLE_UNIQUE: u32 = 0x0003;
+/// CFG:GetRegionCanadaUSA (0x00040000 -> result, u8): 1 when the region is USA and the country
+/// Canada or the US
+pub const GET_REGION_CANADA_USA: u32 = 0x0004;
 pub const GET_SYSTEM_MODEL: u32 = 0x0005;
 pub const GET_MODEL_NINTENDO_2DS: u32 = 0x0006;
 pub const TRANSLATE_COUNTRY_INFO: u32 = 0x0008;
@@ -52,6 +55,19 @@ pub fn hash_console_unique(salt: u32) -> (u32, u32) {
     (word(24), word(28))
 }
 
+/// one name per system language: 16 slots of 0x80 bytes (63 UTF-16LE units and a NUL), 0x800
+/// bytes in all
+fn names(name: &str) -> Vec<u8> {
+    let mut bytes = vec![0u8; 16 * 0x80];
+    for slot in 0..16 {
+        for (i, unit) in name.encode_utf16().take(63).enumerate() {
+            let at = slot * 0x80 + i * 2;
+            bytes[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    bytes
+}
+
 /// a config-savegame block (3dbrew `Config Savegame`), as a fresh USA/English Old 3DS keeps it;
 /// `None` for a block this host does not hold
 pub fn block(block_id: u32) -> Option<Vec<u8>> {
@@ -82,6 +98,35 @@ pub fn block(block_id: u32) -> Option<Vec<u8>> {
         0x000A_0002 => vec![LANGUAGE_ENGLISH],
         // country info: byte 2 = state/province, byte 3 = country
         0x000B_0000 => vec![0, 0, 2, COUNTRY_USA],
+        // country name: 16 UTF-16LE strings of 0x80 bytes, one per system language (3dbrew
+        // `Config Savegame` 0x000B0001); the same name in every slot
+        0x000B_0001 => names("United States"),
+        // state/province name, the same layout (0x000B0002): province 2 of the USA, Washington DC
+        // (Azahar `cfg_defaults.cpp` WASHINGTON_DC_STATE_ID)
+        0x000B_0002 => names("Washington DC"),
+        // the rest of Azahar's default set (`cfg_defaults.cpp` DEFAULT_CONFIG_BLOCKS), at its
+        // sizes and values (3DS-MOON: Moon reads 0x000B0003 and threw when it was not held):
+        // latitude/longitude (u32 0)
+        0x000B_0003 => vec![0; 4],
+        // New 3DS backlight controls (8 bytes, all off)
+        0x0005_0009 => vec![0; 8],
+        // console unique ID 1 (the same identity as ID 2) and ID 3 (a random u32: 0)
+        0x0009_0000 => CONSOLE_UNIQUE_ID.to_le_bytes().to_vec(),
+        0x0009_0002 => vec![0; 4],
+        // parental restriction e-mail (0x200 bytes): none
+        0x000C_0002 => vec![0; 0x200],
+        // unknown 0x000E0000 (u8 0)
+        0x000E_0000 => vec![0],
+        // X-Device token (0x28 bytes): none
+        0x000F_0006 => vec![0; 0x28],
+        // system setup required flag (u32 1, Azahar's default)
+        0x0011_0000 => vec![1, 0, 0, 0],
+        // debug mode flag, clock sequence (u32 0 each)
+        0x0013_0000 | 0x0015_0000 => vec![0; 4],
+        // server type: "L1"
+        0x0015_0002 => vec![b'L', b'1', 0, 0],
+        // unknown 0x00160000, Miiverse access key (u32 0 each)
+        0x0016_0000 | 0x0017_0000 => vec![0; 4],
         // parental controls: none set
         0x000C_0000 => vec![0; 0xC0],
         // COPPACS: none
@@ -127,6 +172,10 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
         SECURE_INFO_GET_REGION | SECURE_INFO_GET_REGION_S | SECURE_INFO_GET_REGION_I => {
             Reply::new(vec![R_OK, REGION as u32], 0)
         }
+        GET_REGION_CANADA_USA => {
+            let canada_or_usa = REGION == 1 && matches!(COUNTRY_USA, 18 | 49);
+            Reply::new(vec![R_OK, canada_or_usa as u32], 0)
+        }
         GET_SYSTEM_MODEL => Reply::new(vec![R_OK, MODEL as u32], 0),
         // 3dbrew CFG:GetModelNintendo2DS: 0 = a 2DS, 1 = any other model
         GET_MODEL_NINTENDO_2DS => Reply::new(vec![R_OK, 1], 0),
@@ -171,5 +220,43 @@ mod tests {
         assert_eq!(hash_console_unique(0xFFF6_2300), expected, "the salt is 20 bits");
         assert_ne!(hash_console_unique(0x62301), expected);
         assert_eq!(block(0x0009_0001).unwrap().len(), 8);
+    }
+
+    /// 3DS-MOON: Moon reads the country name block (0x800 bytes); it was not held and the title
+    /// threw a fatal err:f
+    #[test]
+    fn the_country_and_province_name_blocks_are_held() {
+        let country = block(0x000B_0001).unwrap();
+        assert_eq!(country.len(), 0x800);
+        let slot = |bytes: &[u8], i: usize| {
+            let units: Vec<u16> = bytes[i * 0x80..(i + 1) * 0x80]
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+        assert_eq!(slot(&country, 0), "United States");
+        assert_eq!(slot(&country, 15), "United States", "every language slot");
+        let province = block(0x000B_0002).unwrap();
+        assert_eq!((province.len(), slot(&province, 1)), (0x800, "Washington DC".to_owned()));
+        // Azahar's default set, at its sizes
+        for (id, size) in [
+            (0x000B_0003, 4),
+            (0x0005_0009, 8),
+            (0x0009_0000, 8),
+            (0x0009_0002, 4),
+            (0x000C_0002, 0x200),
+            (0x000E_0000, 1),
+            (0x000F_0006, 0x28),
+            (0x0011_0000, 4),
+            (0x0013_0000, 4),
+            (0x0015_0000, 4),
+            (0x0015_0002, 4),
+            (0x0016_0000, 4),
+            (0x0017_0000, 4),
+        ] {
+            assert_eq!(block(id).map(|b| b.len()), Some(size), "block {id:#010x}");
+        }
     }
 }

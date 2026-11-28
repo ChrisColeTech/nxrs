@@ -2,6 +2,7 @@
 
 pub mod apt;
 pub mod cfg;
+pub mod cro;
 pub mod dsp;
 pub mod fs;
 pub mod gsp;

@@ -32,6 +32,13 @@ pub const GET_FREE_BYTES: u32 = 0x0812;
 pub const GET_SDMC_ARCHIVE_RESOURCE: u32 = 0x0814;
 pub const IS_SDMC_DETECTED: u32 = 0x0817;
 pub const IS_SDMC_WRITABLE: u32 = 0x0818;
+/// FS:InitializeWithSdkVersion (0x08610042: SDK version, process-id descriptor), what newer SDKs
+/// call instead of Initialize
+pub const INITIALIZE_WITH_SDK_VERSION: u32 = 0x0861;
+/// FS:SetPriority (0x08620040: priority) and FS:GetPriority (0x08630000 -> result, priority):
+/// the session's I/O priority, which only orders requests inside the FS sysmodule
+pub const SET_PRIORITY: u32 = 0x0862;
+pub const GET_PRIORITY: u32 = 0x0863;
 
 // file-session commands
 pub const FILE_READ: u32 = 0x0802;
@@ -199,6 +206,16 @@ fn writable_archive(host: &Host, archive: u32) -> Result<u32, Reply> {
 pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) -> Reply {
     match request.cmd {
         INITIALIZE => Reply::ok(),
+        INITIALIZE_WITH_SDK_VERSION => {
+            host.say(format!("fs: InitializeWithSdkVersion {:#010x}", request.word(0)));
+            Reply::ok()
+        }
+        // the priority is kept and read back; requests here are served in order anyway
+        SET_PRIORITY => {
+            host.state.lock().unwrap().fs_priority = request.word(0);
+            Reply::ok()
+        }
+        GET_PRIORITY => Reply::new(vec![R_OK, host.state.lock().unwrap().fs_priority], 0),
         OPEN_ARCHIVE => {
             let kind = request.word(0);
             if archive_root(host, kind).is_none() {

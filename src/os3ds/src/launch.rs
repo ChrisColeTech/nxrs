@@ -3,6 +3,7 @@
 //! exheader's addresses, the fixed regions (heap, LINEAR, stack, VRAM, MMIO, DSP, the config
 //! pages), the config page words the SDK reads, and the dump's RomFS image range.
 
+use crate::hle::{FileImage, ImageReader};
 use runtime3ds::mem::{Kind, Memory, Perm, State};
 use std::path::Path;
 use translator3ds::image::Image;
@@ -30,11 +31,27 @@ pub fn map_image(memory: &Memory, image: &Image, bss: u32) -> Result<(), String>
     Ok(())
 }
 
+/// the memory split a title's Old 3DS system mode asks for: (APPMEMTYPE, APPMEMALLOC,
+/// SYSMEMALLOC); BASEMEMALLOC is 0x01400000 in every mode and the three add up to 128 MiB.
+/// The mode is the high nibble of ARM11 local caps flag0 (exheader 0x20E; 3dbrew `NCCH/Extended
+/// Header`): 0 Prod 64 MiB, 2 Dev1 96 MiB, 3 Dev2 80 MiB, 4 Dev3 72 MiB, 5 Dev4 32 MiB (3dbrew
+/// `Memory layout`, `Configuration Memory` APPMEMTYPE). Pokémon Sun/Moon ask for Dev2.
+pub fn memory_mode(exheader: &[u8]) -> (u32, u32, u32) {
+    match exheader.get(0x20E).map_or(0, |flags| flags >> 4) {
+        2 => (2, 0x0600_0000, 0x00C0_0000),
+        3 => (3, 0x0500_0000, 0x01C0_0000),
+        4 => (4, 0x0480_0000, 0x0240_0000),
+        5 => (5, 0x0200_0000, 0x04C0_0000),
+        _ => (0, 0x0400_0000, 0x02C0_0000),
+    }
+}
+
 /// the fixed regions of an application's address space and the config page words the SDK
-/// reads at start (3dbrew `Memory layout`, `Configuration Memory`)
-pub fn map_regions(memory: &Memory) -> Result<(), String> {
+/// reads at start (3dbrew `Memory layout`, `Configuration Memory`), for the exheader's memory mode
+pub fn map_regions(memory: &Memory, exheader: &[u8]) -> Result<(), String> {
+    let (app_type, app_alloc, sys_alloc) = memory_mode(exheader);
     for (base, size, perm, state, kind) in [
-        (0x0800_0000, 0x0400_0000, Perm::Rw, State::Private, Kind::Heap),
+        (0x0800_0000, app_alloc, Perm::Rw, State::Private, Kind::Heap),
         (0x1400_0000, 0x0800_0000, Perm::Rw, State::Continuous, Kind::Linear),
         (0x0FF0_0000, 0x0010_0000, Perm::Rw, State::Private, Kind::Stack),
         (0x1F00_0000, 0x0060_0000, Perm::Rw, State::Locked, Kind::Vram),
@@ -47,9 +64,9 @@ pub fn map_regions(memory: &Memory) -> Result<(), String> {
     }
     let poke = |address: u32, value: u32| memory.load_bytes(address, &value.to_le_bytes());
     // APPMEMTYPE, APPMEMALLOC, SYSMEMALLOC, BASEMEMALLOC
-    poke(0x1FF8_0030, 0);
-    poke(0x1FF8_0040, 0x0400_0000);
-    poke(0x1FF8_0044, 0x02C0_0000);
+    poke(0x1FF8_0030, app_type);
+    poke(0x1FF8_0040, app_alloc);
+    poke(0x1FF8_0044, sys_alloc);
     poke(0x1FF8_0048, 0x0140_0000);
     Ok(())
 }
@@ -67,33 +84,37 @@ pub fn staged_dump(data: &Path) -> Option<std::path::PathBuf> {
     (!first.is_empty()).then(|| std::path::PathBuf::from(first))
 }
 
-/// the RomFS IVFC level-3 image: (offset in the dump, size). A cart's exe is partition 0; a bare
-/// NCCH/CXI sits at 0. Mirrors 3dbrew `RomFS` (header 0x5C, level-3 logical offset/size at
-/// 0x3C/0x44, block log2 at 0x4C) and translator3ds's `read_romfs`.
+/// the RomFS IVFC level-3 image of a plaintext dump: (offset in the dump, size). A cart's exe is
+/// partition 0; a bare NCCH/CXI sits at 0. An encrypted dump (or a CIA) has no plaintext IVFC
+/// here: its reader decrypts, and `romfs_range_at` takes the NCCH offset from it.
 pub fn romfs_image_range(dump: &Path) -> Option<(u64, u64)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(dump).ok()?;
+    let file = FileImage(dump.to_path_buf());
     let mut head = [0u8; 0x200];
-    file.read_exact(&mut head).ok()?;
-    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    if !file.read_at(0, &mut head) {
+        return None;
+    }
     let ncch = if &head[0x100..0x104] == b"NCSD" {
-        word(&head, 0x120) as u64 * 0x200
+        u32::from_le_bytes(head[0x120..0x124].try_into().unwrap()) as u64 * 0x200
     } else if &head[0x100..0x104] == b"NCCH" {
         0
     } else {
         return None;
     };
+    romfs_range_at(&file, ncch)
+}
+
+/// the RomFS IVFC level-3 image of the NCCH at `ncch` in what `reader` reads (plaintext): its
+/// (offset, size). Mirrors 3dbrew `RomFS` (header 0x5C, level-3 logical offset/size at
+/// 0x3C/0x44, block log2 at 0x4C) and translator3ds's `read_romfs`.
+pub fn romfs_range_at(reader: &dyn ImageReader, ncch: u64) -> Option<(u64, u64)> {
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
     let mut ncch_header = [0u8; 0x200];
-    file.seek(SeekFrom::Start(ncch)).ok()?;
-    file.read_exact(&mut ncch_header).ok()?;
-    if &ncch_header[0x100..0x104] != b"NCCH" {
+    if !reader.read_at(ncch, &mut ncch_header) || &ncch_header[0x100..0x104] != b"NCCH" {
         return None;
     }
     let romfs_offset = ncch + word(&ncch_header, 0x1B0) as u64 * 0x200;
     let mut ivfc = [0u8; 0x5C];
-    file.seek(SeekFrom::Start(romfs_offset)).ok()?;
-    file.read_exact(&mut ivfc).ok()?;
-    if &ivfc[..4] != b"IVFC" {
+    if !reader.read_at(romfs_offset, &mut ivfc) || &ivfc[..4] != b"IVFC" {
         return None;
     }
     let u64_at = |at: usize| u64::from_le_bytes(ivfc[at..at + 8].try_into().unwrap());
@@ -117,6 +138,58 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_mode_comes_from_the_exheader() {
+        // Pokémon Moon's local caps flag0 is 0x34: Old 3DS mode 3 (Dev2), 80 MiB
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x20E] = 0x34;
+        assert_eq!(memory_mode(&exheader), (3, 0x0500_0000, 0x01C0_0000));
+        let memory = Memory::new().unwrap();
+        map_regions(&memory, &exheader).unwrap();
+        assert_eq!(memory.read32(0x1FF8_0030), 3, "APPMEMTYPE");
+        assert_eq!(memory.read32(0x1FF8_0040), 0x0500_0000, "APPMEMALLOC");
+        assert_eq!(memory.read32(0x1FF8_0044) + memory.read32(0x1FF8_0048) + 0x0500_0000, 0x0800_0000);
+        assert_eq!((memory.query(0x0C80_0000).base, memory.query(0x0C80_0000).size), (0x0800_0000, 0x0500_0000));
+        assert_eq!(memory.query(0x0D00_0000).state, State::Free, "the heap spans APPMEMALLOC");
+        for (flag0, alloc) in [(0x00, 0x0400_0000), (0x20, 0x0600_0000), (0x40, 0x0480_0000), (0x50, 0x0200_0000)] {
+            exheader[0x20E] = flag0 | 0x3;
+            let (_, app, sys) = memory_mode(&exheader);
+            assert_eq!((app, app + sys + 0x0140_0000), (alloc, 0x0800_0000), "flag0 {flag0:#x}");
+        }
+    }
+
+    /// an NCCH at 0x4000 of a reader: RomFS at media unit 2 of it, IVFC with a 0x20 master hash
+    /// and 4 KiB blocks, level 3 of 0x1234 bytes
+    struct Plain(Vec<u8>);
+    impl ImageReader for Plain {
+        fn read_at(&self, offset: u64, out: &mut [u8]) -> bool {
+            let start = offset as usize;
+            match self.0.get(start..start + out.len()) {
+                Some(bytes) => {
+                    out.copy_from_slice(bytes);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    #[test]
+    fn the_romfs_range_reads_through_a_reader_at_the_ncch() {
+        let mut bytes = vec![0u8; 0x8000];
+        let ncch = 0x4000usize;
+        bytes[ncch + 0x100..ncch + 0x104].copy_from_slice(b"NCCH");
+        bytes[ncch + 0x1B0..ncch + 0x1B4].copy_from_slice(&2u32.to_le_bytes());
+        let romfs = ncch + 0x400;
+        bytes[romfs..romfs + 4].copy_from_slice(b"IVFC");
+        bytes[romfs + 0x08..romfs + 0x0C].copy_from_slice(&0x20u32.to_le_bytes());
+        bytes[romfs + 0x44..romfs + 0x4C].copy_from_slice(&0x1234u64.to_le_bytes());
+        bytes[romfs + 0x4C..romfs + 0x50].copy_from_slice(&12u32.to_le_bytes());
+        let reader = Plain(bytes);
+        assert_eq!(romfs_range_at(&reader, ncch as u64), Some((romfs as u64 + 0x1000, 0x1234)));
+        assert_eq!(romfs_range_at(&reader, 0), None, "no NCCH at 0");
+    }
+
+    #[test]
     fn the_staged_dump_is_the_first_line_of_the_record() {
         let dir = std::env::temp_dir().join(format!("os3ds-launch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -129,7 +202,7 @@ mod tests {
     #[test]
     fn regions_and_the_image_map_where_the_exheader_says() {
         let memory = Memory::new().unwrap();
-        map_regions(&memory).unwrap();
+        map_regions(&memory, &[0u8; 0x400]).unwrap();
         assert_eq!(memory.read32(0x1FF8_0040), 0x0400_0000);
         let image = Image {
             entry: 0x10_0000,

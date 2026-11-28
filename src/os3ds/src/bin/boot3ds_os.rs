@@ -151,7 +151,7 @@ fn run(
     ));
     let memory = Arc::new(runtime3ds::mem::Memory::new().map_err(|e| e.to_string())?);
     os3ds::launch::map_image(&memory, &image, bss)?;
-    os3ds::launch::map_regions(&memory)?;
+    os3ds::launch::map_regions(&memory, &opened.title.exheader_raw)?;
     let stale = library.check(0, 0, |address, out| {
         let offset = (address - image.text.base) as usize;
         for (i, byte) in out.iter_mut().enumerate() {
@@ -171,7 +171,7 @@ fn run(
     let host = Host::new_with(&romfs, &save, out.join("sdmc"), steps.clone());
     match os3ds::launch::romfs_image_range(dump) {
         Some((base, size)) => {
-            host.set_romfs_image(dump, base, size);
+            host.set_romfs_image(std::sync::Arc::new(os3ds::hle::FileImage(dump.to_path_buf())), base, size);
             say(format!("romfs image: dump + {base:#x}, {size:#x} bytes"));
         }
         None => say("romfs image: the dump's IVFC level-3 range was not found (directory fallback)".to_owned()),

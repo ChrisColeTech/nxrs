@@ -824,7 +824,11 @@ fn multiple_transfer(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32,
         }
         if load {
             if register == 15 {
-                ctx.r[15] = mem.read32(at) & !3;
+                // ARMv5T+ LoadWritePC interworks on bit 0 (ARM ARM A2.3.1): an ARM function's
+                // `pop {.., pc}` returning to Thumb code continues in Thumb (3DS-MOON: Moon's
+                // init-array loop, Thumb at 0x100f00, resumed in ARM 2 bytes early and re-ran its
+                // `blx r0` with the callee's result forever)
+                jump_arm(ctx, mem.read32(at));
                 loaded_pc = true;
             } else {
                 ctx.r[register] = mem.read32(at);
