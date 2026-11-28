@@ -944,6 +944,11 @@ const BITS = {
   rgb10a2unorm: ['f32', 'dot(vec4u(round(clamp(v, vec4f(0.0), vec4f(1.0)) * vec4f(1023.0, 1023.0, 1023.0, 3.0))), vec4u(1u, 1024u, 1048576u, 1073741824u))',
     'vec4f(vec4u(b & 1023u, (b >> 10u) & 1023u, (b >> 20u) & 1023u, b >> 30u)) / vec4f(1023.0, 1023.0, 1023.0, 3.0)'],
   r32float: ['f32', 'bitcast<u32>(v.x)', 'vec4f(bitcast<f32>(b), 0.0, 0.0, 1.0)'],
+  // WEB-W10d (MK8D views an rgb10a2unorm target as rg11b10ufloat): the unsigned 11/11/10-bit floats are a half
+  // float's exponent and top mantissa bits, so they pass through pack2x16float / unpack2x16float exactly
+  rg11b10ufloat: ['f32',
+    '(((pack2x16float(vec2f(max(v.x, 0.0), 0.0)) & 32767u) >> 4u) | (((pack2x16float(vec2f(max(v.y, 0.0), 0.0)) & 32767u) >> 4u) << 11u) | (((pack2x16float(vec2f(max(v.z, 0.0), 0.0)) & 32767u) >> 5u) << 22u))',
+    'vec4f(unpack2x16float(((b & 2047u) << 4u) | (((b >> 11u) & 2047u) << 20u)), unpack2x16float(((b >> 22u) & 1023u) << 5u).x, 1.0)'],
   rg16float: ['f32', 'pack2x16float(v.xy)', 'vec4f(unpack2x16float(b), 0.0, 1.0)'],
   r32uint: ['u32', 'v.x', 'vec4u(b, 0u, 0u, 1u)'],
   r32sint: ['i32', 'bitcast<u32>(v.x)', 'vec4i(bitcast<i32>(b), 0, 0, 1)'],

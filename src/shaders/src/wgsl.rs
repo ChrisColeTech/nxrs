@@ -27,6 +27,115 @@ pub const UNIFORM_GROUP: u32 = 3;
 /// vertex (16 bytes).
 pub const DRAW_SIZE: u32 = 16;
 
+/// WEB-W10d: the storage-buffer offsets uniform (group 3 binding 2, 64 u32 words): WebGPU binds a storage buffer only
+/// at a multiple of 256 bytes (`minStorageBufferOffsetAlignment`), Vulkan here at 16 or 32. The replay binds such a
+/// buffer at the offset rounded down and puts the bytes it rounded off in this binding's slot (`soff_slot`); the
+/// module's indexes into the buffer's array add them (`storage_offsets`).
+pub const SOFF_BINDING: u32 = 2;
+pub const SOFF_SIZE: u32 = 256;
+
+/// A storage binding's word in the offsets uniform: the vertex and compute groups (0) in 0..32, the fragment group (1)
+/// in 32..64, by the shared layout's storage bindings 32 + k.
+pub fn soff_slot(group: u32, binding: u32) -> Option<u32> {
+    let k = binding.checked_sub(32).filter(|&k| k < 32)?;
+    match group {
+        0 => Some(k),
+        1 => Some(32 + k),
+        _ => None,
+    }
+}
+
+/// The storage buffers whose type is a struct with an array member: (WGSL name, offsets slot, array stride).
+fn storage_arrays(m: &naga::Module) -> Vec<(String, u32, u32)> {
+    let mut v = Vec::new();
+    for (_, g) in m.global_variables.iter() {
+        let (AddressSpace::Storage { .. }, Some(b), Some(name)) = (g.space, g.binding, g.name.as_ref()) else { continue };
+        let Some(slot) = soff_slot(b.group, b.binding) else { continue };
+        let TypeInner::Struct { members, .. } = &m.types[g.ty].inner else { continue };
+        let strides: Vec<u32> = members
+            .iter()
+            .filter_map(|mb| match m.types[mb.ty].inner {
+                TypeInner::Array { stride, .. } => Some(stride),
+                _ => None,
+            })
+            .collect();
+        if let [stride] = strides[..] {
+            v.push((name.clone(), slot, stride));
+        }
+    }
+    v
+}
+
+/// Adds each storage buffer's offset (in elements) to every index into its array (`name.member[i]` becomes
+/// `name.member[nx_soff.s[..][..] / stride + u32(i)]`, `arrayLength(&name.member)` less it), and declares the
+/// offsets uniform when a buffer is indexed. Text level, on naga's WGSL: the names are the module's own (`sXbY`).
+fn storage_offsets(arrays: &[(String, u32, u32)], code: String) -> String {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = code.as_bytes();
+    let mut out = String::with_capacity(code.len() + 256);
+    let mut used = false;
+    // bracket depth now, and the depths whose closing bracket ends an offset index (gets a `)`)
+    let mut depth = 0usize;
+    let mut close: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'[' {
+            depth += 1;
+        } else if c == b']' {
+            if close.last() == Some(&depth) {
+                close.pop();
+                out.push(')');
+            }
+            depth = depth.saturating_sub(1);
+        } else if (i == 0 || !ident(b[i - 1])) && ident(c) {
+            // an identifier: one of the buffers, then `.member` and `[` or `)` (in arrayLength)
+            let mut e = i;
+            while e < b.len() && ident(b[e]) {
+                e += 1;
+            }
+            let hit = arrays.iter().find(|a| a.0.as_bytes() == &b[i..e]);
+            if let (Some((_, slot, stride)), Some(b'.')) = (hit, b.get(e)) {
+                let mut f = e + 1;
+                while f < b.len() && ident(b[f]) {
+                    f += 1;
+                }
+                let off = format!("(nx_soff.s[{}u][{}u] / {stride}u)", slot / 4, slot % 4);
+                if f > e + 1 && b.get(f) == Some(&b'[') {
+                    out.push_str(&code[i..=f]);
+                    out.push_str(&format!("{off} + u32("));
+                    depth += 1;
+                    close.push(depth);
+                    used = true;
+                    i = f + 1;
+                    continue;
+                }
+                if f > e + 1 && b.get(f) == Some(&b')') && out.ends_with("arrayLength(&") {
+                    out.truncate(out.len() - "arrayLength(&".len());
+                    out.push_str(&format!("(arrayLength(&{}) - {off})", &code[i..f]));
+                    used = true;
+                    i = f + 1;
+                    continue;
+                }
+            }
+            out.push_str(&code[i..e]);
+            i = e;
+            continue;
+        }
+        // copy one character (UTF-8 safe: multi-byte characters are copied whole)
+        let n = code[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&code[i..i + n]);
+        i += n;
+    }
+    let mut code = out;
+    if used {
+        code = format!(
+            "struct NxSoff {{ s: array<vec4u, 16> }}\n@group({UNIFORM_GROUP}) @binding({SOFF_BINDING}) var<uniform> nx_soff: NxSoff;\n{code}"
+        );
+    }
+    code
+}
+
 /// The bind group a descriptor set goes to: a stage set (0 vertex, 1 fragment, 5 compute) or the pool set (6) of the
 /// shared layout; a module of a layout of its own (sets 0-2) keeps its set.
 pub fn group_of(set: u32) -> Option<u32> {
@@ -155,6 +264,7 @@ pub fn convert_with(spirv: &[u32], variant: &Variant) -> Result<Wgsl, String> {
     let info = v.validate(&m).map_err(|e| format!("naga validation: {}", e.emit_to_string("")))?;
     let code = naga::back::wgsl::write_string(&m, &info, naga::back::wgsl::WriterFlags::empty())
         .map_err(|e| format!("naga wgsl-out: {e}"))?;
+    let code = storage_offsets(&storage_arrays(&m), code);
     let ep = &m.entry_points[0];
     let stage = match ep.stage {
         ShaderStage::Vertex => Stage::Vertex,
@@ -1066,6 +1176,25 @@ fn storage_format(f: naga::StorageFormat) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WEB-W10d: indexes into a storage buffer's array take the binding's offset from the offsets uniform (nested
+    /// indexes too, i32 indexes converted), arrayLength takes it off, other names are left alone.
+    #[test]
+    fn storage_indexes_take_the_binding_offset() {
+        assert_eq!(soff_slot(1, 33), Some(33));
+        assert_eq!(soff_slot(0, 35), Some(3));
+        assert_eq!(soff_slot(2, 33), None);
+        let arrays = vec![("s1b33".to_string(), 33, 4)];
+        let code = "let a = s1b33.data[s1b33.data[i] + 1u];\nlet n = arrayLength(&s1b33.data);\nlet c = xs1b33.data[2];\n";
+        let out = storage_offsets(&arrays, code.to_string());
+        let o = "(nx_soff.s[8u][1u] / 4u)";
+        assert!(out.starts_with("struct NxSoff { s: array<vec4u, 16> }\n@group(3) @binding(2) var<uniform> nx_soff: NxSoff;\n"), "{out}");
+        assert!(out.contains(&format!("let a = s1b33.data[{o} + u32(s1b33.data[{o} + u32(i)] + 1u)];")), "{out}");
+        assert!(out.contains(&format!("let n = (arrayLength(&s1b33.data) - {o});")), "{out}");
+        assert!(out.contains("let c = xs1b33.data[2];"), "{out}");
+        // a module without such buffers is unchanged
+        assert_eq!(storage_offsets(&[], code.to_string()), code);
+    }
 
     fn spv(b: &[u8]) -> Vec<u32> {
         b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()

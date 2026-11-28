@@ -115,6 +115,7 @@ pub fn init() {
         &serde_json::json!({ "id": c.g3_bgl, "entries": [
             { "binding": 0, "visibility": 7, "buffer": { "type": "uniform", "hasDynamicOffset": true } },
             { "binding": 1, "visibility": 7, "buffer": { "type": "uniform", "hasDynamicOffset": true } },
+            { "binding": shaders::wgsl::SOFF_BINDING, "visibility": 7, "buffer": { "type": "uniform", "hasDynamicOffset": true } },
         ]}),
     );
     c.g3_bg = obj::new_id();
@@ -123,6 +124,7 @@ pub fn init() {
         &serde_json::json!({ "id": c.g3_bg, "layout": c.g3_bgl, "entries": [
             { "binding": 0, "buffer": obj::UNIFORM_RING, "offset": 0, "size": 128 },
             { "binding": 1, "buffer": obj::UNIFORM_RING, "offset": 0, "size": 16 },
+            { "binding": shaders::wgsl::SOFF_BINDING, "buffer": obj::UNIFORM_RING, "offset": 0, "size": shaders::wgsl::SOFF_SIZE },
         ]}),
     );
     c.dummy_buf = obj::gpu_buffer(
@@ -237,7 +239,7 @@ impl DsAtt {
 struct Bound {
     pipe: u32,
     groups: [u32; 4],
-    g3: (u32, u32),
+    g3: (u32, u32, u32),
     vb: Vec<(u32, u32, u64, u64)>,
     ib: (u32, u32, u64),
     viewport: [u32; 6],
@@ -265,7 +267,9 @@ struct Rs<'a> {
     vbufs: HashMap<u32, (u64, u64, u64)>,
     ibuf: Option<(u64, u64, vk::IndexType)>,
     bound: Bound,
-    last_uni: Option<([u8; 128], [u8; 16], u32, u32)>,
+    last_uni: Option<([u8; 128], [u8; 16], [u32; 64], (u32, u32, u32))>,
+    /// WEB-W10d: the bytes each storage binding of the groups being resolved was rounded down by (`wgsl::soff_slot`)
+    soff: [u32; 64],
     /// bind groups dropped from the cache while this submission was resolved: destroyed only after it is in the ring
     /// (it may have bound them already; destroyed before it, its draws found no group: WEB-WPAGE)
     retired: Vec<u32>,
@@ -302,6 +306,7 @@ impl<'a> Rs<'a> {
             ibuf: None,
             bound: Bound::default(),
             last_uni: None,
+            soff: [0; 64],
         }
     }
 
@@ -807,11 +812,24 @@ impl<'a> Rs<'a> {
                         }
                         _ => (0, 0, 0),
                     };
-                    let (id, off, size) = if id == 0 {
+                    let (id, mut off, mut size) = if id == 0 {
                         (cache().dummy_buf, 0, need.clamp(16, DUMMY_BUF_SIZE))
                     } else {
                         (id, off, size)
                     };
+                    // WEB-W10d: WebGPU binds storage only at multiples of 256 bytes: bound from the offset rounded
+                    // down, the module adds the rest to its indexes (shaders::wgsl::storage_offsets)
+                    if !uniform && off % 256 != 0 {
+                        match shaders::wgsl::soff_slot(g, b.binding) {
+                            Some(slot) => {
+                                let d = off % 256;
+                                self.soff[slot as usize] = d as u32;
+                                off -= d;
+                                size += d;
+                            }
+                            None => red_once(&format!("a storage buffer at an offset WebGPU cannot bind (group {g} binding {})", b.binding)),
+                        }
+                    }
                     entries.push(GrpEnt::Buffer(b.binding, id, off, size));
                 }
                 Kind::Texture { sample, dim, multi } => {
@@ -932,6 +950,7 @@ impl<'a> Rs<'a> {
         };
         let mut bgl = [eb; 3];
         let mut bg = [eg; 3];
+        self.soff = [0; 64];
         for g in 0..3 {
             if let Some((l, b)) = self.group(compute, stages, g) {
                 if l == 0 {
@@ -957,10 +976,11 @@ impl<'a> Rs<'a> {
     }
 
     /// The per-draw uniforms (push constants, draw words) in this submission's uniform block; their offsets.
-    fn uniforms(&mut self, draw: [u8; 16]) -> (u32, u32) {
-        if let Some((p, d, po, dof)) = &self.last_uni {
-            if *p == self.push && *d == draw {
-                return (*po, *dof);
+    /// (WEB-W10d: and the storage bindings' offsets, `soff`, the groups' resolution left)
+    fn uniforms(&mut self, draw: [u8; 16]) -> (u32, u32, u32) {
+        if let Some((p, d, s, u)) = &self.last_uni {
+            if *p == self.push && *d == draw && *s == self.soff {
+                return *u;
             }
         }
         let po = self.uniforms.len() as u32;
@@ -969,11 +989,15 @@ impl<'a> Rs<'a> {
         let dof = self.uniforms.len() as u32;
         self.uniforms.extend_from_slice(&draw);
         self.uniforms.resize(dof as usize + 256, 0);
-        self.last_uni = Some((self.push, draw, po, dof));
-        (po, dof)
+        let sof = self.uniforms.len() as u32;
+        for w in self.soff {
+            self.uniforms.extend_from_slice(&w.to_le_bytes());
+        }
+        self.last_uni = Some((self.push, draw, self.soff, (po, dof, sof)));
+        (po, dof, sof)
     }
 
-    fn set_groups(&mut self, bg: [u32; 3], uni: (u32, u32)) {
+    fn set_groups(&mut self, bg: [u32; 3], uni: (u32, u32, u32)) {
         let g3 = cache().g3_bg;
         for (i, &b) in bg.iter().enumerate() {
             if self.bound.groups[i] != b {
@@ -987,7 +1011,7 @@ impl<'a> Rs<'a> {
             self.bound.groups[3] = g3;
             self.bound.g3 = uni;
             self.put(op::SET_BIND_GROUP, |p| {
-                p.u32(3).u32(g3).u32(2).u32(uni.0).u32(uni.1);
+                p.u32(3).u32(g3).u32(3).u32(uni.0).u32(uni.1).u32(uni.2);
             });
         }
     }
