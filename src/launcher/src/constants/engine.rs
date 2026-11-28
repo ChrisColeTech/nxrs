@@ -17,6 +17,11 @@ pub const ENV_NXRS_BUILD: &str = "NXRS_BUILD";
 /// `NXRS_DATA_DIR`: the launcher's data folder instead of `%LOCALAPPDATA%\nxrs` (development, tests).
 pub const ENV_DATA_DIR: &str = "NXRS_DATA_DIR";
 pub const ENV_KEYS: &str = "NXRS_PROD_KEYS";
+/// The 3DS dumps (`.3ds`, `.cia`, `.cxi`, `.app`): their card comes from `nxrs-build smdh`.
+pub const SUFFIXES_3DS: [&str; 4] = ["3ds", "cia", "cxi", "app"];
+/// `nxrs-build smdh` writes a 3DS source's SMDH into `<temp>\nxrs-cards\<entry id>.smdh`; adding
+/// the game copies it into the artwork folder.
+pub const CARDS_FOLDER: &str = "nxrs-cards";
 pub const DATA_FOLDER: &str = "nxrs";
 pub const LIBRARY_FILE: &str = "library.json";
 pub const QT_BACKUP: &str = "library.qt-backup";

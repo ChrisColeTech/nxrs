@@ -87,6 +87,16 @@ pub fn build_cover(data_dir: &str) -> String {
         .unwrap_or_default()
 }
 
+/// An entry without a cover takes its build's (a Switch icon, a 3DS build's `control.smdh`); true
+/// when it did. The caller copies it into the artwork folder.
+pub fn adopt_build_cover(game: &mut Game) -> bool {
+    if !game.cover.is_empty() || game.build_dir.is_empty() || game.output_name.is_empty() {
+        return false;
+    }
+    game.cover = build_cover(&game.data_dir());
+    !game.cover.is_empty()
+}
+
 /// A package that holds the game with its DLC: the first build from it puts it on the DLC list (a
 /// rebuild does not put back a package the user removed).
 pub fn adopt_package_dlc(game: &mut Game, built_before: &str) -> bool {

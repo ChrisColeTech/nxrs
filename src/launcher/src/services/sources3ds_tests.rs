@@ -1,41 +1,20 @@
-//! The 3DS sources (`threeDsSourceClassification`, the .cia refusals) and the SMDH card art
-//! (`smdhDecodesIconAndTitles`), plus the two real dumps of the wave when they are on disk —
-//! service-layer only, against a temp library, never the real one.
+//! The 3DS sources (`threeDsSourceClassification`, the .cia refusals), the entry they make (its
+//! format, its title from the SMDH), plus the two real dumps of the wave when they are on disk —
+//! service-layer only, against a temp library, never the real one. The SMDH decode is
+//! `smdh_tests`.
 
 use super::library_ops::add;
 use super::services_tests::{tmp, write};
-use super::sources::{game_from_source, valid_source};
+use super::sources::{game_from_source, retitle, valid_source};
 use crate::model::library::Library;
 
-/// an SMDH: a first-language title (short, long, publisher) with an English entry beside it, and
-/// a 48x48 RGB565 icon of one colour
-fn smdh(title: (&str, &str, &str), english: Option<(&str, &str, &str)>, pixel: u16) -> Vec<u8> {
-    let utf16 =
-        |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
-    let mut out = vec![0u8; 0x36C0];
-    out[..4].copy_from_slice(b"SMDH");
-    let put = |out: &mut [u8], at: usize, t: (&str, &str, &str)| {
-        for (slot, text) in [(at, t.0), (at + 0x40, t.1), (at + 0xC0, t.2)] {
-            let bytes = utf16(text);
-            out[slot..slot + bytes.len()].copy_from_slice(&bytes);
-        }
-    };
-    put(&mut out, 0x10, title);
-    if let Some(english) = english {
-        put(&mut out, 0x210, english);
-    }
-    let icon: Vec<u8> = (0..48 * 48).flat_map(|_| pixel.to_le_bytes()).collect();
-    out[0x2480..0x2480 + icon.len()].copy_from_slice(&icon);
-    out
-}
-
-/// an NCCH partition as valid_source reads it: NCCH magic at +0x100, the crypto method (flags[3])
-/// and the NoCrypto flag (flags[7] bit 2) at +0x188
+/// an NCCH partition as valid_source reads it: NCCH magic at +0x100; flags[3] (the secondary key
+/// slot, 0x01 = 7.x) and flags[7] (bit 2 NoCrypto) at +0x188
 fn ncch(encrypted: bool) -> Vec<u8> {
     let mut out = vec![0u8; 0x290];
     out[0x100..0x104].copy_from_slice(b"NCCH");
     if encrypted {
-        out[0x18B] = 2;
+        out[0x18B] = 0x01;
     } else {
         out[0x18F] = 0x04;
     }
@@ -51,9 +30,9 @@ fn cart(ncch: &[u8]) -> Vec<u8> {
     out
 }
 
-/// the tiniest .cia: the 0x2020 header (content 0 in its bitmap), a TMD naming `title` with one
-/// content record (its encrypted bit when asked), the content after it
-fn cia(encrypted: bool, title: u64) -> Vec<u8> {
+/// the tiniest .cia: the 0x2020 header (content 0 in its bitmap), an RSA-2048 signed TMD naming
+/// `title` with one content record (its CBC/title-key bit when asked), the content after it
+fn cia(cbc: bool, title: u64) -> Vec<u8> {
     let mut out = vec![0u8; 0x2020];
     out[..4].copy_from_slice(&0x2020u32.to_le_bytes());
     out[0x20] = 0x80;
@@ -68,7 +47,7 @@ fn cia(encrypted: bool, title: u64) -> Vec<u8> {
     out[tmd_at + sig + 0x4C..tmd_at + sig + 0x54].copy_from_slice(&title.to_be_bytes());
     out[tmd_at + sig + 0x9E..tmd_at + sig + 0xA0].copy_from_slice(&1u16.to_be_bytes());
     out[record + 4..record + 6].copy_from_slice(&0u16.to_be_bytes());
-    let kind = u16::from(encrypted);
+    let kind = u16::from(cbc);
     out[record + 6..record + 8].copy_from_slice(&kind.to_be_bytes());
     out
 }
@@ -79,32 +58,31 @@ fn named(dir: &str, name: &str, bytes: &[u8]) -> String {
     path
 }
 
-/// .cxi/.app/.3ds accept when decrypted, refuse encrypted or the wrong shape, by their own words
+/// .cxi/.app/.3ds are accepted encrypted or decrypted (the engine decrypts and judges by the
+/// ExHeader hash, docs/37) and refused only for the wrong shape, by their own words
 #[test]
 fn three_ds_sources_accept_and_refuse() {
     let (_t, dir) = tmp();
-    let plain = ncch(false);
-    valid_source(&named(&dir, "Game.cxi", &plain)).unwrap();
-    valid_source(&named(&dir, "Game.app", &plain)).unwrap();
-    valid_source(&named(&dir, "Game.3ds", &cart(&plain))).unwrap();
-    let locked = valid_source(&named(&dir, "Locked.cxi", &ncch(true))).unwrap_err();
-    assert!(locked.contains("encrypted"), "{locked}");
-    let cart_locked = valid_source(&named(&dir, "Locked.3ds", &cart(&ncch(true)))).unwrap_err();
-    assert!(cart_locked.contains("encrypted"), "{cart_locked}");
+    for encrypted in [false, true] {
+        let ncch = ncch(encrypted);
+        valid_source(&named(&dir, "Game.cxi", &ncch)).unwrap();
+        valid_source(&named(&dir, "Game.app", &ncch)).unwrap();
+        valid_source(&named(&dir, "Game.3ds", &cart(&ncch))).unwrap();
+    }
     let no_ncsd = valid_source(&named(&dir, "Not a cart.3ds", &[0u8; 0x900])).unwrap_err();
     assert!(no_ncsd.contains("NCSD"), "{no_ncsd}");
     let no_ncch = valid_source(&named(&dir, "Not an exe.cxi", &[0u8; 0x290])).unwrap_err();
     assert!(no_ncch.contains("NCCH"), "{no_ncch}");
 }
 
-/// a game .cia is accepted plain and refused encrypted, wrong-shaped, empty or not a game
+/// a game .cia is accepted plain or behind its title-key (CBC) layer, refused wrong-shaped,
+/// empty or not a game
 #[test]
 fn cia_sources_accept_and_refuse() {
     let (_t, dir) = tmp();
     let game = 0x0004_0000_0FF3_DE00u64;
     valid_source(&named(&dir, "Game.cia", &cia(false, game))).unwrap();
-    let locked = valid_source(&named(&dir, "Locked.cia", &cia(true, game))).unwrap_err();
-    assert!(locked.contains("encrypted"), "{locked}");
+    valid_source(&named(&dir, "Title key.cia", &cia(true, game))).unwrap();
     let update = valid_source(&named(
         &dir,
         "Update.cia",
@@ -123,33 +101,36 @@ fn cia_sources_accept_and_refuse() {
     assert!(no_content.contains(".cia"), "{no_content}");
 }
 
-/// the SMDH decodes to the 48x48 icon in RGBA, the English titles when the entry says something,
-/// the first entry's otherwise; decode() dispatches on the magic
+/// a 3DS entry shows its container as its format (never EXTRACTED) and takes the SMDH's title,
+/// with an ASCII output name and the build folder that follows from it
 #[test]
-fn smdh_decodes_icon_and_titles() {
+fn three_ds_entries_have_their_format_and_smdh_title() {
     let (_t, dir) = tmp();
-    let card = |bytes: Vec<u8>| {
-        let path = named(&dir, "card.smdh", &bytes);
-        super::artwork_decode::smdh(&path).unwrap()
-    };
-    let english = smdh(
-        ("Sonic JP", "First Long", "Pub"),
-        Some(("Sonic Generations", "Sonic Generations 3D", "Sega")),
-        0xF800,
+    for (name, format) in [
+        ("Moon.cia", "3DS CIA"),
+        ("Sonic.3ds", "3DS CART"),
+        ("Game.cxi", "3DS CXI"),
+        ("Game.APP", "3DS CXI"),
+    ] {
+        assert_eq!(
+            game_from_source(&format!("{dir}/{name}"), "").format(),
+            format
+        );
+    }
+    let mut game = game_from_source(&format!("{dir}/Pokemon Moon-USA-RF-Retail.cia"), "");
+    retitle(&mut game, " Pokémon Moon ", "");
+    assert_eq!(game.title, "Pokémon Moon");
+    assert_eq!(game.output_name, "Pokemon Moon");
+    assert!(
+        game.build_dir.ends_with("nxrs/Pokemon Moon"),
+        "{}",
+        game.build_dir
     );
-    let (img, titles) = card(english);
-    assert_eq!((img.width(), img.height()), (48, 48));
-    assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    retitle(&mut game, "  ", "");
     assert_eq!(
-        titles,
-        vec!["Sonic Generations", "Sonic Generations 3D", "Sega"]
+        game.title, "Pokémon Moon",
+        "an empty SMDH title changes nothing"
     );
-    let first = smdh(("First", "Long", "Pub"), None, 0x07E0);
-    let (img, titles) = card(first);
-    assert_eq!(img.get_pixel(47, 47).0, [0, 255, 0, 255]);
-    assert_eq!(titles, vec!["First", "Long", "Pub"]);
-    let path = named(&dir, "bad.smdh", b"not an smdh at all");
-    assert!(super::artwork_decode::decode(&path).is_err());
 }
 
 /// the wave's two real dumps import through the service layer when they are on disk (skipped
@@ -169,6 +150,7 @@ fn the_real_dumps_import_when_present() {
         valid_source(dump).unwrap();
         let game = game_from_source(dump, "");
         assert!(game.nxrs(), "{}", game.title);
+        assert!(game.format().starts_with("3DS "), "{}", game.format());
         assert!(
             game.title.starts_with("Sonic Generations") || game.title.starts_with("Pokemon Moon"),
             "{}",
