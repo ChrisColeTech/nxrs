@@ -178,13 +178,27 @@ lazy batch, out in `78fc74c`), and one diagnostic switch that could not discrimi
 
 ### 2. Tests
 
-`cargo test --release -p graphics` on the final tree: see Verified. No unit test for the fix (it needs two lanes, the
-images and a device); the old-path run and the fixed runs are the evidence. The tests added with the two taken-out
-corrections went out with them.
+`cargo test --release -p graphics` on the final tree (`ce27381`): lib 329 passed, 6 ignored; every other target passes.
+No unit test for the fix (it needs two lanes, the images and a device); the old-path run and the fixed runs are the
+evidence. The tests added with the two taken-out corrections went out with them.
 
-### 3. Verified
+### 3. Verified (GPU 0; OoT relinked from this worktree's dist at each step; all runs in this worktree's `build/play/`)
 
-(below, after the runs)
+| run | build | white flashes (Fault A) | route | standing / house window FPS |
+|---|---|---|---|---|
+| `20261128-101823-base-faults` | base `c534656` + inert diagnostics | **5** (179-240 s) | 5/5 | [80, 155] 56.0 / 50.1 |
+| `20261128-130249-oldattach-faults` | fix built, `NXGFX_ATTACH_ONE_LOCK=0` (old path, miss log) | 7, each one present after a logged miss | - | void (11.0, loaded, stopped at the limit) |
+| `20261128-130722-fix2-saved-faults` | fix (`48fc335`) | **0** | 5/5 | [80, 155] 55.2 / 48.0 |
+| `20261128-131123-fix2-house-faults` | fix | **0** in the house (385-700 s; 30 house shots correct) | 5/5 | [610, 690] 31.0 / 18.2 (machine at 100 % CPU: another wave's 4 compilers; replay 14.5 ms against `r2-house`'s 10.6 at the same point) |
+
+Earlier house runs had 10-33 (`r2-house` 33, `lock-house` 16, `wait-house` 10, `fps-final2-house` 10); `oot-saved`
+runs with all streams parallel on this wave's builds had 3-11. The house run's captures: the opening's two white-light
+frames (162 s, as in every house run) and the dark load / waking cutscene (335 s, 376 s); none in the house. Sheets read:
+`fix2-saved-faults` 1-3 (title, load list, the load's black, Link standing in his house, the walks: correct),
+`fix2-house-faults` 2-3 (d10-d30 and last: correct, no white or displaced props). Captures read: `base-faults` 99 and
+101, `seed0` 101, `par4` 103, `oldattach` 69 (a miss on a 1280x720 target that does not show), the older `r2-house`
+134 / 136. The fix's `oot-saved --faults` against the baseline's with the same switches: 55.2 / 48.0 vs 56.0 / 50.1
+(the copy of every present that `--faults` makes is in both).
 
 ### 4. Unproven
 
