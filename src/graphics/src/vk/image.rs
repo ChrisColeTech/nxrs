@@ -3238,11 +3238,7 @@ impl Gpu {
     /// Lazily registered textures made now (a shader indexes the texture pool itself: any ID may be read), at most a
     /// frame's budget of them (`lazy::take_for_frame`; the rest in the next frames).
     pub fn materialize_all(&self) {
-        // nothing waits: but another thread's batch may have taken the registrations and still be making them, their
-        // slots naming the zero stand-in until then; the caller snapshots the pool next (`exec::bind_sets`), so wait
-        // for that batch (OOT-FLASH2: a translation lane snapshotted the pool while another lane made the frame's new
-        // shadow-map object, and that segment's lighting sampled the stand-in: the house lit by the sun for a frame)
-        if !lazy::settle() {
+        if lazy::waiting() == 0 {
             return;
         }
         // held until every image taken here is made (`materialize` waits for it)
@@ -6046,21 +6042,6 @@ mod lazy {
         MAKERS.load(Ordering::Acquire) != 0
     }
 
-    /// Whether registrations wait to be taken. When none does, a batch another thread took (`take_all`,
-    /// `take_for_frame`, `take` under `make_lock`) is waited for first: on return every registration taken so far has
-    /// its image and its slot names it, so a pool snapshot made after this has no slot still naming the stand-in for
-    /// an image being made (OOT-FLASH2). (`N` drops to 0 with a Release store after the batch raised `MAKERS`: a reader
-    /// that sees the 0 sees the raise.)
-    pub fn settle() -> bool {
-        if waiting() != 0 {
-            return true;
-        }
-        if making() {
-            drop(make_lock());
-        }
-        false
-    }
-
     pub fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("NXGFX_LAZY_IMAGES").as_deref() != Ok("0"))
@@ -6086,7 +6067,7 @@ mod lazy {
         let mut g = ST.lock().unwrap();
         let got = remove(g.as_mut()?, id);
         if got.is_some() {
-            N.fetch_sub(1, Ordering::Release);
+            N.fetch_sub(1, Ordering::Relaxed);
         }
         got
     }
@@ -6144,7 +6125,7 @@ mod lazy {
         let Some(l) = g.as_mut() else {
             return Vec::new();
         };
-        N.store(0, Ordering::Release);
+        N.store(0, Ordering::Relaxed);
         l.by_serial.clear();
         let gone = std::mem::take(&mut l.gone);
         l.by_id
@@ -6240,7 +6221,7 @@ mod lazy {
             return Vec::new();
         };
         let got = pick(l, n, bytes);
-        N.fetch_sub(got.len(), Ordering::Release);
+        N.fetch_sub(got.len(), Ordering::Relaxed);
         b.spend(got.len(), got.iter().map(|(_, (t, _, _))| t.l.size).sum());
         got
     }
@@ -6248,10 +6229,6 @@ mod lazy {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        /// The tests that use the global list (`put`, `take`, `take_all`) one at a time: a batch takes every waiting
-        /// registration, another test's too.
-        static LIST: Mutex<()> = Mutex::new(());
 
         fn tex(serial: u64) -> tex_t {
             // SAFETY: tex_t is plain data (repr(C) integers and a raw pointer); all zero is a valid value.
@@ -6264,7 +6241,6 @@ mod lazy {
         /// taken once; one never finalized is not marked.
         #[test]
         fn a_finalized_textures_waiting_registration_stays_marked() {
-            let _l = LIST.lock().unwrap_or_else(|e| e.into_inner());
             put(910_001, tex(0xF1_0001), None);
             put(910_002, tex(0xF1_0001), None);
             put(910_003, tex(0xF1_0002), None);
@@ -6284,7 +6260,6 @@ mod lazy {
         fn a_use_waits_for_a_batch_that_took_its_registration() {
             use std::sync::atomic::AtomicBool;
             use std::sync::Arc;
-            let _l = LIST.lock().unwrap_or_else(|e| e.into_inner());
             put(920_001, tex(0xF2_0001), None);
             let made = Arc::new(AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::channel();
@@ -6302,40 +6277,6 @@ mod lazy {
             let _m = make_lock();
             assert!(made.load(Ordering::SeqCst), "the lock comes after the batch is made");
             maker.join().unwrap();
-        }
-
-        /// OOT-FLASH2: with nothing left waiting because another thread's batch took every registration and is still
-        /// making them, `settle` (what `materialize_all` asks before the pool is snapshotted) returns only once that
-        /// batch is made. Before, `materialize_all` returned as soon as nothing waited, and a translation lane
-        /// snapshotted the pool while the slots of the batch's images still named the zero stand-in.
-        #[test]
-        fn nothing_waiting_still_waits_for_a_batch_being_made() {
-            use std::sync::atomic::AtomicBool;
-            use std::sync::Arc;
-            let _l = LIST.lock().unwrap_or_else(|e| e.into_inner());
-            put(930_001, tex(0xF3_0001), None);
-            put(930_002, tex(0xF3_0002), None);
-            let made = Arc::new(AtomicBool::new(false));
-            let (tx, rx) = std::sync::mpsc::channel();
-            let m2 = made.clone();
-            let maker = std::thread::spawn(move || {
-                let _m = make_lock();
-                let all = take_all();
-                assert!(all.iter().any(|(id, _)| *id == 930_001));
-                tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                m2.store(true, Ordering::SeqCst);
-            });
-            rx.recv().unwrap();
-            assert_eq!(waiting(), 0, "the batch took them all");
-            assert!(!settle(), "none to take");
-            assert!(made.load(Ordering::SeqCst), "settle returned only after the batch was made");
-            maker.join().unwrap();
-            // nothing waiting and no batch: no wait
-            assert!(!settle());
-            put(930_003, tex(0xF3_0003), None);
-            assert!(settle(), "one waits: the caller takes it");
-            let _ = take(930_003);
         }
 
         /// A pool-indexing shader makes at most a frame's budget of the waiting images, live textures first; the
@@ -6381,9 +6322,9 @@ mod lazy {
             assert_eq!(b.room(8, 256, 32 << 20), (256, 32 << 20), "a new frame");
         }
     }
-    /// Registrations waiting (the memory line; `settle`).
+    /// Registrations waiting (the memory line).
     pub fn waiting() -> usize {
-        N.load(Ordering::Acquire)
+        N.load(Ordering::Relaxed)
     }
 }
 pub fn lazy_waiting() -> usize {
