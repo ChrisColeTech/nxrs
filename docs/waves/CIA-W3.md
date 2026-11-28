@@ -64,7 +64,7 @@ redesign. A `cia3ds` bug found by the hook is reported, not fixed here. No `dist
 | `src/translator3ds/src/lib.rs` | re-export `cia3ds` for the CLI (no CLI `Cargo.toml` edge) |
 | `src/translator3ds/src/rom.rs` | `ReadAt`, source-owned `Title`, `*_with`, `CiaExecutable`, probe/hook, refusals, tests |
 | `src/translator3ds/src/title.rs` | `open_with`/`open_with_seeddb`, shared `DumpFiles`, `keys` row, tests |
-| `src/translator3ds/tests/common/mod.rs` | encrypted fixtures with a real RomFS tree (wraps the `cia3ds` W2 fixtures) |
+| `src/translator3ds/src/testfix.rs` | encrypted fixtures with a real RomFS tree (wraps the `cia3ds` W2 fixtures) |
 | `src/cli/src/pipeline.rs` | 3DS key/seed loading, `3DS keys:` line, `--3ds-keys` plumbing, R8 banner |
 | `src/cli/src/main.rs` | `--3ds-keys` (v1 and v2), help/about, doctor line |
 | `docs/LAUNCHER_CONTRACT.md` | encrypted-3DS input paragraph |
