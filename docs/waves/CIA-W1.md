@@ -1,6 +1,6 @@
 # CIA-W1 - Crypto core: `src/cia3ds` proves the 3DS primitives (no consumer yet)
 
-**Status: wave in progress.** Brief: the new crate `src/cia3ds` - keybag, keygen, AES-128 CTR/CBC, seeddb -
+**Status: wave complete, awaiting lead acceptance.** Brief: the new crate `src/cia3ds` - keybag, keygen, AES-128 CTR/CBC, seeddb -
 plus `scripts/3ds_keys_b64.py`, the root workspace member line and this doc. Plan: `docs/37-CIA-DECRYPT-PORT-PLAN.md`
 sections 3, 4, 5, 8 (W1 row), 9; protocol `docs/31-DELEGATION-PROTOCOL.md`; `AGENTS.md`. Base commit `d06c9a0`,
 branch `CIA-W1`, worktree `D:\Projects\RecompLauncherEngine-CIA-W1`.
@@ -93,4 +93,43 @@ No `dist` rebuild (nothing ships yet).
 
 ## Outcome (filled at the end)
 
-Pending.
+Landed as planned, no consumer linked yet:
+
+- `src/cia3ds/Cargo.toml` (`publish = false`, edition 2021, `aes`/`sha2`/`base64` only), root member line and
+  `Cargo.lock` entry. `cargo test --release -p cia3ds` runs 19 tests green: NIST CTR single + four blocks, NIST CBC
+  encrypt/decrypt, CTR unaligned round trip, big-endian counter increment/wrap, both keygen vectors, the ticket
+  title-key vector, `aes_keys.txt` synthetic parse (section filtering, `:`/spaced values, named structural
+  failures), builtin entry counts + required slots, boot9 synthetic table, seeddb parse/lookup/check/verified, and
+  the named-error checks.
+- `cargo test --workspace --exclude renhdrum` green (67 `test result: ok` blocks, no failures; the existing
+  renhdrum link defect at the root is why the flag is required and is untouched).
+- `cargo clippy -p cia3ds --all-targets -- -D warnings` clean. Clippy is not the engine's norm in `AGENTS.md`; it
+  ran because the crate is new and it is cheap, and is recorded as an extra.
+- `scripts/3ds_keys_b64.py` generated `AES_KEYS_B64` (7384 base64 chars from the 147-line `:AES` section); the
+  constant in `builtin_keys.rs` equals a fresh generator run. Entry counts: 32 KeyX, 16 KeyY, 50 KeyN, 6 common,
+  1 generatorConstant. No key values in this doc, the evidence, tests or commits; derived values appear only in the
+  pinned table above and in the test log.
+- Evidence: `build/DS/CIA/W1/cargo-test.log` (release test run with `--nocapture`, so the derived keygen/ticket/
+  seeddb outputs are recorded), `workspace-test.log`, `clippy.log`, `generator.txt` (command + counts). `build/` is
+  not committed. No `dist` rebuild.
+
+Deviations from the brief, each deliberate:
+
+1. **boot9 is implemented, retail table only.** 3dbrew's `Bootloader` page pins the image-data section at
+   `0xffffb088`/file `0xb088` and the 0x400-byte retail `aes-keyinit` table at file `0xd860` (64 x 16-byte KeyX,
+   slot = position); `parse_boot9` requires an image through `0xdc60` and reads that table. The dev-unit table at
+   `0xdc60` is documented in the source but not selected (no dev-unit evidence in this wave, and the plan's
+   override path does not need it yet). Only a synthetic fixture proves it; no real `boot9.bin` was opened.
+2. **`seed_check` hashes the program id in its stored little-endian bytes** (`seed || program_id.to_le_bytes()`),
+   matching plan section 3.4's "stored little-endian" record layout; the synthetic check words are precomputed
+   outside the crate (`0x268831E4`, `0xFD42294B`) so the test is not self-referential.
+3. **`KeyBag::builtin()` is strict about the entries W2 needs** (KeyX 0x2C/0x25/0x3D, `common0..5`); `parse_aes_keys`
+   itself stays permissive (unknown names ignored, `=` or `:` accepted, whitespace inside a value ignored) so the
+   same parser serves an override `aes_keys.txt`.
+4. **The generator normalizes line endings to LF** (`splitlines` then an LF join) so the constant does not depend on
+   the owner's CRLF checkout; the script still prints only the const and writes nothing.
+5. **A NIST AES-128-CBC vector was added** beyond the brief's CTR/ticket tests because CBC already exists for the
+   ticket and the content layer (W2).
+
+Goes to W2: `cia`/`ncch`/`source` modules, the decrypt-on-read source, hash verification, and the seed-derived
+secondary keyY (`SHA-256(keyY || seed)[0..16]`), none of which this crate exports yet.
