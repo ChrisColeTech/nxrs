@@ -31,9 +31,10 @@ impl Recorder {
         }
     }
 
-    /// an address the interpreter had to run: a function seed for the next build's hints
+    /// where the interpreter had to start, bit 0 set for Thumb (`r15 | thumb`): a function seed for the next
+    /// build's hints. 3DS-MOON2 (C-21): this used to drop bit 0, so every Thumb start became an ARM seed
     pub fn hint(&self, address: u32) {
-        self.hints.lock().unwrap().insert(address & !1);
+        self.hints.lock().unwrap().insert(address);
     }
 
     /// addresses with misses, ascending
@@ -50,11 +51,12 @@ impl Recorder {
         self.misses.lock().unwrap().values().map(|m| m.count).sum()
     }
 
-    /// the hints file: one address per line, bit 0 set for Thumb; the miss sites and the
-    /// addresses the interpreter ran from (so the next build covers both)
+    /// the hints file: one address per line, bit 0 set for Thumb: the addresses the interpreter
+    /// started from. Miss sites stay out (3DS-MOON2): they are single instructions inside code,
+    /// recorded without their mode, so as seeds they started ARM functions in Thumb code; the
+    /// interpreted block that holds one is a start already, and the hot set keeps them
     pub fn write_hints(&self, path: &std::path::Path) -> std::io::Result<usize> {
-        let mut sites: BTreeSet<u32> = self.misses.lock().unwrap().keys().copied().collect();
-        sites.extend(self.hints.lock().unwrap().iter().copied());
+        let sites = self.hints.lock().unwrap().clone();
         let mut text = String::new();
         for address in &sites {
             text.push_str(&format!("0x{address:08X}\n"));
@@ -72,6 +74,24 @@ impl Recorder {
         std::fs::write(path, text)?;
         Ok(self.addresses().len())
     }
+}
+
+/// one hints file from an earlier file and this run's: the union of their address lines, except
+/// that an even line from the earlier file goes when this run has its odd (Thumb) twin; files
+/// written before 3DS-MOON2 lost bit 0, and their ARM reading of Thumb code must not stay a seed
+pub fn merge_hints(earlier: &str, run: &str) -> String {
+    let parse = |text: &str| -> BTreeSet<u32> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| u32::from_str_radix(l.trim_start_matches("0x"), 16).ok())
+            .collect()
+    };
+    let run = parse(run);
+    let mut all: BTreeSet<u32> =
+        parse(earlier).into_iter().filter(|&a| a & 1 != 0 || !run.contains(&(a | 1))).collect();
+    all.extend(run.iter().copied());
+    all.iter().map(|a| format!("0x{a:08X}\n")).collect()
 }
 
 /// the per-thread handle the run loop hands the interpreter
@@ -112,13 +132,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let hints = dir.join("discovered.tsv");
         let hotset = dir.join("hotset.txt");
+        // the starts the interpreter ran from, Thumb with bit 0 (C-21); miss sites only in the hot set
+        recorder.hint(0x0010_3E85);
+        recorder.hint(0x0051_085C);
         assert_eq!(recorder.write_hints(&hints).unwrap(), 2);
         assert_eq!(recorder.write_hotset(&hotset).unwrap(), 2);
         let hints = std::fs::read_to_string(&hints).unwrap();
-        assert!(hints.contains("0x00100101\n"), "{hints}");
-        assert!(hints.contains("0x00100201\n"), "{hints}");
+        assert_eq!(hints, "0x00103E85\n0x0051085C\n");
         let hotset = std::fs::read_to_string(&hotset).unwrap();
         assert!(hotset.contains("0x00100101 2\n"), "{hotset}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// an old file's mode-less line goes once this run has its Thumb twin; the rest is a union
+    #[test]
+    fn merging_drops_an_even_line_with_a_thumb_twin() {
+        let earlier = "0x00103E84\n0x0051085C\n0x00200001\n";
+        let run = "0x00103E85\n0x00300000\n";
+        assert_eq!(merge_hints(earlier, run), "0x00103E85\n0x00200001\n0x00300000\n0x0051085C\n");
+        assert_eq!(merge_hints("", ""), "");
     }
 }

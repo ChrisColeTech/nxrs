@@ -243,9 +243,9 @@ fn a_synthetic_cxi_translates_to_c() {
     assert_eq!(generated.dir, dir);
     assert_eq!(
         generated.files, 4,
-        "recomp.h, functions.h, code000.c, entries.c"
+        "recomp.h, functions.h, code_00100000.c, entries.c"
     );
-    let code = std::fs::read_to_string(dir.join("code000.c")).unwrap();
+    let code = std::fs::read_to_string(dir.join("code_00100000.c")).unwrap();
     // the functions, by name
     assert!(code.contains("uint32_t f_00100000(Context *ctx)"), "{code}");
     assert!(code.contains("uint32_t f_00100010(Context *ctx)"), "{code}");
@@ -349,12 +349,19 @@ fn a_module_in_the_romfs_is_its_own_program() {
         "{tables}"
     );
     assert!(tables.contains("{\"Battle\", &m001_base,"), "{tables}");
-    let code = std::fs::read_to_string(dir.join("code000.c")).unwrap();
-    assert!(code.contains("#include \"m001_functions.h\""), "{code}");
-    assert!(code.contains("m001_f_00000200"), "{code}");
+    // each unit has its own code files, which declare what they use instead of including the unit's header
+    let code = std::fs::read_to_string(dir.join("code_m001_00000200.c")).unwrap();
+    assert!(!code.contains("functions.h"), "{code}");
+    assert!(code.contains("extern uint32_t m001_base;"), "{code}");
+    assert!(code.contains("uint32_t m001_f_00000200(Context *ctx) {"), "{code}");
+    assert!(code.contains("m001_recomp_starts[m001_recomp_first_00000200 + 0]"), "{code}");
+    assert!(
+        tables.contains("const uint32_t m001_recomp_first_00000200 = 0u;"),
+        "{tables}"
+    );
     assert_eq!(
-        generated.files, 5,
-        "recomp.h, functions.h, m001_functions.h, code000.c, entries.c"
+        generated.files, 6,
+        "recomp.h, functions.h, m001_functions.h, code_00100000.c, code_m001_00000200.c, entries.c"
     );
     drop(title);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -435,11 +442,11 @@ fn a_hint_starts_a_function_the_analysis_missed() {
     let title = Title::load(&path).unwrap();
     let dir = std::env::temp_dir().join(format!("translator3ds-hints-{}", std::process::id()));
     let plain = generate_into(&dir, &title, &[]);
-    let without = std::fs::read_to_string(dir.join("code000.c")).unwrap();
+    let without = std::fs::read_to_string(dir.join("code_00100000.c")).unwrap();
     assert!(!without.contains("f_00100004"), "{without}");
     let hinted = generate_into(&dir, &title, &[BASE + 4]);
     assert_eq!(plain.files, hinted.files);
-    let code = std::fs::read_to_string(dir.join("code000.c")).unwrap();
+    let code = std::fs::read_to_string(dir.join("code_00100000.c")).unwrap();
     assert!(code.contains("uint32_t f_00100004(Context *ctx)"), "{code}");
     let tables = std::fs::read_to_string(dir.join("entries.c")).unwrap();
     assert!(tables.contains("0x00100004u"), "{tables}");
