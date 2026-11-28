@@ -1,0 +1,15 @@
+[package]
+name = "cia3ds"
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+publish = false
+description = "RecompLauncher engine: 3DS CIA/NCCH crypto primitives (keybag, key generator, AES-128 CTR/CBC, seeddb)"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aes = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
