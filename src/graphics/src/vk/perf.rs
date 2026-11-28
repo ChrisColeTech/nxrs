@@ -200,7 +200,7 @@ pub fn snapshot() -> Vec<(&'static str, u64)> {
 }
 
 /// Graphics' columns of the per-frame metrics CSV (`frames-*.csv`, os `frame_row`): the header part.
-pub const FRAME_COLUMNS: &str = "draws,draws_skipped,passes,dispatches,gpu_ms,replay_ms,acquire_wait_ms,tex_upload_ms,pipelines_made,prep_ms,pool_sync_ms,descriptor_ms,pipeline_ms";
+pub const FRAME_COLUMNS: &str = "draws,draws_skipped,passes,dispatches,gpu_ms,replay_ms,acquire_wait_ms,tex_upload_ms,pipelines_made,prep_ms,pool_sync_ms,descriptor_ms,pipeline_ms,images_new,images_reused";
 
 /// Graphics' columns of one row: what the counters moved since the previous row (one row a present).
 pub fn frame_columns() -> String {
@@ -247,6 +247,15 @@ pub fn frame_columns() -> String {
         } else {
             out += &d.to_string();
         }
+    }
+    // (HOOKSHOT-EXEC, docs/38 H-06) images made new and parked images reused in the frame: a one-frame hitch with a
+    // burst of new images is the game's dynamic resolution making a new set of render targets
+    static LAST_IMG: std::sync::Mutex<[u64; 2]> = std::sync::Mutex::new([0; 2]);
+    let mut li = LAST_IMG.lock().unwrap();
+    for (i, how) in [0usize, 1].into_iter().enumerate() {
+        let v = super::image::HOW[how].load(Ordering::Relaxed);
+        out += &format!(",{}", v.saturating_sub(li[i]));
+        li[i] = v;
     }
     out
 }
@@ -568,6 +577,11 @@ pub fn frame(frame: u64) {
             "presents up to frame {frame}: {:.2} ms per frame inside vkQueuePresentKHR, on the {} thread (NXGFX_PRESENT_THREAD)",
             super::present::take_present_call_ns() as f64 / 1e6 / df,
             if super::present::present_thread_on() { "present" } else { "replay" }
+        );
+        crate::vklog!(
+            "kept views up to frame {frame}: {:.0} found, {:.0} looked up again a frame (NXGFX_VIEW_FAST)",
+            super::viewfast::HITS.swap(0, Ordering::Relaxed) as f64 / df,
+            super::viewfast::MISSES.swap(0, Ordering::Relaxed) as f64 / df
         );
     }
     crate::vklog!(

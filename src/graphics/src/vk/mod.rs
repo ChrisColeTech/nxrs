@@ -51,6 +51,7 @@ pub mod tables;
 pub mod upscale;
 pub mod upskip;
 pub mod uptrace;
+pub mod viewfast;
 pub mod wbdiff;
 pub mod xfb;
 

@@ -305,6 +305,8 @@ impl Image {
         let old = (self.image, self.creation);
         self.image = image;
         self.view_metadata.clear();
+        // views kept across submissions name the old image (docs/38 H-02)
+        super::viewfast::bump(self.tex.serial);
         self.creation = creation.and_then(|c| c.for_image(image));
         old
     }
@@ -2446,6 +2448,7 @@ impl Gpu {
                 return None;
             }
             let mut im = imgs.by_serial.remove(&old)?;
+            super::viewfast::bump(old);
             textrace::ev(old, || format!("image taken over by ser{}", t.serial));
             super::gate::note_takeover(old, t.serial);
             if let Some(v) = imgs.by_addr.get_mut(&(t.mem as u64)) {
@@ -2546,6 +2549,7 @@ impl Gpu {
             imgs.sparse_list.push(t.serial);
         }
         imgs.by_serial.insert(t.serial, im);
+        super::viewfast::bump(t.serial);
         imgs.addr_gen += 1;
         self.tables.invalidate_images();
         true
@@ -3508,6 +3512,7 @@ impl Gpu {
         lazy::finalized(serial);
         self.forget_cube_twin(serial);
         let mut imgs = self.images.lock().unwrap();
+        super::viewfast::bump(serial);
         let Some(mut im) = imgs.by_serial.remove(&serial) else {
             return;
         };
@@ -3536,6 +3541,7 @@ impl Gpu {
                 life_log(&im.tex, || format!("its image and memory go to ser{heir}"));
                 let a = imgs.by_serial.get_mut(&heir).unwrap();
                 a.promote_from(&mut im);
+                super::viewfast::bump(heir);
                 for r in rest {
                     imgs.by_serial.get_mut(r).unwrap().alias_of = Some(heir);
                 }
@@ -3875,6 +3881,7 @@ impl Gpu {
             a.replace_backing(o, creation);
             a.extent = ext;
             a.scale = sc;
+            super::viewfast::bump(f);
             done.insert(f);
         }
         // the texture pool's descriptors of the images made again
@@ -4084,6 +4091,7 @@ impl Gpu {
             a.usage = usage;
             a.needs_init = false;
             a.needs_upload = false;
+            super::viewfast::bump(f);
             done.insert(f);
         }
         for (id, serial, v) in self.tables.texture_slots() {
@@ -4869,6 +4877,7 @@ impl Gpu {
                             im.gpu_owned = false;
                         }
                         im.needs_upload = true;
+                        super::viewfast::bump(s);
                     }
                 }
             }
@@ -4897,6 +4906,7 @@ impl Gpu {
                         .any(|&(a, n)| runs.iter().any(|&(b, m)| a < b + m && b < a + n));
                     if hit || (look && crate::nvn::vpool::gen_in(im.tex.mem as u64, im.tex.l.size) > *gen) {
                         im.needs_upload = true;
+                        super::viewfast::bump(s);
                     }
                 }
                 if im.needs_init || im.needs_upload {
@@ -4914,6 +4924,7 @@ impl Gpu {
                     .any(|&(a, n)| runs.iter().any(|&(b, m)| a < b + m && b < a + n));
                 if hit || (look && crate::nvn::vpool::gen_in(im.tex.mem as u64, im.tex.l.size) > *gen) {
                     im.needs_upload = true;
+                    super::viewfast::bump(*s);
                 }
             }
             if im.needs_init || im.needs_upload {
@@ -5381,6 +5392,7 @@ impl Gpu {
                 if a < lo + n && lo < b && im.sparse.is_none() {
                     im.gpu_owned = false;
                     im.needs_upload = true;
+                    super::viewfast::bump(s);
                     images.due.push(s);
                 }
             }
