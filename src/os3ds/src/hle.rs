@@ -510,6 +510,8 @@ pub struct Host {
     pub caller_thread: AtomicUsize,
     /// the RomFS IVFC image (dump path, level-3 offset, size), served as the all-zero lowpath file
     romfs_image: Mutex<Option<(PathBuf, u64, u64)>>,
+    /// the GPU behind gsp::Gpu (3DS-W4); without one the GX payloads stay gap-refused
+    pub gpu: std::sync::OnceLock<Arc<gpu3ds::Gpu>>,
 }
 impl Host {
     pub fn new(data_dir: impl AsRef<Path>, script: Vec<InputStep>) -> Arc<Host> {
@@ -545,6 +547,7 @@ impl Host {
             last_buttons: AtomicU64::new(0),
             caller_thread: AtomicUsize::new(0),
             romfs_image: Mutex::new(None),
+            gpu: std::sync::OnceLock::new(),
         })
     }
 
@@ -721,6 +724,7 @@ impl Host {
             push_interrupt(process, gsp + CLIENT_ID * 0x40, GSP_VBLANK1);
             process.signal_event(gsp_event);
             self.vblanks.fetch_add(1, Ordering::Relaxed);
+            crate::services::gsp::vblank_framebuffers(self, process, gsp);
         }
         self.frames.fetch_add(1, Ordering::Relaxed);
     }

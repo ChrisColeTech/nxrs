@@ -13,6 +13,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (mut dump, mut out, mut dll, mut romfs, mut save, mut input) = (None, None, None, None, None, None);
     let (mut slice, mut seconds) = (200_000i32, 90u64);
+    let (mut gpu, mut shots) = (false, 1000u64);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dump" => dump = args.next(),
@@ -23,6 +24,9 @@ fn main() {
             "--input" => input = args.next(),
             "--slice" => slice = args.next().and_then(|v| v.parse().ok()).unwrap_or(slice),
             "--seconds" => seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(seconds),
+            // 3DS-W4: run the GPU (Vulkan on the NXGFX_GPU device) and capture both screens
+            "--gpu" => gpu = true,
+            "--shots" => shots = args.next().and_then(|v| v.parse().ok()).unwrap_or(shots),
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -35,7 +39,12 @@ fn main() {
     };
     let out = out.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("build/DS/W3/boot"));
     std::fs::create_dir_all(&out).expect("the output folder");
-    if let Err(error) = run(&dump, &out, dll.map(PathBuf::from), romfs.map(PathBuf::from), save.map(PathBuf::from), input.map(PathBuf::from), slice, seconds) {
+    if gpu && std::env::var("NXGFX_GPU").is_err() {
+        eprintln!("boot3ds_os: --gpu needs NXGFX_GPU=<device index> (never the display GPU by default)");
+        std::process::exit(2);
+    }
+    let capture = gpu.then_some(shots.max(100));
+    if let Err(error) = run(&dump, &out, dll.map(PathBuf::from), romfs.map(PathBuf::from), save.map(PathBuf::from), input.map(PathBuf::from), slice, seconds, capture) {
         eprintln!("boot3ds_os: {error}");
         std::process::exit(1);
     }
@@ -50,6 +59,7 @@ fn run(
     input: Option<PathBuf>,
     slice: i32,
     seconds: u64,
+    capture: Option<u64>,
 ) -> Result<(), String> {
     let say = |line: String| {
         println!("{line}");
@@ -179,7 +189,26 @@ fn run(
     let process = runtime3ds::Process3ds::new(library, memory.clone(), options);
     say(format!("booting at {:#x} (main stack 0x10000000, 0x4000)", image.entry));
     let began = Instant::now();
+    // 3DS-W4: the GPU and the frame captures (read back from guest memory, never a screen grab)
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let capturer = match capture {
+        Some(every) => {
+            let gpu = Arc::new(gpu3ds::Gpu::new(true));
+            say(format!("gpu: {}", gpu.device));
+            let _ = host.gpu.set(gpu.clone());
+            let (memory, stop, frames) = (memory.clone(), stop.clone(), out.join("frames"));
+            std::fs::create_dir_all(&frames).map_err(|e| e.to_string())?;
+            Some(std::thread::spawn(move || capture_frames(&gpu, &memory, &stop, &frames, every)))
+        }
+        None => None,
+    };
     let report = os3ds::nxos3ds_main(host.clone(), &process, program_id, image.entry, 0x1000_0000, 0x4000)?;
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let shots = capturer.and_then(|c| c.join().ok()).unwrap_or_default();
+    if !shots.is_empty() {
+        write_sheets(out, &shots)?;
+        say(format!("frames: {} captured, sheets in {}", shots.len(), out.display()));
+    }
     let seconds_ran = began.elapsed().as_secs_f64();
     std::thread::sleep(std::time::Duration::from_millis(40));
     // the log
@@ -229,6 +258,21 @@ fn run(
     }
     for (line, count) in host.gaps() {
         log.push_str(&format!("gap [{count}x] {line}\n"));
+    }
+    if let Some(gpu) = host.gpu.get() {
+        log.push_str("\n-- gpu3ds --\n");
+        log.push_str(&gpu.stats());
+        log.push('\n');
+        for (i, s) in gpu.screens().iter().enumerate() {
+            log.push_str(&format!("screen {i}: address {:#x} stride {:#x} format {} (set {}x)\n", s.address, s.stride, s.format, s.updates));
+        }
+        for (line, count) in gpu.gaps() {
+            log.push_str(&format!("gap [{count}x] {line}\n"));
+        }
+        for line in gpu.log() {
+            log.push_str(&line);
+            log.push('\n');
+        }
     }
     log.push_str("\n-- input --\n");
     let (applied, serves, updates) = {
@@ -321,6 +365,84 @@ fn romfs_image_range(dump: &Path) -> Option<(u64, u64)> {
     let level3 = romfs_offset + (0x60 + master_hash).next_multiple_of(block);
     let size = u64_at(0x44);
     (size > 0).then_some((level3, size))
+}
+
+/// the two-screen layout lives in `front::ds` (the window's present uses it); the headless harness
+/// compiles the same file rather than linking the whole front end (its Switch engine) for it
+#[path = "../../../front/src/ds/layout.rs"]
+#[allow(dead_code)]
+mod layout;
+
+/// one captured frame: its time and the composed RGBA (stacked layout, 400x480)
+struct Shot {
+    ms: u64,
+    rgba: Vec<u8>,
+}
+
+/// every `every` ms: read both LCD framebuffers out of guest memory, compose them in the
+/// `front::ds` stacked layout, write `frames/frame-<ms>.png`
+fn capture_frames(gpu: &gpu3ds::Gpu, memory: &runtime3ds::mem::Memory, stop: &std::sync::atomic::AtomicBool, dir: &Path, every: u64) -> Vec<Shot> {
+    let began = Instant::now();
+    let mut shots = Vec::new();
+    let mut next = every;
+    loop {
+        let done = stop.load(std::sync::atomic::Ordering::Acquire);
+        let ms = began.elapsed().as_millis() as u64;
+        if ms >= next || done {
+            next += every;
+            let guest = os3ds::services::gsp::Phys(memory);
+            let [top, bottom] = gpu.screens();
+            let top = gpu3ds::lcd::read_screen(&guest, &top, gpu3ds::lcd::TOP_WIDTH);
+            let bottom = gpu3ds::lcd::read_screen(&guest, &bottom, gpu3ds::lcd::BOTTOM_WIDTH);
+            let (w, h) = layout::Arrangement::Stacked.canvas();
+            let rgba = layout::compose(layout::Arrangement::Stacked, top.as_ref().map(|i| &i.rgba[..]), bottom.as_ref().map(|i| &i.rgba[..]), w, h);
+            let _ = write_png(&dir.join(format!("frame-{ms:06}.png")), w, h, &rgba);
+            shots.push(Shot { ms, rgba });
+        }
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    shots
+}
+
+fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())
+}
+
+/// contact sheets of the captured frames: 6 columns x 4 rows of half-size frames per sheet
+fn write_sheets(out: &Path, shots: &[Shot]) -> Result<(), String> {
+    let (fw, fh) = layout::Arrangement::Stacked.canvas();
+    let (tw, th, columns, rows, gap) = (fw / 2, fh / 2, 6u32, 4u32, 4u32);
+    for (sheet, chunk) in shots.chunks((columns * rows) as usize).enumerate() {
+        let (sw, sh) = (columns * (tw + gap) + gap, rows * (th + gap) + gap);
+        let mut rgba = vec![48u8; (sw * sh * 4) as usize];
+        for (i, shot) in chunk.iter().enumerate() {
+            let (cx, cy) = (gap + (i as u32 % columns) * (tw + gap), gap + (i as u32 / columns) * (th + gap));
+            for y in 0..th {
+                for x in 0..tw {
+                    let s = (((y * 2) * fw + x * 2) * 4) as usize;
+                    let o = (((cy + y) * sw + cx + x) * 4) as usize;
+                    rgba[o..o + 4].copy_from_slice(&shot.rgba[s..s + 4]);
+                }
+            }
+            // the frame's second as a row of ticks under it (one tick per second)
+            for t in 0..(shot.ms / 1000).min(tw as u64 / 3) as u32 {
+                let o = (((cy + th + 1) * sw + cx + t * 3) * 4) as usize;
+                if o + 4 <= rgba.len() {
+                    rgba[o..o + 4].copy_from_slice(&[255, 200, 0, 255]);
+                }
+            }
+        }
+        write_png(&out.join(format!("sheet-{}.png", sheet + 1)), sw, sh, &rgba)?;
+    }
+    Ok(())
 }
 
 /// the DLL's content hash for the log (a 64-bit FNV1a over the bytes)

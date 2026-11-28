@@ -1840,6 +1840,8 @@ dependencies = [
 name = "os3ds"
 version = "0.1.0"
 dependencies = [
+ "gpu3ds",
+ "png",
  "runtime3ds",
  "translator3ds",
 ]

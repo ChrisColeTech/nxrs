@@ -17,3 +17,6 @@ path = "src/bin/boot3ds_os.rs"
 [dependencies]
 runtime3ds = { path = "../runtime3ds" }
 translator3ds = { path = "../translator3ds" }
+gpu3ds = { path = "../gpu3ds" }
+# the harness writes the captured frames and the contact sheet
+png = "0.18"

@@ -642,8 +642,78 @@ fn media_or_extend(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32, l
         ctx.r[15] = address + 4;
         return Step::Next;
     }
+    // ARMv6 parallel add/subtract (SADD8, UQSUB8, SHASX, ...): 0110 0 op1 Rn Rd 1111 op2 1 Rm
+    if matches!(opcode >> 20 & 0xFF, 0x61 | 0x62 | 0x63 | 0x65 | 0x66 | 0x67)
+        && opcode >> 8 & 0xF == 0xF
+        && bits74 & 1 == 1
+        && matches!(bits74 >> 1, 0 | 1 | 2 | 3 | 4 | 7)
+    {
+        let rn = (opcode >> 16 & 0xF) as usize;
+        let rm = (opcode & 0xF) as usize;
+        let (value, ge) = parallel_add_sub(opcode >> 20 & 7, bits74 >> 1, ctx.r[rn], ctx.r[rm]);
+        ctx.r[rd] = value;
+        if let Some(ge) = ge {
+            ctx.ge = ge;
+        }
+        ctx.r[15] = address + 4;
+        return Step::Next;
+    }
+    // SEL: 0x68, 1111 in bits[11:8], bits[7:4] 1011: bytes from Rn where GE[i], else Rm
+    if opcode >> 20 & 0xFF == 0x68 && opcode >> 8 & 0xF == 0xF && bits74 == 0xB {
+        let (a, b) = (ctx.r[(opcode >> 16 & 0xF) as usize], ctx.r[(opcode & 0xF) as usize]);
+        let mask = (0..4).filter(|i| ctx.ge >> i & 1 != 0).fold(0u32, |m, i| m | 0xFF << (8 * i));
+        ctx.r[rd] = (a & mask) | (b & !mask);
+        ctx.r[15] = address + 4;
+        return Step::Next;
+    }
     log.miss(address, opcode, "a media/extend form this host does not run");
     Step::Unsupported
+}
+
+/// the ARMv6 parallel add/subtract family (ARM ARM A5.4.1): `prefix` 1 S, 2 Q, 3 SH, 5 U, 6 UQ,
+/// 7 UH; `op` 0 ADD16, 1 ASX, 2 SAX, 3 SUB16, 4 ADD8, 7 SUB8. Returns the result and, for the
+/// S/U forms, the new GE bits.
+pub fn parallel_add_sub(prefix: u32, op: u32, a: u32, b: u32) -> (u32, Option<u8>) {
+    let signed = prefix < 4;
+    let (bits, lanes) = if op >= 4 { (8u32, 4u32) } else { (16, 2) };
+    let mask = (1u64 << bits) as u32 - 1;
+    let lane = |v: u32, i: u32| -> i64 {
+        let raw = (v >> (bits * i)) & mask;
+        if signed {
+            ((raw << (32 - bits)) as i32 >> (32 - bits)) as i64
+        } else {
+            raw as i64
+        }
+    };
+    let mut result = 0u32;
+    let mut ge = 0u8;
+    for i in 0..lanes {
+        // ASX: low lane subtracts b's high lane, high lane adds b's low lane; SAX the reverse
+        let (other, add) = match op {
+            0 | 4 => (i, true),
+            3 | 7 => (i, false),
+            1 => (1 - i, i == 1),
+            _ => (1 - i, i == 0),
+        };
+        let (x, y) = (lane(a, i), lane(b, other));
+        let sum = if add { x + y } else { x - y };
+        let value = match prefix {
+            2 => sum.clamp(-(1 << (bits - 1)), (1 << (bits - 1)) - 1),
+            6 => sum.clamp(0, (1 << bits) - 1),
+            3 | 7 => sum >> 1,
+            _ => sum,
+        };
+        let set = match prefix {
+            1 => sum >= 0,
+            5 => if add { sum >= 1 << bits } else { sum >= 0 },
+            _ => false,
+        };
+        if set {
+            ge |= if bits == 8 { 1 << i } else { 0b11 << (2 * i) };
+        }
+        result |= ((value as u32) & mask) << (bits * i);
+    }
+    (result, matches!(prefix, 1 | 5).then_some(ge))
 }
 
 /// LDRD/STRD: two registers, one address
@@ -781,4 +851,29 @@ fn coprocessor_or_svc(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32
     let _ = (load, opc1, opc2);
     log.miss(address, opcode, "a coprocessor this host does not have");
     Step::Unsupported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parallel_add_sub;
+
+    #[test]
+    fn uqsub8_finds_the_zero_bytes_strcmp_looks_for() {
+        // Sonic's strcmp at 0x323BC0: uqsub8 r12, lr (0x01010101), r2
+        assert_eq!(parallel_add_sub(6, 7, 0x0101_0101, 0x0200_0180), (0x0001_0000, None));
+        assert_eq!(parallel_add_sub(6, 7, 0x0101_0101, 0x6F67_2E46), (0, None));
+    }
+
+    #[test]
+    fn the_ge_forms_and_the_halving_and_exchange_forms() {
+        // UADD8: carry out of lane 3 sets GE[3]
+        assert_eq!(parallel_add_sub(5, 4, 0xFF00_0001, 0x0100_0001), (0x0000_0002, Some(0b1000)));
+        // SSUB16: low 5 - 3 = 2 (GE[1:0]), high 1 - 2 = -1
+        assert_eq!(parallel_add_sub(1, 3, 0x0001_0005, 0x0002_0003), (0xFFFF_0002, Some(0b0011)));
+        // QADD8 saturates, UHADD16 halves
+        assert_eq!(parallel_add_sub(2, 4, 0x0000_007F, 0x0000_0001), (0x0000_007F, None));
+        assert_eq!(parallel_add_sub(7, 0, 0x0003_FFFF, 0x0001_0001), (0x0002_8000, None));
+        // SASX (signed exchange): low = a.lo - b.hi, high = a.hi + b.lo
+        assert_eq!(parallel_add_sub(1, 1, 0x0010_0020, 0x0005_0003).0, 0x0013_001B);
+    }
 }
