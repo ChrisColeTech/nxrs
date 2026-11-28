@@ -118,6 +118,23 @@ fn a_path_cannot_climb_out_of_its_archive() {
 
 /// 3DS-W5b: ControlArchive action 0 (commit save data) succeeds on an open archive (the writes
 /// are already on disk), an unknown action is a gap, an unknown archive is refused
+/// 3DS-MOON: Moon's SDK opens fs:USER with InitializeWithSdkVersion and sets the session
+/// priority; both were refused and the title threw a fatal err:f (result 0xD8E007F0)
+#[test]
+fn initialize_with_sdk_version_and_the_priority_answer() {
+    let (dir, host) = save_host("fs-init");
+    let process = process();
+    let call = |cmd: u32, params: Vec<u32>, translated: Vec<u32>| {
+        fs::command(&host, &process, TLS, &request(cmd, params, translated)).words
+    };
+    assert_eq!(call(fs::INITIALIZE_WITH_SDK_VERSION, vec![0x0B00_02C8], vec![0x20, 0]), vec![R_OK]);
+    assert_eq!(call(fs::GET_PRIORITY, vec![], vec![]), vec![R_OK, 0]);
+    assert_eq!(call(fs::SET_PRIORITY, vec![4], vec![]), vec![R_OK]);
+    assert_eq!(call(fs::GET_PRIORITY, vec![], vec![]), vec![R_OK, 4], "the priority reads back");
+    assert!(host.gaps().is_empty(), "nothing refused");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn control_archive_commits_the_save_data() {
     let (dir, host) = save_host("fs-commit");

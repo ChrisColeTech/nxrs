@@ -284,6 +284,8 @@ pub struct State {
     pub srv_semaphore: Option<u32>,
     /// ldr:ro: the mapped CRS and CROs
     pub ro: crate::services::ldr_ro::RoState,
+    /// fs:USER SetPriority's value, read back by GetPriority
+    pub fs_priority: u32,
 }
 
 impl State {
@@ -306,6 +308,7 @@ impl State {
             apt_parameter_event: None,
             srv_semaphore: None,
             ro: Default::default(),
+            fs_priority: 0,
         }
     }
 
