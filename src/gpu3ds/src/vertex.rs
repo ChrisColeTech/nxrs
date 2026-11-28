@@ -134,6 +134,27 @@ pub fn gather(
     indices: &[u32],
     topology: u32,
 ) -> Vec<[f32; 4]> {
+    expand(&gather_inputs(guest, layout, fixed, input_map, indices), topology)
+}
+
+/// per-index vertices in triangle-list order, flattened (16 registers a vertex)
+pub fn expand(per_index: &[[[f32; 4]; 16]], topology: u32) -> Vec<[f32; 4]> {
+    let order = triangle_list(topology, per_index.len());
+    let mut out = Vec::with_capacity(order.len() * 16);
+    for i in order {
+        out.extend_from_slice(&per_index[i]);
+    }
+    out
+}
+
+/// each index's 16 input registers, in index order
+pub fn gather_inputs(
+    guest: &dyn Guest,
+    layout: &Layout,
+    fixed: &[[f32; 4]; 16],
+    input_map: u64,
+    indices: &[u32],
+) -> Vec<[[f32; 4]; 16]> {
     let base = layout.base;
     let mut per_index: Vec<[[f32; 4]; 16]> = Vec::with_capacity(indices.len());
     for &index in indices {
@@ -152,10 +173,5 @@ pub fn gather(
         }
         per_index.push(inputs);
     }
-    let order = triangle_list(topology, per_index.len());
-    let mut out = Vec::with_capacity(order.len() * 16);
-    for i in order {
-        out.extend_from_slice(&per_index[i]);
-    }
-    out
+    per_index
 }

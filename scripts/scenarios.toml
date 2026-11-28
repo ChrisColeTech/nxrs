@@ -428,7 +428,7 @@ steps = ["wait 40", "shot boot", "press A ; 8 * 7", "wait 3", "shot character se
 
 [sonic3ds]
 title = "Sonic Generations"
-about = "3DS: logos, title, Start, main menu, A on Play Game, the Green Hill ACT 1 load"
+about = "3DS: logos, title, Start, main menu, A on Play Game, the Green Hill ACT 1 load, a short run (run, jump, spin dash, boost)"
 # A 3DS title (front3ds): shots are both screens stacked (400x480). The built exe shows the title by ~20 s
 # (build/play/20261128-131612-sonic3ds-smoke); Start (Plus) -> the Mii data / save -> the main menu, A on Play
 # Game -> the Green Hill ACT 1 card. Plus is the 3DS Start, A is A. Run on the second GPU: --env NXGFX_GPU=1.
@@ -437,11 +437,17 @@ window = [60, 280]
 fps = 60
 steps = ["wait 8", "shot logos", "wait 14", "shot title", "shot window title screen", "press Plus ; 5", "shot start",
          "wait 30", "shot menu", "wait 15", "shot menu later", "threads", "gfx", "press A ; 5", "shot play game",
-         "wait 40", "shot loading", "wait 60", "shot green hill", "gaps", "wait 60", "shot end"]
+         "wait 40", "shot loading", "wait 60", "shot green hill", "gaps",
+         # 3DS-W5c: Green Hill under scripted input (scripts/inputs/sonic3ds_run.txt: run right 0-6 s with a
+         # jump at 3 s, spin dash 6.5-8.8 s, boost 11-14 s)
+         "replay sonic3ds_run.txt ; 2.5", "shot run ; 1", "shot jump ; 3.5", "shot spin charge ; 1.5",
+         "shot spin dash ; 3", "shot boost ; 4", "shot after run", "wait 30", "shot end"]
 [sonic3ds.checks]
 # references: build/play/20261128-133121-sonic3ds (sheets read: logos, title, menu, Green Hill HUD)
 title = "the title screen: SONIC GENERATIONS logo over Press START"
 menu_later = "the main menu: logo over Play Game ... Options"
+# 3DS-W5c reference: build/play/20261128-143756-sonic3ds (stage drawn: terrain, palms, Sonic; sky still black)
+green_hill = "Green Hill ACT 1 in play: checkered terrain, palms and flowers, the HUD timer, START->GOAL bar"
 
 [smoke]
 title = "Super Mario Bros Wonders"

@@ -25,8 +25,26 @@ pub const LIGHTING_ENABLE: u16 = 0x08F;
 pub const PROCTEX_ENABLE_BIT: u32 = 1 << 3;
 
 pub const TEV_STAGE: [u16; 6] = [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8];
+/// fog mode (bits 0-2: 5 fog, 7 gas), the combiner buffer update masks (8-15), fog flip (16)
 pub const TEV_BUFFER_CONFIG: u16 = 0x0E0;
+pub const FOG_COLOR: u16 = 0x0E1;
+pub const FOG_LUT_INDEX: u16 = 0x0E6;
+pub const FOG_LUT_DATA: u16 = 0x0E8; // .. 0x0EF
 pub const TEV_BUFFER_COLOR: u16 = 0x0FD;
+
+/// fragment lighting (Azahar `regs_lighting.h`): 8 sources of 0x10 words from `LIGHT_SOURCE`
+pub const LIGHT_SOURCE: u16 = 0x140;
+pub const LIGHT_GLOBAL_AMBIENT: u16 = 0x1C0;
+pub const LIGHT_MAX_INDEX: u16 = 0x1C2;
+pub const LIGHT_CONFIG0: u16 = 0x1C3;
+pub const LIGHT_CONFIG1: u16 = 0x1C4;
+pub const LIGHT_LUT_CONFIG: u16 = 0x1C5;
+pub const LIGHT_DISABLE: u16 = 0x1C6;
+pub const LIGHT_LUT_DATA: u16 = 0x1C8; // .. 0x1CF
+pub const LIGHT_LUT_ABS: u16 = 0x1D0;
+pub const LIGHT_LUT_INPUT: u16 = 0x1D1;
+pub const LIGHT_LUT_SCALE: u16 = 0x1D2;
+pub const LIGHT_SLOTS: u16 = 0x1D9;
 
 pub const COLOR_OPERATION: u16 = 0x100;
 pub const BLEND_FUNC: u16 = 0x101;
@@ -52,7 +70,15 @@ pub const ATTRIB_FORMAT_HIGH: u16 = 0x202;
 pub const ATTRIB_LOADER: u16 = 0x203;
 pub const INDEX_ARRAY: u16 = 0x227;
 pub const VERTEX_COUNT: u16 = 0x228;
+/// use_gs (bits 0-1: 2 = the geometry shader runs), variable_primitive (bit 31)
 pub const GEOMETRY_CONFIG: u16 = 0x229;
+pub const GS_EXCLUSIVE: u16 = 0x244;
+/// the vertex program's output count - 1 when a geometry shader follows
+pub const VS_OUTPUT_TOTAL_A: u16 = 0x24A;
+/// mode (bits 0-7: 0 point, 1 variable primitive, 2 fixed primitive), fixed vertex count - 1
+/// (8-11), stride - 1 (12-15), start uniform (16-23)
+pub const GS_CONFIG: u16 = 0x252;
+pub const GS_MAIN_VERTICES: u16 = 0x254;
 pub const VERTEX_OFFSET: u16 = 0x22A;
 pub const DRAW_ARRAYS: u16 = 0x22E;
 pub const DRAW_ELEMENTS: u16 = 0x22F;
@@ -96,6 +122,47 @@ pub fn f24(raw: u32) -> f32 {
         sign | ((exponent + 64) << 23) | (mantissa << 7)
     };
     f32::from_bits(bits)
+}
+
+/// a PICA float of `mantissa` + `exponent` bits and a sign as f32 (Citra `Float<M, E>::FromRaw`:
+/// bias 128 - 2^(E-1) into f32's, no denormals, all-ones exponent is inf/nan)
+pub fn pica_float(raw: u32, mantissa: u32, exponent: u32) -> f32 {
+    let width = mantissa + exponent + 1;
+    let raw = raw & ((1u32 << width) - 1);
+    let sign = (raw >> (mantissa + exponent)) << 31;
+    if raw & ((1 << (width - 1)) - 1) == 0 {
+        return f32::from_bits(sign);
+    }
+    let mut e = (raw >> mantissa) & ((1 << exponent) - 1);
+    e = if e == (1 << exponent) - 1 { 0xFF } else { e + 128 - (1 << (exponent - 1)) };
+    f32::from_bits(sign | ((raw & ((1 << mantissa) - 1)) << (23 - mantissa)) | (e << 23))
+}
+
+/// float16 (10-bit mantissa, 5-bit exponent): light positions
+pub fn f16(raw: u32) -> f32 {
+    pica_float(raw, 10, 5)
+}
+
+/// float20 (12-bit mantissa, 7-bit exponent): distance attenuation bias and scale
+pub fn f20(raw: u32) -> f32 {
+    pica_float(raw, 12, 7)
+}
+
+/// a light colour word (b bits 0-9, g 10-19, r 20-29; 255 is 1.0) as rgb
+pub fn light_color(w: u32) -> [f32; 4] {
+    [((w >> 20) & 0x3FF) as f32 / 255.0, ((w >> 10) & 0x3FF) as f32 / 255.0, (w & 0x3FF) as f32 / 255.0, 0.0]
+}
+
+/// a lighting LUT entry (value 0.0.12 in bits 0-11, difference 0.0.11 in 12-22, its sign in 23)
+pub fn light_lut_entry(raw: u32) -> [f32; 2] {
+    let diff = ((raw >> 12) & 0x7FF) as f32 / 2047.0;
+    [(raw & 0xFFF) as f32 / 4095.0, if raw & (1 << 23) != 0 { -diff } else { diff }]
+}
+
+/// a fog LUT entry (difference 1.1.11 signed in bits 0-12, value 0.0.11 in 13-23)
+pub fn fog_lut_entry(raw: u32) -> [f32; 2] {
+    let diff = ((raw as i32) << 19 >> 19) as f32 / 2047.0;
+    [((raw >> 13) & 0x7FF) as f32 / 2047.0, diff]
 }
 
 /// four float24 values packed in three words, w first (uniform and fixed-attribute uploads):

@@ -228,8 +228,12 @@ fn tev_modulate_texture_with_vertex_colour_and_alpha_test() {
         tex2_uses_tc1: false,
         tex0_type: 0,
         alpha_test: Some(6),
+        lighting: None,
+        fog: None,
+        w_buffer: false,
     };
     let glsl = tev::fragment_glsl(&key);
+    assert!(glsl.contains("float z_depth = -gl_FragCoord.z * depth.x + depth.y;"), "the PICA z/w is -z");
     assert!(glsl.contains("tex0.rgb * v_color.rgb"), "{glsl}");
     assert!(glsl.contains("if (!(last.a > fc(7u).z)) { discard; }"));
     assert!(glsl.contains("next_buffer.rgb = last.rgb;"));
@@ -249,9 +253,86 @@ fn tev_every_operation_and_modifier_compiles() {
             scale: 1 | (2 << 16),
         };
     }
-    let key = FsKey { stages, buffer_update: 0xFF, textures: 0b111, tex2_uses_tc1: true, tex0_type: 3, alpha_test: Some(0) };
+    let key = FsKey {
+        stages,
+        buffer_update: 0xFF,
+        textures: 0b111,
+        tex2_uses_tc1: true,
+        tex0_type: 3,
+        alpha_test: Some(0),
+        lighting: None,
+        fog: None,
+        w_buffer: true,
+    };
     let glsl = tev::fragment_glsl(&key);
     gpu3ds::shader::compile(&glsl, naga::ShaderStage::Fragment).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
+}
+
+#[test]
+fn lit_and_fogged_fragments_compile_for_every_lut_input_and_bump_mode() {
+    use gpu3ds::shader::light::{LightKey, Lut, Slot};
+    // stage 0: primary + secondary fragment colour (sources 1 and 2), then pass
+    let add = Stage { sources: 0x21 | (0x21 << 16), operands: 0, ops: 2 | (2 << 16), scale: 0 };
+    let pass = Stage { sources: 0x000F | (0x000F << 16), operands: 0, ops: 0, scale: 0 };
+    for (config, bump) in [(0u32, 0u32), (4, 1), (8, 2), (5, 0), (6, 1)] {
+        let mut luts = [Lut::default(); 7];
+        for (i, l) in luts.iter_mut().enumerate() {
+            *l = Lut { enable: true, abs: i % 2 == 0, input: (i as u32 + config) % 6, scale: [0, 1, 2, 3, 6, 7, 0][i] };
+        }
+        let slot = |num: u32, directional: bool| Slot { num, directional, two_sided: num == 2, geo0: true, geo1: num == 5, spot: true, dist: !directional };
+        let lighting = LightKey {
+            count: 3,
+            slots: [slot(0, true), slot(2, false), slot(5, false), Slot::default(), Slot::default(), Slot::default(), Slot::default(), Slot::default()],
+            config,
+            bump_mode: bump,
+            bump_selector: 1,
+            bump_renorm: true,
+            clamp_highlights: true,
+            primary_alpha: true,
+            secondary_alpha: true,
+            luts,
+        };
+        let key = FsKey {
+            stages: [add, pass, pass, pass, pass, pass],
+            buffer_update: 0,
+            textures: 0b011,
+            tex2_uses_tc1: false,
+            tex0_type: 0,
+            alpha_test: None,
+            lighting: Some(lighting),
+            fog: Some(config == 8),
+            w_buffer: config == 4,
+        };
+        let glsl = tev::fragment_glsl(&key);
+        assert!(glsl.contains("primary_.rgb") && glsl.contains("secondary_.rgb"), "{glsl}");
+        assert!(glsl.contains("lut_entry(24u"), "the fog table");
+        gpu3ds::shader::compile(&glsl, naga::ShaderStage::Fragment).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
+    }
+}
+
+#[test]
+fn only_reachable_instructions_are_translated_and_keyed() {
+    // program A at 0: IFU b0 -> [1] else [2], END at 3; program B at 10 (another entry): MOV, END
+    let ifu = (0x27 << 26) | (2 << 10) | 1;
+    let mut code = vec![ifu, mov(0, 0), mov(0, 1), 0x22 << 26, 0xDEAD_BEEF, 0, 0, 0, 0, 0, mov(1, 2), 0x22 << 26];
+    let live = pica::reachable(&code, 0);
+    assert_eq!(&live[..5], &[true, true, true, true, false]);
+    assert!(!live[10]);
+    let a = pica::trim(&code, 0);
+    assert_eq!(a.len(), 4, "trailing unreachable words cut");
+    code[10] = mov(2, 3);
+    assert_eq!(pica::trim(&code, 0), a, "a change outside the reachable code keeps the key");
+    assert_eq!(pica::trim(&code, 10)[10], mov(2, 3));
+    let glsl = pica::vertex_glsl(&key(code.clone()));
+    assert!(glsl.contains("case 3:") && !glsl.contains("case 4:") && !glsl.contains("case 10:"), "{glsl}");
+}
+
+#[test]
+fn the_geometry_passthrough_program_compiles() {
+    let key = gpu3ds::gs::passthrough_key(7, [0x0302_0100, 0x0B0A_0908, 0x0D0C_1F1F, 0x1F1F_1F1F, 0, 0, 0]);
+    let glsl = pica::vertex_glsl(&key);
+    assert!(glsl.contains("sem[8] = o[1].x;"), "{glsl}");
+    gpu3ds::shader::compile(&glsl, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
 }
 
 #[test]
@@ -332,6 +413,27 @@ fn display_transfer_detiles_and_converts() {
     guest.read(BASE + 0x3000, &mut copied);
     assert_eq!(&copied[..16], &[1; 16]);
     assert_eq!(&copied[16..], &[2; 16]);
+}
+
+#[test]
+fn a_downscaling_transfer_writes_only_the_scaled_size() {
+    // 16x16 RGBA8 tiled -> 2x2 downscale, the output size register 16x16 (the pre-scale size):
+    // 8x8 pixels (256 bytes) are written, the bytes after them are left alone
+    let guest = Flat::new(BASE, 0x1_0000);
+    guest.write(BASE, &[0x80; 16 * 16 * 4]);
+    guest.write(BASE + 0x2000 + 256, &[0x5A; 64]);
+    let t = transfer::DisplayTransfer {
+        input: BASE,
+        output: BASE + 0x2000,
+        input_dims: 16 | (16 << 16),
+        output_dims: 16 | (16 << 16),
+        flags: 0x2000020 | (0 << 12), // 2x2, no swizzle, RGBA8 -> RGBA8
+    };
+    transfer::display_transfer(&guest, &t);
+    let mut out = [0u8; 256 + 64];
+    guest.read(BASE + 0x2000, &mut out);
+    assert!(out[..256].iter().all(|&b| b == 0x80), "the scaled image");
+    assert!(out[256..].iter().all(|&b| b == 0x5A), "nothing written past 8x8");
 }
 
 #[test]

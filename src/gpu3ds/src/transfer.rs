@@ -57,12 +57,19 @@ pub fn display_transfer(guest: &dyn Guest, t: &DisplayTransfer) -> String {
     let (in_bpp, out_bpp) = (lcd_bpp(t.input_format()), lcd_bpp(t.output_format()));
     let mut input = vec![0u8; (in_w * in_h * in_bpp) as usize];
     guest.read(t.input, &mut input);
-    let mut output = vec![0u8; (out_w * out_h * out_bpp) as usize];
     let (scale_x, scale_y) = match t.scaling() {
         1 => (2, 1),
         2 => (2, 2),
         _ => (1, 1),
     };
+    // the output size register is the size before the downscale (Azahar `DisplayTransfer`:
+    // output_width >> horizontal_scale). 3DS-W5c: writing the unscaled size, Sonic's per-frame
+    // 2x2 capture chain overran into the stage textures after it in VRAM, which sampled as zero
+    let (out_w, out_h) = (out_w / scale_x, out_h / scale_y);
+    if out_w == 0 || out_h == 0 {
+        return format!("display transfer downscaled to nothing ({in_w}x{in_h}, flags {:#x})", t.flags);
+    }
+    let mut output = vec![0u8; (out_w * out_h * out_bpp) as usize];
     // the visible output: the crop flag uses the output width as the input line length
     let line = if t.crop() { out_w * scale_x } else { in_w };
     let tiled_in = !t.input_linear() && !t.dont_swizzle();
