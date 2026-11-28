@@ -369,16 +369,29 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// an encrypted `.3ds` opens through NCSD partition 0 with the synthetic keys
+    /// an encrypted `.3ds` opens through NCSD partition 0 with the synthetic keys and stages
     #[test]
     fn an_encrypted_cart_image_opens_through_partition_zero() {
         let code = words(&[0xE1A0_0000, 0xE12F_FF1E]);
-        let fixture = crate::testfix::build(&code, &[], None);
+        let fixture = crate::testfix::build(&code, &[("static.crs", b"crs")], None);
         let path = crate::testfix::Temp::new("encrypted-ncsd", &fixture.ncsd);
         let opened = open_with(path.path(), &fixture.keys).unwrap();
         assert_eq!(opened.kind, DsKind::Cart);
         assert!(opened.title.is_encrypted());
         assert_eq!(opened.title.code().unwrap(), code);
+        let data = std::env::temp_dir().join(format!(
+            "translator3ds-stage-ncsd-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&data).ok();
+        std::fs::create_dir_all(&data).unwrap();
+        opened.write_data(&data, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(data.join("exefs/code")).unwrap(), code);
+        assert_eq!(std::fs::read(data.join("romfs/static.crs")).unwrap(), b"crs");
+        let record = std::fs::read_to_string(data.join("romfs.source")).unwrap();
+        assert!(record.lines().any(|row| row.starts_with("keys ")), "{record}");
+        drop(opened);
+        std::fs::remove_dir_all(&data).unwrap();
         assert!(open(path.path()).is_err());
     }
 
