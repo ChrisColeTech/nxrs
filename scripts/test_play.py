@@ -91,6 +91,8 @@ LOG3DS = '''\
 [front    2.00] 3ds totals up to frame 120: gap answers 9, interpreted blocks 3, guest faults 0, draws missing a stage 40 (in all)
 [front    2.10] 3ds guest fault: 2 new, 2 in all (last at 0x1234)
 [front    2.20] 3ds screenshot: present 125 (400x480) written to C:\\run\\02-title.png
+[front    2.25] 3ds fault captures to C:\\run\\faults (NXGFX_FAULT_SHOTS)
+[front    2.30] 3ds fault capture 1: 3ds gap: cecd:u at present 126: C:\\run\\faults\\fault-01-p126.png (400x480)
 '''
 
 
@@ -99,7 +101,7 @@ class Events3ds(unittest.TestCase):
         ev, shots = play_events.parse(LOG3DS.splitlines())
         got = [(e[0], e[1], e[2]) for e in ev]
         self.assertEqual(got, [(1.5, 'gap', 1), (2.0, 'gap-answers', 5), (2.0, 'interp', 3),
-                               (2.0, 'missing-stage', 30), (2.1, 'fault', 1)])
+                               (2.0, 'missing-stage', 30), (2.1, 'fault', 1), (2.3, 'capture', 1)])
         self.assertEqual(shots, {'02-title.png': (2.2, 125)})
         s = play_events.summary(ev, (0, 10))
         self.assertEqual((s['missing-stage']['total'], s['gap']['total']), (30, 1))

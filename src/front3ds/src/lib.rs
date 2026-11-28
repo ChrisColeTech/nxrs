@@ -141,6 +141,27 @@ struct FeedState {
     host_log: usize,
     cpu_log: usize,
     faults: u64,
+    /// the interpreter count the hints file was last written at
+    hinted: u64,
+}
+
+/// `<data>\discovered.tsv`: this run's interpreter starts and the file's earlier lines, one set
+fn write_hints(running: &Running, data: &Path) -> Result<usize, String> {
+    let (path, run) = (data.join("discovered.tsv"), data.join("discovered.run.tsv"));
+    running.process.recorder.write_hints(&run).map_err(|e| e.to_string())?;
+    let mut lines: std::collections::BTreeSet<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .chain(std::fs::read_to_string(&run).unwrap_or_default().lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let _ = std::fs::remove_file(&run);
+    lines.retain(|l| !l.starts_with('#'));
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(lines.len())
 }
 
 /// the anomaly feed: once a second (see `feed`)
@@ -169,6 +190,17 @@ fn feed_once(running: &Running, state: &mut FeedState) {
     for ledger in [&host_gaps, &cpu_gaps, &gpu_gaps] {
         for line in feed::new_gaps(&mut state.seen, ledger) {
             flog!("{line}");
+            *present::FAULT_REQUEST.lock().unwrap() = Some(line.clone());
+        }
+    }
+    // the code the interpreter had to run starts functions in the next build (nxrs-build reads
+    // `<data>\discovered.tsv`), as the developer harness wrote it; earlier runs' hints are kept
+    let interpreted = running.process.interp_total();
+    if interpreted != state.hinted {
+        state.hinted = interpreted;
+        match write_hints(running, &nxfront::game().data) {
+            Ok(n) => flog!("3ds: {n} interpreted code starts kept in discovered.tsv for the next build"),
+            Err(e) => flog!("[RED] 3ds: discovered.tsv: {e}"),
         }
     }
     let stats = running.process.memory.stats();
@@ -179,6 +211,7 @@ fn feed_once(running: &Running, state: &mut FeedState) {
             stats.faults,
             stats.last_fault
         );
+        *present::FAULT_REQUEST.lock().unwrap() = Some(format!("a guest fault at {:#x}", stats.last_fault));
         state.faults = stats.faults;
     }
     let sum = |ledger: &[(String, u64)], pick: bool| -> u64 {

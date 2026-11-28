@@ -40,9 +40,10 @@ pub fn new_gaps(seen: &mut HashSet<String>, ledger: &[(String, u64)]) -> Vec<Str
         .collect()
 }
 
-/// an os3ds / runtime3ds log line worth the run's log (the per-call IPC lines are not)
+/// an os3ds / runtime3ds log line worth the run's log (the per-call IPC lines and the per-frame GX
+/// memory fills are not: 5860 of 6657 lines in 47 s, build/play/20261128-131612-sonic3ds-smoke)
 pub fn keep_line(line: &str) -> bool {
-    !line.starts_with("ipc ") && !line.starts_with("srv: session ")
+    !line.starts_with("ipc ") && !line.starts_with("srv: session ") && !line.starts_with("gsp: GX memory fill")
 }
 
 #[cfg(test)]
@@ -71,6 +72,7 @@ mod tests {
     fn ipc_traffic_stays_out_of_the_log() {
         assert!(!keep_line("ipc Apt cmd 0x0003 -> 0x00000000 at 0x1234"));
         assert!(keep_line("apt: ReplySleepQuery 1"));
+        assert!(!keep_line("gsp: GX memory fill 0: 0x18000000..0x18046000 = 0x0"));
         assert!(is_missing_stage("gpu3ds: draw needs geometry shader (not built, drawn without it)"));
         assert!(!is_missing_stage("gpu3ds: shader error"));
     }

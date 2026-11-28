@@ -58,9 +58,9 @@ def named_target(text):
 def classify(body):
     """The kind of one log line (without its stamp), or None for an ordinary line."""
     red = body.startswith('[RED] ')
-    if re.match(r'\[vk\] fault capture \d', body):  # first: it quotes the anomaly it captured
+    if re.match(r'(?:\[vk\]|3ds) fault capture \d', body):  # first: it quotes the anomaly it captured
         return 'capture'
-    if body.startswith('[vk] fault captures to'):
+    if body.startswith(('[vk] fault captures to', '3ds fault captures to')):
         return None
     if body.startswith('3ds gap: '):  # before the fault words: a gap line may quote them
         return 'gap'
