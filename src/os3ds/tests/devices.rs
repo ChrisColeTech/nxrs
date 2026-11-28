@@ -160,7 +160,7 @@ struct RawModule {
 }
 
 #[test]
-fn ldr_ro_writes_a_module_base_where_the_code_reads_it_and_refuses_loads() {
+fn ldr_ro_writes_a_module_base_where_the_code_reads_it_and_checks_its_calls() {
     let name = b"Battle.cro\0";
     let mut base: u32 = 0;
     let raw = RawModule { name: name.as_ptr() as *const c_char, base: &mut base, size: 0x1000, count: 0, entries: std::ptr::null() };
@@ -173,6 +173,17 @@ fn ldr_ro_writes_a_module_base_where_the_code_reads_it_and_refuses_loads() {
     assert!(!ldr_ro::place_module(&mut library, "Missing.cro", 0));
     let host = Host::new(staged("ldr"), Vec::new());
     let process = process();
-    let load = ldr_ro::command(&host, &process, TLS, &request(ldr_ro::LOAD_CRO, vec![], vec![]));
-    assert_eq!(load.words[0], R_INVALID_CMD, "no CRO mapping yet: refused, not faked");
+    // RO's own refusals (Azahar ldr_ro.cpp): LoadCRO before Initialize, with its size word
+    let load = ldr_ro::command(&host, &process, TLS, &request(ldr_ro::LOAD_CRO, vec![HEAP, 0x0050_0000, 0x1000], vec![]));
+    assert_eq!(load.words, vec![0xD961_2FF8, 0], "not initialized");
+    // Initialize(buffer, size, address): a misaligned mapping address, then a buffer nothing maps
+    let misaligned = request(ldr_ro::INITIALIZE, vec![HEAP, 0x1000, 0x0050_0010], vec![]);
+    assert_eq!(ldr_ro::command(&host, &process, TLS, &misaligned).words, vec![0xD901_2FF1]);
+    let unmapped = request(ldr_ro::INITIALIZE, vec![0x0700_0000, 0x1000, 0x0050_0000], vec![]);
+    assert_eq!(ldr_ro::command(&host, &process, TLS, &unmapped).words, vec![0xD8A1_2C08]);
+    // a CRS buffer that is not a CRS: mapped, the rebase refuses it, the mapping is undone
+    let bad = request(ldr_ro::INITIALIZE, vec![HEAP, 0x1000, 0x0050_0000], vec![]);
+    assert_eq!(ldr_ro::command(&host, &process, TLS, &bad).words, vec![0xD901_2C11], "format error 0x11");
+    assert_eq!(process.memory.query(0x0050_0000).state, runtime3ds::mem::State::Free, "unmapped again");
+    assert!(ldr_ro::command(&host, &process, TLS, &request(0x0042, vec![], vec![])).words[0] == R_INVALID_CMD);
 }

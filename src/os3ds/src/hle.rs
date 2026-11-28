@@ -147,11 +147,30 @@ impl Default for AptState {
     }
 }
 
+/// plaintext bytes of the dump the SelfNCCH RomFS image is read from: the file itself for a
+/// decrypted dump, a decrypting reader for an encrypted one (the front end picks; os3ds holds no
+/// keys)
+pub trait ImageReader: Send + Sync {
+    /// fills `out` from the absolute dump `offset`; false when it cannot
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> bool;
+}
+
+/// a plaintext dump file
+pub struct FileImage(pub PathBuf);
+
+impl ImageReader for FileImage {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(&self.0) else { return false };
+        file.seek(SeekFrom::Start(offset)).is_ok() && file.read_exact(out).is_ok()
+    }
+}
+
 /// where a file session reads its bytes: the staged save data in memory, or a read-only range of
 /// the dump (the RomFS IVFC image the SDK parses itself)
 pub enum FileSource {
     Memory(Vec<u8>),
-    Image { path: PathBuf, base: u64, size: u64 },
+    Image { reader: Arc<dyn ImageReader>, base: u64, size: u64 },
 }
 
 impl FileSource {
@@ -174,17 +193,11 @@ impl FileSource {
                 let end = (start + len).min(bytes.len());
                 bytes[start..end].to_vec()
             }
-            FileSource::Image { path, base, size } => {
-                use std::io::{Read, Seek, SeekFrom};
+            FileSource::Image { reader, base, size } => {
                 let available = size.saturating_sub(offset) as usize;
                 let mut out = vec![0u8; len.min(available)];
-                if out.is_empty() {
-                    return out;
-                }
-                if let Ok(mut file) = std::fs::File::open(path) {
-                    if file.seek(SeekFrom::Start(base + offset)).is_ok() {
-                        let _ = file.read_exact(&mut out);
-                    }
+                if !out.is_empty() {
+                    let _ = reader.read_at(base + offset, &mut out);
                 }
                 out
             }
@@ -515,8 +528,9 @@ pub struct Host {
     last_buttons: AtomicU64,
     /// the guest thread index of the last SendSyncRequest (APT's lock ownership needs it)
     pub caller_thread: AtomicUsize,
-    /// the RomFS IVFC image (dump path, level-3 offset, size), served as the all-zero lowpath file
-    romfs_image: Mutex<Option<(PathBuf, u64, u64)>>,
+    /// the RomFS IVFC image (the dump's plaintext reader, level-3 offset, size), served as the
+    /// all-zero lowpath file
+    romfs_image: Mutex<Option<(Arc<dyn ImageReader>, u64, u64)>>,
     /// the GPU behind gsp::Gpu (3DS-W4); without one the GX payloads stay gap-refused
     pub gpu: std::sync::OnceLock<Arc<gpu3ds::Gpu>>,
     /// the DSP behind dsp::DSP (3DS-W5: the HLE audio firmware and its frame clock)
@@ -613,11 +627,11 @@ impl Host {
     }
 
     /// names the dump's RomFS IVFC level-3 image the SDK's all-zero lowpath file reads
-    pub fn set_romfs_image(&self, path: impl Into<PathBuf>, base: u64, size: u64) {
-        *self.romfs_image.lock().unwrap() = Some((path.into(), base, size));
+    pub fn set_romfs_image(&self, reader: Arc<dyn ImageReader>, base: u64, size: u64) {
+        *self.romfs_image.lock().unwrap() = Some((reader, base, size));
     }
 
-    pub fn romfs_image(&self) -> Option<(PathBuf, u64, u64)> {
+    pub fn romfs_image(&self) -> Option<(Arc<dyn ImageReader>, u64, u64)> {
         self.romfs_image.lock().unwrap().clone()
     }
 
@@ -632,8 +646,8 @@ impl Host {
     }
 
     /// opens a read-only file session over a range of the dump (the RomFS image)
-    pub fn open_image_session(&self, path: PathBuf, base: u64, size: u64) -> (u32, u32) {
-        self.open_file_session(FileSource::Image { path, base, size }, String::new(), false)
+    pub fn open_image_session(&self, reader: Arc<dyn ImageReader>, base: u64, size: u64) -> (u32, u32) {
+        self.open_file_session(FileSource::Image { reader, base, size }, String::new(), false)
     }
 
     pub fn open_dir_session(&self, entries: Vec<String>) -> (u32, u32) {

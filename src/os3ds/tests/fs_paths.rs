@@ -143,7 +143,7 @@ fn the_self_ncch_romfs_reads_the_image_range_and_refuses_writes() {
     let mut bytes = vec![0xEEu8; 0x10];
     bytes.extend_from_slice(b"IVFC-level-3 data");
     std::fs::write(&image, &bytes).unwrap();
-    host.set_romfs_image(&image, 0x10, 17);
+    host.set_romfs_image(std::sync::Arc::new(os3ds::hle::FileImage(image.clone())), 0x10, 17);
     // OpenFileDirectly(SelfNCCH, empty archive path, the 0xC-byte all-zero binary lowpath)
     process.memory.write_bytes(HEAP, &[0u8; 0xC]);
     let open = request(

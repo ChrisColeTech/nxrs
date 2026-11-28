@@ -16,8 +16,10 @@ pub mod ctl;
 pub mod feed;
 pub mod pad;
 pub mod present;
+pub mod romfs;
 
 use nxfront::flog;
+use romfs::romfs_image;
 use os3ds::Host;
 use runtime3ds::Process3ds;
 use std::path::Path;
@@ -91,7 +93,9 @@ fn boot() -> Result<String, String> {
     );
     let memory = Arc::new(runtime3ds::mem::Memory::new().map_err(|e| e.to_string())?);
     os3ds::launch::map_image(&memory, &image, header.bss_size)?;
-    os3ds::launch::map_regions(&memory)?;
+    os3ds::launch::map_regions(&memory, &exheader)?;
+    let (mode, app_memory, _) = os3ds::launch::memory_mode(&exheader);
+    flog!("3ds: memory mode {mode}, {} MiB of application memory", app_memory >> 20);
     let stale = library.check(0, 0, |address, out| {
         let offset = address.wrapping_sub(image.text.base) as usize;
         for (i, byte) in out.iter_mut().enumerate() {
@@ -104,12 +108,16 @@ fn boot() -> Result<String, String> {
     std::fs::create_dir_all(&save).map_err(|e| format!("{}: {e}", save.display()))?;
     let host = Host::new_with(data.join("romfs"), &save, data.join("sdmc"), Vec::new());
     flog!("3ds: romfs {}, save {}", data.join("romfs").display(), save.display());
-    match os3ds::launch::staged_dump(&data).and_then(|dump| Some((os3ds::launch::romfs_image_range(&dump)?, dump))) {
-        Some(((base, size), dump)) => {
-            flog!("3ds: RomFS image {} + {base:#x}, {size:#x} bytes", dump.display());
-            host.set_romfs_image(dump, base, size);
+    match os3ds::launch::staged_dump(&data).map(|dump| (romfs_image(&dump), dump)) {
+        Some((Ok((reader, base, size, how)), dump)) => {
+            flog!("3ds: RomFS image {} + {base:#x}, {size:#x} bytes ({how})", dump.display());
+            host.set_romfs_image(reader, base, size);
         }
-        None => flog!("[RED] 3ds: the dump named in romfs.source is not readable: the title's own RomFS reads will be refused"),
+        Some((Err(why), dump)) => flog!(
+            "[RED] 3ds: the RomFS image of {} cannot be read ({why}): the title's own RomFS reads will be refused",
+            dump.display()
+        ),
+        None => flog!("[RED] 3ds: romfs.source names no dump: the title's own RomFS reads will be refused"),
     }
     let gpu = Arc::new(gpu3ds::Gpu::new(true));
     flog!("3ds: gpu {}", gpu.device);

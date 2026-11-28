@@ -512,7 +512,9 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
                 let name = process.memory.read32(names_at.wrapping_add(4 * i));
                 // the limits roughly match the exheader's application category; the current
                 // values start at zero (nothing is held yet)
-                let value: u64 = if number == 0x39 { resource_limit(name) } else { 0 };
+                // the commit limit is the memory mode's APPMEMALLOC (config page 0x1FF80040)
+                let app_memory = process.memory.read32(0x1FF8_0040);
+                let value: u64 = if number == 0x39 { resource_limit(name, app_memory) } else { 0 };
                 process.memory.write32(out.wrapping_add(8 * i), value as u32);
                 process.memory.write32(out.wrapping_add(8 * i + 4), (value >> 32) as u32);
                 dump.push_str(&format!(" [{i}] name {name} -> {value:#x}"));
@@ -608,10 +610,11 @@ const RESOURCE_LIMIT_HANDLE: u32 = 0x0000_2000;
 /// a LimitableResource's limit for this title's category (APPLICATION, exheader `0x36F` = 0):
 /// Azahar `ResourceLimitList` sets priority 0x18, commit APPMEMALLOC, thread/event/mutex 0x20,
 /// semaphore/timer 0x8, shared memory 0x10, arbiter 0x2 and CPU time preemption disabled.
-fn resource_limit(name: u32) -> u64 {
+fn resource_limit(name: u32, app_memory: u32) -> u64 {
     match name {
         0 => 0x18,
-        1 => 0x0400_0000,
+        // APPMEMALLOC of the title's memory mode; 64 MiB (Prod) before the config page is set
+        1 => u64::from(if app_memory == 0 { 0x0400_0000 } else { app_memory }),
         2..=4 => 0x20,
         5 | 6 => 0x8,
         7 => 0x10,
@@ -727,8 +730,10 @@ mod tests {
     fn resource_limits_match_the_application_category() {
         let expected = [0x18, 0x0400_0000, 0x20, 0x20, 0x20, 0x8, 0x8, 0x10, 0x2, 0];
         for (name, value) in expected.into_iter().enumerate() {
-            assert_eq!(resource_limit(name as u32), value, "LimitableResource {name}");
+            assert_eq!(resource_limit(name as u32, 0x0400_0000), value, "LimitableResource {name}");
         }
+        assert_eq!(resource_limit(1, 0x0500_0000), 0x0500_0000, "commit follows an 80 MiB mode");
+        assert_eq!(resource_limit(1, 0), 0x0400_0000, "no config page yet: Prod");
     }
 
     fn process_and_state() -> (Arc<Memory>, Box<Process3ds>, Box<ThreadState>) {
