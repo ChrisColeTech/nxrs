@@ -92,17 +92,20 @@ hold the detail.
 | D9 | Sonic library entry titled from the file ("Sonic Generations (USA) Decrypted"), no art | seen (launcher capture) | open: CIAFIX titles/art new entries; this one corrects on its next rebuild or re-add | 3DS-CIAFIX |
 | D10 | Split top/bottom screens into separate windows (owner asked for a hotkey) | owner | designed (F9, `ds_layout`, popup on the web); not built | 3DS-SPLIT merged; W6b, W7b |
 | D11 | 3DS exe creates an idle Switch Vulkan device on `NXGFX_GPU` | seen (3DS-RUN) | fixed: front3ds sets `nxfront::NO_SWITCH_GRAPHICS` (no Switch path sets it; Switch lib tests green) | 3DS-W5d merged |
-| D12 | Moon: boot loops in a string formatter on an unmapped pointer (C-26) | seen (`build/play/20261128-163355-moon3ds`) | open | 3DS-MOON2 running |
-| D13 | Hinted function starts stay interpreted after a hints rebuild (C-21; Moon and Sonic) | seen | open | 3DS-MOON2 running |
-| D14 | A hints rebuild recompiles all units (Moon 337–441 s) (C-18) | seen | open | 3DS-MOON2 running |
-| D15 | Moon: no frame drawn (one black present) | seen | open, behind D12 | 3DS-MOON2 running |
-| D16 | LoadCRO on a real CRO unproven (Moon never reached one) | suspected | open | 3DS-MOON2 |
+| D12 | Moon: boot loops in a string formatter on an unmapped pointer (C-26) | seen (`build/play/20261128-163355-moon3ds`) | fixed: the Thumb interpreter swapped register fields in ALU and immediate load/store (putc stored at the character's value); 88/88 steps, 0 interpreted blocks, 0 guest faults (`20261128-184504-moon3ds`); golden tests | 3DS-MOON2 merged |
+| D13 | Hinted function starts stay interpreted after a hints rebuild (C-21; Moon and Sonic) | seen | fixed: starts keep the Thumb bit; a hint inside a gap-scan junk function starts its own function | 3DS-MOON2 merged |
+| D14 | A hints rebuild recompiles all units (Moon 337–441 s) (C-18) | seen | fixed: content-defined, self-contained code files; Moon's hints build compiles 3–6 of 475 units, ~30 s whole | 3DS-MOON2 merged |
+| D15 | Moon: no picture | seen | open: was black, now both screens one flat gray in every shot at 30.3 FPS (C-30); sampled I4/A4/ETC1A4 textures average ~0 (not written yet at decode, wrong decode/address, or quads off the target) | next Moon GPU wave (after W5e frees gpu3ds) |
+| D16 | LoadCRO on a real CRO unproven (Moon never reached one) | suspected | open | next Moon wave |
 | D17 | `.cia` kinds unproven on real files: seed crypto, New 3DS slots, title-key CBC, ECDSA-signed | suspected (fixtures only) | open: no such dumps here | 3DS-CIAFIX |
 | D18 | Service gaps the titles survive: AppletUtility 0x4/0x7 (no applet manager), `cecd:u`, fs archive 0x2345678A | seen (gap lines) | open, low | 3DS-W5b |
 | D19 | gpu3ds not built: shadowed lighting, gas, procedural / cube / shadow textures | suspected | parked until a title hits one | 3DS-W5c |
 | D20 | An interpreter defect that corrupted CRILAYLA decompression across slices; avoided by ending the slice, not isolated | seen (W5b) | parked | 3DS-W5b |
 | D21 | Sonic loses lives on the scripted Green Hill route (02 → 01 → 00, the act restarts at ~185 s) | seen (W5d runs from `172649`, sheets) | open: not in the W5c baseline; maybe the wall-clock replay against the new frame rate, or a gameplay defect | next Sonic wave |
-| D22 | A CPU read of a GPU-resident range that no GSP call announces is not trapped (CPU writes are caught by the per-list hash) | suspected | open | 3DS-W5d |
+| D22 | A CPU read of a GPU-resident range that no GSP call announces is not trapped (CPU writes are caught by the per-list hash) | suspected | open | 3DS-W5e (if time) |
+| D23 | Interpreter hints inside CROs are dropped (`apply_hints` seeds the main executable only) | suspected (MOON2) | open: Moon hasn't loaded a CRO yet | next Moon wave |
+| D24 | A 3DS hints build still regenerates all C (~24 s translate) | seen (MOON2) | open, low | - |
+| D25 | Save-data open refused for never-formatted saves (hardware behaviour, MOON2) changes Sonic only with an empty save folder | suspected | open: the next Sonic run with a fresh save shows it | 3DS-W5e |
 
 ### Release
 
