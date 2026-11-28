@@ -447,16 +447,64 @@ impl Memory {
     }
 
     /// host-side bulk read (svc handlers, the reports)
+    ///
+    /// 3DS-W5b: a page at a time (one region lookup and one copy per page) with read8's answers
+    /// per byte; byte by byte it took ~250 ns a byte under the region lock, and the GSP's display
+    /// transfers and texture copies (a few hundred KB each) held the application core for
+    /// 100-200 ms each
     pub fn read_bytes(&self, address: u32, out: &mut [u8]) {
-        for (i, byte) in out.iter_mut().enumerate() {
-            *byte = self.read8(address.wrapping_add(i as u32));
+        let mut done = 0usize;
+        while done < out.len() {
+            let at = address.wrapping_add(done as u32);
+            let chunk = ((PAGE - at % PAGE) as usize).min(out.len() - done);
+            let plain = self.region(at).is_some_and(|r| r.kind != Kind::Mmio && r.perm.readable())
+                && at.checked_add(chunk as u32 - 1).is_some()
+                && (self.readable(at) || {
+                    self.ensure_commit(at);
+                    self.readable(at)
+                });
+            if plain {
+                // safe: the tables name committed backing for the whole page of a readable region
+                let page = unsafe { std::slice::from_raw_parts(self.page_at(at), chunk) };
+                out[done..done + chunk].copy_from_slice(page);
+            } else {
+                for (i, byte) in out[done..done + chunk].iter_mut().enumerate() {
+                    *byte = self.read8(at.wrapping_add(i as u32));
+                }
+            }
+            done += chunk;
         }
     }
 
-    /// host-side bulk write (loading the segments, svc handlers)
+    /// host-side bulk write (loading the segments, svc handlers), a page at a time as
+    /// `read_bytes`; watched memory with a hook set keeps write8's per-byte path
     pub fn write_bytes(&self, address: u32, bytes: &[u8]) {
-        for (i, &byte) in bytes.iter().enumerate() {
-            self.write8(address.wrapping_add(i as u32), byte);
+        let mut done = 0usize;
+        while done < bytes.len() {
+            let at = address.wrapping_add(done as u32);
+            let chunk = ((PAGE - at % PAGE) as usize).min(bytes.len() - done);
+            let hooked = self.inner.lock().unwrap().hook.is_some();
+            let plain = self.region(at).is_some_and(|r| {
+                r.kind != Kind::Mmio && r.perm.writable() && !(r.kind == Kind::Vram && hooked)
+            }) && at.checked_add(chunk as u32 - 1).is_some()
+                && (self.readable(at) || {
+                    self.ensure_commit(at);
+                    self.readable(at)
+                });
+            if plain {
+                let vram = self.region(at).is_some_and(|r| r.kind == Kind::Vram);
+                if vram {
+                    self.inner.lock().unwrap().stats.watched_writes += chunk as u64;
+                }
+                // safe: a writable region's committed page, the host's own copy
+                let page = unsafe { std::slice::from_raw_parts_mut(self.page_at(at), chunk) };
+                page.copy_from_slice(&bytes[done..done + chunk]);
+            } else {
+                for (i, &byte) in bytes[done..done + chunk].iter().enumerate() {
+                    self.write8(at.wrapping_add(i as u32), byte);
+                }
+            }
+            done += chunk;
         }
     }
 
@@ -598,6 +646,30 @@ mod tests {
     }
 
     /// an access outside every region faults, answers 0 and counts
+    /// 3DS-W5b: the bulk paths copy a page at a time across page and region edges, with
+    /// read8/write8's answers where a page is not plain memory (unmapped: zeros and faults)
+    #[test]
+    fn bulk_copies_cross_pages_and_fall_back_at_region_edges() {
+        let mem = Memory::new().unwrap();
+        mem.map(0x1000_0000, 0x2000, Perm::Rw, State::Private, Kind::Heap).unwrap();
+        mem.map(0x1F00_0000, 0x2000, Perm::Rw, State::Private, Kind::Vram).unwrap();
+        let bytes: Vec<u8> = (0..0x1800u32).map(|i| (i * 7) as u8).collect();
+        mem.write_bytes(0x1000_0800, &bytes);
+        let mut back = vec![0u8; bytes.len()];
+        mem.read_bytes(0x1000_0800, &mut back);
+        assert_eq!(back, bytes, "across the page edge at 0x10001000");
+        assert_eq!(mem.read8(0x1000_1000), bytes[0x800]);
+        mem.write_bytes(0x1F00_0FF0, &bytes[..0x20]);
+        assert_eq!(mem.stats().watched_writes, 0x20, "VRAM writes are still counted");
+        // the region ends at 0x10002000: the last 0x10 bytes are outside it
+        let before = mem.stats().faults;
+        let mut tail = vec![0xEEu8; 0x20];
+        mem.read_bytes(0x1000_1FF0, &mut tail);
+        assert_eq!(&tail[..0x10], &bytes[0x17F0..0x1800]);
+        assert_eq!(&tail[0x10..], &[0u8; 0x10]);
+        assert_eq!(mem.stats().faults - before, 0x10);
+    }
+
     #[test]
     fn an_access_outside_every_region_faults() {
         let mem = Memory::new().unwrap();
