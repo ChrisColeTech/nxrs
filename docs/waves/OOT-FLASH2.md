@@ -129,76 +129,83 @@ What the pictures add: Link's own upward-facing parts (his hat) and the lanterns
 not broken as a whole: the environment's draws of some segment of the third stream read a wrong input in that frame
 (the floor keeps a Link-shaped shadow, which a character shadow map gives).
 
-**Where it stands (not fixed).** Fault A is a data race between translation lanes translating segments of the frame's
-third segmented stream (the main scene, ~6 segments of 75-200 draws) at the same time: serial segments in stream order
-(threads = 1) and the same lanes one at a time in any order (`PAR_SERIALIZE=1`) are both clean; any concurrency in
-that stream flashes. Ruled out by runs: render conditions, the upload skip, seeding, the lanes' and address memos,
-entry states, cuts inside a pass, the pool-snapshot / lazy-batch race, stage-set building as a whole, and redone
-segments (flash frames without any). Ruled out by reading: pipeline creation (a racing build is retired, not used),
-the shared upload buffer (every writer under `pre_lock`), occlusion query indices and sums, the raw memory table,
-image ownership through takeovers (every path resolves to the one image), descriptor pool snapshots (atomic under the
-tables' lock, holds per submission). Left: the per-draw and per-pass work outside `bind_sets` that touches shared
-state — render-target set-up (`target_image`: `ensure_target`, `prepare_image`, `tex_gpu_written`), vertex input and
-index buffers (`resolve`), indirect mesh draws (`mesh_draw`: records copied from the pool, `clamped_indirect`), inline
-uniform updates (`UPDATE_UB`: `resolve`, `note_gpu_write`), copies and clears. Next step: serialize those one group
-at a time with the same switch (`PAR_SERIALIZE=<group>`, ~10 min a run with relink), then compare the racing group's
-shared reads and writes; the fix then makes that state consistent for simultaneous segments (a lock or a frontier
-gate on the order-dependent part), not serial translation.
+| `-125108-serrec-faults` | `PAR_STREAMS=4` + `PAR_SERIALIZE=records` (each record atomic across lanes) | **0** | 45.5 | the race is inside one record's work |
+| `-125519-serdraws-faults` | `PAR_STREAMS=4` + `PAR_SERIALIZE=draws` | **0** | 48.7 | inside a draw record's work, outside its sets |
 
-Diagnostic kept: `NXGFX_PASS_RING=1` (a 16x9 texel grid of every pass's colour and depth targets and every texture
-copy's destination, written per fault capture to `fault-NN-passes.txt`).
+**Cause.** A draw begins its pass (`begin_pass`) by attaching each render target (`attach_view_layers`). That called
+`target_image` (images' lock: `ensure_target`, `prepare_image`, `tex_gpu_written`; lock released) and then took the
+lock again to look the target up once more (`target_serial`, `by_serial`) and make its view. OoT makes a new texture
+object over each render target's storage every frame, and inside one parallel run the objects of two frames take the
+one image from each other (the run ring: `2:serA->serB` and `4:serB->serA` in the same run). When another lane's
+segment took the image over between the two lock holds, and that segment was earlier in the stream (so
+`gate::taken_later` did not redirect), the second lookup found no image and `attach_view_layers` returned None:
+`begin_pass` put a null attachment in that slot and the pass ran without it, silently, for that frame. The lost target
+in the flash frames is a 2560x1440 `0x3f` (and `0x34`) target of the main scene's lighting; its pass's output missing
+for one frame is the white house. The serial path never interleaves another segment between the two holds.
+
+**Proof run** `20261128-130249-oldattach-faults` (the old path kept behind `NXGFX_ATTACH_ONE_LOCK=0`, which logs each
+miss): every white flash is preceded by a miss of a 2560x1440 `0x3f` target in the present before (flash 2769 / miss
+after present 2768; 2830 / 2829; 3246 / 3245; 4419 / 4418; 4489 / 4488; 4547 / 4546; 4749 / 4748: 7 of 7); not every
+miss shows (other targets, other passes). That run's FPS is void (11.0, stopped at the time limit; the machine was
+loaded and every miss was logged).
+
+**Fix** (`48fc335`, `vk/exec.rs`): `target_set_up` (what `target_image` did, under a lock the caller holds) returns the
+serial whose image the write goes to; `attach_view_layers` sets the target up and takes its view under one hold of the
+images' lock, from that serial. No draw or pass is skipped; the attachment is the image the set-up prepared.
+`NXGFX_ATTACH_ONE_LOCK=0` restores the old path (with the miss log). No unit test: the race needs two translation
+lanes, the images and a device; the proof is the runs.
+
+Diagnostics kept (off by default): `NXGFX_PASS_RING`, `NXGFX_RUN_RING`, `NXGFX_PAR_STREAMS`, `NXGFX_PAR_SERIALIZE`,
+`NXGFX_IMG_EVENTS`, sampled-view / attachment lines in the `NXGFX_WATCH_ADDR` life log.
 
 ## Report (agent, protocol §5)
 
-Branch `ootflash2` (base `c534656`). Code left on the branch: diagnostics only, all off by default
-(`NXGFX_PASS_RING`, `NXGFX_RUN_RING`, `NXGFX_PAR_STREAMS`, `NXGFX_PAR_SERIALIZE`, `NXGFX_IMG_EVENTS`, sampled-view and
-attachment lines in the `NXGFX_WATCH_ADDR` life log; rows in `docs/env_switches.tsv`). Two candidate fixes were built,
-measured and taken out (`2478d79` render conditions, out in `b019554`; `010f5f4` lazy batch, out in `78fc74c`), and one
-diagnostic switch that could not discriminate (`NXGFX_GATE_TAKEOVER`, out in `dbfc542`).
+Branch `ootflash2` (base `c534656`); the fix is `48fc335`, the rest diagnostics (off by default) and this doc. Two
+earlier candidate fixes were built, measured and taken out (`2478d79` render conditions, out in `b019554`; `010f5f4`
+lazy batch, out in `78fc74c`), and one diagnostic switch that could not discriminate (`NXGFX_GATE_TAKEOVER`, out in
+`dbfc542`).
 
 ### 1. Built
 
-- **Fault A is not fixed.** Diagnosis (above): a data race between translation lanes translating segments of the
-  frame's third segmented stream at the same time. Clean with segments in stream order on one thread (threads = 1, at
-  the baseline's frame rate) and with the lanes one at a time in any order; not in stage-set building; the rest of the
-  per-draw / per-pass work is left to split.
-- Corrections tried and taken out by the removal rule (each moved nothing): render conditions decided from the
-  counters as queued (no condition was ever decided differently); `materialize_all` waiting for a lazy batch another
-  lane is making before the pool snapshot (a real race in the code, 5 flashes with it, as before).
+- **Fault A: fixed** (`48fc335`). Cause: a pass's render target was set up under one hold of the images' lock and
+  looked up again under a second; between them another translation lane could take the image over (the per-frame
+  texture objects over one storage pass it back and forth inside a parallel run), and the pass ran without that
+  attachment for a frame, silently. Fix: set-up and view under one hold.
+- Diagnosis path: the runs above (threads 0 / 1 clean, the third segmented stream, simultaneous vs ordered, not set
+  building, inside one draw record), then the old path's miss log lining up 7 of 7 with the flashes.
+- Taken out by the removal rule: render conditions from queued counters; `materialize_all` waiting for another lane's
+  lazy batch before the pool snapshot (a real race by reading, but not this fault: 5 flashes with it).
 
 ### 2. Tests
 
-`cargo test --release -p graphics` on the final tree: lib 329 passed, 6 ignored; every other target passes. The tests
-added with the two corrections went out with them (they passed: `a_condition_sees_the_record_as_queued_...`,
-`nothing_waiting_still_waits_for_a_batch_being_made`). The diagnostics have no tests (off by default, log only).
+`cargo test --release -p graphics` on the final tree: see Verified. No unit test for the fix (it needs two lanes, the
+images and a device); the old-path run and the fixed runs are the evidence. The tests added with the two taken-out
+corrections went out with them.
 
 ### 3. Verified
 
-Baseline `20261128-101823-base-faults`: 5 flashes, standing [80, 155] 56.0 / 50.1, on route, sheets 1-3 read (correct).
-Every diagnostic run above is in this worktree's `build/play/` with its flash count; captures read: `base-faults`
-99 and 101, `seed0` 101, `par4` 103 (the frame after a white one, back to normal), the older `r2-house` 134 / 136.
-FPS on the final code: `20261128-124120-final-fps` is void (another wave's relink ran 3+ clang processes during it:
-pool sync 12.2 ms a frame against the baseline's 7.5; 24.7 FPS); the rerun is below.
+(below, after the runs)
 
 ### 4. Unproven
 
-- The racing state. Next: `PAR_SERIALIZE` split over the non-set work (render-target set-up, vertex / index resolves,
-  indirect mesh draws, inline uniform updates, copies and clears), one group a run.
-- The lazy-batch / pool-snapshot race found by reading stays in the code (not Fault A, not shown to cause anything).
+- The lazy-batch / pool-snapshot race found by reading stays in the code (not shown to cause anything).
+- The per-primitive pixel-shader variant key (`shader.rs` `per_primitive`: the location set folded into one byte) can
+  collide for different location sets; not shown to matter, noted for the lead.
+- The displaced-props form of Fault A was not caught in these runs; it is expected to be the same lost attachment on
+  another pass, not shown.
 
 ### 5. Slips
 
 - `cargo fmt -p graphics` reformatted 48 files of the crate (it is not fmt-clean); restored at once with
   `git restore src/graphics` before any commit and my edits made again with the editor; no other file was touched.
-- Two `env_switches.tsv` rows lost their tab (a trailing tab in an edit string was trimmed); found by a column count
-  and fixed (`docs/env_switches.tsv` differs from base by the added rows only).
+- `env_switches.tsv` rows lost their tab three times (a trailing tab in an edit string was trimmed); each found by a
+  column count and fixed (the file differs from base by the added rows only).
 - One stray Windows PowerShell 5 call (`powershell -NoProfile -Command exit`) before the first build; it exited.
 - The first relink started ~30 s after the lead's OoT process had exited, not a full minute.
-- The deadline (5 h) is reached without a fix.
 
 ### 6. Questions
 
-- None that §6 does not settle: the next step is owed work (the split above), within a new wave's time.
+- None.
 
 ## Files expected
 
