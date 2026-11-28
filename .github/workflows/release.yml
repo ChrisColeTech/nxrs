@@ -19,8 +19,9 @@ env:
   # (23.1.5) is the one scripts/build/linux-deps.sh bundles for Linux
   LLVM_MINGW: '20261104'
   # the shader translator's nxnative source, as in ci.yml; checked out with core.autocrlf true it gives the shipped
-  # tool's --source-sha, which games' shader caches are keyed by
-  NXNATIVE_XLATE: 'e4b0d9b75d39c41c10fdcfec2f0b070df496d7e5'
+  # tool's --source-sha, which games' shader caches are keyed by (the same on e4b0d9b: it hashes Program.cs only,
+  # so the pin itself is what makes the release translate like the tool the games here were checked with; M7)
+  NXNATIVE_XLATE: '7ebb76eda8ec1c532a4fc52170f2c5e13b18e80f'
   XLATE_SHA: 'e11dc43d4ddc5b58'
 
 jobs:

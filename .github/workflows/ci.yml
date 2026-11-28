@@ -31,8 +31,9 @@ env:
   RUST_VERSION: '1.99.0'
   GLSLANG_VERSION: '15.1.0'
   LLVM_MINGW: '20261104'
-  # nxnative commit the shader translator (dmsh_xlate) is built from: the one the Windows tool was built from
-  NXNATIVE_XLATE: 'e4b0d9b75d39c41c10fdcfec2f0b070df496d7e5'
+  # nxnative commit the shader translator (dmsh_xlate) is built from: the one the shipped Windows tool was built from
+  # (its output equals a 7ebb76ed build on all 11,609 MKW modules, docs/waves/SM86-FIX.md; ledger M7)
+  NXNATIVE_XLATE: '7ebb76eda8ec1c532a4fc52170f2c5e13b18e80f'
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: '0'
   # release builds only on a push to main
