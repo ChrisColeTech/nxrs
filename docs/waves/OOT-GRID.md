@@ -55,6 +55,14 @@ not give a fixed spatial period in a still capture.
   library and the graphics crate, which the title links; whether a run can use this branch's code without a relink is
   asked of the lead.
 
+## Progress
+
+- `d53bcfe`: `present::destination` (whole-multiple snap, 4 tests) and `WM_APP_PICTURE`; `window::fit_client` /
+  `fit_to_picture` (1 test; a player-sized, maximised or fullscreen window is never refitted). `cargo test --release
+  -p graphics` (lib 338 passed) and `-p front` (10 passed) green.
+- `da13d72`: scenario `oot-grid` (fullres s1/s2, window w1-w3 of Link in his house, 110 s).
+- Game runs: waiting for the lead's go-ahead (GPU 1) and the lead's decision on an OoT build from this branch.
+
 ## Files expected
 
 - `src/graphics/src/vk/present.rs` (destination function, picture-size notice to the window)
