@@ -322,3 +322,18 @@ pub fn start() {
     }
     let _ = Ordering::Relaxed;
 }
+
+#[cfg(test)]
+mod tests {
+    /// `shot` stays the window capture after graphics registers its controls (it is registered later, at NVN's
+    /// start): a `shot` of graphics' replaced it, so every harness `shot window` was the game's picture read back.
+    #[test]
+    fn shot_is_the_window_capture_after_graphics_registers() {
+        super::register();
+        nxgfx::register_controls();
+        let help = nxconfig::ctl::help();
+        let shot: Vec<&str> = help.lines().filter(|l| l.starts_with("shot ")).collect();
+        assert_eq!(shot, ["shot [path]: the window as shown, now (PNG)"]);
+        assert!(help.lines().any(|l| l.starts_with("fullres ")));
+    }
+}
