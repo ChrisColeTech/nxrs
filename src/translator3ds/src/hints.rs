@@ -46,12 +46,15 @@ pub fn apply_hints(
     outside.len()
 }
 
-/// hinted spots no found func holds, they start their own funcs, odd for Thumb
+/// hinted spots no found func has as a way in (a label, what the host's lookup finds), they start their own
+/// funcs, odd for Thumb. 3DS-MOON2 (C-21): this used to ask whether a func held the instruction, so a hint
+/// inside a gap-scan "func" that began in data and ran on into the real code (Moon's 0x51085C inside
+/// f_00510800, whose first words are ASCII) added nothing and the start stayed interpreted run after run
 pub fn new_functions(analysis: &Analysis, hinted: &[u32]) -> Vec<u32> {
     let mut owned = std::collections::HashSet::new();
     for function in analysis.functions.values() {
         let thumb = (function.mode == Mode::Thumb) as u32;
-        owned.extend(function.instructions.iter().map(|&address| address | thumb));
+        owned.extend(function.labels.iter().map(|&address| address | thumb));
     }
     hinted
         .iter()
@@ -177,5 +180,24 @@ mod tests {
         )];
         let mut analyses = vec![discover::analyze(&programs[0].1)];
         assert_eq!(apply_hints(&[0x0010_0000], &mut programs, &mut analyses), 0);
+    }
+
+    /// C-21 (Moon's 0x51085C): a gap-scan func that starts in data and runs on into real code holds the
+    /// hinted instruction without a way in there; the hint still starts its own func, with its own entry
+    #[test]
+    fn a_hint_inside_a_func_without_a_label_there_starts_one() {
+        // bx lr; then a nop the gap scan starts a func at, running on into mov r0, 1; bx lr
+        let words = [0xE12F_FF1E, 0xE1A0_0000, 0xE3A0_0001, 0xE12F_FF1E];
+        let first = discover::analyze(&program(&words));
+        let holder = &first.functions[&0x0010_0004];
+        assert!(holder.instructions.contains(&0x0010_0008) && !holder.labels.contains(&0x0010_0008));
+        let mut programs = vec![("executable".to_owned(), program(&words))];
+        let mut analyses = vec![first];
+        assert_eq!(apply_hints(&[0x0010_0008], &mut programs, &mut analyses), 1);
+        let hinted = &analyses[0].functions[&0x0010_0008];
+        assert_eq!(hinted.mode, Mode::Arm);
+        assert!(hinted.labels.contains(&0x0010_0008));
+        // and once it is a label of some func, the hint adds nothing more
+        assert!(new_functions(&analyses[0], &[0x0010_0008]).is_empty());
     }
 }

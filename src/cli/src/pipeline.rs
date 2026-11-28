@@ -901,6 +901,8 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
         key.update(&program.text.bytes);
     }
     key.update(format!("|hints:{hints:?}"));
+    // and the generator's C layout, so a translator that writes other C does not reuse the last one's
+    key.update(format!("|layout:{}", translator3ds::codegen::LAYOUT));
     let key = format!("{:x}", key.finalize());
     let stamp = gen.join("nxrs.gen.key");
     let reuse = std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
@@ -1052,39 +1054,70 @@ fn dll_ext() -> &'static str {
     }
 }
 
-/// The compile units of a generated 3DS tree: every `.c` translator3ds wrote under `gen` (its headers are the
-/// objects' shared key) and the entry file `nxrs_main3ds.c`, each into `obj` at the 3DS flags.
+/// The compile units of a generated 3DS tree: every `.c` translator3ds wrote under `gen` (each keyed by the
+/// headers it includes) and the entry file `nxrs_main3ds.c`, each into `obj` at the 3DS flags.
 fn units3ds(clang: &cc::Clang, gen: &Path, obj: &Path) -> Result<Vec<cc::Unit>> {
     let mut sources: Vec<PathBuf> = vec![];
-    let mut headers: Vec<PathBuf> = vec![];
     for e in std::fs::read_dir(gen).with_context(|| format!("{}", gen.display()))?.flatten() {
         let p = e.path();
-        match p.extension().and_then(|x| x.to_str()) {
-            Some("c") => sources.push(p),
-            Some("h") => headers.push(p),
-            _ => {}
+        if p.extension().and_then(|x| x.to_str()) == Some("c") {
+            sources.push(p);
         }
     }
     sources.sort();
-    headers.sort();
     let main = obj.join("nxrs_main3ds.c");
     crate::write_if_changed(&main, cc::main3ds_c(cfg!(windows)).as_bytes())?;
     sources.push(main);
-    let key = cc::headers_key(clang, &headers)?;
     let flags: Vec<String> = clang
         .gen3ds_flags()
         .into_iter()
         .chain([format!("-I{}", gen.display())])
         .collect();
-    Ok(sources
-        .into_iter()
-        .map(|src| cc::Unit {
+    // each object is keyed by the generated headers its own file reaches (3DS-MOON2, C-18): a code file
+    // includes recomp.h only, so a function a hints build adds (a new prototype in functions.h) no longer
+    // misses every object; entries.c and the overrides, which include the function headers, still see it
+    let mut keys: std::collections::HashMap<Vec<PathBuf>, String> = Default::default();
+    let mut units = vec![];
+    for src in sources {
+        let reached = included_headers(&src, gen);
+        let key = match keys.get(&reached) {
+            Some(key) => key.clone(),
+            None => {
+                let key = cc::headers_key(clang, &reached)?;
+                keys.insert(reached, key.clone());
+                key
+            }
+        };
+        units.push(cc::Unit {
             obj: obj.join(src.file_name().unwrap()).with_extension("o"),
             src,
             flags: flags.clone(),
-            headers: key.clone(),
-        })
-        .collect())
+            headers: key,
+        });
+    }
+    Ok(units)
+}
+
+/// the generated headers a C file reaches through its `#include "..."` lines (and theirs), sorted; quoted
+/// includes resolve against the file's own folder, then `gen` (the -I the units compile with)
+fn included_headers(src: &Path, gen: &Path) -> Vec<PathBuf> {
+    let mut found: std::collections::BTreeSet<PathBuf> = Default::default();
+    let mut pending = vec![src.to_path_buf()];
+    while let Some(file) = pending.pop() {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for line in text.lines().map(str::trim_start).filter(|l| l.starts_with("#include")) {
+            let Some(name) = line.split('"').nth(1) else { continue };
+            let near = file.parent().map(|d| d.join(name));
+            let Some(path) = near.filter(|p| p.is_file()).or_else(|| Some(gen.join(name)).filter(|p| p.is_file()))
+            else {
+                continue;
+            };
+            if found.insert(path.clone()) {
+                pending.push(path);
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
@@ -1688,6 +1721,28 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C-18: a 3DS code file's object key follows the headers it includes, not every generated header
+    #[test]
+    fn a_3ds_code_file_reaches_only_its_own_headers() {
+        let gen = std::env::temp_dir().join(format!("nxrs-3ds-includes-{}", std::process::id()));
+        std::fs::create_dir_all(&gen).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(gen.join(name), text).unwrap();
+        write("recomp.h", "/* abi */\n");
+        write("functions.h", "uint32_t f_00100000(Context *ctx);\n");
+        write("overrides.h", "#include \"recomp.h\"\n#include \"functions.h\"\n");
+        write("code_00100000.c", "#include \"recomp.h\"\n\nuint32_t f_00100000(Context *ctx);\n");
+        write("natives.c", "#include \"overrides.h\"\n");
+        let names = |src: &str| -> Vec<String> {
+            included_headers(&gen.join(src), &gen)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names("code_00100000.c"), ["recomp.h"]);
+        assert_eq!(names("natives.c"), ["functions.h", "overrides.h", "recomp.h"]);
+        std::fs::remove_dir_all(&gen).unwrap();
+    }
 
     #[test]
     fn output_names_are_ascii() {

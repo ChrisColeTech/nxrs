@@ -203,7 +203,8 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
             }
         } else {
             // uncovered code: the interpreter runs until it reaches an entry or the budget ends
-            let first = process.note_interp(state.ctx.r[15]);
+            // with the mode bit, as the next build's hints read it (C-21)
+            let first = process.note_interp(state.ctx.r[15] | state.ctx.thumb as u32);
             let total = process.interp_total();
             if first || total <= 12 || total % 1000 == 0 {
                 process.say(format!(
