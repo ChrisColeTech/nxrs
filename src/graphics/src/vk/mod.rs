@@ -22,6 +22,7 @@ pub mod framegen;
 pub mod gate;
 pub mod gmem;
 pub mod image;
+pub mod indlog;
 pub mod layout;
 pub mod lazy;
 pub mod live;

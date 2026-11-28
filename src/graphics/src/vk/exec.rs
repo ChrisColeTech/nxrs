@@ -553,6 +553,7 @@ fn set_key(
     if !*ON.get_or_init(|| std::env::var("NXGFX_SET_CACHE").as_deref() != Ok("0"))
         || passdump::active()
         || super::scale::active()
+        || (m.stage == 5 && super::indlog::watched(&m.key))
     {
         return None;
     }
@@ -2016,6 +2017,14 @@ fn clamped_draw_record(
     }
     end_pass(g, sub, qs);
     let used = clamped_indirect(g, sub, b, o, 1, rec, rec, draw_limits());
+    if super::indlog::on() {
+        let keys = format!(
+            "vs {} ps {}",
+            super::indlog::hex(qs.prog[0].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        super::indlog::records(g, sub, "draw", &keys, ind, used, rec / 4, None);
+    }
     if let Some(p) = qs.raw_probe.borrow_mut().as_mut() {
         p.before_indirect(g, sub, ind, (b, o), used, rec);
     }
@@ -2147,6 +2156,18 @@ fn mesh_draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, m: crate::nvn::cmd2::p_mes
         // is scope containment under the GPU hold, not a complete indirect fix.
         let l = limits.task_grid.axes;
         let (ab, ao) = clamped_indirect(g, sub, ab, ao, n, 12, 12, [l[0], l[1], l[2], 0]);
+        if super::indlog::on() {
+            let keys = format!(
+                "ts {} ms {} ps {}",
+                super::indlog::hex(qs.prog[3].as_ref().map(|m| &m.key)),
+                super::indlog::hex(qs.prog[4].as_ref().map(|m| &m.key)),
+                super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+            );
+            let cnt = (m.cnt != 0)
+                .then(|| super::mem::resolve(g, sub, m.cnt, 4).map(|(b, o, _)| (b, o)))
+                .flatten();
+            super::indlog::records(g, sub, "mesh", &keys, m.ind, (ab, ao), n.min(32) * 3, cnt);
+        }
         args = Some((ab, ao, n));
     }
     // the draw records the task / mesh shader reads its first workgroup from (lane S: `mesh_draw`, stride at push
@@ -2305,6 +2326,16 @@ fn multi_draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, m: crate::nvn::cmd2::p_mu
     } else {
         (ib, io)
     };
+    if super::indlog::on() {
+        end_pass(g, sub, qs);
+        let keys = format!(
+            "vs {} ps {} stride {stride}",
+            super::indlog::hex(qs.prog[0].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        let words = ((span / 4) as u32).min(64);
+        super::indlog::records(g, sub, "multi", &keys, m.ind, (ib, io), words, Some((cb, co)));
+    }
     if !qs.in_pass {
         if let Some(p) = qs.raw_probe.borrow_mut().as_mut() {
             p.before_multi(
@@ -4572,7 +4603,8 @@ fn stage_set(
     let mut tbufs: Vec<(u32, vk::DescriptorType, vk::BufferView)> = Vec::new();
     // descriptor buffers: buffer textures by address
     let mut taddrs: Vec<(u32, vk::DescriptorType, vk::DescriptorAddressInfoEXT)> = Vec::new();
-    let dumping = passdump::active();
+    let watched = st == 5 && super::indlog::watched(&m.key);
+    let dumping = passdump::active() || watched;
     let mut said: Vec<String> = Vec::new();
     // the texture part of the last set of this stage, when nothing it depends on changed
     let cacheable = !dumping && facts(m).tex_cacheable;
@@ -4813,6 +4845,16 @@ fn stage_set(
                         missing_storage(g, sub, zero, *written)
                     }
                 };
+                if watched && a != 0 && info.range >= 4 {
+                    // (diagnosis, NXGFX_INDIRECT_LOG_WATCH) the binding's first words as the GPU has them now
+                    let what = format!(
+                        "cs {} s{cb_slot}:{cb_off:#x} w{} +{bound_n:#x}",
+                        super::indlog::hex(Some(&m.key)),
+                        *written as u8
+                    );
+                    let words = (info.range / 4).min(24) as u32;
+                    super::indlog::records(g, sub, "sbuf", &what, a, (info.buffer, info.offset), words, None);
+                }
                 if st == 3 && a != 0 {
                     // (diagnosis, lane K3: MKW's task shaders index a ring of 48-byte records in s0 with the game's
                     // counts) each task shader's storage buffers as finally bound, once per shader and slot
@@ -9176,6 +9218,13 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
                 "indirect dispatch {n}: compute {} reads c0, its group counts copied there on the GPU",
                 cs.key.iter().map(|b| format!("{b:02x}")).collect::<String>()
             );
+        }
+    }
+    if super::indlog::on() {
+        let keys = format!("cs {}", super::indlog::hex(Some(&cs.key)));
+        match ind {
+            Some(r) => super::indlog::records(g, sub, "dispatch", &keys, d.ind, r, 3, None),
+            None => super::indlog::direct(sub, "dispatch", &keys, dimensions),
         }
     }
     super::queue::wait_diag::phase("dispatch: push/issue/barrier");
