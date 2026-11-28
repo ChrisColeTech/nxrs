@@ -20,7 +20,7 @@ Rules (owner, 2026-11-28):
 | O1 | OoT frame rate to 59 | owner (goal) | open: ~47-50 route, 56.6 standing in the house, 43.5 walking | OOT-FPS..OOT-WAIT merged; next after OOT-FLASH2 frees OoT |
 | O2 | OoT washed-out colours | owner | fixed, not verified by owner (lead read the house/Link/forest sheets) | OOT-FIX |
 | O3 | OoT fine grid on screen | owner (told the OOT-HOST agent) | open, never captured: no screenshot shows it; needs the owner's photo or a window capture of it | - |
-| O4 | OoT white house floor/shelves/props for one frame (Fault A; also a displaced-props form) | seen (fault captures) | open: 10-33 a house run | OOT-FLASH (not found), OOT-FLASH2 running |
+| O4 | OoT white house floor/shelves/props for one frame (Fault A; also a displaced-props form) | seen (fault captures) | fixed, not verified by owner: a pass's target set up and viewed under two lock holds, another lane's takeover between them left the attachment out for a frame; one hold now (`NXGFX_ATTACH_ONE_LOCK`). 0 flashes (`20261128-130722-fix2-saved-faults`, `-131123-fix2-house-faults`) against 5 base (`-101823-base-faults`) and 10-33 before; old path's 7 flashes each one present after a logged lost attachment (`-130249-oldattach-faults`). Displaced-props form not caught either way | OOT-FLASH2 merged |
 | O5 | OoT pure black/red frames at scene changes (Fault B) | seen | fixed, not verified by owner (no burst in 5 runs, 2026-11-26) | OOT-FLASH |
 | O6 | OoT missing pots/herbs/vines in the house (culling on zero light data) | seen | fixed, not verified by owner | OOT-FIX |
 | O7 | OoT white/black forest (NaN, E5B9G9R9 storage) | seen | fixed, not verified by owner | OOT-NAN, OOT-RGB9E5 |
