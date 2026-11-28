@@ -64,6 +64,8 @@ pub struct Vk {
     pub passes: u64,
     pub draws: u64,
     pub shader_errors: Vec<String>,
+    /// slow passes, named (3DS-W5b)
+    pub slow: Vec<String>,
 }
 
 // SAFETY: the executor is only used behind the Gpu's mutex; the raw mapped pointers belong to
@@ -207,6 +209,7 @@ impl Vk {
             passes: 0,
             draws: 0,
             shader_errors: Vec::new(),
+            slow: Vec::new(),
         };
         // the dummy texture: one transparent black texel, shader-readable
         vk.begin()?;
@@ -416,6 +419,7 @@ impl Vk {
     }
 
     unsafe fn run_pass(&mut self, guest: &dyn Guest, draws: &[Draw]) -> Result<(), String> {
+        let pass_began = std::time::Instant::now();
         let target: Target = draws[0].target;
         let (w, h) = (target.width, target.height);
         let color_bytes = (w * h * 4) as u64;
@@ -630,13 +634,28 @@ impl Vk {
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
             .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
         device.cmd_copy_image_to_buffer(cmd, color.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.readback.buffer, &[region]);
+        let recorded = pass_began.elapsed();
         let result = self.submit();
+        let waited = pass_began.elapsed();
         if result.is_ok() {
-            let out = std::slice::from_raw_parts(self.readback.ptr, color_bytes as usize);
+            // one sequential copy out of the mapped memory, then the per-pixel encode on host memory
+            let out = std::slice::from_raw_parts(self.readback.ptr, color_bytes as usize).to_vec();
             let mut encoded = guest_color;
-            tex::encode_color_buffer(target.color_format, w, h, out, &mut encoded);
+            tex::encode_color_buffer(target.color_format, w, h, &out, &mut encoded);
             guest.write(target.color, &encoded);
             self.passes += 1;
+        }
+        // 3DS-W5b: where a slow pass's time goes (bounded)
+        let total = pass_began.elapsed();
+        if total.as_millis() >= 10 && self.slow.len() < 40 {
+            self.slow.push(format!(
+                "gpu3ds pass {w}x{h}, {} draws: {} ms (record {} ms, submit+wait {} ms, read back {} ms)",
+                draws.len(),
+                total.as_millis(),
+                recorded.as_millis(),
+                (waited - recorded).as_millis(),
+                (total - waited).as_millis()
+            ));
         }
         destroy_image(&device, color);
         for image in transient {
@@ -687,7 +706,12 @@ unsafe fn make_buffer(device: &ash::Device, props: &vk::PhysicalDeviceMemoryProp
     let buffer = device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None).map_err(vkerr("buffer"))?;
     let req = device.get_buffer_memory_requirements(buffer);
     let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-    let index = memory_type(props, req.memory_type_bits, host).ok_or("no host-visible memory")?;
+    // 3DS-W5b: a buffer the CPU reads back (the colour read-back) wants cached host memory:
+    // reading the uncached type took 55-60 ms per 240x400 pass, every pass held the guest thread
+    let cached = usage.contains(vk::BufferUsageFlags::TRANSFER_DST)
+        .then(|| memory_type(props, req.memory_type_bits, host | vk::MemoryPropertyFlags::HOST_CACHED))
+        .flatten();
+    let index = cached.or_else(|| memory_type(props, req.memory_type_bits, host)).ok_or("no host-visible memory")?;
     let memory = device
         .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index), None)
         .map_err(vkerr("buffer memory"))?;

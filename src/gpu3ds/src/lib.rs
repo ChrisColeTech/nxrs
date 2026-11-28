@@ -112,10 +112,12 @@ impl Gpu {
         let inner = &mut *inner;
         let mut irqs = Vec::new();
         let mut draws = Vec::new();
+        let began = std::time::Instant::now();
         inner.pica.run_list(guest, address, bytes, &mut |event| match event {
             gx::Event::Draw(d) => draws.push(d),
             gx::Event::Finalize => irqs.push(Irq::P3d),
         });
+        let parsed = began.elapsed();
         let count = draws.len();
         for draw in draws {
             for missing in &draw.missing {
@@ -131,8 +133,22 @@ impl Gpu {
             for e in vk.shader_errors.drain(..) {
                 inner.gaps.push((format!("gpu3ds: {e}"), 1));
             }
+            let slow: Vec<String> = vk.slow.drain(..).collect();
+            for line in slow {
+                inner.say(line);
+            }
         }
         inner.say(format!("command list {address:#x} ({bytes:#x} bytes): {count} draws, {} P3D", irqs.len()));
+        // 3DS-W5b: where a slow list's time went (the list holds the calling guest thread)
+        let total = began.elapsed();
+        if total.as_millis() >= 10 {
+            inner.say(format!(
+                "command list {address:#x}: {} ms (parse + vertex/texture decode {} ms, Vulkan {} ms)",
+                total.as_millis(),
+                parsed.as_millis(),
+                (total - parsed).as_millis()
+            ));
+        }
         irqs
     }
 
