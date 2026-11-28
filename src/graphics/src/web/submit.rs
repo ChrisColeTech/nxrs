@@ -99,6 +99,36 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 
 const DUMMY_BUF_SIZE: u64 = 65536;
 
+/// WEB-W10d: a storage binding spans from its address to the end of its pool (exec.rs: Vulkan reads past a short
+/// range), so two storage buffers of one pool overlap; WebGPU refuses overlapping bindings of one buffer in a group
+/// when one of them is writable. A binding that starts below another of the same buffer ends where that one starts
+/// (the guest's buffers are the regions between their addresses). Bindings that start at the same place are left.
+fn clip_aliasing(entries: &mut [GrpEnt], writable: &[usize]) {
+    if writable.is_empty() {
+        return;
+    }
+    let bufs: Vec<(usize, u32, u64)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match *e {
+            GrpEnt::Buffer(_, id, off, _) => Some((i, id, off)),
+            _ => None,
+        })
+        .collect();
+    for &(i, id, off) in &bufs {
+        let next = bufs
+            .iter()
+            .filter(|&&(j, jd, jo)| j != i && jd == id && jo > off && (writable.contains(&i) || writable.contains(&j)))
+            .map(|b| b.2)
+            .min();
+        if let (Some(n), GrpEnt::Buffer(_, _, _, size)) = (next, &mut entries[i]) {
+            if off + *size > n {
+                *size = n - off;
+            }
+        }
+    }
+}
+
 /// The fixed objects (at instance creation, after the worker is up).
 pub fn init() {
     let mut c = cache();
@@ -765,6 +795,8 @@ impl<'a> Rs<'a> {
         binds.sort_by_key(|b| b.0.binding);
         let mut layout: Vec<LayEnt> = Vec::new();
         let mut entries: Vec<GrpEnt> = Vec::new();
+        // WEB-W10d: the entries of writable storage buffers (clip_aliasing)
+        let mut writable: Vec<usize> = Vec::new();
         // first pass: textures decide whether their paired samplers must be non-filtering
         let mut unfilterable: Vec<u32> = Vec::new();
         for (b, vis) in &binds {
@@ -829,6 +861,9 @@ impl<'a> Rs<'a> {
                             }
                             None => red_once(&format!("a storage buffer at an offset WebGPU cannot bind (group {g} binding {})", b.binding)),
                         }
+                    }
+                    if ty == "storage" {
+                        writable.push(entries.len());
                     }
                     entries.push(GrpEnt::Buffer(b.binding, id, off, size));
                 }
@@ -908,6 +943,7 @@ impl<'a> Rs<'a> {
             };
             entries.push(GrpEnt::Sampler(b.binding, id));
         }
+        clip_aliasing(&mut entries, &writable);
         // WEB-W8: the caches are keyed by the entries' plain values; JSON is written only for a layout or group not
         // seen before (building and printing JSON for every draw's groups was most of the web replay's "sets" time)
         let lkey = h64(|h| layout.hash(h));
