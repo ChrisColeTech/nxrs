@@ -10277,6 +10277,9 @@ fn par_serialize() -> u8 {
     *V.get_or_init(|| match std::env::var("NXGFX_PAR_SERIALIZE").as_deref() {
         Ok("1") => 1,
         Ok("sets") => 2,
+        Ok("records") => 3,
+        Ok("draws") => 4,
+        Ok("nondraws") => 5,
         _ => 0,
     })
 }
@@ -10455,7 +10458,18 @@ fn translate_segment(
         let rec = &stream[p..p + sz];
         super::queue::wait_diag::record(p, h.op, wq.prog[5].as_ref().map(|m| m.key));
         let t = timing.then(std::time::Instant::now);
+        // (diagnosis, OOT-FLASH2) `NXGFX_PAR_SERIALIZE=records|draws|nondraws`: those records one at a time across lanes
+        static REC_ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = gated
+            && match par_serialize() {
+                3 => true,
+                4 => is_draw(h.op),
+                5 => !is_draw(h.op),
+                _ => false,
+            };
+        let _one = one.then(|| REC_ONE.lock().unwrap_or_else(|e| e.into_inner()));
         let ok = record(g, c, wq, h.op, rec);
+        drop(_one);
         // a segment's waits were evaluated by the pre-pass (it ends where the stream parks): none parks here (audit L8)
         debug_assert!(ok, "a wait parked inside a segment");
         if let Some(t) = t {
