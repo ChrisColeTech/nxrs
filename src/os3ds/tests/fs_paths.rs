@@ -116,6 +116,24 @@ fn a_path_cannot_climb_out_of_its_archive() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 3DS-W5b: ControlArchive action 0 (commit save data) succeeds on an open archive (the writes
+/// are already on disk), an unknown action is a gap, an unknown archive is refused
+#[test]
+fn control_archive_commits_the_save_data() {
+    let (dir, host) = save_host("fs-commit");
+    let process = process();
+    let archive = open_archive(&host, &process, fs::ARCHIVE_SAVEDATA);
+    let control = |handle: u32, action: u32| {
+        fs::command(&host, &process, TLS, &request(fs::CONTROL_ARCHIVE, vec![handle, 0, action, 0, 0], vec![0, 0, 0, 0]))
+            .words[0]
+    };
+    assert_eq!(control(archive, 0), R_OK);
+    assert_ne!(control(archive, 1), R_OK);
+    assert_eq!(host.gaps().len(), 1);
+    assert_ne!(control(archive + 0x100, 0), R_OK);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn the_self_ncch_romfs_reads_the_image_range_and_refuses_writes() {
     let (dir, host) = save_host("fs-romfs");
