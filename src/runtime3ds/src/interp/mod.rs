@@ -214,6 +214,7 @@ pub fn run_block(
         if covered.is_some() {
             break;
         }
+        trace(ctx, address);
         let stepped = step(ctx, mem, address, log, svc);
         ran += 1;
         ctx.budget -= 1;
@@ -222,6 +223,27 @@ pub fn run_block(
         }
     }
     ran
+}
+
+/// 3DS-W5b diagnostics: RUNTIME3DS_TRACE=<hex lo>-<hex hi> prints (stderr, bounded) each
+/// interpreted instruction in that range with r0-r8 and the flags
+fn trace(ctx: &Context, address: u32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    let range = *RANGE.get_or_init(|| {
+        let v = std::env::var("RUNTIME3DS_TRACE").ok()?;
+        let (lo, hi) = v.split_once('-')?;
+        Some((u32::from_str_radix(lo.trim_start_matches("0x"), 16).ok()?, u32::from_str_radix(hi.trim_start_matches("0x"), 16).ok()?))
+    });
+    let Some((lo, hi)) = range else { return };
+    if (lo..hi).contains(&address) && LINES.fetch_add(1, Ordering::Relaxed) < 4000 {
+        let r = &ctx.r;
+        eprintln!(
+            "trace {address:#x}: r0 {:x} r1 {:x} r2 {:x} r3 {:x} r4 {:x} r5 {:x} r6 {:x} r7 {:x} r8 {:x} sp {:x} nzcv {}{}{}{}",
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[13], ctx.n, ctx.z, ctx.c, ctx.v
+        );
+    }
 }
 
 /// the tick a host running one instruction per tick would report (the differential's svc answer)

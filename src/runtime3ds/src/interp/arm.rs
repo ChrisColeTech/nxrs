@@ -452,6 +452,14 @@ fn data_processing(ctx: &mut Context, address: u32, opcode: u32, log: &mut dyn M
             }
         }
     }
+    if matches!(opcode_name, 0x8 | 0x9) {
+        // 3DS-W5b: TST and TEQ only set flags; they wrote their result into Rd (encoded 0000),
+        // so `teq r7, #1` at Sonic's 0x27EE00 set r0 = 1 whenever a slice resumed mid-block in
+        // the interpreter, and the CGFX setup loop then walked from address 1 to its table end
+        // (85M faulting reads, stores through garbage pointers)
+        ctx.r[15] = address + 4;
+        return Step::Next;
+    }
     if rd == 15 {
         // a plain write to pc stays in ARM state, word aligned
         ctx.r[15] = result & !3;
@@ -504,8 +512,18 @@ fn transfer_word_byte(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32
 
     if load {
         if rd == 15 {
-            log.miss(address, opcode, "a load into pc");
-            return Step::Unsupported;
+            if byte {
+                log.miss(address, opcode, "a byte load into pc");
+                return Step::Unsupported;
+            }
+            // 3DS-W5b: `ldr pc, [sp], #4` (a one-register pop) and `ldr pc, [rn, rm, lsl #2]`
+            // (a jump table) were refused; ARMv5+ interworking on bit 0
+            let value = mem.read32(target);
+            if writeback || !pre_index {
+                ctx.r[rn] = offset_address;
+            }
+            jump_arm(ctx, value);
+            return Step::Taken;
         }
         ctx.r[rd] = if byte { mem.read8(target) as u32 } else { mem.read32(target) };
     } else if byte {
@@ -548,8 +566,18 @@ fn register_transfer_word_byte(ctx: &mut Context, mem: &Memory, address: u32, op
 
     if load {
         if rd == 15 {
-            log.miss(address, opcode, "a load into pc");
-            return Step::Unsupported;
+            if byte {
+                log.miss(address, opcode, "a byte load into pc");
+                return Step::Unsupported;
+            }
+            // 3DS-W5b: `ldr pc, [sp], #4` (a one-register pop) and `ldr pc, [rn, rm, lsl #2]`
+            // (a jump table) were refused; ARMv5+ interworking on bit 0
+            let value = mem.read32(target);
+            if writeback || !pre_index {
+                ctx.r[rn] = offset_address;
+            }
+            jump_arm(ctx, value);
+            return Step::Taken;
         }
         ctx.r[rd] = if byte { mem.read8(target) as u32 } else { mem.read32(target) };
     } else if byte {
@@ -572,8 +600,9 @@ fn media_or_extend(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32, l
     if opcode >> 25 & 0x7 != 3 && opcode >> 20 & 1 == 0 && matches!(bits74, 0xD | 0xF) {
         return pair_transfer(ctx, mem, address, opcode, log);
     }
-    // the plain register-offset word/byte transfer: bits[7:4] == 0000
-    if bits74 == 0 {
+    // the register-offset word/byte transfer: group 3 with bit 4 clear, any shift (3DS-W5b: the
+    // gate was bits[7:4] == 0000, so an odd LSL amount or an LSR/ASR/ROR offset was refused)
+    if opcode >> 25 & 0x7 == 3 && opcode >> 4 & 1 == 0 {
         return register_transfer_word_byte(ctx, mem, address, opcode, log);
     }
     // halfword / signed byte transfers: the group-0/1 space, bits[7:4] = 1SH1 with SH naming the

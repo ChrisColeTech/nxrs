@@ -34,6 +34,7 @@ static FALLBACK: AtomicUsize = AtomicUsize::new(0);
 static PROBE_LINES: AtomicUsize = AtomicUsize::new(0);
 /// the multi-object wait answers logged so far (bounded)
 static WAIT_ANSWERS: AtomicUsize = AtomicUsize::new(0);
+static ARBITER_LINES: AtomicUsize = AtomicUsize::new(0);
 
 fn probe_svc() -> bool {
     std::env::var_os("RUNTIME3DS_PROBE").is_some()
@@ -325,6 +326,13 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
                 probe_line(process, format!(
                     "probe svc 22: handle {handle:#x} addr {address:#x} kind {kind} value {value:#x} ns {ns} site {:#x} lr {:#x}",
                     ctx.r[15], ctx.r[14]
+                ));
+            }
+            // 3DS-W5b diagnostics (RUNTIME3DS_ARBITER=1): every arbiter call, bounded
+            if std::env::var_os("RUNTIME3DS_ARBITER").is_some() && ARBITER_LINES.fetch_add(1, Ordering::Relaxed) < 600 {
+                process.say(format!(
+                    "arbiter thread {me}: kind {kind} addr {address:#x} word {:#x} value {:#x} ns {ns:#x} lr {:#x}",
+                    process.memory.read32(address), value, ctx.r[14]
                 ));
             }
             match kind {

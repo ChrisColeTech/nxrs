@@ -177,6 +177,15 @@ fn run(
         }
     });
     say(format!("origins checked, {stale} funcs stale"));
+    // 3DS-W5b diagnostics: RUNTIME3DS_INTERP=<hex lo>-<hex hi> runs the funcs starting there
+    // in the interpreter instead of the recompiled code (a live differential)
+    if let Some((lo, hi)) = std::env::var("RUNTIME3DS_INTERP").ok().and_then(|v| {
+        let (lo, hi) = v.split_once('-')?;
+        Some((u32::from_str_radix(lo.trim_start_matches("0x"), 16).ok()?, u32::from_str_radix(hi.trim_start_matches("0x"), 16).ok()?))
+    }) {
+        let forced = library.force_stale(0, 0, lo, hi);
+        say(format!("interpreter forced for {forced} funcs in {lo:#x}..{hi:#x}"));
+    }
     let host = Host::new_with(&romfs, &save, out.join("sdmc"), steps.clone());
     match romfs_image_range(dump) {
         Some((base, size)) => {
@@ -238,6 +247,22 @@ fn run(
     let report = report?;
     for line in &watched {
         host.say(line.clone());
+    }
+    // 3DS-W5b diagnostics: NXRS3DS_DUMP=<hex address>:<hex length> saves that guest range at the
+    // end of the run as <out>/mem-<address>.bin (what a stuck loop was walking)
+    let ranges: Vec<(u32, u32)> = std::env::var("NXRS3DS_DUMP")
+        .map(|v| {
+            v.split(',')
+                .filter_map(|range| {
+                    let (a, l) = range.split_once(':')?;
+                    Some((u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, u32::from_str_radix(l.trim_start_matches("0x"), 16).ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (at, len) in ranges {
+        let bytes: Vec<u8> = (0..len).map(|i| process.memory.read8(at.wrapping_add(i))).collect();
+        std::fs::write(out.join(format!("mem-{at:08x}.bin")), bytes).map_err(|e| e.to_string())?;
     }
     stop.store(true, std::sync::atomic::Ordering::Release);
     let shots = capturer.and_then(|c| c.join().ok()).unwrap_or_default();

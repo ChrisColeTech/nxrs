@@ -238,6 +238,27 @@ impl Library {
         Some(unsafe { &*self.origins.add(unit) })
     }
 
+    /// 3DS-W5b diagnostics: the funcs of `unit` starting in `lo..hi` (offsets plus base) go stale,
+    /// so their callers unwind to the host and the interpreter runs them instead (a differential
+    /// of the recompiled code against the interpreter on a live run); returns how many
+    pub fn force_stale(&mut self, unit: usize, base: u32, lo: u32, hi: u32) -> usize {
+        let Some(unit) = self.units.get(unit) else { return 0 };
+        let Some(origins) = self.origins(unit.index) else { return 0 };
+        let mut stale = 0;
+        for (index, function) in unit.functions.iter().enumerate() {
+            let start = base.wrapping_add(function.start);
+            if (lo..hi).contains(&start) {
+                // safe bc the flags and starts are the code's own, one each per func
+                unsafe {
+                    *origins.stale.add(index) = 1;
+                    *origins.starts.add(index) = NO_START;
+                }
+                stale += 1;
+            }
+        }
+        stale
+    }
+
     /// checks unit's funcs against memory (read fills it in from an addr, offsets plus base);
     /// funcs w/ changed bytes go stale and stop running, returns how many
     pub fn check(&mut self, unit: usize, base: u32, mut read: impl FnMut(u32, &mut [u8])) -> usize {

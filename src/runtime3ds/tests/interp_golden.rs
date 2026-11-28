@@ -60,6 +60,53 @@ fn arm_immediates_are_not_the_extra_load_store_space() {
     assert_eq!(machine.ctx.r[5], 0x22);
 }
 
+/// 3DS-W5b: register-offset loads with any shift (an odd LSL amount and an LSR were refused:
+/// the gate was bits[7:4] == 0000) and a load into pc (`ldr pc, [sp], #4`, refused before)
+#[test]
+fn arm_shifted_register_loads_and_a_pop_into_pc() {
+    let mut machine = setup();
+    run_arm(
+        &mut machine,
+        &[
+            0xE3A0_1004, // mov r1, #4
+            0xE3A0_2055, // mov r2, #0x55
+            0xE580_2008, // str r2, [r0, #8]
+            0xE3A0_5066, // mov r5, #0x66
+            0xE580_5010, // str r5, [r0, #16]
+            0xE790_3081, // ldr r3, [r0, r1, lsl #1]   ; [r0 + 8]
+            0xE790_4101, // ldr r4, [r0, r1, lsl #2]   ; [r0 + 16]
+            0xE3A0_7020, // mov r7, #32
+            0xE790_6127, // ldr r6, [r0, r7, lsr #2]   ; [r0 + 8]
+            0xE52D_E004, // str lr, [sp, #-4]!
+            0xE49D_F004, // ldr pc, [sp], #4           ; returns
+        ],
+    );
+    assert_eq!(machine.ctx.r[3], 0x55);
+    assert_eq!(machine.ctx.r[4], 0x66);
+    assert_eq!(machine.ctx.r[6], 0x55);
+    assert_eq!(machine.ctx.r[13], STACK_TOP, "the pop wrote sp back");
+}
+
+/// 3DS-W5b: TST and TEQ set flags only. They wrote their result into Rd (0000 = r0), so
+/// Sonic's CGFX setup (`teq r7, #1` at 0x27EE00) lost its table pointer whenever a slice resumed
+/// mid-block in the interpreter.
+#[test]
+fn arm_tst_and_teq_write_no_register() {
+    let mut machine = setup();
+    run_arm(
+        &mut machine,
+        &[
+            0xE3A0_7000, // mov r7, #0
+            0xE337_0001, // teq r7, #1       ; Z = 0
+            0xE311_0101, // tst r1, #0x40000000
+            0xE137_0007, // teq r7, r7       ; Z = 1
+            0xE12F_FF1E, // bx lr
+        ],
+    );
+    assert_eq!(machine.ctx.r[0], HEAP, "r0 untouched");
+    assert_eq!(machine.ctx.z, 1);
+}
+
 /// shifts: immediate forms with carry outs, register-controlled amounts, rrx
 #[test]
 fn arm_shifts_and_carry() {

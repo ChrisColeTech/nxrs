@@ -439,6 +439,11 @@ pub fn file_command(
             }
             let chunk = file.source.read(offset, size);
             process.memory.write_bytes(buffer, &chunk);
+            // 3DS-W5b: the reads are named (bounded) so loaded data can be traced to its bytes
+            static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+                host.say(format!("fs: read file {id:#x} offset {offset:#x} size {size:#x} -> {buffer:#x} ({} bytes)", chunk.len()));
+            }
             Reply::new(vec![R_OK, chunk.len() as u32], 0)
         }
         FILE_WRITE => {
