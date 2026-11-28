@@ -1,6 +1,6 @@
 # CIA-W2 - CIA + NCCH source: parse, decrypt on read, verify hashes (no consumer yet)
 
-**Status: in progress.** Brief: the `src/cia3ds` crate gains `cia.rs`, `ncch.rs` and `source.rs`, its `lib.rs`
+**Status: wave complete, awaiting lead acceptance.** Brief: the `src/cia3ds` crate gains `cia.rs`, `ncch.rs` and `source.rs`, its `lib.rs`
 re-exports them, and tests prove a CIA (or a bare NCCH, or a `.3ds` NCSD partition 0) decrypts on read at absolute
 dump offsets and verifies the stored NCCH hashes. Plan: `docs/37-CIA-DECRYPT-PORT-PLAN.md` sections 2, 3, 5, 7, 8
 (W2 row), 10; protocol `docs/31-DELEGATION-PROTOCOL.md`; `AGENTS.md`; W1's crate and `docs/waves/CIA-W1.md`.
@@ -217,4 +217,52 @@ No `dist` rebuild (no consumer).
 
 ## Outcome (filled at the end)
 
-Pending.
+Landed as planned, no consumer linked yet:
+
+- `src/cia3ds/src/cia.rs`: `CiaFormat` (header, 0x40-from-0 sections, TMD records, ticket metadata + title-key
+  decrypt, content CBC marker, named refusals); `src/cia3ds/src/ncch.rs`: `Ncch` (header/flags, unit, ExeFS
+  table, region map, key selection, CTR counters, hash targets); `src/cia3ds/src/source.rs`:
+  `DecryptingSource` + `smdh(path)`; `lib.rs` re-exports. No `Cargo.toml` change (deps from W1), no engine
+  consumer, no launcher/CLI/docs outside this wave.
+- `cargo test --release -p cia3ds` green: 33 lib tests (W1's 19 + 14 new), 9 synthetic fixture tests, the opt-in
+  real-dump test (skipped with a printed line when `NXRS_3DS_REAL_CIA` is unset), 0 doc tests. `clippy
+  -D warnings` and `fmt --check` clean.
+- Real Moon evidence (`build/DS/CIA/W2/`): all three stored hashes verify at open; `.code` (5713920),
+  `banner` (762928) and `icon` (14016, SMDH) are byte-identical to ctrtool 1.2.1's `--exefs` dump (6490864
+  bytes compared); the first and last 64 MiB of the 0xBE7A3000 RomFS are read in 16 MiB chunks (bounded memory)
+  and hashed; the test takes 0.53 s. ctrtool's ExeFS was regenerated under `build/DS/CIA/W2/exefs.bin`; the Moon
+  repack stores zero per-file ExeFS hashes (ctrtool's printed Section hashes are computed, not stored).
+- `cargo test --workspace --exclude renhdrum` green on the final runs. Two earlier runs failed on an unrelated,
+  pre-existing `graphics` test (`vk::seal::tests::overlapping_and_uncommitted_ranges_are_not_sealed`, a
+  process-wide `WAKES` counter race); the file is untouched by this wave and `cargo test -p graphics --lib` passed
+  6/6 in isolation. Reported, not fixed.
+- No `dist` rebuild.
+
+Deviations from the brief, each deliberate:
+
+1. **The CIA content-index bitmap is most-significant-bit first.** The Moon dump sets `0xC0` for TMD indices 0
+   and 1, so `content_present` reads bit 0 as `0x80` of byte 0. Pinned by the dump and tested.
+2. **Hash order:** the ExHeader hash is verified before the ExeFS table is parsed, so a wrong primary key is the
+   named `ExHeader` mismatch instead of a garbage-table parse error; the ExeFS, RomFS and non-zero per-file
+   hashes follow. Per-file hashes are verified at open when non-zero (the plan's rule), which the brief's "three
+   hashes" did not require but section 2.2 pins.
+3. **ExeFS padding** between named files (and after the last) is decrypted with the secondary key, the same
+   assumption ctrtool-style tools use; no caller reads padding, and the synthetic fixture and the source agree.
+4. **`exefs_file` is capped by `MAX_READ`** (it is the icon/SMDH convenience); large files are read through
+   `read_at` chunks by the W3 consumer. Per-file hash verification is chunked, so a large `.code` hash is still
+   checked.
+5. **Fixed-key family split:** application, patch and DLC families (0x00040000/0x00040002/0x0004000E) use the
+   zero key; other families use the plan's public system constant. Only synthetic fixtures exercise this; no
+   real fixed-key title was available.
+6. **The content CBC layer is stateless per block:** the chaining IV for a random read is the previous ciphertext
+   block read from the file, so reads stay bounded (no decrypt-from-start). Tested across blocks and at
+   unaligned offsets; the Moon content is type 0, so the real dump does not exercise it.
+
+Slip, reported: while iterating on `src/cia3ds/src/cia.rs` I used a one-off `py -c` replacement for three small
+edits (renaming the ticket offset variable, simplifying `section_layout`) instead of the Edit tool. It touched
+only that `.rs` file (no `.toml`/`.md`, no other file); `cargo fmt` later rewrote formatting. The diff was
+reviewed and is the committed content. This is the protocol's "no script that writes a `.rs`" rule; it was not
+repeated.
+
+Goes to W3: the `ReadAt` adapter, the `from_ncch` probe, `Title::*_with`, `DumpFiles` sharing, seeddb path
+resolution (`NXRS_3DS_SEEDDB`, `<data>\keys\seeddb.bin`) and the CLI keys line/`--3ds-keys`.
