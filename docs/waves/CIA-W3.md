@@ -1,6 +1,6 @@
 # CIA-W3 - Engine integration: an encrypted 3DS dump stages like a decrypted one
 
-**Status: in progress.** Brief: hook `src/cia3ds` into the normal 3DS pipeline so
+**Status: wave complete, awaiting lead acceptance.** Brief: hook `src/cia3ds` into the normal 3DS pipeline so
 `nxrs-build build <x> --no-build` stages exactly what a decrypted dump stages, and the
 no-key/wrong-key paths are named. Plan: `docs/37-CIA-DECRYPT-PORT-PLAN.md` sections 6, 7, 8
 (W3 row), 9; protocol `docs/31-DELEGATION-PROTOCOL.md`; `AGENTS.md`; W1/W2 wave docs; the
@@ -110,3 +110,80 @@ cargo fmt -p translator3ds -p nxrs-cli -- --check
 ```
 
 ## Outcome (filled at the end)
+
+Landed and verified against the owner's Moon dump.
+
+**Built:**
+
+- `src/translator3ds/src/rom.rs`: `ReadAt` (for `Blob` and the `Decrypted` wrapper, chunked at
+  the crate's 16 MiB cap), a `Title` that owns `Arc<dyn ReadAt>`, `load_with`/`open_with`/
+  `from_ncch_with` (+ `*_with_seeddb`), the ExHeader-SHA-256 probe in `from_ncch`, the
+  `CiaExecutable` struct (offset, title id, CBC marker; a CBC content opens the source and
+  checks the TMD/NCCH agreement), `is_encrypted`/`key_token`, and the named refusals:
+  `the dump is encrypted, it has to be decrypted first; the 3DS keys cannot decrypt this
+  title (<reason>); pass --3ds-keys <aes_keys.txt|boot9.bin> or set NXRS_3DS_KEYS`. NCCH v1,
+  unit-shifted images, TWL and missing-seed refusals pass through from `cia3ds` verbatim.
+- `src/translator3ds/src/title.rs`: `open_with`/`open_with_seeddb`; `DumpFiles` holds the
+  opened `Arc<dyn ReadAt>` and the RomFS data offset, never re-opens the dump; `romfs.source`
+  gains a `keys <hex>` row for encrypted sources.
+- `src/translator3ds/src/testfix.rs`: the W2 `cia3ds` fixture keys wrapped around the
+  translator's plaintext `.cxi`, whose RomFS tree is real (the W2 fixture's RomFS is a byte
+  pattern), producing encrypted `.cxi`/`.cia`/`.3ds`.
+- `src/translator3ds/src/lib.rs`: re-exports `cia3ds` so `nxrs-cli` needs no new Cargo edge.
+- `src/cli/src/pipeline.rs`: `three_ds_keys` (`--3ds-keys`, `NXRS_3DS_KEYS`, built-in; a
+  marker-less file is ignored with a warning), `NXRS_3DS_SEEDDB`/`<LOCALAPPDATA>\nxrs\keys\
+  seeddb.bin`, the `3DS keys: builtin|<path>` line when decrypting, and the R8 banner.
+- `src/cli/src/main.rs`: `--3ds-keys` (v1 and v2), help/about, doctor line.
+- `docs/LAUNCHER_CONTRACT.md`, `README.md`: the encrypted-3DS input and key wording.
+
+**Tests:** `cargo test --release -p translator3ds` (77 lib, 1+6+1 integration), `cargo test
+--release -p nxrs-cli` (50), `cargo test --workspace --exclude renhdrum --locked` all green.
+The new/changed tests: the ExHeader-hash probe (a dump decrypted with its flags left alone
+still loads, a broken ExeFS is told straight), an encrypted `.cxi` with the synthetic keys vs.
+the built-in/wrong key bags, an encrypted `.3ds` through partition 0, an encrypted `.cia`
+(including the CBC/ticket layer) vs. the built-in set, `write_data` on an encrypted `.cia` with
+the override key bag (the `DumpFiles` regression: the old re-open would have used the built-in
+set) with the `keys` row, and the CLI key helper (override label, marker-less file ignored).
+
+**Verified (evidence `build/DS/CIA/W3/`, not committed):**
+
+- Fresh `nxrs-build build "<Moon>.cia" --no-build` through the normal 3DS branch: 25.8 s
+  total (translate 20.4 s, data 5.3 s; 665 RomFS files, 3023.8 MB in 5.2 s), printed
+  `3DS keys: builtin`; the second run found the RomFS current. Staged tree: `exefs/code`
+  (5713920), `exefs/exheader.bin` (1024), `romfs/` (665 files), `control.smdh` (14016,
+  `SMDH`), `romfs.source` (`marker romfs.ds`, `extracted`, `stamp`, `keys 84f26b…5b46`).
+- `exefs/code` SHA-256 `fbe0ce6d…adba1` equals ctrtool 1.2.1's decompressed `code.bin`;
+  `control.smdh` SHA-256 `eec51f23…efaf` equals ctrtool's `icon.bin`; `exheader.bin` equals
+  ctrtool's `--exheader` output's first 0x400 (ctrtool also writes the 0x400 access
+  descriptor, so its file is 0x800).
+- A foreign/marker-valid `--3ds-keys` set: exit 1 with the named
+  `the 3DS keys cannot decrypt this title (the ExHeader SHA-256 does not verify …)` and the
+  `--3ds-keys`/`NXRS_3DS_KEYS` hint; no staging folder was created.
+
+**Deviations, each deliberate:**
+
+1. **The `keys` token is derived from decrypted bytes** (the ExHeader plus the first 0x200 of
+   the decrypted RomFS), not a hash of the built-in constants plus the override file. The
+   plan offered that as an example; `translator3ds` does not see the override file (the CLI
+   does), and the decrypted bytes change whenever the key/seed does. Two different key sets
+   that both decrypt the same title give the same output, so skipping the re-extract is right.
+2. **`*_with_seeddb` variants** are added beside the pinned `*_with(&KeyBag)` ones, so the
+   CLI can use `NXRS_3DS_SEEDDB` and the crate's missing-seed refusal is surfaced; the pinned
+   methods delegate with no seeddb.
+3. **`cia3ds` is re-exported from `translator3ds`** instead of adding a `src/cli/Cargo.toml`
+   dependency (the plan's file list had no CLI Cargo edge).
+4. **The W2 CBC fixture's TMD signature type is zero**; the engine honors the signature type
+   (RSA-2048 vs RSA-4096), so the test patches the fixture's TMD to `0x00010004` before
+   opening it. The real Moon TMD is RSA-2048; the crate's own parser hardcodes 0x140.
+5. **`cargo clippy ... --all-targets -- -D warnings` is clean for our files** but the exact
+   command reports pre-existing lints in `src/translator`, `graphics`, `os`, `src/cli/cc.rs`,
+   `fpsfind.rs`, `profile.rs` and `stubgen.rs` (untouched; base fails the same way). Our two
+   crates are clean with `--no-deps`.
+6. **`cargo fmt --check` cannot pass for the crates as a whole**: the base commit's engine
+   files are not rustfmt-1.10-clean (`git show HEAD:src/translator3ds/src/arm.rs | rustfmt
+   --check` shows diffs). The changed files (`rom.rs`, `title.rs`, `testfix.rs`, `pipeline.rs`)
+   pass `rustfmt --check`; reformatting the whole crates was reverted to keep the diff small.
+
+No `dist` rebuild: the engine change ships with the lead's release build. Switch code is
+untouched; the full workspace suite is the gate.
+
