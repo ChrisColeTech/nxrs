@@ -914,6 +914,560 @@ mod mesh_index_tests {
     }
 }
 
+/// A value of the first-store preamble, as far as `first_store` follows it: built-in IDs, constants and the integer
+/// arithmetic a global invocation index and its zero test are made of.
+#[derive(Clone, Debug, PartialEq)]
+enum Term {
+    Wg(u32),
+    Lid(u32),
+    Gid(u32),
+    C(u32),
+    B(bool),
+    Add(Box<Term>, Box<Term>),
+    Mul(Box<Term>, Box<Term>),
+    Shl(Box<Term>, Box<Term>),
+    Or(Box<Term>, Box<Term>),
+    Ne(Box<Term>, Box<Term>),
+    Eq(Box<Term>, Box<Term>),
+    Not(Box<Term>),
+    Unknown,
+}
+
+/// Whether `t` is the global invocation index along `axis` of a workgroup `size` wide: `wg * size + lid` (or with a
+/// shift), or the GlobalInvocationId built-in.
+fn is_index(t: &Term, axis: u32, size: u32) -> bool {
+    let wg_times = |x: &Term| match x {
+        Term::Mul(a, b) => {
+            (**a == Term::Wg(axis) && **b == Term::C(size))
+                || (**b == Term::Wg(axis) && **a == Term::C(size))
+        }
+        Term::Shl(a, b) => {
+            **a == Term::Wg(axis) && matches!(**b, Term::C(s) if s < 32 && 1u32 << s == size)
+        }
+        _ => false,
+    };
+    match t {
+        Term::Gid(a) => *a == axis,
+        Term::Add(a, b) => {
+            (wg_times(a) && **b == Term::Lid(axis)) || (wg_times(b) && **a == Term::Lid(axis))
+        }
+        _ => false,
+    }
+}
+
+/// 1 when `cond` holds in the dispatch's first invocation alone for a dispatch of one row (`idx.x == 0`, workgroups
+/// `local` wide and one high and deep), 2 for a dispatch one deep (`(idx.x | idx.y) == 0`), 0 otherwise.
+fn first_invocation_form(cond: &Term, local: [u32; 3]) -> u8 {
+    let zero = |x: &Term| *x == Term::C(0);
+    let x = match cond {
+        Term::Not(n) => match &**n {
+            Term::Ne(a, b) if zero(b) => &**a,
+            Term::Ne(a, b) if zero(a) => &**b,
+            _ => return 0,
+        },
+        Term::Eq(a, b) if zero(b) => &**a,
+        Term::Eq(a, b) if zero(a) => &**b,
+        _ => return 0,
+    };
+    let [lx, ly, lz] = local;
+    if ly == 1 && lz == 1 && is_index(x, 0, lx) {
+        return 1;
+    }
+    if lz == 1 {
+        if let Term::Or(a, b) = x {
+            if (is_index(a, 0, lx) && is_index(b, 1, ly)) || (is_index(b, 0, lx) && is_index(a, 1, ly))
+            {
+                return 2;
+            }
+        }
+    }
+    0
+}
+
+/// `first_store`'s finding: the conditional branches of the guarded storage-buffer stores (word offsets), the merge
+/// label of the last one, the form, and the first free ID / the bool type.
+struct FirstStore {
+    branches: Vec<usize>,
+    last_merge: u32,
+    form: u8,
+    bool_ty: u32,
+    first_fn: usize,
+}
+
+/// A compute program that resets a storage-buffer word from its dispatch's first invocation alone in straight-line
+/// preamble code (`if (global index == 0) sb[k] = constant`, before any atomic, barrier, loop or other memory write),
+/// while every workgroup appends to it later with atomics (mkw-recomp `00ae28b`, after nxnative: four of Mario Kart
+/// World's scenery-list programs). Nothing orders workgroup 0 ahead of the others, so a workgroup that appends before the
+/// reset loses its entries: trees and bushes dropped at random, frame to frame. Returns the program split in two and the
+/// form (`first_invocation_form`): `part` 1 makes only the guarded stores and returns after the last one; `part` 2 runs
+/// the program without them. The runtime dispatches one workgroup of part 1, a barrier, then the dispatch with part 2.
+/// None when the program has no such preamble.
+pub fn first_store(words: &[u32], part: u8) -> Option<(Vec<u32>, u8)> {
+    let f = first_store_find(words)?;
+    let mut bound = words[3];
+    let (t_id, f_id, ret, cont) = (bound, bound + 1, bound + 2, bound + 3);
+    bound += 4;
+    let mut out = Vec::with_capacity(words.len() + 16);
+    out.extend_from_slice(&words[..5]);
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if i == f.first_fn {
+            out.extend(ins(41, &[f.bool_ty, t_id])); // OpConstantTrue
+            out.extend(ins(42, &[f.bool_ty, f_id])); // OpConstantFalse
+        }
+        if part == 2 && f.branches.contains(&i) {
+            let mut b = words[i..i + n].to_vec();
+            b[1] = f_id;
+            out.extend(b);
+        } else {
+            out.extend_from_slice(&words[i..i + n]);
+        }
+        if part == 1 && op == 248 && words[i + 1] == f.last_merge {
+            // the last guarded store's merge block: return here (a selection on a constant, so the rest stays reachable
+            // in form and the module valid)
+            out.extend(ins(OP_SELECTION_MERGE, &[cont, 0]));
+            out.extend(ins(250, &[t_id, ret, cont]));
+            out.extend(ins(248, &[ret]));
+            out.extend(ins(OP_RETURN, &[]));
+            out.extend(ins(248, &[cont]));
+        }
+        i += n;
+    }
+    out[3] = bound;
+    Some((out, f.form))
+}
+
+fn first_store_find(words: &[u32]) -> Option<FirstStore> {
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_TRUE: u32 = 41;
+    const OP_CONSTANT_FALSE: u32 = 42;
+    const OP_LABEL: u32 = 248;
+    const OP_BRANCH: u32 = 249;
+    const OP_BRANCH_CONDITIONAL: u32 = 250;
+    const OP_PHI: u32 = 245;
+    const SC_INPUT: u32 = 1;
+    const SC_UNIFORM: u32 = 2;
+    const SC_WORKGROUP: u32 = 4;
+    const SC_FUNCTION: u32 = 7;
+    const SC_STORAGE_BUFFER: u32 = 12;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut v: Vec<(usize, u32, &[u32])> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return None;
+        }
+        v.push((i, words[i] & 0xffff, &words[i + 1..i + n]));
+        i += n;
+    }
+    // a compute entry point with a literal workgroup size
+    let ep = v.iter().find(|x| x.1 == OP_ENTRY_POINT)?;
+    if ep.2[0] != 5 || v.iter().filter(|x| x.1 == OP_ENTRY_POINT).count() != 1 {
+        return None;
+    }
+    let entry = ep.2[1];
+    let ls = v
+        .iter()
+        .find(|x| x.1 == OP_EXECUTION_MODE && x.2[0] == entry && x.2[1] == 17 && x.2.len() >= 5)?;
+    let local = [ls.2[2], ls.2[3], ls.2[4]];
+    let mut builtin: HashMap<u32, u32> = HashMap::new();
+    for x in v.iter().filter(|x| x.1 == OP_DECORATE && x.2.len() >= 3 && x.2[1] == 11) {
+        builtin.insert(x.2[0], x.2[2]);
+    }
+    // gl_NumWorkGroups would differ in the one-workgroup dispatch
+    if builtin.values().any(|&b| b == 24) {
+        return None;
+    }
+    let bool_ty = v.iter().find(|x| x.1 == OP_TYPE_BOOL)?.2[0];
+    let first_fn = v.iter().find(|x| x.1 == OP_FUNCTION)?.0;
+    let mut terms: HashMap<u32, Term> = HashMap::new();
+    let mut ptr_sc: HashMap<u32, u32> = HashMap::new();
+    // a pointer to an input built-in's component: (built-in, component)
+    let mut bi_ptr: HashMap<u32, (u32, Option<u32>)> = HashMap::new();
+    let mut consts: HashMap<u32, u32> = HashMap::new();
+    for x in &v {
+        match x.1 {
+            OP_CONSTANT if x.2.len() == 3 => {
+                consts.insert(x.2[1], x.2[2]);
+                terms.insert(x.2[1], Term::C(x.2[2]));
+            }
+            OP_CONSTANT_TRUE => {
+                terms.insert(x.2[1], Term::B(true));
+            }
+            OP_CONSTANT_FALSE => {
+                terms.insert(x.2[1], Term::B(false));
+            }
+            OP_VARIABLE => {
+                ptr_sc.insert(x.2[1], x.2[2]);
+                if x.2[2] == SC_INPUT {
+                    if let Some(&b) = builtin.get(&x.2[1]) {
+                        bi_ptr.insert(x.2[1], (b, None));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let axis_term = |b: u32, c: u32| match b {
+        26 => Term::Wg(c),
+        27 => Term::Lid(c),
+        28 => Term::Gid(c),
+        _ => Term::Unknown,
+    };
+    // the entry function's instructions
+    let start = v.iter().position(|x| x.1 == OP_FUNCTION && x.2[1] == entry)?;
+    let end = start + v[start..].iter().position(|x| x.1 == 56)?;
+    let body = &v[start + 1..end];
+    let t = |terms: &HashMap<u32, Term>, id: u32| terms.get(&id).cloned().unwrap_or(Term::Unknown);
+    let mut vars: HashMap<u32, Term> = HashMap::new();
+    let mut found: Vec<(usize, u32, usize, usize)> = Vec::new(); // (branch word offset, merge, body from, to)
+    let mut written_in_store_blocks: Vec<(u32, usize, usize)> = Vec::new();
+    let mut form = 0u8;
+    // the guarded block being walked: (condition, merge label, branch word offset, body index start, stores, written)
+    let mut guard: Option<(Term, u32, usize, usize, usize, Vec<u32>)> = None;
+    let mut k = 0;
+    'walk: while k < body.len() {
+        let (_, op, o) = body[k];
+        match op {
+            OP_LABEL | OP_VARIABLE | OP_LINE | 317 => {}
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => {
+                let sc = ptr_sc.get(&o[2]).copied().unwrap_or(0);
+                ptr_sc.insert(o[1], sc);
+                if let Some(&(b, None)) = bi_ptr.get(&o[2]) {
+                    if o.len() == 4 {
+                        if let Some(&c) = consts.get(&o[3]) {
+                            bi_ptr.insert(o[1], (b, Some(c)));
+                        }
+                    }
+                }
+            }
+            OP_LOAD => {
+                let term = if let Some(&(b, Some(c))) = bi_ptr.get(&o[2]) {
+                    axis_term(b, c)
+                } else if let Some(&(b, None)) = bi_ptr.get(&o[2]) {
+                    // the whole vector: its components through OpCompositeExtract
+                    bi_ptr.insert(o[1], (b, None));
+                    Term::Unknown
+                } else if ptr_sc.get(&o[2]) == Some(&SC_FUNCTION) {
+                    vars.get(&o[2]).cloned().unwrap_or(Term::Unknown)
+                } else {
+                    Term::Unknown
+                };
+                terms.insert(o[1], term);
+            }
+            81 if o.len() == 4 => {
+                // OpCompositeExtract of a loaded built-in vector
+                let term = match bi_ptr.get(&o[2]) {
+                    Some(&(b, None)) => axis_term(b, o[3]),
+                    _ => Term::Unknown,
+                };
+                terms.insert(o[1], term);
+            }
+            124 | 113 => {
+                // OpBitcast, OpCopyObject
+                let term = t(&terms, o[2]);
+                terms.insert(o[1], term);
+            }
+            128 | 132 | 196 | 197 | 170 | 171 | 166 | 167 => {
+                let (a, b) = (t(&terms, o[2]), t(&terms, o[3]));
+                let term = match op {
+                    128 => Term::Add(Box::new(a), Box::new(b)),
+                    132 => Term::Mul(Box::new(a), Box::new(b)),
+                    196 => Term::Shl(Box::new(a), Box::new(b)),
+                    197 => Term::Or(Box::new(a), Box::new(b)),
+                    170 => Term::Eq(Box::new(a), Box::new(b)),
+                    171 => Term::Ne(Box::new(a), Box::new(b)),
+                    // x || false, x && true: x
+                    166 if b == Term::B(false) => a,
+                    166 if a == Term::B(false) => b,
+                    167 if b == Term::B(true) => a,
+                    167 if a == Term::B(true) => b,
+                    _ => Term::Unknown,
+                };
+                terms.insert(o[1], term);
+            }
+            168 => {
+                let term = Term::Not(Box::new(t(&terms, o[2])));
+                terms.insert(o[1], term);
+            }
+            OP_STORE => {
+                let sc = ptr_sc.get(&o[0]).copied();
+                match sc {
+                    Some(SC_FUNCTION) => {
+                        let is_var = body.iter().any(|x| x.1 == OP_VARIABLE && x.2[1] == o[0]);
+                        if let Some(g) = guard.as_mut() {
+                            if is_var {
+                                g.5.push(o[0]);
+                            }
+                            vars.remove(&o[0]);
+                        } else if is_var {
+                            let term = t(&terms, o[1]);
+                            vars.insert(o[0], term);
+                        } else {
+                            // a part of a function variable: what it holds is no longer followed
+                            break 'walk;
+                        }
+                    }
+                    Some(6) | Some(SC_WORKGROUP) => {}
+                    Some(SC_UNIFORM) | Some(SC_STORAGE_BUFFER) => {
+                        let constant = consts.contains_key(&o[1])
+                            || matches!(terms.get(&o[1]), Some(Term::B(_)));
+                        match guard.as_mut() {
+                            Some(g) if constant => g.4 += 1,
+                            _ => break 'walk,
+                        }
+                    }
+                    _ => break 'walk,
+                }
+            }
+            OP_SELECTION_MERGE if guard.is_none() => {
+                let merge = o[0];
+                let (Some(&(bat, bop, b)), Some(&(_, lop, l))) = (body.get(k + 1), body.get(k + 2))
+                else {
+                    break 'walk;
+                };
+                if bop != OP_BRANCH_CONDITIONAL || b[2] != merge || b[1] == merge || lop != OP_LABEL || l[0] != b[1]
+                {
+                    break 'walk;
+                }
+                guard = Some((t(&terms, b[0]), merge, bat, k + 2, 0, Vec::new()));
+                k += 3;
+                continue;
+            }
+            OP_BRANCH => {
+                let next = body.get(k + 1);
+                if !matches!(next, Some(&(_, OP_LABEL, l)) if l[0] == o[0]) {
+                    break 'walk;
+                }
+                if let Some((cond, merge, bat, from, stores, written)) = guard.take() {
+                    if o[0] != merge {
+                        break 'walk;
+                    }
+                    for w in &written {
+                        vars.remove(w);
+                    }
+                    if stores > 0 {
+                        let f = first_invocation_form(&cond, local);
+                        if f == 0 || (form != 0 && f != form) {
+                            break 'walk;
+                        }
+                        form = f;
+                        found.push((bat, merge, from, k));
+                        for w in written {
+                            written_in_store_blocks.push((w, from, k));
+                        }
+                    }
+                }
+            }
+            // anything else that branches, loops, synchronizes, writes memory or ends the program: past the preamble
+            OP_BRANCH_CONDITIONAL | OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_SWITCH | OP_RETURN | 254 | 252 | 255
+            | 4416 | 5380 | 57 | 224 | 225 | 99 | OP_COPY_MEMORY | 227..=242 | 318 | 319 | 6035 | OP_PHI => {
+                break 'walk;
+            }
+            _ => {
+                // other results (samples, ballots, conversions): values the test does not follow
+                if let Some(&r) = o.get(1) {
+                    terms.entry(r).or_insert(Term::Unknown);
+                }
+            }
+        }
+        k += 1;
+    }
+    let (_, last_merge, _, _) = *found.last()?;
+    // the function variables a store block writes are read nowhere else (the second part runs without them)
+    for &(var, from, to) in &written_in_store_blocks {
+        let read_outside = body
+            .iter()
+            .enumerate()
+            .any(|(j, x)| (j < from || j > to) && x.1 == OP_LOAD && x.2[2] == var);
+        if read_outside {
+            return None;
+        }
+    }
+    // the last merge block is entered only from its guarded block (it becomes the first part's return)
+    let entered = body
+        .iter()
+        .filter(|x| {
+            (x.1 == OP_BRANCH && x.2[0] == last_merge)
+                || (x.1 == OP_BRANCH_CONDITIONAL && (x.2[1] == last_merge || x.2[2] == last_merge))
+                || (x.1 == OP_SWITCH && x.2[1..].contains(&last_merge))
+        })
+        .count();
+    let phi = body
+        .iter()
+        .any(|x| x.1 == OP_PHI && x.2[2..].iter().skip(1).step_by(2).any(|&p| p == last_merge));
+    if entered != 2 || phi {
+        return None;
+    }
+    Some(FirstStore {
+        branches: found.iter().map(|f| f.0).collect(),
+        last_merge,
+        form,
+        bool_ty,
+        first_fn,
+    })
+}
+
+#[cfg(test)]
+mod first_store_tests {
+    use super::*;
+
+    /// A compute module shaped as the translator writes Mario Kart World's 8x4 scenery program 811ae21f81975fcb:
+    /// function variables, the first-invocation test `(wg.x * 8 + lid.x | (wg.y << 2) + lid.y) != 0`, a guarded
+    /// assignment, the guarded reset `sb[k] = 0`, then an atomic add to the same buffer.
+    fn module(local: [u32; 3], test_y_shift: u32, extra_load: bool) -> Vec<u32> {
+        // ids: 1 void, 2 fn type, 3 uint, 4 bool, 5 uvec3, 6 ptr Input uvec3, 7 ptr Input uint, 8 wg var, 9 lid var,
+        // 10 ptr Function uint, 11 ptr Uniform uint, 12 sbuf var (ptr Uniform struct, its type 13/14), 15-18 consts,
+        // 20 main, 21.. instructions
+        let mut w = vec![0x0723_0203, 0x0001_0300, 0, 200, 0];
+        w.extend(ins(OP_ENTRY_POINT, &[5, 20, 0x6e69_616d, 0, 8, 9]));
+        w.extend(ins(16, &[20, 17, local[0], local[1], local[2]]));
+        w.extend(ins(OP_DECORATE, &[8, 11, 26]));
+        w.extend(ins(OP_DECORATE, &[9, 11, 27]));
+        w.extend(ins(19, &[1]));
+        w.extend(ins(33, &[2, 1]));
+        w.extend(ins(21, &[3, 32, 0]));
+        w.extend(ins(20, &[4]));
+        w.extend(ins(23, &[5, 3, 3]));
+        w.extend(ins(OP_TYPE_POINTER, &[6, 1, 5]));
+        w.extend(ins(OP_TYPE_POINTER, &[7, 1, 3]));
+        w.extend(ins(OP_VARIABLE, &[6, 8, 1]));
+        w.extend(ins(OP_VARIABLE, &[6, 9, 1]));
+        w.extend(ins(OP_TYPE_POINTER, &[10, 7, 3]));
+        w.extend(ins(OP_TYPE_POINTER, &[11, 2, 3]));
+        w.extend(ins(29, &[13, 3])); // runtime array
+        w.extend(ins(30, &[14, 13])); // struct
+        w.extend(ins(OP_TYPE_POINTER, &[16, 2, 14]));
+        w.extend(ins(OP_VARIABLE, &[16, 12, 2]));
+        w.extend(ins(43, &[3, 15, 0]));
+        w.extend(ins(43, &[3, 17, 1]));
+        w.extend(ins(43, &[3, 18, local[0]]));
+        w.extend(ins(43, &[3, 19, test_y_shift]));
+        w.extend(ins(OP_FUNCTION, &[1, 20, 0, 2]));
+        w.extend(ins(248, &[21]));
+        w.extend(ins(OP_VARIABLE, &[10, 22, 7])); // index x
+        w.extend(ins(OP_VARIABLE, &[10, 23, 7])); // guarded assignment
+        w.extend(ins(OP_VARIABLE, &[10, 24, 7])); // the store block's own variable
+        w.extend(ins(OP_ACCESS_CHAIN, &[7, 30, 8, 15])); // wg.x
+        w.extend(ins(OP_LOAD, &[3, 31, 30]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[7, 32, 9, 15])); // lid.x
+        w.extend(ins(OP_LOAD, &[3, 33, 32]));
+        w.extend(ins(132, &[3, 34, 31, 18])); // wg.x * LX
+        w.extend(ins(128, &[3, 35, 34, 33]));
+        w.extend(ins(OP_STORE, &[22, 35]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[7, 36, 8, 17])); // wg.y
+        w.extend(ins(OP_LOAD, &[3, 37, 36]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[7, 38, 9, 17])); // lid.y
+        w.extend(ins(OP_LOAD, &[3, 39, 38]));
+        w.extend(ins(196, &[3, 40, 37, 19])); // wg.y << s
+        w.extend(ins(128, &[3, 41, 40, 39]));
+        w.extend(ins(OP_LOAD, &[3, 42, 22]));
+        w.extend(ins(197, &[3, 43, 42, 41]));
+        w.extend(ins(171, &[4, 44, 43, 15]));
+        w.extend(ins(168, &[4, 45, 44]));
+        // if (!p) r = 1 (a guarded assignment)
+        w.extend(ins(OP_SELECTION_MERGE, &[51, 0]));
+        w.extend(ins(250, &[45, 50, 51]));
+        w.extend(ins(248, &[50]));
+        w.extend(ins(OP_STORE, &[23, 17]));
+        w.extend(ins(249, &[51]));
+        w.extend(ins(248, &[51]));
+        // if (!p) { t = r; sb[t] = 0 }
+        w.extend(ins(OP_SELECTION_MERGE, &[53, 0]));
+        w.extend(ins(250, &[45, 52, 53]));
+        w.extend(ins(248, &[52]));
+        w.extend(ins(OP_LOAD, &[3, 54, 23]));
+        w.extend(ins(OP_STORE, &[24, 54]));
+        w.extend(ins(OP_LOAD, &[3, 55, 24]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[11, 56, 12, 15, 55]));
+        w.extend(ins(OP_STORE, &[56, 15]));
+        w.extend(ins(249, &[53]));
+        w.extend(ins(248, &[53]));
+        if extra_load {
+            w.extend(ins(OP_LOAD, &[3, 60, 24]));
+        }
+        w.extend(ins(OP_ACCESS_CHAIN, &[11, 57, 12, 15, 15]));
+        w.extend(ins(234, &[3, 58, 57, 17, 15, 17])); // atomic add
+        w.extend(ins(OP_RETURN, &[]));
+        w.extend(ins(56, &[]));
+        w
+    }
+
+    fn ops(w: &[u32]) -> Vec<u32> {
+        let (mut v, mut i) = (vec![], 5);
+        while i < w.len() {
+            v.push(w[i] & 0xffff);
+            i += (w[i] >> 16) as usize;
+        }
+        v
+    }
+
+    #[test]
+    fn the_first_invocation_reset_is_split_off() {
+        let w = module([8, 4, 1], 2, false);
+        let (first, form) = first_store(&w, 1).unwrap();
+        assert_eq!(form, 2, "(idx.x | idx.y) == 0: a dispatch one deep");
+        let (rest, _) = first_store(&w, 2).unwrap();
+        assert_eq!(first[3], 204);
+        // part 1: the constants, then a return right after the reset's merge label
+        let o = ops(&first);
+        let fun = o.iter().position(|&x| x == OP_FUNCTION).unwrap();
+        assert_eq!(&o[fun - 2..fun], &[41, 42]);
+        assert!(first.windows(4).any(|x| x == [(4 << 16) | 250, 200, 202, 203]), "branch on true to the return");
+        assert!(first.windows(3).any(|x| x == [(2 << 16) | 248, 202, (1 << 16) | OP_RETURN]));
+        // part 2: the reset's branch on false, the guarded assignment's left alone
+        assert!(rest.windows(4).any(|x| x == [(4 << 16) | 250, 201, 52, 53]));
+        assert!(rest.windows(4).any(|x| x == [(4 << 16) | 250, 45, 50, 51]));
+        assert_eq!(ops(&rest).iter().filter(|&&x| x == OP_RETURN).count(), 1);
+    }
+
+    #[test]
+    fn other_programs_are_left_alone() {
+        // the test's shift does not match the workgroup's height (4 = 1 << 2)
+        assert!(first_store(&module([8, 4, 1], 3, false), 1).is_none());
+        // a workgroup two deep: (idx.x | idx.y) == 0 is not the first invocation alone
+        assert!(first_store(&module([8, 4, 2], 2, false), 1).is_none());
+        // the store block's variable read after it
+        assert!(first_store(&module([8, 4, 1], 2, true), 1).is_none());
+    }
+
+    /// Both parts of every module of a folder (`NXGFX_SPVFIX_IN`) that has the preamble, written to `NXGFX_SPVFIX_OUT`
+    /// as `<name>.first.spv` / `<name>.rest.spv` for spirv-val; opt-in:
+    /// `cargo test -p graphics --lib first_store_folder -- --ignored`.
+    #[test]
+    #[ignore]
+    fn first_store_folder() {
+        let (Ok(i), Ok(o)) = (std::env::var("NXGFX_SPVFIX_IN"), std::env::var("NXGFX_SPVFIX_OUT")) else {
+            return;
+        };
+        std::fs::create_dir_all(&o).unwrap();
+        for e in std::fs::read_dir(&i).unwrap().flatten() {
+            let b = std::fs::read(e.path()).unwrap();
+            if b.len() % 4 != 0 || e.path().extension().is_none_or(|x| x != "spv") {
+                continue;
+            }
+            let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            for part in [1u8, 2] {
+                let Some((out, form)) = first_store(&w, part) else {
+                    break;
+                };
+                let stem = e.path().file_stem().unwrap().to_string_lossy().into_owned();
+                let name = format!("{stem}.{}.spv", if part == 1 { "first" } else { "rest" });
+                let bytes: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&o).join(&name), bytes).unwrap();
+                eprintln!("{name}: form {form}");
+            }
+        }
+    }
+}
+
 /// The device has shaderZeroInitializeWorkgroupMemory (set when the device is made): `zero_workgroup` may run.
 pub static ZERO_WG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

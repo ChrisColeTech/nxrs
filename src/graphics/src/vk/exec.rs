@@ -9111,12 +9111,25 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
     emulate_storage(g, &mut m, &emulated);
     let [cs] = m;
     super::queue::wait_diag::phase("dispatch: compute pipeline");
-    let Some(pipe) = g.compute_pipeline(&cs) else {
+    // a first-invocation counter reset run as one workgroup of its own before the rest, behind a barrier (`spvfix::
+    // first_store`, mkw-recomp 00ae28b): in one dispatch nothing orders workgroup 0 ahead of the others, and a workgroup
+    // that appended before the reset lost its entries (MKW's scenery lists: trees and bushes in and out frame to frame).
+    // Direct dispatches only, of the shape the form's test covers (form 1: one row; form 2: one deep)
+    let split = (d.ind == 0)
+        .then(|| g.shaders.first_store_parts(g.dev(), &cs))
+        .flatten()
+        .filter(|(form, _, _)| d.z == 1 && (*form == 2 || d.y == 1))
+        .and_then(|(_, first, rest)| Some((g.compute_pipeline(&first)?, g.compute_pipeline(&rest)?)));
+    let pre = split.map(|s| s.0);
+    let Some(pipe) = split.map(|s| s.1).or_else(|| g.compute_pipeline(&cs)) else {
         return;
     };
     unsafe {
-        g.dev()
-            .cmd_bind_pipeline(sub.main, vk::PipelineBindPoint::COMPUTE, pipe)
+        g.dev().cmd_bind_pipeline(
+            sub.main,
+            vk::PipelineBindPoint::COMPUTE,
+            pre.unwrap_or(pipe),
+        )
     };
     super::queue::wait_diag::phase("dispatch: descriptor sets");
     // NXGFX_INDIRECT_C0=0 (diagnosis): the CPU-side counts (0) as before
@@ -9173,6 +9186,15 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
                 g.dev().cmd_dispatch_indirect(sub.main, b, o);
             }
         } else {
+            if pre.is_some() {
+                // the reset alone (one workgroup: the dispatch's first invocation), then the program without it; the
+                // sets and push constants stay (the same pipeline layout)
+                g.dev().cmd_dispatch(sub.main, 1, 1, 1);
+                barrier(g, sub);
+                g.dev()
+                    .cmd_bind_pipeline(sub.main, vk::PipelineBindPoint::COMPUTE, pipe);
+                FIRST_STORE_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             g.dev().cmd_dispatch(
                 sub.main,
                 d.x.max(0) as u32,
@@ -9183,6 +9205,9 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
     }
     barrier(g, sub);
 }
+
+/// Dispatches split by `spvfix::first_store` (their reset run first, on its own), since start (MKW-TEXLIFE).
+pub static FIRST_STORE_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn clear_rect(qs: &QState) -> vk::ClearRect {
     let full = vk::Rect2D {

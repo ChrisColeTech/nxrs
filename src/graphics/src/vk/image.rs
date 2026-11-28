@@ -2359,7 +2359,12 @@ impl Gpu {
             h(5),
             cb >> 20,
             top.join(", ")
-        ) + "; " + &texlife::line()
+        ) + "; "
+            + &texlife::line()
+            + &format!(
+                "; first-invocation resets dispatched first {}",
+                super::exec::FIRST_STORE_SPLITS.load(std::sync::atomic::Ordering::Relaxed)
+            )
     }
 
     pub fn ensure_image(&self, imgs: &mut Images, t: &tex_t) -> bool {
