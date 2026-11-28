@@ -450,6 +450,24 @@ function createView(j) {
   return false;
 }
 
+// WEB-W10d: the GPU subresource a colour attachment's view renders into (a format shadow is a texture of its own)
+function attKey(v) {
+  return `${v.real ? 'shadow ' + v.format : ''}|${v.tex}|${v.baseMip}|${v.baseLayer}`;
+}
+// a scratch colour target of a view's format, mip size and samples (kept for later passes of that shape)
+const scratch = new Map();
+function scratchView(v) {
+  const ti = info.get(v.tex) || {};
+  const w = Math.max(1, (ti.w || 1) >> v.baseMip), h = Math.max(1, (ti.h || 1) >> v.baseMip);
+  const k = `${v.format}|${w}|${h}|${ti.samples || 1}`;
+  let s = scratch.get(k);
+  if (!s) {
+    s = device.createTexture({ size: [w, h, 1], format: v.format, sampleCount: ti.samples || 1, usage: GPUTextureUsage.RENDER_ATTACHMENT }).createView();
+    scratch.set(k, s);
+  }
+  return s;
+}
+
 // a single-mip, single-layer 2D view of a view or texture, for render attachments
 const attViews = new Map();
 function attView(viewId) {
@@ -461,7 +479,10 @@ function attView(viewId) {
     const t = v.real || objs.get(v.tex);
     const ti = info.get(v.tex);
     const d = { format: v.format, dimension: '2d', baseMipLevel: v.baseMip, mipLevelCount: 1, aspect: v.aspect };
-    if (ti.dim !== '3d') {
+    // WEB-W10d: a slice of a 3D texture is attached through a 3D view of one mip (the slice is the attachment's
+    // depthSlice, PASS_BEGIN); a 2D view of a 3D texture is not allowed
+    if (ti.dim === '3d') d.dimension = '3d';
+    else {
       d.baseArrayLayer = v.baseLayer;
       d.arrayLayerCount = 1;
     }
@@ -552,6 +573,7 @@ function submit(p0, len) {
           const nc = u32(a);
           let q = a + 4;
           const colors = [];
+          const seen = new Map();
           passInfo = { formats: [], depth: null, samples: 1, written: [] };
           for (let i = 0; i < nc; i++) {
             const view = u32(q), resolve = u32(q + 4), clear = u32(q + 8), store = u32(q + 12), int = u32(q + 16);
@@ -560,6 +582,13 @@ function submit(p0, len) {
             if (!view) { colors.push(null); passInfo.formats.push(null); continue; }
             const vi = info.get(view);
             const c = { view: attView(view), loadOp: clear ? 'clear' : 'load', storeOp: store ? 'store' : 'discard' };
+            // WEB-W10d: one subresource attached twice (Vulkan leaves it to the draws' write masks; WebGPU refuses the
+            // pass): the later slot draws into a scratch texture of its format and size, the earlier one keeps it
+            const dup = vi && attKey(vi);
+            if (dup && seen.has(dup)) {
+              c.view = scratchView(vi);
+              once('dupatt' + vi.format, `texture ${vi.tex} (${vi.format}) attached as colour ${seen.get(dup)} and ${i} of one pass: colour ${i} draws into a scratch texture`);
+            } else if (dup) seen.set(dup, i);
             if (store) passInfo.written.push(view);
             if (resolve) passInfo.written.push(resolve);
             if (vi && info.get(vi.tex)?.dim === '3d') c.depthSlice = vi.baseLayer;
@@ -1164,12 +1193,19 @@ struct U { c: vec4f, ci: vec4i, cu: vec4u, d: f32 }
 @fragment fn fu() -> @location(0) vec4u { return u.cu; }
 @fragment fn fd() {}
 `;
-let clearModule = null;
+const clearModules = new Map(); // output location -> module
 const clearPipes = new Map();
 function clearRect(pass, pi, a) {
   const att = u32(a), x = i32(a + 4), y = i32(a + 8), w = u32(a + 12), h = u32(a + 16);
-  if (!clearModule) clearModule = device.createShaderModule({ code: CLEAR_WGSL });
   const depthClear = att === 0xff;
+  // WEB-W10d: the fragment's output goes to the cleared attachment's location (a target with a non-zero write mask
+  // needs an output there; colour 1+ was cleared through location 0, an invalid pipeline and command buffer)
+  const loc = depthClear ? 0 : att;
+  let clearModule = clearModules.get(loc);
+  if (!clearModule) {
+    clearModule = device.createShaderModule({ code: CLEAR_WGSL.replaceAll('@location(0)', `@location(${loc})`) });
+    clearModules.set(loc, clearModule);
+  }
   const fmt = depthClear ? pi.depth : pi.formats[att];
   if (!fmt) return;
   const key = JSON.stringify([pi.formats, pi.depth, pi.samples, att, depthClear ? u32(a + 20) : 0]);
