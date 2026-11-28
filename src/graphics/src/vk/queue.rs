@@ -487,6 +487,27 @@ impl Sub {
         });
         unsafe { g.dev().cmd_copy_buffer(self.pre, sb, dst, &r) };
     }
+    /// Copies `regions` from buffer `src` into `dst` in the upload commands (where `upload` puts its copies), with no
+    /// staging: a hot mirror's CPU-written ranges from its guest pages' import into its buffer (`hotcopy`).
+    pub fn copy_in(&mut self, g: &Gpu, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
+        if regions.is_empty() {
+            return;
+        }
+        if !super::gate::pre_held() {
+            crate::log::red_once("a copy recorded into a parallel run's shared upload buffer without its lock (gate::pre_lock)");
+        }
+        super::lost::checkpoint(g, self.pre, true, || {
+            format!(
+                "{} copies from import {:#x} into buffer {:#x}, the first {:#x} bytes at {:#x}",
+                regions.len(),
+                vk::Handle::as_raw(src),
+                vk::Handle::as_raw(dst),
+                regions[0].size,
+                regions[0].dst_offset
+            )
+        });
+        unsafe { g.dev().cmd_copy_buffer(self.pre, src, dst, regions) };
+    }
     /// A descriptor set of the given stage set layout, from this submission's pools.
     pub fn alloc_set(&mut self, g: &Gpu, layout: vk::DescriptorSetLayout) -> vk::DescriptorSet {
         let result = submission_safety::allocate_descriptor_set(
