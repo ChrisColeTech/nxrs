@@ -224,7 +224,7 @@ Landed as planned, no consumer linked yet:
   table, region map, key selection, CTR counters, hash targets); `src/cia3ds/src/source.rs`:
   `DecryptingSource` + `smdh(path)`; `lib.rs` re-exports. No `Cargo.toml` change (deps from W1), no engine
   consumer, no launcher/CLI/docs outside this wave.
-- `cargo test --release -p cia3ds` green: 33 lib tests (W1's 19 + 14 new), 9 synthetic fixture tests, the opt-in
+- `cargo test --release -p cia3ds` green: 34 lib tests (W1's 19 + 15 new), 9 synthetic fixture tests, the opt-in
   real-dump test (skipped with a printed line when `NXRS_3DS_REAL_CIA` is unset), 0 doc tests. `clippy
   -D warnings` and `fmt --check` clean.
 - Real Moon evidence (`build/DS/CIA/W2/`): all three stored hashes verify at open; `.code` (5713920),

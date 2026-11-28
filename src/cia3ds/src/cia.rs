@@ -218,6 +218,8 @@ pub struct CiaFormat {
     ticket_size: u64,
     tmd_offset: u64,
     tmd_size: u64,
+    meta_size: u64,
+    header_content_size: u64,
     content0_offset: u64,
     content_size: u64,
     title_id: u64,
@@ -247,6 +249,8 @@ impl fmt::Debug for CiaFormat {
                 &format_args!("0x{:X}+0x{:X}", self.content0_offset, self.content_size),
             )
             .field("contents", &self.contents.len())
+            .field("meta_size", &self.meta_size)
+            .field("header_content_size", &self.header_content_size)
             .field("ticket_present", &self.ticket.is_some())
             .field("content_cbc", &self.content_cbc.is_some())
             .finish_non_exhaustive()
@@ -338,6 +342,17 @@ impl CiaFormat {
             ticket_size,
             tmd_offset: tmd,
             tmd_size,
+            meta_size: u64::from(u32_le(prefix, 0x14)),
+            header_content_size: u64::from_le_bytes([
+                prefix[0x18],
+                prefix[0x19],
+                prefix[0x1A],
+                prefix[0x1B],
+                prefix[0x1C],
+                prefix[0x1D],
+                prefix[0x1E],
+                prefix[0x1F],
+            ]),
             content0_offset: content0,
             content_size: record.size,
             title_id,
@@ -410,6 +425,16 @@ impl CiaFormat {
     /// The TMD section size.
     pub fn tmd_size(&self) -> u64 {
         self.tmd_size
+    }
+
+    /// The declared meta section size.
+    pub fn meta_size(&self) -> u64 {
+        self.meta_size
+    }
+
+    /// The header's total content-size field (all enabled contents).
+    pub fn header_content_size(&self) -> u64 {
+        self.header_content_size
     }
 }
 
@@ -605,6 +630,41 @@ mod tests {
             parse_ticket(&ticket[..0x100]),
             Err(CiaError::TicketTooShort { .. })
         ));
+    }
+
+    #[test]
+    fn parse_reads_header_sizes_and_content_zero() {
+        use crate::keys::parse_aes_keys;
+
+        let title_id = 0x0004_0000_0017_5E00u64;
+        let mut prefix = header();
+        prefix.resize(0x2040, 0);
+        prefix.resize(0x2A40, 0);
+        prefix.extend(vec![0u8; 0x350]);
+        prefix.resize(0x2DC0, 0);
+        let mut tmd = vec![0u8; 0xB64];
+        tmd[0x18C..0x194].copy_from_slice(&title_id.to_be_bytes());
+        tmd[0x1DE..0x1E0].copy_from_slice(&1u16.to_be_bytes());
+        tmd[0xB04 + 4..0xB04 + 6].copy_from_slice(&0u16.to_be_bytes());
+        tmd[0xB04 + 8..0xB04 + 16].copy_from_slice(&0x2600u64.to_be_bytes());
+        prefix.extend(tmd);
+        prefix.resize(0x3940, 0);
+
+        let keys = parse_aes_keys(":AES\ncommon0=606162636465666768696a6b6c6d6e6f\n")
+            .expect("minimal key set parses");
+        let cia = CiaFormat::parse(&prefix, 0x5F40, &keys).expect("synthetic CIA parses");
+        assert_eq!(cia.header_size(), 0x2020);
+        assert_eq!(cia.cert_size(), 0xA00);
+        assert_eq!(cia.ticket_size(), 0x350);
+        assert_eq!(cia.tmd_size(), 0xB64);
+        assert_eq!(cia.meta_size(), 0);
+        assert_eq!(cia.header_content_size(), 0xBEFD0000);
+        assert_eq!(cia.title_id(), title_id);
+        assert_eq!(cia.content0_offset(), 0x3940);
+        assert_eq!(cia.content_size(), 0x2600);
+        assert_eq!(cia.contents().len(), 1);
+        assert!(cia.ticket().is_some());
+        assert!(cia.content_cbc().is_none());
     }
 
     #[test]
