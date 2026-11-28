@@ -33,13 +33,15 @@ pub fn step(ctx: &mut Context, mem: &Memory, address: u32, log: &mut dyn MissLog
         }
         // 0101: load/store with a register offset, word/byte and the signed halfword forms
         0x5 => reg_offset(ctx, mem, address, hw, log),
-        // 011x: load/store word and byte with an immediate offset
+        // 011x: load/store word and byte with an immediate offset, `011 B L imm5 Rn Rt` (the base in
+        // bits 5:3, the data register in bits 2:0). 3DS-MOON2 (C-26): the two were swapped, so Moon's
+        // putc `strb r0, [r2]` stored at the character's value (the 0x5910521 loop)
         0x6 | 0x7 => {
             let load = hw >> 11 & 1 != 0;
             let byte = hw >> 12 & 1 != 0;
             let offset = u32::from(hw >> 6 & 0x1F) * if byte { 1 } else { 4 };
-            let rd = (hw >> 3 & 0x7) as usize;
-            let rb = (hw & 0x7) as usize;
+            let rb = (hw >> 3 & 0x7) as usize;
+            let rd = (hw & 0x7) as usize;
             let at = ctx.r[rb] + offset;
             if load {
                 ctx.r[rd] = if byte { mem.read8(at) as u32 } else { mem.read32(at) };
@@ -51,11 +53,11 @@ pub fn step(ctx: &mut Context, mem: &Memory, address: u32, log: &mut dyn MissLog
             ctx.r[15] = address + 2;
             Step::Next
         }
-        // 1000: halfword load/store, immediate offset
+        // 1000: halfword load/store, immediate offset (`1000 L imm5 Rn Rt`, the same fields)
         0x8 => {
             let load = hw >> 11 & 1 != 0;
-            let rd = (hw >> 3 & 0x7) as usize;
-            let rb = (hw & 0x7) as usize;
+            let rb = (hw >> 3 & 0x7) as usize;
+            let rd = (hw & 0x7) as usize;
             let at = ctx.r[rb] + u32::from(hw >> 6 & 0x1F) * 2;
             if load {
                 ctx.r[rd] = mem.read16(at) as u32;
@@ -233,11 +235,13 @@ fn immediate_op(ctx: &mut Context, address: u32, hw: u16) -> Step {
     Step::Next
 }
 
-/// format 4: the alu operations between low registers
+/// format 4: the alu operations between low registers, `010000 op Rm Rdn` (Rm in bits 5:3, Rdn in
+/// bits 2:0). 3DS-MOON2 (C-26): the two were swapped, so `cmp r2, r3` compared r3 with r2 and
+/// `ands r0, r1` wrote r1; a golden `cmp` only checked Z, which the swap leaves alone
 fn alu(ctx: &mut Context, address: u32, hw: u16) -> Step {
     let op = hw >> 6 & 0xF;
-    let rm = (hw & 0x7) as usize;
-    let rd = (hw >> 3 & 0x7) as usize;
+    let rm = (hw >> 3 & 0x7) as usize;
+    let rd = (hw & 0x7) as usize;
     match op {
         0x0 => {
             ctx.r[rd] &= ctx.r[rm];
@@ -339,16 +343,14 @@ fn hi_register(ctx: &mut Context, address: u32, hw: u16, _log: &mut dyn MissLog)
     let second = (((hw >> 6 & 1) as usize) << 3) | ((hw >> 3 & 0x7) as usize);
     match op {
         0 => {
-            let (value, carry, overflow) = add_flags(reg_read(ctx, first, address, true), reg_read(ctx, second, address, true), false);
+            // ADD (4), high registers: the flags stay as they are (ARM ARM, Thumb ADD (4));
+            // 3DS-MOON2: this set NZCV like adds
+            let value = reg_read(ctx, first, address, true).wrapping_add(reg_read(ctx, second, address, true));
             if first == 15 {
                 ctx.r[15] = value & !1;
                 return Step::Taken;
             }
             ctx.r[first] = value;
-            ctx.n = (value >> 31 != 0) as u8;
-            ctx.z = (value == 0) as u8;
-            ctx.c = carry as u8;
-            ctx.v = overflow as u8;
             ctx.r[15] = address + 2;
             Step::Next
         }
