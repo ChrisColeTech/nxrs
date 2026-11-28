@@ -1317,8 +1317,8 @@ impl Library {
     }
 
     /// A compute program whose dispatch's first invocation alone resets a storage-buffer word that every workgroup
-    /// appends to later (`spvfix::first_store`; Mario Kart World's scenery lists): (form, the part that makes only the
-    /// reset, the part without it). Looked at once per module. `NXGFX_FIRST_STORE=0`: None (dispatched whole, as before).
+    /// appends to later (`spvfix::first_store`; Mario Kart World's scenery lists): (form: the mask of the axes its test
+    /// names, the part that makes only the reset, the part without it). Looked at once per module. `NXGFX_FIRST_STORE=0`: None (dispatched whole, as before).
     pub fn first_store_parts(
         &self,
         dev: &ash::Device,
@@ -1338,7 +1338,7 @@ impl Library {
                 let f = super::spvfix::first_store(&m.words, 1).map_or(0, |(_, f)| f);
                 FORM.lock().unwrap().get_or_insert_with(HashMap::new).insert(m.id, f);
                 if f != 0 {
-                    crate::vklog!("compute shader {}: its first invocation's reset of a counter the other workgroups append to is dispatched on its own first (form {f}; NXGFX_FIRST_STORE=0 off)", key_hex(&m.key));
+                    crate::vklog!("compute shader {}: its first invocation's reset of a counter the other workgroups append to is dispatched on its own first (axes tested {f:#05b}; NXGFX_FIRST_STORE=0 off)", key_hex(&m.key));
                 }
                 f
             }

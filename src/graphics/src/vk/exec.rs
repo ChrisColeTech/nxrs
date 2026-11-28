@@ -9111,16 +9111,17 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
     emulate_storage(g, &mut m, &emulated);
     let [cs] = m;
     super::queue::wait_diag::phase("dispatch: compute pipeline");
-    // a first-invocation counter reset run as one workgroup of its own before the rest, behind a barrier (`spvfix::
-    // first_store`, mkw-recomp 00ae28b): in one dispatch nothing orders workgroup 0 ahead of the others, and a workgroup
-    // that appended before the reset lost its entries (MKW's scenery lists: trees and bushes in and out frame to frame).
-    // Direct dispatches only, of the shape the form's test covers (form 1: one row; form 2: one deep)
-    let split = (d.ind == 0)
-        .then(|| g.shaders.first_store_parts(g.dev(), &cs))
-        .flatten()
-        .filter(|(form, _, _)| d.z == 1 && (*form == 2 || d.y == 1))
-        .and_then(|(_, first, rest)| Some((g.compute_pipeline(&first)?, g.compute_pipeline(&rest)?)));
-    let pre = split.map(|s| s.0);
+    // a first-invocation counter reset run on its own before the rest, behind a barrier (`spvfix::first_store`,
+    // mkw-recomp 00ae28b): in one dispatch nothing orders workgroup 0 ahead of the others, and a workgroup that appended
+    // before the reset lost its entries (MKW's scenery lists: trees and bushes in and out frame to frame). Every
+    // dispatch of such a program: a direct one runs the reset over one workgroup on the axes its test names and the
+    // dispatch's own count on the others (`first_store_groups`); an indirect one (the count is the GPU's) over the same
+    // record, whose other workgroups fail the test and return at once
+    let split = g
+        .shaders
+        .first_store_parts(g.dev(), &cs)
+        .and_then(|(form, first, rest)| Some((g.compute_pipeline(&first)?, g.compute_pipeline(&rest)?, form)));
+    let pre = split.map(|s| (s.0, s.2));
     let Some(pipe) = split.map(|s| s.1).or_else(|| g.compute_pipeline(&cs)) else {
         return;
     };
@@ -9128,7 +9129,7 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
         g.dev().cmd_bind_pipeline(
             sub.main,
             vk::PipelineBindPoint::COMPUTE,
-            pre.unwrap_or(pipe),
+            pre.map_or(pipe, |p| p.0),
         )
     };
     super::queue::wait_diag::phase("dispatch: descriptor sets");
@@ -9183,13 +9184,23 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
         if d.ind != 0 {
             if let Some((b, o)) = ind {
                 stale_check(sub, b, "an indirect dispatch record");
+                if pre.is_some() {
+                    // the reset from the dispatch's own record (its first invocation stores, the others return after
+                    // the test), then the program without it; sets and push constants stay (one pipeline layout)
+                    g.dev().cmd_dispatch_indirect(sub.main, b, o);
+                    barrier(g, sub);
+                    g.dev()
+                        .cmd_bind_pipeline(sub.main, vk::PipelineBindPoint::COMPUTE, pipe);
+                    FIRST_STORE_SPLITS_INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 g.dev().cmd_dispatch_indirect(sub.main, b, o);
             }
         } else {
-            if pre.is_some() {
-                // the reset alone (one workgroup: the dispatch's first invocation), then the program without it; the
-                // sets and push constants stay (the same pipeline layout)
-                g.dev().cmd_dispatch(sub.main, 1, 1, 1);
+            if let Some((_, form)) = pre {
+                // the reset alone (one workgroup on the tested axes: the dispatch's first invocation), then the
+                // program without it; the sets and push constants stay (the same pipeline layout)
+                let [x, y, z] = first_store_groups(form, dimensions);
+                g.dev().cmd_dispatch(sub.main, x, y, z);
                 barrier(g, sub);
                 g.dev()
                     .cmd_bind_pipeline(sub.main, vk::PipelineBindPoint::COMPUTE, pipe);
@@ -9206,8 +9217,39 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
     barrier(g, sub);
 }
 
-/// Dispatches split by `spvfix::first_store` (their reset run first, on its own), since start (MKW-TEXLIFE).
+/// Dispatches split by `spvfix::first_store` (their reset run first, on its own), since start (MKW-TEXLIFE): direct,
+/// and indirect (MKW-FLICK).
 pub static FIRST_STORE_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FIRST_STORE_SPLITS_INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The workgroups of a direct dispatch's first part (`spvfix::first_store`): one on each axis the test names (`form`,
+/// bit 0 x, 1 y, 2 z), the dispatch's own count on the others, where every workgroup's first invocation passes the
+/// test (those axes are one invocation wide); none when the dispatch has none.
+fn first_store_groups(form: u8, groups: [u32; 3]) -> [u32; 3] {
+    let mut out = groups;
+    for (axis, n) in out.iter_mut().enumerate() {
+        if form & (1 << axis) != 0 {
+            *n = (*n).min(1);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod first_store_groups_tests {
+    #[test]
+    fn the_first_part_is_one_workgroup_on_the_tested_axes() {
+        // MKW-TEXLIFE's form 1 (one row) and 2 (x and y), the scenery lists' 8x8 test of all three
+        assert_eq!(super::first_store_groups(0b001, [40, 1, 1]), [1, 1, 1]);
+        assert_eq!(super::first_store_groups(0b011, [6, 5, 1]), [1, 1, 1]);
+        assert_eq!(super::first_store_groups(0b111, [3, 3, 2]), [1, 1, 1]);
+        // an untested axis keeps its count: each of its workgroups' first invocation resets, as in the dispatch
+        assert_eq!(super::first_store_groups(0b001, [40, 3, 2]), [1, 3, 2]);
+        // an empty dispatch stays empty
+        assert_eq!(super::first_store_groups(0b001, [0, 1, 1]), [0, 1, 1]);
+        assert_eq!(super::first_store_groups(0b001, [5, 0, 1]), [1, 0, 1]);
+    }
+}
 
 fn clear_rect(qs: &QState) -> vk::ClearRect {
     let full = vk::Rect2D {
