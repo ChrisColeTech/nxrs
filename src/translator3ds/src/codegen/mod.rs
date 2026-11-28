@@ -155,6 +155,10 @@ fn used_names<'a>(text: &str, known: &'a std::collections::HashSet<&'a str>) -> 
         .collect()
 }
 
+/// the shape of the generated C, for the pipeline's gen key: bump it whenever the C for the same code and
+/// hints changes, or a build keeps the C the last generator wrote (2: 3DS-MOON2's stable code files)
+pub const LAYOUT: u32 = 2;
+
 /// up to this many instrs a func another one holds still gets its own func
 const OWN_FUNCTION: usize = 128;
 

@@ -901,6 +901,8 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
         key.update(&program.text.bytes);
     }
     key.update(format!("|hints:{hints:?}"));
+    // and the generator's C layout, so a translator that writes other C does not reuse the last one's
+    key.update(format!("|layout:{}", translator3ds::codegen::LAYOUT));
     let key = format!("{:x}", key.finalize());
     let stamp = gen.join("nxrs.gen.key");
     let reuse = std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
