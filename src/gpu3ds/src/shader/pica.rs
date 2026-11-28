@@ -409,11 +409,10 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
                     pc = dst;
                 } else {
                     // out of the region: the code from the target runs to END (an escape)
+                    // the PICA compares the pc with the top frame's end only (Azahar
+                    // `shader_interpreter.cpp`): the frame just left is the one that matters
                     let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
-                    finals.push(end);
-                    let r = region(out, key, dst, usize::MAX, 0, depth, budget, finals);
-                    finals.pop();
-                    r?;
+                    region(out, key, dst, usize::MAX, 0, depth, budget, &mut vec![end])?;
                     out.push_str("} ");
                     pc += 1;
                 }

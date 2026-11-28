@@ -249,10 +249,11 @@ fn a_program_that_does_not_nest_keeps_the_switch() {
     assert!(body.starts_with("if (true) { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } if ((ub(0) == true)) { "), "{body}");
     assert!(body.contains("o[2].xyzw = t_.xyzw; } return; } "), "the escape runs the tail to END: {body}");
     gpu3ds::shader::compile(&pica::vertex_glsl(&tail), naga::ShaderStage::Vertex).unwrap();
-    // an escape that would run into the end of the frame it left keeps the switch
-    // (a subroutine inside a loop body escapes to code that reaches the loop's end)
-    let back_in = key(vec![(0x29 << 26) | (6 << 10), (0x24 << 26) | (4 << 10) | 1, mov(2, 2), mov(1, 1), jmpu_out(6), mov(0, 0), mov(1, 1), END]);
-    assert!(pica::structured(&back_in).is_none(), "{:?}", pica::structure(&back_in));
+    // an escape from a subroutine called inside a loop runs past the loop's end to END: the PICA
+    // compares the pc only with the top frame (the call), so the loop frame never pops
+    let in_loop = key(vec![(0x29 << 26) | (6 << 10), (0x24 << 26) | (4 << 10) | 1, mov(2, 2), mov(1, 1), jmpu_out(6), mov(0, 0), mov(1, 1), END]);
+    let body = pica::structured(&in_loop).unwrap_or_else(|| panic!("{:?}", pica::structure(&in_loop)));
+    assert!(body.contains("if ((ub(0) == true)) { { vec4 t_ = (v[1].xyzw); o[1].xyzw = t_.xyzw; } return; }"), "{body}");
     // a CALL to a subroutine: inlined at the call
     let call = key(vec![(0x24 << 26) | (3 << 10) | 1, mov(1, 1), END, mov(0, 0)]);
     let body = pica::structured(&call).unwrap();

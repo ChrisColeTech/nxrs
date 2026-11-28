@@ -177,6 +177,29 @@ fn debug_stall() {
     }
 }
 
+/// `GPU3DS_DEBUG_MARK=<shape hash>` (debug only, unset in every normal run): draws of that shape
+/// are drawn solid magenta with no depth test, culling or blending, to see where their triangles
+/// land (3DS-W5d: is the sky's geometry rasterised at all)
+fn debug_mark(shape: u64, draw: &mut gx::Draw) {
+    static MARK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let mark = MARK.get_or_init(|| u64::from_str_radix(std::env::var("GPU3DS_DEBUG_MARK").ok()?.trim(), 16).ok());
+    if *mark != Some(shape) {
+        return;
+    }
+    let constant = shader::tev::Stage { sources: 0x0EEE_0EEE, operands: 0, ops: 0, scale: 0 };
+    let pass = shader::tev::Stage { sources: 0x000F_000F, operands: 0, ops: 0, scale: 0 };
+    draw.fs = shader::tev::FsKey { stages: [constant, pass, pass, pass, pass, pass], w_buffer: draw.fs.w_buffer, ..Default::default() };
+    draw.frag[0] = [1.0, 0.0, 1.0, 1.0];
+    draw.textures = [None, None, None];
+    draw.tables.clear();
+    draw.raster.depth_test = None;
+    draw.raster.depth_write = false;
+    draw.raster.cull = 0;
+    draw.raster.blend = None;
+    draw.raster.color_mask = 0xF;
+    draw.raster.stencil = None;
+}
+
 /// guest memory as the command processor sees it while resident targets hold newer bytes: a read
 /// of a range a target owns reads that target back first (a texture sampled from a render target,
 /// a vertex buffer drawn by the GPU); a write makes the targets there upload at their next pass
@@ -304,7 +327,7 @@ pub fn probe(d: &gx::Draw) -> String {
 
 /// notes a draw whose shape (target, stages, blend, textures' formats, geometry, lighting) was not
 /// seen, and a seen shape again with other constants up to `SHAPE_REPEATS` times
-fn note_draw(shapes: &mut std::collections::HashMap<u64, u32>, notes: &Notes, draw: &gx::Draw) {
+fn note_draw(shapes: &mut std::collections::HashMap<u64, u32>, notes: &Notes, draw: &gx::Draw) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     draw.target.hash(&mut h);
@@ -321,7 +344,7 @@ fn note_draw(shapes: &mut std::collections::HashMap<u64, u32>, notes: &Notes, dr
     let first = *seen == 0;
     *seen += 1;
     if !first && *seen > SHAPE_REPEATS {
-        return;
+        return shape;
     }
     if first {
         if let (Some((mode, _)), Some(line)) = (draw.gs, &draw.gs_line) {
@@ -332,6 +355,7 @@ fn note_draw(shapes: &mut std::collections::HashMap<u64, u32>, notes: &Notes, dr
     if first {
         notes.push(format!("draw shape {shape:016x} vertices: {}", probe(draw)));
     }
+    shape
 }
 
 struct Inner {
@@ -452,10 +476,11 @@ impl Gpu {
                 let cell = std::cell::RefCell::new(vk);
                 let coherent = Coherent { guest, vk: &cell, writes: Default::default() };
                 inner.pica.run_list(&coherent, address, bytes, &mut |event| match event {
-                    gx::Event::Draw(d) => {
+                    gx::Event::Draw(mut d) => {
                         count += 1;
                         missing.extend(d.missing.iter().copied());
-                        note_draw(shapes, notes, &d);
+                        let shape = note_draw(shapes, notes, &d);
+                        debug_mark(shape, &mut d);
                         cell.borrow_mut().draw(guest, *d);
                     }
                     gx::Event::Finalize => irqs.push(Irq::P3d),
