@@ -1317,8 +1317,8 @@ impl Library {
     }
 
     /// A compute program whose dispatch's first invocation alone resets a storage-buffer word that every workgroup
-    /// appends to later (`spvfix::first_store`; Mario Kart World's scenery lists): (form, the part that makes only the
-    /// reset, the part without it). Looked at once per module. `NXGFX_FIRST_STORE=0`: None (dispatched whole, as before).
+    /// appends to later (`spvfix::first_store`; Mario Kart World's scenery lists): (form: the mask of the axes its test
+    /// names, the part that makes only the reset, the part without it). Looked at once per module. `NXGFX_FIRST_STORE=0`: None (dispatched whole, as before).
     pub fn first_store_parts(
         &self,
         dev: &ash::Device,
@@ -1338,7 +1338,7 @@ impl Library {
                 let f = super::spvfix::first_store(&m.words, 1).map_or(0, |(_, f)| f);
                 FORM.lock().unwrap().get_or_insert_with(HashMap::new).insert(m.id, f);
                 if f != 0 {
-                    crate::vklog!("compute shader {}: its first invocation's reset of a counter the other workgroups append to is dispatched on its own first (form {f}; NXGFX_FIRST_STORE=0 off)", key_hex(&m.key));
+                    crate::vklog!("compute shader {}: its first invocation's reset of a counter the other workgroups append to is dispatched on its own first (axes tested {f:#05b}; NXGFX_FIRST_STORE=0 off)", key_hex(&m.key));
                 }
                 f
             }
@@ -1412,6 +1412,18 @@ impl Library {
         words: &[u32],
         json: Option<&str>,
     ) -> Result<Arc<Module>, String> {
+        // a vertex shader's reads of c0's base instance read the draw's own (`spvfix::draw_params`: an indirect
+        // draw's base instance is the GPU's; MKW-FLICK; NXGFX_DRAW_PARAMS=0: c0 as built on the CPU)
+        let fixed = (std::env::var("NXGFX_DRAW_PARAMS").as_deref() != Ok("0"))
+            .then(|| super::spvfix::draw_params(words))
+            .flatten();
+        if let Some((_, n)) = &fixed {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::vklog!("vertex shader {}: {n} read(s) of the driver bank's base instance read the draw's BaseInstance (NXGFX_DRAW_PARAMS=0 off; later ones not logged)", key_hex(key));
+            }
+        }
+        let words = fixed.as_ref().map_or(words, |(w, _)| &w[..]);
         let r = reflect(words)?;
         let (w, res, pool, c1) = remap(words, &r, json)?;
         // a vertex shader's outputs written once at the end (`spvfix`; NXGFX_LATE_OUTPUTS=0: as translated)

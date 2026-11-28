@@ -553,6 +553,7 @@ fn set_key(
     if !*ON.get_or_init(|| std::env::var("NXGFX_SET_CACHE").as_deref() != Ok("0"))
         || passdump::active()
         || super::scale::active()
+        || (m.stage == 5 && super::indlog::watched(&m.key))
     {
         return None;
     }
@@ -2269,6 +2270,14 @@ fn clamped_draw_record(
     }
     end_pass(g, sub, qs);
     let used = clamped_indirect(g, sub, b, o, 1, rec, rec, draw_limits());
+    if super::indlog::on() {
+        let keys = format!(
+            "vs {} ps {}",
+            super::indlog::hex(qs.prog[0].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        super::indlog::records(g, sub, "draw", &keys, ind, used, rec / 4, None);
+    }
     if let Some(p) = qs.raw_probe.borrow_mut().as_mut() {
         p.before_indirect(g, sub, ind, (b, o), used, rec);
     }
@@ -2315,6 +2324,15 @@ fn mesh_draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, m: crate::nvn::cmd2::p_mes
         return;
     }
     let indirect = m.ind != 0;
+    if !indirect && super::indlog::on() {
+        let keys = format!(
+            "ts {} ms {} ps {}",
+            super::indlog::hex(qs.prog[3].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[4].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        super::indlog::direct(sub, "dmesh", &keys, [m.x as u32, m.y as u32, m.first as u32]);
+    }
     // Indirect execution remains the held pre-alignment path. Its GPU-generated
     // counts/total validation are unresolved; CPU admission must not reject every
     // valid indirect draw or pretend a CPU read proves its GPU arguments.
@@ -2400,6 +2418,18 @@ fn mesh_draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, m: crate::nvn::cmd2::p_mes
         // is scope containment under the GPU hold, not a complete indirect fix.
         let l = limits.task_grid.axes;
         let (ab, ao) = clamped_indirect(g, sub, ab, ao, n, 12, 12, [l[0], l[1], l[2], 0]);
+        if super::indlog::on() {
+            let keys = format!(
+                "ts {} ms {} ps {}",
+                super::indlog::hex(qs.prog[3].as_ref().map(|m| &m.key)),
+                super::indlog::hex(qs.prog[4].as_ref().map(|m| &m.key)),
+                super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+            );
+            let cnt = (m.cnt != 0)
+                .then(|| super::mem::resolve(g, sub, m.cnt, 4).map(|(b, o, _)| (b, o)))
+                .flatten();
+            super::indlog::records(g, sub, "mesh", &keys, m.ind, (ab, ao), n.min(32) * 3, cnt);
+        }
         args = Some((ab, ao, n));
     }
     // the draw records the task / mesh shader reads its first workgroup from (lane S: `mesh_draw`, stride at push
@@ -2558,6 +2588,16 @@ fn multi_draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, m: crate::nvn::cmd2::p_mu
     } else {
         (ib, io)
     };
+    if super::indlog::on() {
+        end_pass(g, sub, qs);
+        let keys = format!(
+            "vs {} ps {} stride {stride}",
+            super::indlog::hex(qs.prog[0].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        let words = ((span / 4) as u32).min(64);
+        super::indlog::records(g, sub, "multi", &keys, m.ind, (ib, io), words, Some((cb, co)));
+    }
     if !qs.in_pass {
         if let Some(p) = qs.raw_probe.borrow_mut().as_mut() {
             p.before_multi(
@@ -4886,7 +4926,8 @@ fn stage_set(
     let mut tbufs: Vec<(u32, vk::DescriptorType, vk::BufferView)> = Vec::new();
     // descriptor buffers: buffer textures by address
     let mut taddrs: Vec<(u32, vk::DescriptorType, vk::DescriptorAddressInfoEXT)> = Vec::new();
-    let dumping = passdump::active();
+    let watched = st == 5 && super::indlog::watched(&m.key);
+    let dumping = passdump::active() || watched;
     let mut said: Vec<String> = Vec::new();
     // the texture part of the last set of this stage, when nothing it depends on changed
     let cacheable = !dumping && facts(m).tex_cacheable;
@@ -5127,6 +5168,16 @@ fn stage_set(
                         missing_storage(g, sub, zero, *written)
                     }
                 };
+                if watched && a != 0 && info.range >= 4 {
+                    // (diagnosis, NXGFX_INDIRECT_LOG_WATCH) the binding's first words as the GPU has them now
+                    let what = format!(
+                        "cs {} s{cb_slot}:{cb_off:#x} w{} +{bound_n:#x}",
+                        super::indlog::hex(Some(&m.key)),
+                        *written as u8
+                    );
+                    let words = (info.range / 4).min(24) as u32;
+                    super::indlog::records(g, sub, "sbuf", &what, a, (info.buffer, info.offset), words, None);
+                }
                 if st == 3 && a != 0 {
                     // (diagnosis, lane K3: MKW's task shaders index a ring of 48-byte records in s0 with the game's
                     // counts) each task shader's storage buffers as finally bound, once per shader and slot
@@ -8290,6 +8341,14 @@ fn draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_draw) {
     } else {
         d.instances as u32
     };
+    if d.ind == 0 && super::indlog::on() {
+        let keys = format!(
+            "vs {} ps {}",
+            super::indlog::hex(qs.prog[0].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        super::indlog::direct(sub, "ddraw", &keys, [d.count as u32, inst, d.first as u32]);
+    }
     append::draw(g, sub, qs, d.ind, false);
     let rec = if d.ind != 0 {
         clamped_draw_record(g, sub, qs, d.ind, 16)
@@ -8381,6 +8440,14 @@ fn draw_idx(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_draw_idx) {
         index_type::U16 => 2,
         _ => 4,
     };
+    if d.ind == 0 && super::indlog::on() {
+        let keys = format!(
+            "vs {} ps {}",
+            super::indlog::hex(qs.prog[0].as_ref().map(|m| &m.key)),
+            super::indlog::hex(qs.prog[1].as_ref().map(|m| &m.key))
+        );
+        super::indlog::direct(sub, "ddraw", &keys, [d.count as u32, inst, d.base_vertex as u32]);
+    }
     append::draw(g, sub, qs, d.ind, true);
     let rec = if d.ind != 0 {
         clamped_draw_record(g, sub, qs, d.ind, 20)
@@ -9429,16 +9496,17 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
     emulate_storage(g, &mut m, &emulated);
     let [cs] = m;
     super::queue::wait_diag::phase("dispatch: compute pipeline");
-    // a first-invocation counter reset run as one workgroup of its own before the rest, behind a barrier (`spvfix::
-    // first_store`, mkw-recomp 00ae28b): in one dispatch nothing orders workgroup 0 ahead of the others, and a workgroup
-    // that appended before the reset lost its entries (MKW's scenery lists: trees and bushes in and out frame to frame).
-    // Direct dispatches only, of the shape the form's test covers (form 1: one row; form 2: one deep)
-    let split = (d.ind == 0)
-        .then(|| g.shaders.first_store_parts(g.dev(), &cs))
-        .flatten()
-        .filter(|(form, _, _)| d.z == 1 && (*form == 2 || d.y == 1))
-        .and_then(|(_, first, rest)| Some((g.compute_pipeline(&first)?, g.compute_pipeline(&rest)?)));
-    let pre = split.map(|s| s.0);
+    // a first-invocation counter reset run on its own before the rest, behind a barrier (`spvfix::first_store`,
+    // mkw-recomp 00ae28b): in one dispatch nothing orders workgroup 0 ahead of the others, and a workgroup that appended
+    // before the reset lost its entries (MKW's scenery lists: trees and bushes in and out frame to frame). Every
+    // dispatch of such a program: a direct one runs the reset over one workgroup on the axes its test names and the
+    // dispatch's own count on the others (`first_store_groups`); an indirect one (the count is the GPU's) over the same
+    // record, whose other workgroups fail the test and return at once
+    let split = g
+        .shaders
+        .first_store_parts(g.dev(), &cs)
+        .and_then(|(form, first, rest)| Some((g.compute_pipeline(&first)?, g.compute_pipeline(&rest)?, form)));
+    let pre = split.map(|s| (s.0, s.2));
     let Some(pipe) = split.map(|s| s.1).or_else(|| g.compute_pipeline(&cs)) else {
         return;
     };
@@ -9446,7 +9514,7 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
         g.dev().cmd_bind_pipeline(
             sub.main,
             vk::PipelineBindPoint::COMPUTE,
-            pre.unwrap_or(pipe),
+            pre.map_or(pipe, |p| p.0),
         )
     };
     super::queue::wait_diag::phase("dispatch: descriptor sets");
@@ -9495,19 +9563,36 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
             );
         }
     }
+    if super::indlog::on() {
+        let keys = format!("cs {}", super::indlog::hex(Some(&cs.key)));
+        match ind {
+            Some(r) => super::indlog::records(g, sub, "dispatch", &keys, d.ind, r, 3, None),
+            None => super::indlog::direct(sub, "dispatch", &keys, dimensions),
+        }
+    }
     super::queue::wait_diag::phase("dispatch: push/issue/barrier");
     push_constants(g, sub, qs, false);
     unsafe {
         if d.ind != 0 {
             if let Some((b, o)) = ind {
                 stale_check(sub, b, "an indirect dispatch record");
+                if pre.is_some() {
+                    // the reset from the dispatch's own record (its first invocation stores, the others return after
+                    // the test), then the program without it; sets and push constants stay (one pipeline layout)
+                    g.dev().cmd_dispatch_indirect(sub.main, b, o);
+                    barrier(g, sub);
+                    g.dev()
+                        .cmd_bind_pipeline(sub.main, vk::PipelineBindPoint::COMPUTE, pipe);
+                    FIRST_STORE_SPLITS_INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 g.dev().cmd_dispatch_indirect(sub.main, b, o);
             }
         } else {
-            if pre.is_some() {
-                // the reset alone (one workgroup: the dispatch's first invocation), then the program without it; the
-                // sets and push constants stay (the same pipeline layout)
-                g.dev().cmd_dispatch(sub.main, 1, 1, 1);
+            if let Some((_, form)) = pre {
+                // the reset alone (one workgroup on the tested axes: the dispatch's first invocation), then the
+                // program without it; the sets and push constants stay (the same pipeline layout)
+                let [x, y, z] = first_store_groups(form, dimensions);
+                g.dev().cmd_dispatch(sub.main, x, y, z);
                 barrier(g, sub);
                 g.dev()
                     .cmd_bind_pipeline(sub.main, vk::PipelineBindPoint::COMPUTE, pipe);
@@ -9524,8 +9609,39 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
     barrier(g, sub);
 }
 
-/// Dispatches split by `spvfix::first_store` (their reset run first, on its own), since start (MKW-TEXLIFE).
+/// Dispatches split by `spvfix::first_store` (their reset run first, on its own), since start (MKW-TEXLIFE): direct,
+/// and indirect (MKW-FLICK).
 pub static FIRST_STORE_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FIRST_STORE_SPLITS_INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The workgroups of a direct dispatch's first part (`spvfix::first_store`): one on each axis the test names (`form`,
+/// bit 0 x, 1 y, 2 z), the dispatch's own count on the others, where every workgroup's first invocation passes the
+/// test (those axes are one invocation wide); none when the dispatch has none.
+fn first_store_groups(form: u8, groups: [u32; 3]) -> [u32; 3] {
+    let mut out = groups;
+    for (axis, n) in out.iter_mut().enumerate() {
+        if form & (1 << axis) != 0 {
+            *n = (*n).min(1);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod first_store_groups_tests {
+    #[test]
+    fn the_first_part_is_one_workgroup_on_the_tested_axes() {
+        // MKW-TEXLIFE's form 1 (one row) and 2 (x and y), the scenery lists' 8x8 test of all three
+        assert_eq!(super::first_store_groups(0b001, [40, 1, 1]), [1, 1, 1]);
+        assert_eq!(super::first_store_groups(0b011, [6, 5, 1]), [1, 1, 1]);
+        assert_eq!(super::first_store_groups(0b111, [3, 3, 2]), [1, 1, 1]);
+        // an untested axis keeps its count: each of its workgroups' first invocation resets, as in the dispatch
+        assert_eq!(super::first_store_groups(0b001, [40, 3, 2]), [1, 3, 2]);
+        // an empty dispatch stays empty
+        assert_eq!(super::first_store_groups(0b001, [0, 1, 1]), [0, 1, 1]);
+        assert_eq!(super::first_store_groups(0b001, [5, 0, 1]), [1, 0, 1]);
+    }
+}
 
 fn clear_rect(qs: &QState) -> vk::ClearRect {
     let full = vk::Rect2D {

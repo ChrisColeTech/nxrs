@@ -930,13 +930,18 @@ enum Term {
     Ne(Box<Term>, Box<Term>),
     Eq(Box<Term>, Box<Term>),
     Not(Box<Term>),
+    /// logical and of two tests
+    And(Box<Term>, Box<Term>),
+    /// bitwise not (`OpNot`); `~x + 1` becomes `Neg(x)`
+    Inv(Box<Term>),
+    /// two's complement negation (`OpSNegate`, `0 - x`, `~x + 1`)
+    Neg(Box<Term>),
     Unknown,
 }
 
-/// Whether `t` is the global invocation index along `axis` of a workgroup `size` wide: `wg * size + lid` (or with a
-/// shift), or the GlobalInvocationId built-in.
-fn is_index(t: &Term, axis: u32, size: u32) -> bool {
-    let wg_times = |x: &Term| match x {
+/// Whether `x` is `wg.axis * size` (or `wg.axis << log2(size)`).
+fn is_wg_times(x: &Term, axis: u32, size: u32) -> bool {
+    match x {
         Term::Mul(a, b) => {
             (**a == Term::Wg(axis) && **b == Term::C(size))
                 || (**b == Term::Wg(axis) && **a == Term::C(size))
@@ -945,43 +950,97 @@ fn is_index(t: &Term, axis: u32, size: u32) -> bool {
             **a == Term::Wg(axis) && matches!(**b, Term::C(s) if s < 32 && 1u32 << s == size)
         }
         _ => false,
-    };
+    }
+}
+
+/// Whether `t` is the global invocation index along `axis` of a workgroup `size` wide: `wg * size + lid` (or with a
+/// shift), or the GlobalInvocationId built-in.
+fn is_index(t: &Term, axis: u32, size: u32) -> bool {
     match t {
         Term::Gid(a) => *a == axis,
         Term::Add(a, b) => {
-            (wg_times(a) && **b == Term::Lid(axis)) || (wg_times(b) && **a == Term::Lid(axis))
+            (is_wg_times(a, axis, size) && **b == Term::Lid(axis))
+                || (is_wg_times(b, axis, size) && **a == Term::Lid(axis))
         }
         _ => false,
     }
 }
 
-/// 1 when `cond` holds in the dispatch's first invocation alone for a dispatch of one row (`idx.x == 0`, workgroups
-/// `local` wide and one high and deep), 2 for a dispatch one deep (`(idx.x | idx.y) == 0`), 0 otherwise.
+/// The axes whose global invocation index `cond` tests for zero, as a mask (bit 0 x, 1 y, 2 z), when `cond` holds in
+/// the dispatch's first invocation alone along every axis a workgroup is more than one invocation wide; 0 otherwise.
+/// `cond` is one test or a logical and of tests, each of: `idx == 0` (`wg * size + lid`, or GlobalInvocationId),
+/// `(idx.x | idx.y) == 0`, `-lid == wg * size` (Mario Kart World's scenery lists, `2ce9071c2f22d74f`: `~lid.x + 1 ==
+/// wg.x << 6`; that is `wg * size + lid == 0` in 32 bits), or `wg == 0` along an axis one invocation wide. Axes left out
+/// are those the dispatch must be one workgroup long on for the test to name one invocation (`dispatch_guest` runs
+/// the first part over the dispatch's own count there).
 fn first_invocation_form(cond: &Term, local: [u32; 3]) -> u8 {
-    let zero = |x: &Term| *x == Term::C(0);
-    let x = match cond {
-        Term::Not(n) => match &**n {
-            Term::Ne(a, b) if zero(b) => &**a,
-            Term::Ne(a, b) if zero(a) => &**b,
-            _ => return 0,
-        },
-        Term::Eq(a, b) if zero(b) => &**a,
-        Term::Eq(a, b) if zero(a) => &**b,
-        _ => return 0,
-    };
-    let [lx, ly, lz] = local;
-    if ly == 1 && lz == 1 && is_index(x, 0, lx) {
-        return 1;
-    }
-    if lz == 1 {
-        if let Term::Or(a, b) = x {
-            if (is_index(a, 0, lx) && is_index(b, 1, ly)) || (is_index(b, 0, lx) && is_index(a, 1, ly))
-            {
-                return 2;
+    fn tests(t: &Term, out: &mut Vec<(Term, Term)>) -> bool {
+        match t {
+            Term::And(a, b) => tests(a, out) && tests(b, out),
+            Term::Eq(a, b) => {
+                out.push(((**a).clone(), (**b).clone()));
+                true
             }
+            Term::Not(n) => match &**n {
+                Term::Ne(a, b) => {
+                    out.push(((**a).clone(), (**b).clone()));
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
-    0
+    let mut eqs = Vec::new();
+    if !tests(cond, &mut eqs) {
+        return 0;
+    }
+    let mut mask = 0u8;
+    for (a, b) in &eqs {
+        let zero_of = |x: &Term| -> u8 {
+            let mut m = 0;
+            for axis in 0..3 {
+                if is_index(x, axis, local[axis as usize])
+                    || (*x == Term::Wg(axis) && local[axis as usize] == 1)
+                {
+                    m |= 1 << axis;
+                }
+            }
+            if let Term::Or(p, q) = x {
+                if (is_index(p, 0, local[0]) && is_index(q, 1, local[1]))
+                    || (is_index(q, 0, local[0]) && is_index(p, 1, local[1]))
+                {
+                    m |= 3;
+                }
+            }
+            m
+        };
+        let neg_lid = |n: &Term, w: &Term| -> u8 {
+            let mut m = 0;
+            for axis in 0..3 {
+                if *n == Term::Neg(Box::new(Term::Lid(axis))) && is_wg_times(w, axis, local[axis as usize]) {
+                    m |= 1 << axis;
+                }
+            }
+            m
+        };
+        let m = if *b == Term::C(0) {
+            zero_of(a)
+        } else if *a == Term::C(0) {
+            zero_of(b)
+        } else {
+            neg_lid(a, b) | neg_lid(b, a)
+        };
+        if m == 0 {
+            return 0;
+        }
+        mask |= m;
+    }
+    // every axis more than one invocation wide is tested
+    if (0..3).any(|axis| local[axis] > 1 && mask & (1 << axis) == 0) {
+        return 0;
+    }
+    mask
 }
 
 /// `first_store`'s finding: the conditional branches of the guarded storage-buffer stores (word offsets), the merge
@@ -995,13 +1054,14 @@ struct FirstStore {
 }
 
 /// A compute program that resets a storage-buffer word from its dispatch's first invocation alone in straight-line
-/// preamble code (`if (global index == 0) sb[k] = constant`, before any atomic, barrier, loop or other memory write),
+/// preamble code (`if (global index == 0) sb[k] = value`, before any atomic, barrier, loop or other memory write),
 /// while every workgroup appends to it later with atomics (mkw-recomp `00ae28b`, after nxnative: four of Mario Kart
 /// World's scenery-list programs). Nothing orders workgroup 0 ahead of the others, so a workgroup that appends before the
 /// reset loses its entries: trees and bushes dropped at random, frame to frame. Returns the program split in two and the
-/// form (`first_invocation_form`): `part` 1 makes only the guarded stores and returns after the last one; `part` 2 runs
-/// the program without them. The runtime dispatches one workgroup of part 1, a barrier, then the dispatch with part 2.
-/// None when the program has no such preamble.
+/// form (`first_invocation_form`: the mask of the axes the test names the first invocation on): `part` 1 makes only
+/// the guarded stores and returns after the last one; `part` 2 runs the program without them. The runtime dispatches
+/// part 1 (one workgroup on the tested axes), a barrier, then the dispatch with part 2. None when the program has no
+/// such preamble.
 pub fn first_store(words: &[u32], part: u8) -> Option<(Vec<u32>, u8)> {
     let f = first_store_find(words)?;
     let mut bound = words[3];
@@ -1175,10 +1235,22 @@ fn first_store_find(words: &[u32]) -> Option<FirstStore> {
                 let term = t(&terms, o[2]);
                 terms.insert(o[1], term);
             }
-            128 | 132 | 196 | 197 | 170 | 171 | 166 | 167 => {
+            128 | 130 | 132 | 196 | 197 | 170 | 171 | 166 | 167 => {
                 let (a, b) = (t(&terms, o[2]), t(&terms, o[3]));
                 let term = match op {
+                    // ~x + 1: -x
+                    128 if b == Term::C(1) && matches!(a, Term::Inv(_)) => match a {
+                        Term::Inv(x) => Term::Neg(x),
+                        _ => Term::Unknown,
+                    },
+                    128 if a == Term::C(1) && matches!(b, Term::Inv(_)) => match b {
+                        Term::Inv(x) => Term::Neg(x),
+                        _ => Term::Unknown,
+                    },
                     128 => Term::Add(Box::new(a), Box::new(b)),
+                    // OpISub 0 - x
+                    130 if a == Term::C(0) => Term::Neg(Box::new(b)),
+                    130 => Term::Unknown,
                     132 => Term::Mul(Box::new(a), Box::new(b)),
                     196 => Term::Shl(Box::new(a), Box::new(b)),
                     197 => Term::Or(Box::new(a), Box::new(b)),
@@ -1189,12 +1261,19 @@ fn first_store_find(words: &[u32]) -> Option<FirstStore> {
                     166 if a == Term::B(false) => b,
                     167 if b == Term::B(true) => a,
                     167 if a == Term::B(true) => b,
+                    167 => Term::And(Box::new(a), Box::new(b)),
                     _ => Term::Unknown,
                 };
                 terms.insert(o[1], term);
             }
             168 => {
                 let term = Term::Not(Box::new(t(&terms, o[2])));
+                terms.insert(o[1], term);
+            }
+            // OpSNegate, OpNot
+            126 | 200 => {
+                let x = Box::new(t(&terms, o[2]));
+                let term = if op == 126 { Term::Neg(x) } else { Term::Inv(x) };
                 terms.insert(o[1], term);
             }
             OP_STORE => {
@@ -1217,11 +1296,12 @@ fn first_store_find(words: &[u32]) -> Option<FirstStore> {
                     }
                     Some(6) | Some(SC_WORKGROUP) => {}
                     Some(SC_UNIFORM) | Some(SC_STORAGE_BUFFER) => {
-                        let constant = consts.contains_key(&o[1])
-                            || matches!(terms.get(&o[1]), Some(Term::B(_)));
+                        // any value the preamble computes: the first part runs the same preamble in the dispatch's
+                        // own first workgroup, so it stores what the first invocation would (`2ce9071c2f22d74f`
+                        // stores a value it set to 1 under the same test)
                         match guard.as_mut() {
-                            Some(g) if constant => g.4 += 1,
-                            _ => break 'walk,
+                            Some(g) => g.4 += 1,
+                            None => break 'walk,
                         }
                     }
                     _ => break 'walk,
@@ -1409,11 +1489,151 @@ mod first_store_tests {
         v
     }
 
+    /// A compute module shaped as the translator writes Mario Kart World's scenery-list programs (nxnative's names):
+    /// `three` false: `2ce9071c2f22d74f` (64x1): `p = ~lid.x + 1 != wg.x << 6`, `v = ~lid.x + 1; if (!p) v = 1`,
+    /// `if (!p) sb[0] = 0`, `if (!p) sb[2] = v`, a barrier, an atomic add. `three` true: `0823b08c2027a38d` (8x8): the
+    /// test `wg.z == 0 && (~lid.x + 1 == wg.x << 3) && !(~lid.y + 1 != wg.y << 3)` (without the y test when `no_y`),
+    /// `sb[1] = 0`, a barrier, an atomic add.
+    fn scenery_module(three: bool, no_y: bool) -> Vec<u32> {
+        // ids: 1 void, 2 fn type, 3 uint, 4 bool, 5 uvec3, 6 ptr Input uvec3, 7 ptr Input uint, 8 wg var, 9 lid var,
+        // 10 ptr Function uint, 11 ptr Uniform uint, 12 sbuf var, 13/14 its types, 16 ptr Uniform struct,
+        // 26 ptr Function bool, 15 0, 17 1, 18 the shift, 19 2, 25 the scope / semantics, 20 main
+        let (local, shift) = if three { ([8, 8, 1], 3) } else { ([64, 1, 1], 6) };
+        let mut w = vec![0x0723_0203, 0x0001_0300, 0, 300, 0];
+        w.extend(ins(OP_ENTRY_POINT, &[5, 20, 0x6e69_616d, 0, 8, 9]));
+        w.extend(ins(16, &[20, 17, local[0], local[1], local[2]]));
+        w.extend(ins(OP_DECORATE, &[8, 11, 26]));
+        w.extend(ins(OP_DECORATE, &[9, 11, 27]));
+        w.extend(ins(19, &[1]));
+        w.extend(ins(33, &[2, 1]));
+        w.extend(ins(21, &[3, 32, 0]));
+        w.extend(ins(20, &[4]));
+        w.extend(ins(23, &[5, 3, 3]));
+        w.extend(ins(OP_TYPE_POINTER, &[6, 1, 5]));
+        w.extend(ins(OP_TYPE_POINTER, &[7, 1, 3]));
+        w.extend(ins(OP_VARIABLE, &[6, 8, 1]));
+        w.extend(ins(OP_VARIABLE, &[6, 9, 1]));
+        w.extend(ins(OP_TYPE_POINTER, &[10, 7, 3]));
+        w.extend(ins(OP_TYPE_POINTER, &[11, 2, 3]));
+        w.extend(ins(OP_TYPE_POINTER, &[26, 7, 4]));
+        w.extend(ins(29, &[13, 3]));
+        w.extend(ins(30, &[14, 13]));
+        w.extend(ins(OP_TYPE_POINTER, &[16, 2, 14]));
+        w.extend(ins(OP_VARIABLE, &[16, 12, 2]));
+        w.extend(ins(43, &[3, 15, 0]));
+        w.extend(ins(43, &[3, 17, 1]));
+        w.extend(ins(43, &[3, 18, shift]));
+        w.extend(ins(43, &[3, 19, 2]));
+        w.extend(ins(43, &[3, 25, 264]));
+        w.extend(ins(OP_FUNCTION, &[1, 20, 0, 2]));
+        w.extend(ins(248, &[21]));
+        w.extend(ins(OP_VARIABLE, &[10, 22, 7])); // v (the guarded assignment's variable)
+        w.extend(ins(OP_VARIABLE, &[10, 23, 7])); // its copy
+        w.extend(ins(OP_VARIABLE, &[26, 24, 7])); // p
+        // -lid.x == wg.x << s, as `~lid.x + 1` against a shift
+        w.extend(ins(OP_ACCESS_CHAIN, &[7, 30, 8, 15]));
+        w.extend(ins(OP_LOAD, &[3, 31, 30]));
+        w.extend(ins(196, &[3, 32, 31, 18]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[7, 33, 9, 15]));
+        w.extend(ins(OP_LOAD, &[3, 34, 33]));
+        w.extend(ins(200, &[3, 35, 34]));
+        w.extend(ins(128, &[3, 36, 35, 17]));
+        let (cond, stored) = if three {
+            w.extend(ins(170, &[4, 37, 36, 32])); // x: -lid.x == wg.x << 3
+            w.extend(ins(OP_ACCESS_CHAIN, &[7, 60, 8, 19])); // wg.z
+            w.extend(ins(OP_LOAD, &[3, 61, 60]));
+            w.extend(ins(170, &[4, 62, 61, 15]));
+            let xy = if no_y {
+                37
+            } else {
+                w.extend(ins(OP_ACCESS_CHAIN, &[7, 63, 8, 17])); // wg.y
+                w.extend(ins(OP_LOAD, &[3, 64, 63]));
+                w.extend(ins(196, &[3, 65, 64, 18]));
+                w.extend(ins(OP_ACCESS_CHAIN, &[7, 66, 9, 17])); // lid.y
+                w.extend(ins(OP_LOAD, &[3, 67, 66]));
+                w.extend(ins(200, &[3, 68, 67]));
+                w.extend(ins(128, &[3, 69, 68, 17]));
+                w.extend(ins(171, &[4, 70, 69, 65]));
+                w.extend(ins(168, &[4, 71, 70]));
+                w.extend(ins(167, &[4, 72, 37, 71]));
+                72
+            };
+            w.extend(ins(167, &[4, 73, 62, xy]));
+            (73, None)
+        } else {
+            w.extend(ins(171, &[4, 37, 36, 32]));
+            w.extend(ins(OP_STORE, &[24, 37]));
+            w.extend(ins(OP_STORE, &[22, 36]));
+            w.extend(ins(OP_LOAD, &[4, 38, 24]));
+            w.extend(ins(168, &[4, 39, 38]));
+            // if (!p) v = 1 (no memory written: left in both parts)
+            w.extend(ins(OP_SELECTION_MERGE, &[51, 0]));
+            w.extend(ins(250, &[39, 50, 51]));
+            w.extend(ins(248, &[50]));
+            w.extend(ins(OP_STORE, &[22, 17]));
+            w.extend(ins(249, &[51]));
+            w.extend(ins(248, &[51]));
+            w.extend(ins(OP_LOAD, &[3, 40, 22]));
+            w.extend(ins(OP_STORE, &[23, 40]));
+            (39, Some(23))
+        };
+        // if (cond) sb[k] = 0
+        w.extend(ins(OP_SELECTION_MERGE, &[53, 0]));
+        w.extend(ins(250, &[cond, 52, 53]));
+        w.extend(ins(248, &[52]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[11, 41, 12, 15, if three { 17 } else { 15 }]));
+        w.extend(ins(OP_STORE, &[41, 15]));
+        w.extend(ins(249, &[53]));
+        w.extend(ins(248, &[53]));
+        if let Some(v) = stored {
+            // if (cond) sb[2] = v (the value set under the same test)
+            w.extend(ins(OP_SELECTION_MERGE, &[55, 0]));
+            w.extend(ins(250, &[cond, 54, 55]));
+            w.extend(ins(248, &[54]));
+            w.extend(ins(OP_ACCESS_CHAIN, &[11, 42, 12, 15, 19]));
+            w.extend(ins(OP_LOAD, &[3, 43, v]));
+            w.extend(ins(OP_STORE, &[42, 43]));
+            w.extend(ins(249, &[55]));
+            w.extend(ins(248, &[55]));
+        }
+        w.extend(ins(224, &[19, 19, 25])); // barrier
+        w.extend(ins(OP_ACCESS_CHAIN, &[11, 44, 12, 15, 15]));
+        w.extend(ins(234, &[3, 45, 44, 17, 15, 17])); // atomic add
+        w.extend(ins(OP_RETURN, &[]));
+        w.extend(ins(56, &[]));
+        w
+    }
+
+    #[test]
+    fn the_scenery_lists_reset_is_split_off() {
+        // 2ce9071c2f22d74f: one row, a negated index, a stored value set under the test
+        let w = scenery_module(false, false);
+        let (first, form) = first_store(&w, 1).expect("the 64x1 scenery-list reset");
+        assert_eq!(form, 0b001, "the x axis tested");
+        let (rest, _) = first_store(&w, 2).unwrap();
+        // the new IDs: true, false, the return label, the continue label
+        let t = w[3];
+        assert_eq!(first[3], t + 4);
+        // part 1: a return right after the last guarded store's merge (label 55)
+        assert!(first.windows(4).any(|x| x == [(4 << 16) | 250, t, t + 2, t + 3]));
+        assert!(first.windows(3).any(|x| x == [(2 << 16) | 248, t + 2, (1 << 16) | OP_RETURN]));
+        // part 2: both stores' branches on false, the guarded assignment's left alone
+        assert!(rest.windows(4).any(|x| x == [(4 << 16) | 250, t + 1, 52, 53]));
+        assert!(rest.windows(4).any(|x| x == [(4 << 16) | 250, t + 1, 54, 55]));
+        assert!(rest.windows(4).any(|x| x == [(4 << 16) | 250, 39, 50, 51]));
+        // 0823b08c2027a38d: 8x8, three axes in a logical and
+        let w = scenery_module(true, false);
+        let (_, form) = first_store(&w, 1).expect("the 8x8 scenery-list reset");
+        assert_eq!(form, 0b111, "x and y by their index, z by its workgroup");
+        // without the y test, every row of the first workgroup would reset: not split
+        assert!(first_store(&scenery_module(true, true), 1).is_none());
+    }
+
     #[test]
     fn the_first_invocation_reset_is_split_off() {
         let w = module([8, 4, 1], 2, false);
         let (first, form) = first_store(&w, 1).unwrap();
-        assert_eq!(form, 2, "(idx.x | idx.y) == 0: a dispatch one deep");
+        assert_eq!(form, 0b011, "(idx.x | idx.y) == 0: the x and y axes tested");
         let (rest, _) = first_store(&w, 2).unwrap();
         assert_eq!(first[3], 204);
         // part 1: the constants, then a return right after the reset's merge label
@@ -1465,6 +1685,314 @@ mod first_store_tests {
                 eprintln!("{name}: form {form}");
             }
         }
+    }
+}
+
+/// `draw_params`: a vertex shader's reads of the NVN driver bank's base instance (c0 byte 0x644, `vp_c0[100].y`) read
+/// the `BaseInstance` built-in instead, as Ryujinx's own `DrawParametersReplace` does when the host has the draw
+/// parameters. On the console the word holds the draw's base instance whatever made the draw; here c0 is built on the
+/// CPU, which knows an indirect draw's base instance only as the record the GPU wrote (`exec::c0_bytes` wrote the
+/// CPU's 0). Mario Kart World's scenery vertex shaders index their instance list with `InstanceIndex - BaseInstance +
+/// c0[0x644]`, and the culling places each kind's instances at a base it allocates on the GPU in no fixed order: with
+/// 0 in c0 the shrubs and cacti drew other kinds' instances in some frames (objects in one frame and gone the next;
+/// MKW-FLICK). Vulkan's `BaseInstance` is the draw's `firstInstance`, the same value as c0's for a direct draw. A
+/// module without a `BaseInstance` variable gets one (with the DrawParameters capability, 32-bit int and Input pointer
+/// types as needed). None when the module is not a vertex shader or has no such read.
+pub fn draw_params(words: &[u32]) -> Option<(Vec<u32>, usize)> {
+    let w = with_base_instance(words)?;
+    draw_params_read(&w)
+}
+
+/// `words` with a `BaseInstance` input variable (the module as it is when it has one); None when it is not one
+/// vertex entry point's module.
+fn with_base_instance(words: &[u32]) -> Option<Vec<u32>> {
+    const OP_CAPABILITY: u32 = 17;
+    const OP_TYPE_INT: u32 = 21;
+    const CAP_DRAW_PARAMETERS: u32 = 4427;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut v: Vec<(usize, u32, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return None;
+        }
+        v.push((i, words[i] & 0xffff, n));
+        i += n;
+    }
+    let ops = |&(i, _, n): &(usize, u32, usize)| &words[i + 1..i + n];
+    let eps: Vec<_> = v.iter().filter(|x| x.1 == OP_ENTRY_POINT).copied().collect();
+    if eps.len() != 1 || ops(&eps[0])[0] != 0 {
+        return None;
+    }
+    if v.iter().any(|x| x.1 == OP_DECORATE && ops(x).len() >= 3 && ops(x)[1] == 11 && ops(x)[2] == 4425) {
+        return Some(words.to_vec());
+    }
+    let first_fn = v.iter().find(|x| x.1 == OP_FUNCTION)?.0;
+    let has_cap = v.iter().any(|x| x.1 == OP_CAPABILITY && ops(x)[0] == CAP_DRAW_PARAMETERS);
+    let last_cap = v.iter().filter(|x| x.1 == OP_CAPABILITY).last()?.0;
+    // the new decoration goes after the last annotation (or, with none, after the entry point, modes and debug names)
+    let after = |pick: &dyn Fn(u32) -> bool| {
+        v.iter().take_while(|x| x.0 < first_fn).filter(|x| pick(x.1)).last().map(|x| x.0 + x.2)
+    };
+    let decor_end = after(&|op| matches!(op, 71..=75 | 332 | 5632 | 5633))
+        .or_else(|| after(&|op| matches!(op, 3..=7 | 15 | 16 | 330 | 331)))?;
+    let int =v.iter().filter(|x| x.1 == OP_TYPE_INT && x.0 < first_fn).find_map(|x| {
+        let o = ops(x);
+        (o[1] == 32 && o[2] == 1).then_some(o[0])
+    });
+    let mut bound = words[3];
+    let mut fresh = || {
+        bound += 1;
+        bound - 1
+    };
+    let int_id = int.unwrap_or_else(&mut fresh);
+    let ptr = int.and_then(|t| {
+        v.iter().filter(|x| x.1 == OP_TYPE_POINTER && x.0 < first_fn).find_map(|x| {
+            let o = ops(x);
+            (o[1] == 1 && o[2] == t).then_some(o[0])
+        })
+    });
+    let ptr_id = ptr.unwrap_or_else(&mut fresh);
+    let var = fresh();
+    let mut out = Vec::with_capacity(words.len() + 16);
+    out.extend_from_slice(&words[..5]);
+    for &(i, op, n) in &v {
+        if i == first_fn {
+            if int.is_none() {
+                out.extend(ins(OP_TYPE_INT, &[int_id, 32, 1]));
+            }
+            if ptr.is_none() {
+                out.extend(ins(OP_TYPE_POINTER, &[ptr_id, 1, int_id]));
+            }
+            out.extend(ins(OP_VARIABLE, &[ptr_id, var, 1]));
+        }
+        if op == OP_ENTRY_POINT {
+            // the interface gets the new input
+            let mut e = words[i..i + n].to_vec();
+            e.push(var);
+            e[0] = ((n as u32 + 1) << 16) | OP_ENTRY_POINT;
+            out.extend(e);
+        } else {
+            out.extend_from_slice(&words[i..i + n]);
+        }
+        if i == last_cap && !has_cap {
+            out.extend(ins(OP_CAPABILITY, &[CAP_DRAW_PARAMETERS]));
+        }
+        if i + n == decor_end {
+            out.extend(ins(OP_DECORATE, &[var, 11, 4425]));
+        }
+    }
+    out[3] = bound;
+    Some(out)
+}
+
+/// `draw_params` on a module that has a `BaseInstance` variable.
+fn draw_params_read(words: &[u32]) -> Option<(Vec<u32>, usize)> {
+    const OP_CONSTANT: u32 = 43;
+    const OP_BITCAST: u32 = 124;
+    const BUILTIN: u32 = 11;
+    const BASE_INSTANCE: u32 = 4425;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut v: Vec<(usize, u32, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return None;
+        }
+        v.push((i, words[i] & 0xffff, n));
+        i += n;
+    }
+    let ops = |&(i, _, n): &(usize, u32, usize)| &words[i + 1..i + n];
+    // a vertex entry point (execution model 0)
+    let eps: Vec<_> = v.iter().filter(|x| x.1 == OP_ENTRY_POINT).collect();
+    if eps.len() != 1 || ops(eps[0])[0] != 0 {
+        return None;
+    }
+    // c0: the variable named `vp_c0` (the translator's name for the vertex stage's driver bank)
+    let c0 = v.iter().filter(|x| x.1 == OP_NAME).find_map(|x| {
+        let o = ops(x);
+        let name: Vec<u8> = o[1..].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
+        (name == b"vp_c0").then_some(o[0])
+    })?;
+    let base = v
+        .iter()
+        .filter(|x| x.1 == OP_DECORATE)
+        .find_map(|x| {
+            let o = ops(x);
+            (o.len() >= 3 && o[1] == BUILTIN && o[2] == BASE_INSTANCE).then_some(o[0])
+        })?;
+    // its type: the pointee of the variable's pointer type
+    let base_ptr = v.iter().filter(|x| x.1 == OP_VARIABLE).find_map(|x| {
+        let o = ops(x);
+        (o[1] == base).then_some(o[0])
+    })?;
+    let base_ty = v.iter().filter(|x| x.1 == OP_TYPE_POINTER).find_map(|x| {
+        let o = ops(x);
+        (o[0] == base_ptr).then_some(o[2])
+    })?;
+    let consts: HashMap<u32, u32> = v
+        .iter()
+        .filter(|x| x.1 == OP_CONSTANT && x.2 == 4)
+        .map(|x| (ops(x)[1], ops(x)[2]))
+        .collect();
+    // pointers to c0[0][100][1]: the word at byte 0x644 of a bank of vec4s
+    let ptrs: Vec<u32> = v
+        .iter()
+        .filter(|x| matches!(x.1, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN))
+        .filter_map(|x| {
+            let o = ops(x);
+            let idx: Vec<Option<u32>> = o[3..].iter().map(|id| consts.get(id).copied()).collect();
+            (o[2] == c0 && idx == [Some(0), Some(100), Some(1)]).then_some(o[1])
+        })
+        .collect();
+    let loads: Vec<usize> = v
+        .iter()
+        .filter(|x| x.1 == OP_LOAD && ptrs.contains(&ops(x)[2]))
+        .map(|x| x.0)
+        .collect();
+    if loads.is_empty() {
+        return None;
+    }
+    let mut bound = words[3];
+    let mut out = Vec::with_capacity(words.len() + loads.len() * 4);
+    out.extend_from_slice(&words[..5]);
+    for &(i, _, n) in &v {
+        if loads.contains(&i) {
+            // `%r = OpLoad %t %p` -> `%b = OpLoad %int %BaseInstance; %r = OpBitcast %t %b`
+            let (ty, r) = (words[i + 1], words[i + 2]);
+            let b = bound;
+            bound += 1;
+            out.extend(ins(OP_LOAD, &[base_ty, b, base]));
+            out.extend(ins(OP_BITCAST, &[ty, r, b]));
+        } else {
+            out.extend_from_slice(&words[i..i + n]);
+        }
+    }
+    out[3] = bound;
+    Some((out, loads.len()))
+}
+
+#[cfg(test)]
+mod draw_params_tests {
+    use super::*;
+
+    /// A vertex shader shaped as the translator writes MKW's shrub shader `def3f05b1930ac56`: `BaseInstance`
+    /// declared (the instance ID is `InstanceIndex - BaseInstance`), and the instance list indexed with that plus
+    /// `vp_c0[100].y`, which `name` names (`vp_c0`, or another bank).
+    fn module(name: &[u8; 8]) -> Vec<u32> {
+        // ids: 1 void, 2 fn, 3 int, 4 float, 5 vec4, 6 arr[256] vec4, 7 struct, 8 ptr Uniform struct, 9 c0 var,
+        // 10 ptr Uniform float, 11 ptr Input int, 12 BaseInstance var, 13-16 consts 0, 100, 1, 256, 20 main
+        let mut w = vec![0x0723_0203, 0x0001_0300, 0, 100, 0];
+        w.extend(ins(OP_ENTRY_POINT, &[0, 20, 0x6e69_616d, 0, 12]));
+        let n: Vec<u32> = name.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        w.extend(ins(OP_NAME, &[9, n[0], n[1], 0]));
+        w.extend(ins(OP_DECORATE, &[12, 11, 4425]));
+        w.extend(ins(19, &[1]));
+        w.extend(ins(33, &[2, 1]));
+        w.extend(ins(21, &[3, 32, 1]));
+        w.extend(ins(22, &[4, 32]));
+        w.extend(ins(23, &[5, 4, 4]));
+        w.extend(ins(43, &[3, 13, 0]));
+        w.extend(ins(43, &[3, 14, 100]));
+        w.extend(ins(43, &[3, 15, 1]));
+        w.extend(ins(43, &[3, 16, 256]));
+        w.extend(ins(28, &[6, 5, 16]));
+        w.extend(ins(30, &[7, 6]));
+        w.extend(ins(OP_TYPE_POINTER, &[8, 2, 7]));
+        w.extend(ins(OP_TYPE_POINTER, &[10, 2, 4]));
+        w.extend(ins(OP_TYPE_POINTER, &[11, 1, 3]));
+        w.extend(ins(OP_VARIABLE, &[8, 9, 2]));
+        w.extend(ins(OP_VARIABLE, &[11, 12, 1]));
+        w.extend(ins(OP_FUNCTION, &[1, 20, 0, 2]));
+        w.extend(ins(248, &[21]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[10, 30, 9, 13, 14, 15])); // c0[0][100][1]
+        w.extend(ins(OP_LOAD, &[4, 31, 30]));
+        w.extend(ins(124, &[3, 32, 31]));
+        w.extend(ins(OP_ACCESS_CHAIN, &[10, 33, 9, 13, 14, 13])); // c0[0][100][0]: left alone
+        w.extend(ins(OP_LOAD, &[4, 34, 33]));
+        w.extend(ins(OP_RETURN, &[]));
+        w.extend(ins(56, &[]));
+        w
+    }
+
+    #[test]
+    fn the_driver_banks_base_instance_reads_the_draws_own() {
+        let w = module(b"vp_c0\0\0\0");
+        let (out, n) = draw_params(&w).expect("a read of c0's base instance");
+        assert_eq!(n, 1);
+        assert_eq!(out[3], 101);
+        // %100 = OpLoad %int %BaseInstance; %31 = OpBitcast %float %100
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_LOAD, 3, 100, 12]));
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | 124, 4, 31, 100]));
+        assert!(!out.windows(4).any(|x| x == [(4 << 16) | OP_LOAD, 4, 31, 30]));
+        // the other word of the same vec4 is still read from c0
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_LOAD, 4, 34, 33]));
+    }
+
+    #[test]
+    fn a_module_without_base_instance_gets_one() {
+        // the module without its BaseInstance variable, decoration and interface entry (74 of MKW's vertex shaders)
+        let mut w = module(b"vp_c0\0\0\0");
+        let strip = |w: &mut Vec<u32>, pat: &[u32]| {
+            let at = w.windows(pat.len()).position(|x| x == pat).unwrap();
+            w.drain(at..at + pat.len());
+        };
+        strip(&mut w, &ins(OP_DECORATE, &[12, 11, 4425]));
+        strip(&mut w, &ins(OP_VARIABLE, &[11, 12, 1]));
+        let ep = w.iter().position(|&x| x & 0xffff == OP_ENTRY_POINT).unwrap();
+        w[ep] -= 1 << 16;
+        w.remove(ep + 5);
+        w.splice(5..5, ins(17, &[1])); // OpCapability Shader
+        let (out, n) = draw_params(&w).expect("a read of c0's base instance");
+        assert_eq!(n, 1);
+        // a new variable (id 100) of the existing Input int pointer, decorated, in the interface, the capability
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_VARIABLE, 11, 100, 1]));
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_DECORATE, 100, 11, 4425]));
+        assert!(out.windows(6).any(|x| x == [(6 << 16) | OP_ENTRY_POINT, 0, 20, 0x6e69_616d, 0, 100]));
+        assert!(out.windows(2).any(|x| x == [(2 << 16) | 17, 4427]));
+        assert!(out.windows(4).any(|x| x == [(4 << 16) | OP_LOAD, 3, 101, 100]));
+        assert_eq!(out[3], 102);
+    }
+
+    #[test]
+    fn other_banks_and_stages_are_left_alone() {
+        assert!(draw_params(&module(b"vp_c9\0\0\0")).is_none());
+        let mut w = module(b"vp_c0\0\0\0");
+        w[6] = 4; // a fragment entry point
+        assert!(draw_params(&w).is_none());
+    }
+
+    /// Every vertex module of a folder (`NXGFX_SPVFIX_IN`) that reads c0's base instance, written to
+    /// `NXGFX_SPVFIX_OUT` as `<name>.dp.spv` for spirv-val; opt-in: `cargo test -p graphics --lib draw_params_folder --
+    /// --ignored`.
+    #[test]
+    #[ignore]
+    fn draw_params_folder() {
+        let (Ok(i), Ok(o)) = (std::env::var("NXGFX_SPVFIX_IN"), std::env::var("NXGFX_SPVFIX_OUT")) else {
+            return;
+        };
+        std::fs::create_dir_all(&o).unwrap();
+        let (mut n, mut reads) = (0, 0);
+        for e in std::fs::read_dir(&i).unwrap().flatten() {
+            let b = std::fs::read(e.path()).unwrap();
+            if b.len() % 4 != 0 || e.path().extension().is_none_or(|x| x != "spv") {
+                continue;
+            }
+            let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let Some((out, k)) = draw_params(&w) else { continue };
+            n += 1;
+            reads += k;
+            let stem = e.path().file_stem().unwrap().to_string_lossy().into_owned();
+            let bytes: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&o).join(format!("{stem}.dp.spv")), bytes).unwrap();
+        }
+        eprintln!("{n} vertex shaders, {reads} reads of c0's base instance");
     }
 }
 

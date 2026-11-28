@@ -2363,8 +2363,9 @@ impl Gpu {
         ) + "; "
             + &texlife::line()
             + &format!(
-                "; first-invocation resets dispatched first {}",
-                super::exec::FIRST_STORE_SPLITS.load(std::sync::atomic::Ordering::Relaxed)
+                "; first-invocation resets dispatched first {} (indirect {})",
+                super::exec::FIRST_STORE_SPLITS.load(std::sync::atomic::Ordering::Relaxed),
+                super::exec::FIRST_STORE_SPLITS_INDIRECT.load(std::sync::atomic::Ordering::Relaxed)
             )
     }
 
