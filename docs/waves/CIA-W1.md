@@ -71,12 +71,16 @@ and whitespace inside a value). Default generator constant is the public value a
 
 ## Key-material discipline
 
-- Key material lands only in `src/cia3ds/src/builtin_keys.rs` (generated once). It is never printed in logs,
-  evidence, tests, this doc or commit messages; tests assert presence/counts and derived values only.
+- Key material from the owner's `aes_keys.txt` lands only in `src/cia3ds/src/builtin_keys.rs` (generated once). No
+  value from that file is printed in logs, evidence, tests, this doc or commit messages; tests assert
+  presence/counts and derived values only.
+- The one non-derived key input outside `builtin_keys.rs` is the pinned Moon keyY `27dca9c1f694db57d4748ce22bfc8f5a`
+  in the vector table and the keygen test: those are the public NCCH signature bytes the lead supplied as a test
+  input, not a value read from the owner's key file.
 - The generator prints to stdout and writes nothing (`AGENTS.md:94` forbids scripts that write `.rs`); the constant
   is pasted by hand. Base64 is obfuscation, not protection (plan R1, owner-directed).
 - Derived keys (keygen/title-key outputs) are allowed as expected test values and evidence; no raw KeyX/KeyY/KeyN/
-  common value is ever written outside `builtin_keys.rs`.
+  common value from the key file is ever written outside `builtin_keys.rs`.
 
 ## Verification
 
