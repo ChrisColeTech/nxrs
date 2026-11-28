@@ -9,6 +9,9 @@ use runtime3ds::Process3ds;
 pub const GET_CONFIG_INFO_BLK2: u32 = 0x0001;
 pub const SECURE_INFO_GET_REGION: u32 = 0x0002;
 pub const GEN_HASH_CONSOLE_UNIQUE: u32 = 0x0003;
+/// CFG:GetRegionCanadaUSA (0x00040000 -> result, u8): 1 when the region is USA and the country
+/// Canada or the US
+pub const GET_REGION_CANADA_USA: u32 = 0x0004;
 pub const GET_SYSTEM_MODEL: u32 = 0x0005;
 pub const GET_MODEL_NINTENDO_2DS: u32 = 0x0006;
 pub const TRANSLATE_COUNTRY_INFO: u32 = 0x0008;
@@ -126,6 +129,10 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
         }
         SECURE_INFO_GET_REGION | SECURE_INFO_GET_REGION_S | SECURE_INFO_GET_REGION_I => {
             Reply::new(vec![R_OK, REGION as u32], 0)
+        }
+        GET_REGION_CANADA_USA => {
+            let canada_or_usa = REGION == 1 && matches!(COUNTRY_USA, 18 | 49);
+            Reply::new(vec![R_OK, canada_or_usa as u32], 0)
         }
         GET_SYSTEM_MODEL => Reply::new(vec![R_OK, MODEL as u32], 0),
         // 3dbrew CFG:GetModelNintendo2DS: 0 = a 2DS, 1 = any other model

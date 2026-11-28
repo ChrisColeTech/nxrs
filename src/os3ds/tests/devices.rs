@@ -150,6 +150,26 @@ fn dsp_converts_dram_addresses_and_answers_the_audio_pipe() {
     assert!(!host.gaps().is_empty());
 }
 
+/// 3DS-MOON: Moon's boot asks cfg GetRegionCanadaUSA and opens frd:u and boss:U; the region
+/// call was refused and the title threw a fatal err:f
+#[test]
+fn moon_boot_handshakes_answer_and_the_rest_stays_refused() {
+    use os3ds::services::misc;
+    let host = Host::new(staged("moon-handshakes"), Vec::new());
+    let process = process();
+    let region = cfg::command(&host, &process, TLS, &request(cfg::GET_REGION_CANADA_USA, vec![], vec![]));
+    assert_eq!(region.words, vec![R_OK, 1], "USA region, USA country");
+    assert_eq!(os3ds::hle::service_named("frd:u"), Some(os3ds::hle::Service::Misc("frd:u")));
+    let frd = request(misc::FRD_SET_CLIENT_SDK_VERSION, vec![0x7000_0C8], vec![0x20, 0]);
+    assert_eq!(misc::command(&host, &process, TLS, "frd:u", &frd).words, vec![R_OK]);
+    let boss = request(misc::BOSS_INITIALIZE_SESSION, vec![0, 0], vec![0x20, 0]);
+    assert_eq!(misc::command(&host, &process, TLS, "boss:U", &boss).words, vec![R_OK]);
+    assert!(host.gaps().is_empty());
+    let other = request(0x0005, vec![], vec![]);
+    assert_eq!(misc::command(&host, &process, TLS, "frd:u", &other).words, vec![R_INVALID_CMD]);
+    assert_eq!(host.gaps().len(), 1, "anything past the handshake is a named gap");
+}
+
 #[repr(C)]
 struct RawModule {
     name: *const c_char,

@@ -108,6 +108,7 @@ pub fn service_named(name: &str) -> Option<Service> {
         "mic:u" => Service::Misc("mic:u"),
         "cam:u" => Service::Misc("cam:u"),
         "boss:U" | "boss:u" => Service::Misc("boss:U"),
+        "frd:u" | "frd:a" => Service::Misc("frd:u"),
         "news:s" | "news:u" => Service::Misc("news"),
         "ndm:u" => Service::Misc("ndm:u"),
         "ir:rst" | "ir:USER" | "ir:u" => Service::Misc("ir"),
