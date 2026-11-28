@@ -262,6 +262,23 @@ s8 = "Link in his house"
 walk1 = "Link walking in his house"
 last = "Link in his house"
 
+[oot-grid]
+title = "The Legend of Zelda Ocarina of Time"
+about = "as oot-saved to Link standing in his house, then window and fullres shots of the same view (O3, the grid)"
+# OOT-GRID: the window capture is where the 34.7 px lattice showed (the present's resample), the fullres one is the
+# game's own picture; both of Link standing untouched in his house (~64 s on), twice.
+save = "build/saves/oot-house"
+seconds = 110
+window = [70, 100]
+fps = 59
+steps = ["wait 25", "shot intro", "press A ; 4", "shot title", "press A ; 4", "shot loadlist", "press A ; 4",
+         "shot confirm", "press A ; 2.5", "wait 35", "shot s1", "shot window w1", "wait 10", "shot s2",
+         "shot window w2", "wait 10", "shot window w3"]
+[oot-grid.checks]
+loadlist = "the Load list, the 'Kokiri Forest' autosave"
+s1 = "Link in his house"
+s2 = "Link in his house"
+
 [mk8d]
 title = "Mario Kart 8 Deluxe"
 about = "Mii, menus, a Grand Prix, drive"
