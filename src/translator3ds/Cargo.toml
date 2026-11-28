@@ -10,6 +10,8 @@ path = "src/lib.rs"
 
 [dependencies]
 translator = { path = "../translator" }
+cia3ds = { path = "../cia3ds" }
+sha2 = "0.10"
 
 # compile.rs lowers the C compiler's priority with setpriority between fork and exec
 [target.'cfg(unix)'.dependencies]

@@ -3,12 +3,14 @@
 //! a `translator::package::romfs`-shaped adapter, `control.smdh`, the `romfs.ds` marker record)
 
 use crate::rom::{self, Blob, Error, Title};
+use cia3ds::keys::KeyBag;
+use cia3ds::seeddb::SeedDb;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use translator::package::PackageError;
 use translator::package::extract;
 use translator::package::marker;
 use translator::package::romfs::{RomFs, StoredFiles};
+use translator::package::PackageError;
 
 /// the marker `romfs.source` names for a 3DS build (the Switch markers name NSP/NUP/folder)
 pub const MARKER: &str = "romfs.ds";
@@ -41,6 +43,20 @@ pub struct Game3ds {
 /// a `.app` is recorded as App when its magic says NCCH; every kind the magic detects reads
 /// through the donor's detection, so the refusals stay its exact lines
 pub fn open(path: impl AsRef<Path>) -> Result<Game3ds, Error> {
+    open_with(path, &KeyBag::builtin()?)
+}
+
+/// [`open`], decrypting an encrypted dump with `keys`
+pub fn open_with(path: impl AsRef<Path>, keys: &KeyBag) -> Result<Game3ds, Error> {
+    open_with_seeddb(path, keys, None)
+}
+
+/// [`open_with`], resolving a seed-crypto title's secondary key from `seeddb`
+pub fn open_with_seeddb(
+    path: impl AsRef<Path>,
+    keys: &KeyBag,
+    seeddb: Option<&SeedDb>,
+) -> Result<Game3ds, Error> {
     let path = path.as_ref();
     let blob = Blob::open(path)?;
     let mut kind = kind_of(&blob.read_at(0, 0x200)?)?;
@@ -51,7 +67,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Game3ds, Error> {
     {
         kind = DsKind::App;
     }
-    let title = Title::open(blob)?;
+    let title = Title::open_with_seeddb(blob, keys, seeddb)?;
     Ok(Game3ds {
         kind,
         title,
@@ -92,21 +108,25 @@ impl std::fmt::Display for DsKind {
 }
 
 /// the dump's RomFS as the Switch-side machinery reads it: the 3DS tables walked into
-/// (path, size, id) triples, each file's bytes read from the dump on demand
+/// (path, size, id) triples, each file's bytes read from the shared reader on demand
 struct DumpFiles {
-    title: Title,
+    /// the reader the title was opened through (a test key bag's source, never re-opened)
+    source: Arc<dyn rom::ReadAt>,
+    /// where the RomFS file data starts in the dump
+    data: u64,
     /// the RomFS file of each id, in walk order
     entries: Vec<rom::FileEntry>,
 }
 
 impl StoredFiles for DumpFiles {
     fn read(&self, id: u32, offset: u64, len: u64) -> Result<Vec<u8>, PackageError> {
-        self.entries
-            .get(id as usize)
-            .and_then(|file| self.title.read_romfs(file, offset, len as usize))
-            .ok_or_else(|| {
-                PackageError::Format(format!("the RomFS file #{id} ends before its size"))
-            })
+        let file = self.entries.get(id as usize).ok_or_else(|| {
+            PackageError::Format(format!("the RomFS file #{id} ends before its size"))
+        })?;
+        let len = len.min(file.data_size.saturating_sub(offset));
+        self.source
+            .read_at(self.data + file.data_offset() + offset, len)
+            .map_err(|error| PackageError::Format(error.to_string()))
     }
 }
 
@@ -199,13 +219,11 @@ impl Game3ds {
         for old in [marker::NSP, marker::NUP, marker::DIR] {
             let _ = std::fs::remove_file(datadir.join(old));
         }
-        let (folder, record) =
-            (datadir.join(marker::FOLDER), datadir.join(marker::SOURCE));
+        let (folder, record) = (datadir.join(marker::FOLDER), datadir.join(marker::SOURCE));
         let Some(romfs) = &self.title.romfs else {
             // no RomFS: the runtime finds an empty romfs/ folder
             let _ = std::fs::remove_file(&record);
-            std::fs::create_dir_all(&folder)
-                .map_err(|source| io_err(&folder, source))?;
+            std::fs::create_dir_all(&folder).map_err(|source| io_err(&folder, source))?;
             say(&format!("RomFS: {} has none", self.path.display()));
             return Ok(());
         };
@@ -217,14 +235,15 @@ impl Game3ds {
         let stored = RomFs::from_stored(
             &files,
             Arc::new(DumpFiles {
-                title: Title::open(Blob::open(&self.path)?)?,
+                source: self.title.source(),
+                data: romfs.data_offset(),
                 entries,
             }),
             format!("3ds {}", self.path.display()),
         )
         .map_err(Error::from)?;
         let bytes: u64 = files.iter().map(|f| f.1).sum();
-        let text = format!(
+        let mut text = format!(
             "{}\nmarker {MARKER}\nextracted {} {} {bytes}\nstamp {} {}\n",
             self.path.display(),
             marker::FOLDER,
@@ -232,6 +251,9 @@ impl Game3ds {
             file_stamp(&self.path),
             self.path.display(),
         );
+        if let Some(token) = self.title.key_token() {
+            text.push_str(&format!("keys {token}\n"));
+        }
         if folder.is_dir() && std::fs::read_to_string(&record).is_ok_and(|t| t == text) {
             say("RomFS: romfs/ is current (unchanged since the last build)");
             return Ok(());
@@ -243,8 +265,7 @@ impl Game3ds {
             "RomFS: extracting {} into romfs/",
             self.path.display()
         ));
-        let (written, n) =
-            extract::tree(&stored, &folder, extract::default_threads(), progress)?;
+        let (written, n) = extract::tree(&stored, &folder, extract::default_threads(), progress)?;
         let _ = std::fs::remove_file(datadir.join(marker::IMAGE));
         let mb = |b: u64| b as f64 / 1048576.0;
         say(&format!(
@@ -305,42 +326,84 @@ mod tests {
         );
     }
 
-    /// a .cia whose content 0 is plain carries the exe, an encrypted one is refused the donor's way
+    /// a plain .cia carries the exe through its content record; an encrypted one opens with the
+    /// synthetic keys, and the built-in set is refused by name; the CBC/ticket layer opens too
     #[test]
     fn a_cia_opens_through_its_content_record() {
         let code = words(&[0xE1A0_0000, 0xE12F_FF1E]);
-        let bytes = cia(&code, false);
+        let plain = cia_content(&crate::rom::tests::rom_bytes(&code, &[]), false);
         let path = std::env::temp_dir().join(format!(
             "translator3ds-kinds-cia-{}.cia",
             std::process::id()
         ));
-        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&path, &plain).unwrap();
         let opened = open(&path).unwrap();
         assert_eq!(opened.kind, DsKind::Cia);
         assert_eq!(opened.title.code().unwrap(), code);
+        assert!(!opened.title.is_encrypted());
         drop(opened);
 
-        let encrypted = cia(&code, true);
-        std::fs::write(&path, &encrypted).unwrap();
-        let Err(message) = open(&path) else {
-            panic!("an encrypted .cia opened");
-        };
-        assert_eq!(
-            message.to_string(),
-            "the .cia is encrypted, it has to be decrypted first"
+        let fixture = crate::testfix::build(&code, &[("static.crs", b"crs")], None);
+        std::fs::write(&path, &fixture.cia).unwrap();
+        let opened = open_with(&path, &fixture.keys).unwrap();
+        assert_eq!(opened.kind, DsKind::Cia);
+        assert!(opened.title.is_encrypted());
+        assert_eq!(opened.title.code().unwrap(), code);
+        drop(opened);
+        let message = open(&path).err().unwrap().to_string();
+        assert!(
+            message.contains("the built-in 3DS key set cannot decrypt this title"),
+            "{message}"
         );
+
+        // content 0 behind the ticket's CBC layer
+        let mut cbc = crate::testfix::cia::build(crate::testfix::cia::Options {
+            content_cbc: true,
+            ..Default::default()
+        });
+        // the W2 fixture leaves the TMD signature type at 0; the engine reads a RSA-2048 TMD
+        let tmd = cbc.cia_tmd_offset as usize;
+        cbc.cia[tmd..tmd + 4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
+        std::fs::write(&path, &cbc.cia).unwrap();
+        let opened = open_with(&path, &crate::testfix::cia::test_keys()).unwrap();
+        assert_eq!(opened.kind, DsKind::Cia);
+        assert!(opened.title.is_encrypted());
+        drop(opened);
         std::fs::remove_file(path).unwrap();
     }
 
-    /// the tiniest .cia: header (its own size, no certs or ticket, a TMD), bitmap, TMD, content 0
-    /// the content is the tiniest .cxi (content 0 of a game CIA is the exe's NCCH partition),
-    /// code is its .code bytes, encrypted sets the record's type bit 0
-    fn cia(code: &[u8], encrypted: bool) -> Vec<u8> {
-        cia_content(&crate::rom::tests::rom_bytes(code, &[]), encrypted)
+    /// an encrypted `.3ds` opens through NCSD partition 0 with the synthetic keys and stages
+    #[test]
+    fn an_encrypted_cart_image_opens_through_partition_zero() {
+        let code = words(&[0xE1A0_0000, 0xE12F_FF1E]);
+        let fixture = crate::testfix::build(&code, &[("static.crs", b"crs")], None);
+        let path = crate::testfix::Temp::new("encrypted-ncsd", &fixture.ncsd);
+        let opened = open_with(path.path(), &fixture.keys).unwrap();
+        assert_eq!(opened.kind, DsKind::Cart);
+        assert!(opened.title.is_encrypted());
+        assert_eq!(opened.title.code().unwrap(), code);
+        let data =
+            std::env::temp_dir().join(format!("translator3ds-stage-ncsd-{}", std::process::id()));
+        std::fs::remove_dir_all(&data).ok();
+        std::fs::create_dir_all(&data).unwrap();
+        opened.write_data(&data, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(data.join("exefs/code")).unwrap(), code);
+        assert_eq!(
+            std::fs::read(data.join("romfs/static.crs")).unwrap(),
+            b"crs"
+        );
+        let record = std::fs::read_to_string(data.join("romfs.source")).unwrap();
+        assert!(
+            record.lines().any(|row| row.starts_with("keys ")),
+            "{record}"
+        );
+        drop(opened);
+        std::fs::remove_dir_all(&data).unwrap();
+        assert!(open(path.path()).is_err());
     }
 
-    /// the same .cia around whole content bytes (the staging fixtures pass a .cxi that carries
-    /// its own `.icon`)
+    /// the tiniest .cia around whole content bytes (the staging fixtures pass a .cxi that carries
+    /// its own `.icon`); encrypted sets the record's type bit 0
     fn cia_content(content: &[u8], encrypted: bool) -> Vec<u8> {
         let mut out = vec![0u8; 0x2020];
         out[..4].copy_from_slice(&0x2020u32.to_le_bytes());
@@ -365,7 +428,7 @@ mod tests {
         out[record + 8..record + 16].copy_from_slice(&(content.len() as u64).to_be_bytes());
         let kind = if encrypted { 1u16 } else { 0 };
         out[record + 6..record + 8].copy_from_slice(&kind.to_be_bytes());
-        out[content_at..].copy_from_slice(&content);
+        out[content_at..].copy_from_slice(content);
         out
     }
 
@@ -377,10 +440,8 @@ mod tests {
         use crate::rom::tests::{rom_bytes_icon, smdh};
 
         let icon = smdh("Staged", "Staged Long", "nxrs", 0x001F);
-        let path = std::env::temp_dir().join(format!(
-            "translator3ds-stage-{}.cxi",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("translator3ds-stage-{}.cxi", std::process::id()));
         std::fs::write(
             &path,
             rom_bytes_icon(
@@ -395,8 +456,12 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
         std::fs::create_dir_all(&data).unwrap();
         let said = std::sync::Mutex::new(Vec::new());
-        game.write_data_with(&data, &|m| said.lock().unwrap().push(m.to_owned()), &|_, _| {})
-            .unwrap();
+        game.write_data_with(
+            &data,
+            &|m| said.lock().unwrap().push(m.to_owned()),
+            &|_, _| {},
+        )
+        .unwrap();
         let read = |rel: &str| std::fs::read(data.join(rel)).unwrap();
         let title = &game.title;
         assert_eq!(read("exefs/code"), title.code().unwrap());
@@ -412,10 +477,17 @@ mod tests {
         assert!(rows[3].starts_with("stamp "), "{}", rows[3]);
         // the extraction says itself, then the copy is current
         let said = said.into_inner().unwrap();
-        assert!(said.iter().any(|m| m.starts_with("RomFS: extracting")), "{said:?}");
+        assert!(
+            said.iter().any(|m| m.starts_with("RomFS: extracting")),
+            "{said:?}"
+        );
         let said = std::sync::Mutex::new(Vec::new());
-        game.write_data_with(&data, &|m| said.lock().unwrap().push(m.to_owned()), &|_, _| {})
-            .unwrap();
+        game.write_data_with(
+            &data,
+            &|m| said.lock().unwrap().push(m.to_owned()),
+            &|_, _| {},
+        )
+        .unwrap();
         assert!(said
             .into_inner()
             .unwrap()
@@ -458,11 +530,61 @@ mod tests {
             game.title.code().unwrap()
         );
         assert_eq!(std::fs::read(data.join(CONTROL)).unwrap(), icon);
-        assert_eq!(std::fs::read(data.join("romfs/static.crs")).unwrap(), b"crs");
+        assert_eq!(
+            std::fs::read(data.join("romfs/static.crs")).unwrap(),
+            b"crs"
+        );
         let record = std::fs::read_to_string(data.join("romfs.source")).unwrap();
         assert!(record.contains("marker romfs.ds"), "{record}");
         drop(game);
         std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// an encrypted .cia stages with an in-memory test key bag: DumpFiles reuses the opened source
+    /// (a second open with the built-in keys would refuse), and romfs.source carries the key token
+    #[test]
+    fn an_encrypted_cia_stages_with_a_test_key_bag() {
+        use crate::rom::tests::smdh;
+
+        let icon = smdh("Encrypted", "Encrypted Long", "nxrs", 0x07E0);
+        let code = words(&[0xE3A0_0000, 0xE12F_FF1E]);
+        let fixture = crate::testfix::build(
+            &code,
+            &[("static.crs", b"crs"), ("cro/Battle.cro", b"battle")],
+            Some(&icon),
+        );
+        let path = crate::testfix::Temp::new("stage-encrypted", &fixture.cia);
+        let game = open_with(path.path(), &fixture.keys).unwrap();
+        assert!(game.title.is_encrypted());
+        let data = std::env::temp_dir().join(format!(
+            "translator3ds-stage-encrypted-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&data).ok();
+        std::fs::create_dir_all(&data).unwrap();
+        game.write_data(&data, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(data.join("exefs/code")).unwrap(), code);
+        assert_eq!(
+            std::fs::read(data.join("exefs/exheader.bin")).unwrap(),
+            game.title.exheader_raw
+        );
+        assert_eq!(
+            std::fs::read(data.join("romfs/static.crs")).unwrap(),
+            b"crs"
+        );
+        assert_eq!(
+            std::fs::read(data.join("romfs/cro/Battle.cro")).unwrap(),
+            b"battle"
+        );
+        assert_eq!(std::fs::read(data.join(CONTROL)).unwrap(), icon);
+        let record = std::fs::read_to_string(data.join("romfs.source")).unwrap();
+        assert!(record.contains("marker romfs.ds"), "{record}");
+        assert!(
+            record.lines().any(|row| row.starts_with("keys ")),
+            "{record}"
+        );
+        drop(game);
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -478,7 +600,8 @@ mod tests {
         ));
         std::fs::write(&path, rom_bytes(&words(&[0xE12F_FF1E]), &[])).unwrap();
         let game = open(&path).unwrap();
-        let data = std::env::temp_dir().join(format!("translator3ds-stage-bare-{}", std::process::id()));
+        let data =
+            std::env::temp_dir().join(format!("translator3ds-stage-bare-{}", std::process::id()));
         std::fs::remove_dir_all(&data).ok();
         std::fs::create_dir_all(&data).unwrap();
         game.write_data(&data, &|_| {}).unwrap();

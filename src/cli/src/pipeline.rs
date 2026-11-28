@@ -815,6 +815,38 @@ fn head_of(input: &Path, len: usize) -> Result<Vec<u8>> {
     Ok(head)
 }
 
+/// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
+/// `prod.keys`, and a 3DS title is always decrypted with the keys compiled into the engine.
+fn builtin_3ds_keys() -> Result<translator3ds::cia3ds::KeyBag> {
+    translator3ds::cia3ds::KeyBag::builtin()
+        .map_err(|e| anyhow!("the built-in 3DS keys could not be read: {e}"))
+}
+
+/// `NXRS_3DS_SEEDDB`, else the launcher keys folder's `seeddb.bin`; absent is fine. A seed is
+/// per-title data, not a key, and never replaces the built-in key set.
+fn three_ds_seeddb() -> Result<Option<translator3ds::cia3ds::seeddb::SeedDb>> {
+    let explicit = std::env::var_os("NXRS_3DS_SEEDDB").map(PathBuf::from);
+    let path = match &explicit {
+        Some(path) => path.clone(),
+        None => match std::env::var_os("LOCALAPPDATA") {
+            Some(base) => PathBuf::from(base)
+                .join("nxrs")
+                .join("keys")
+                .join("seeddb.bin"),
+            None => return Ok(None),
+        },
+    };
+    if !path.is_file() {
+        if explicit.is_some() {
+            bail!("the 3DS seeddb {} does not exist", path.display());
+        }
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("reading the 3DS seeddb {}", path.display()))?;
+    Ok(Some(translator3ds::cia3ds::seeddb::SeedDb::parse(&bytes)?))
+}
+
 /// the data file the 3DS runtime's interpreter writes its interpreted addresses to (3DS-W2);
 /// this build reads them back as function starts when a previous run left them
 const HINTS_FILE: &str = "discovered.tsv";
@@ -826,7 +858,9 @@ const HINTS_FILE: &str = "discovered.tsv";
 fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     let mut timings = vec![];
     if a.web {
-        bail!("the 3DS web lane is a later wave (3DS-W7): build this title with --no-build for now");
+        bail!(
+            "the 3DS web lane is a later wave (3DS-W7): build this title with --no-build for now"
+        );
     }
     if a.interp_only {
         bail!("--interp-only is the Switch interpreter's diagnostic; the 3DS one is a later wave (3DS-W2)");
@@ -837,13 +871,18 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     if a.chunk.is_some() {
         out.say("nxrs-build: ignored (--chunk: the 3DS translator sizes its chunks itself)");
     }
-    out.say("nxrs - use your own copy of the game. No games or keys included.");
+    out.say("nxrs - use your own copy of the game. No games included; Switch titles need your own prod.keys. Encrypted 3DS dumps are read with the built-in keys.");
     if let Some(i) = &a.ignored {
         out.say(i);
     }
     out.progress("open", 0, 0);
-    let game = translator3ds::title::open(&a.input)
+    let keys = builtin_3ds_keys()?;
+    let seeddb = three_ds_seeddb()?;
+    let game = translator3ds::title::open_with_seeddb(&a.input, &keys, seeddb.as_ref())
         .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+    if game.title.is_encrypted() {
+        out.say("3DS keys: builtin");
+    }
     let mods = translator3ds::Mods::default();
     // module lines: the exe and every CRO the RomFS carries, where each runs and how big it is
     let programs = translator3ds::programs(&game.title, mods)
@@ -1000,7 +1039,7 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     } else {
         Some(cc::find_clang(a.cc.as_deref())?)
     };
-    out.say("nxrs - use your own copy of the game. No games or keys included.");
+    out.say("nxrs - use your own copy of the game. No games included; Switch titles need your own prod.keys. Encrypted 3DS dumps are read with the built-in keys.");
     if let Some(i) = &a.ignored {
         out.say(i);
     }

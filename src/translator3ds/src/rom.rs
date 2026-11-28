@@ -7,6 +7,12 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
+
+use cia3ds::keys::KeyBag;
+use cia3ds::seeddb::SeedDb;
+use cia3ds::{DecryptingSource, SourceError};
+use sha2::{Digest, Sha256};
 
 pub use translator::package::io::Blob;
 
@@ -16,6 +22,41 @@ const NCCH_HEADER_SIZE: u64 = 0x200;
 const EXEFS_HEADER_SIZE: u64 = 0x200;
 /// RomFS tables' mark for no entry
 const NONE: u32 = 0xFFFF_FFFF;
+
+/// a positional reader a title reads its dump through: the plaintext `Blob`, or the decrypting
+/// source for an encrypted dump. Reads carry an absolute dump offset, so the title's arithmetic
+/// is the same for both.
+pub trait ReadAt: Send + Sync {
+    fn read_at(&self, offset: u64, len: u64) -> Result<Vec<u8>, Error>;
+}
+
+impl ReadAt for Blob {
+    fn read_at(&self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        Ok(Blob::read_at(self, offset, len)?)
+    }
+}
+
+/// the decrypting source behind the reader `Title` stores; a read over the crate's cap is split
+struct Decrypted {
+    source: DecryptingSource,
+}
+
+impl ReadAt for Decrypted {
+    fn read_at(&self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(len as usize);
+        let mut done = 0;
+        while done < len {
+            let chunk = (len - done).min(cia3ds::MAX_READ);
+            let bytes = self
+                .source
+                .read_at(offset + done, chunk)
+                .map_err(|error| Error(error.to_string()))?;
+            out.extend_from_slice(&bytes);
+            done += chunk;
+        }
+        Ok(out)
+    }
+}
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -43,6 +84,12 @@ impl From<String> for Error {
 /// the Switch package's errors carry a path; this crate's refusals keep their own verbatim text
 impl From<translator::package::PackageError> for Error {
     fn from(error: translator::package::PackageError) -> Error {
+        Error(error.to_string())
+    }
+}
+
+impl From<cia3ds::KeyError> for Error {
+    fn from(error: cia3ds::KeyError) -> Error {
         Error(error.to_string())
     }
 }
@@ -131,6 +178,13 @@ pub struct FileEntry {
     pub name: String,
 }
 
+impl FileEntry {
+    /// where its bytes start in the RomFS file data
+    pub(crate) fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
+}
+
 /// a RomFS dir tree, tables read in, files left in the dump
 pub struct RomFs {
     /// where file data starts in the dump
@@ -140,11 +194,21 @@ pub struct RomFs {
 }
 
 fn utf16(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
     String::from_utf16_lossy(&units)
 }
 
 impl RomFs {
+    /// where file data starts in the dump
+    pub(crate) fn data_offset(&self) -> u64 {
+        self.data
+    }
+
     fn dir(&self, offset: u32) -> Option<DirEntry> {
         let at = offset as usize;
         let entry = self.dirs.get(at..at + 0x18)?;
@@ -191,7 +255,9 @@ impl RomFs {
         let mut out = Vec::new();
         let mut cursor = dir.first_file;
         while cursor != NONE {
-            let Some(entry) = self.file(cursor) else { break };
+            let Some(entry) = self.file(cursor) else {
+                break;
+            };
             let next = entry.next_sibling;
             out.push((cursor, entry));
             cursor = next;
@@ -204,7 +270,11 @@ impl RomFs {
         let missing = || Error(format!("{path} is not in the RomFS"));
         let mut dir = self.root()?;
         // contents hang off a nameless folder under the root that no path spells out
-        if let Some((_, nameless)) = self.subdirs(&dir).into_iter().find(|(_, d)| d.name.is_empty()) {
+        if let Some((_, nameless)) = self
+            .subdirs(&dir)
+            .into_iter()
+            .find(|(_, d)| d.name.is_empty())
+        {
             dir = nameless;
         }
         let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
@@ -228,12 +298,29 @@ impl RomFs {
 /// a .cia's header size, also its first field
 pub(crate) const CIA_HEADER_SIZE: u32 = 0x2020;
 
+/// where a .cia's executable content starts, and what its TMD says about it
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CiaExecutable {
+    /// absolute dump offset of content 0 (the NCCH)
+    pub offset: u64,
+    /// the TMD's title id
+    pub title_id: u64,
+    /// content 0 carries the extra AES-CBC layer (the ticket's title key opens it)
+    pub content_cbc: bool,
+}
+
 /// where a .cia's exe content starts
 /// header, certs, ticket, TMD and contents each start on 64 bytes, contents follow in TMD record order (those in the header's bitmap)
-fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, Error>) -> Result<u64, Error> {
+fn cia_executable(
+    header: &[u8],
+    mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, Error>,
+) -> Result<CiaExecutable, Error> {
     let align = |n: u64| n.next_multiple_of(0x40);
     let bitmap = read(0x20, 0x2000)?;
-    let tmd_offset = align(align(align(CIA_HEADER_SIZE as u64) + u32_at(header, 0x08) as u64) + u32_at(header, 0x0C) as u64);
+    let tmd_offset = align(
+        align(align(CIA_HEADER_SIZE as u64) + u32_at(header, 0x08) as u64)
+            + u32_at(header, 0x0C) as u64,
+    );
     let contents = align(tmd_offset + u32_at(header, 0x10) as u64);
     let tmd = read(tmd_offset, u32_at(header, 0x10) as usize)?;
     let be16 = |at: usize| u16::from_be_bytes([tmd[at], tmd[at + 1]]);
@@ -245,7 +332,8 @@ fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<
         0x0002 | 0x0005 => 0x80,
         _ => return error("the .cia's TMD has an unknown signature"),
     };
-    match be64(signature + 0x4C) >> 32 {
+    let title_id = be64(signature + 0x4C);
+    match title_id >> 32 {
         0x0004_000E => return error("this .cia is an update, not a game"),
         0x0004_008C => return error("this .cia is downloadable content, not a game"),
         _ => {}
@@ -258,10 +346,11 @@ fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<
             continue;
         }
         if index == 0 {
-            if be16(record + 6) & 1 != 0 {
-                return error("the .cia is encrypted, it has to be decrypted first");
-            }
-            return Ok(offset);
+            return Ok(CiaExecutable {
+                offset,
+                title_id,
+                content_cbc: be16(record + 6) & 1 != 0,
+            });
         }
         offset = align(offset + be64(record + 8));
     }
@@ -270,7 +359,8 @@ fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<
 
 /// a game's exe partition
 pub struct Title {
-    blob: Blob,
+    /// the dump's reader: the plaintext blob or the decrypting source
+    source: Arc<dyn ReadAt>,
     program_id: u64,
     pub exheader: ExHeader,
     /// the exheader's first 0x400 bytes, as the dump carries them (staged beside the code)
@@ -280,54 +370,142 @@ pub struct Title {
     /// where the ExeFS `icon` (an SMDH) sits, and its size
     icon: Option<(u64, u64)>,
     pub romfs: Option<RomFs>,
+    /// read through the decrypting source (its hashes verified at open)
+    encrypted: bool,
+    /// a token over the decrypted bytes, so changing keys/seed re-extracts `romfs/`
+    key_token: Option<String>,
 }
 
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, Error> {
-        Title::open(Blob::open(path.as_ref())?)
+        Title::load_with(path, &KeyBag::builtin()?)
+    }
+
+    pub fn load_with(path: impl AsRef<Path>, keys: &KeyBag) -> Result<Title, Error> {
+        Title::open_with(Blob::open(path.as_ref())?, keys)
+    }
+
+    pub fn load_with_seeddb(
+        path: impl AsRef<Path>,
+        keys: &KeyBag,
+        seeddb: Option<&SeedDb>,
+    ) -> Result<Title, Error> {
+        Title::open_with_seeddb(Blob::open(path.as_ref())?, keys, seeddb)
     }
 
     /// which of the three containers the blob holds, then its exe partition
     pub fn open(blob: Blob) -> Result<Title, Error> {
+        Title::open_with(blob, &KeyBag::builtin()?)
+    }
+
+    pub fn open_with(blob: Blob, keys: &KeyBag) -> Result<Title, Error> {
+        Title::open_with_seeddb(blob, keys, None)
+    }
+
+    pub fn open_with_seeddb(
+        blob: Blob,
+        keys: &KeyBag,
+        seeddb: Option<&SeedDb>,
+    ) -> Result<Title, Error> {
         // a cart image has the exe as its first partition, a .cia as its first content, a .cxi is just that partition
         let start = blob.read_at(0, 0x200)?;
         let ncch = match &start[0x100..0x104] {
             b"NCSD" => u32_at(&start, 0x120) as u64 * MEDIA_UNIT,
             b"NCCH" => 0,
             _ if u32_at(&start, 0) == CIA_HEADER_SIZE => {
-                cia_executable(&start, |offset, len| Ok(blob.read_at(offset, len as u64)?))?
+                let exe =
+                    cia_executable(&start, |offset, len| Ok(blob.read_at(offset, len as u64)?))?;
+                if exe.content_cbc {
+                    // the content layer hides the NCCH header; the source decrypts it
+                    let source = DecryptingSource::open_with_seeddb(&blob.path, keys, seeddb)
+                        .map_err(|error| open_error(error, true))?;
+                    if source.content0_offset() != exe.offset {
+                        return error(format!(
+                            "the .cia's content 0 is at 0x{:X} by the TMD but 0x{:X} by the reader",
+                            exe.offset,
+                            source.content0_offset()
+                        ));
+                    }
+                    if source.ncch().title_id() != exe.title_id {
+                        return error("the .cia's TMD title id does not match its content 0");
+                    }
+                    return Title::from_decrypted(source);
+                }
+                exe.offset
             }
             _ => return error("not a 3DS cartridge image, .cia or executable"),
         };
-        Title::from_ncch(blob, ncch)
+        Title::from_ncch_with_seeddb(blob, ncch, keys, seeddb)
     }
 
     /// the exe partition whose NCCH header sits at ncch in the blob, decrypted dumps only
     /// (what `open` runs after its detection, and what a bare `.app` content file goes through)
     pub fn from_ncch(blob: Blob, ncch: u64) -> Result<Title, Error> {
+        Title::from_ncch_with(blob, ncch, &KeyBag::builtin()?)
+    }
+
+    pub fn from_ncch_with(blob: Blob, ncch: u64, keys: &KeyBag) -> Result<Title, Error> {
+        Title::from_ncch_with_seeddb(blob, ncch, keys, None)
+    }
+
+    pub fn from_ncch_with_seeddb(
+        blob: Blob,
+        ncch: u64,
+        keys: &KeyBag,
+        seeddb: Option<&SeedDb>,
+    ) -> Result<Title, Error> {
         let header = blob.read_at(ncch, NCCH_HEADER_SIZE)?;
+        let magic = &header[0x100..0x104] == b"NCCH";
+        let no_crypto = header[0x18F] & 0x04 != 0;
+        let probed = magic && stored_exheader_hash(&header).is_some();
+        // the ExHeader hash is the probe: it matches only when the ExHeader is already plaintext
+        if magic && (no_crypto || exheader_matches(&blob, ncch, &header)?) {
+            return Title::from_source(Arc::new(blob), ncch, &header, false);
+        }
+        let source = match DecryptingSource::open_with_seeddb(&blob.path, keys, seeddb) {
+            Ok(source) => source,
+            Err(SourceError::UnknownContainer) if !magic => {
+                return error("the executable partition has no NCCH header");
+            }
+            Err(error) => return Err(open_error(error, probed)),
+        };
+        if source.content0_offset() != ncch {
+            return error(format!(
+                "the NCCH is at 0x{ncch:X} but the reader's content 0 is at 0x{:X}",
+                source.content0_offset()
+            ));
+        }
+        Title::from_decrypted(source)
+    }
+
+    /// the title behind a decrypting source whose hashes already verified at open
+    fn from_decrypted(source: DecryptingSource) -> Result<Title, Error> {
+        let ncch = source.content0_offset();
+        let header = *source.ncch_header();
+        Title::from_source(Arc::new(Decrypted { source }), ncch, &header, true)
+    }
+
+    /// the exe partition read through source, whose plaintext NCCH header is header
+    fn from_source(
+        source: Arc<dyn ReadAt>,
+        ncch: u64,
+        header: &[u8],
+        encrypted: bool,
+    ) -> Result<Title, Error> {
         if &header[0x100..0x104] != b"NCCH" {
             return error("the executable partition has no NCCH header");
         }
         let flags = &header[0x188..0x190];
-        // NoCrypto means it's readable as is
-        // w/o it, crypto method (flags[3]) other than 0 means one of the newer keys
-        // 0 is the original key (most games) or a dump decrypted w/ the flags left alone
-        // so that one only counts as encrypted when its ExeFS turns out unreadable, below
-        let no_crypto = flags[7] & 0x04 != 0;
-        if !no_crypto && flags[3] != 0 {
-            return error("the dump is encrypted, it has to be decrypted first");
-        }
-        let program_id = u64_at(&header, 0x118);
-        let exefs = ncch + u32_at(&header, 0x1A0) as u64 * MEDIA_UNIT;
-        let romfs_offset = ncch + u32_at(&header, 0x1B0) as u64 * MEDIA_UNIT;
-        let has_romfs = u32_at(&header, 0x1B4) != 0 && flags[7] & 0x02 == 0;
+        let program_id = u64_at(header, 0x118);
+        let exefs = ncch + u32_at(header, 0x1A0) as u64 * MEDIA_UNIT;
+        let romfs_offset = ncch + u32_at(header, 0x1B0) as u64 * MEDIA_UNIT;
+        let has_romfs = u32_at(header, 0x1B4) != 0 && flags[7] & 0x02 == 0;
 
-        let exheader_raw = blob.read_at(ncch + NCCH_HEADER_SIZE, 0x400)?;
+        let exheader_raw = source.read_at(ncch + NCCH_HEADER_SIZE, 0x400)?;
         let exheader = ExHeader::read(&exheader_raw);
 
         // ten files, a name, offset past the header and size each
-        let table = blob.read_at(exefs, EXEFS_HEADER_SIZE)?;
+        let table = source.read_at(exefs, EXEFS_HEADER_SIZE)?;
         let entry = |name: &str| {
             table
                 .as_chunks::<16>()
@@ -342,17 +520,56 @@ impl Title {
                     )
                 })
         };
-        let code = entry(".code").ok_or_else(|| {
-            Error(if no_crypto {
-                "the ExeFS has no .code".into()
-            } else {
-                "the dump is encrypted, it has to be decrypted first (the ExeFS has no .code)".into()
-            })
-        })?;
+        let code = entry(".code").ok_or_else(|| Error("the ExeFS has no .code".into()))?;
         let icon = entry("icon").or_else(|| entry(".icon"));
 
-        let romfs = if has_romfs { read_romfs(&blob, romfs_offset).ok() } else { None };
-        Ok(Title { blob, program_id, exheader, exheader_raw, code, icon, romfs })
+        let romfs = if has_romfs {
+            read_romfs(source.as_ref(), romfs_offset).ok()
+        } else {
+            None
+        };
+        let mut title = Title {
+            source,
+            program_id,
+            exheader,
+            exheader_raw,
+            code,
+            icon,
+            romfs,
+            encrypted,
+            key_token: None,
+        };
+        if encrypted {
+            title.key_token = Some(title.decryption_token());
+        }
+        Ok(title)
+    }
+
+    /// the reader this title was opened through (shared by `DumpFiles`, never re-opened)
+    pub fn source(&self) -> Arc<dyn ReadAt> {
+        Arc::clone(&self.source)
+    }
+
+    /// whether the dump was encrypted and read through the decrypting source
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
+    }
+
+    /// a token over the decrypted bytes for encrypted dumps (none for plaintext ones)
+    pub fn key_token(&self) -> Option<&str> {
+        self.key_token.as_deref()
+    }
+
+    fn decryption_token(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(&self.exheader_raw);
+        if let Some(romfs) = &self.romfs {
+            if let Ok(first) = self.read(romfs.data, 0x200) {
+                hasher.update(&first);
+            }
+        }
+        let digest = hasher.finalize();
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     pub fn program_id(&self) -> u64 {
@@ -360,7 +577,7 @@ impl Title {
     }
 
     fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
-        Ok(self.blob.read_at(offset, len as u64)?)
+        self.source.read_at(offset, len as u64)
     }
 
     /// the code, all three segments back to back, decompressed
@@ -388,9 +605,45 @@ impl Title {
     }
 }
 
+/// the stored ExHeader SHA-256, unless the header carries none
+fn stored_exheader_hash(header: &[u8]) -> Option<[u8; 32]> {
+    let stored: [u8; 32] = header[0x160..0x180].try_into().ok()?;
+    (stored != [0u8; 32]).then_some(stored)
+}
+
+/// whether the ExHeader is already plaintext: its bytes hash to the stored digest
+fn exheader_matches(source: &dyn ReadAt, ncch: u64, header: &[u8]) -> Result<bool, Error> {
+    let Some(expected) = stored_exheader_hash(header) else {
+        return Ok(false);
+    };
+    let exheader = source.read_at(ncch + NCCH_HEADER_SIZE, 0x400)?;
+    Ok(Sha256::digest(&exheader)[..] == expected)
+}
+
+/// an encrypted dump the built-in keys cannot open: the failing region, or the donor's line
+/// when there was no ExHeader digest to probe with
+fn open_error(error: SourceError, probed: bool) -> Error {
+    let line = |reason: String| {
+        if probed {
+            Error(format!(
+                "the built-in 3DS key set cannot decrypt this title ({reason})"
+            ))
+        } else {
+            Error(format!(
+                "the dump is encrypted, it has to be decrypted first ({reason})"
+            ))
+        }
+    };
+    match &error {
+        SourceError::HashMismatch { region, .. } => line(format!("{region} SHA-256 mismatch")),
+        SourceError::Key(_) => line(error.to_string()),
+        _ => Error(error.to_string()),
+    }
+}
+
 /// level 3 tables of the RomFS whose IVFC header sits at offset
-fn read_romfs(blob: &Blob, offset: u64) -> Result<RomFs, Error> {
-    let ivfc = blob.read_at(offset, 0x60)?;
+fn read_romfs(source: &dyn ReadAt, offset: u64) -> Result<RomFs, Error> {
+    let ivfc = source.read_at(offset, 0x60)?;
     if &ivfc[..4] != b"IVFC" {
         return error("the RomFS has no IVFC header");
     }
@@ -398,12 +651,15 @@ fn read_romfs(blob: &Blob, offset: u64) -> Result<RomFs, Error> {
     let master_hash = u32_at(&ivfc, 0x08) as u64;
     let block = 1u64 << u32_at(&ivfc, 0x0C + 2 * 0x18 + 0x10).min(31);
     let level3 = offset + (0x60 + master_hash).next_multiple_of(block);
-    let header = blob.read_at(level3, 0x28)?;
+    let header = source.read_at(level3, 0x28)?;
     if u32_at(&header, 0) != 0x28 {
         return error("the RomFS level 3 header is not 0x28 bytes");
     }
     let table = |at: usize| -> Result<Vec<u8>, Error> {
-        Ok(blob.read_at(level3 + u32_at(&header, at) as u64, u32_at(&header, at + 4) as u64)?)
+        source.read_at(
+            level3 + u32_at(&header, at) as u64,
+            u32_at(&header, at + 4) as u64,
+        )
     };
     Ok(RomFs {
         dirs: table(0x0C)?,
@@ -452,7 +708,9 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, Error> {
                 }
                 for _ in 0..length {
                     let from = cursor + distance;
-                    let byte = *out.get(from).ok_or(Error("a run reads past the end".into()))?;
+                    let byte = *out
+                        .get(from)
+                        .ok_or(Error("a run reads past the end".into()))?;
                     cursor -= 1;
                     out[cursor] = byte;
                 }
@@ -481,7 +739,8 @@ pub(crate) mod tests {
     /// writes a decrypted .cxi named after test and returns its path
     /// code is all text at 0x00100000, a RomFS holds files at their paths if there are any
     pub(crate) fn rom(test: &str, code: &[u8], files: &[(&str, &[u8])]) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("3dsrecomp-{test}-{}.cxi", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("3dsrecomp-{test}-{}.cxi", std::process::id()));
         std::fs::write(&path, rom_bytes(code, files)).unwrap();
         path
     }
@@ -492,7 +751,11 @@ pub(crate) mod tests {
     }
 
     /// the same .cxi with an ExeFS `.icon` (an SMDH) beside the `.code` when there is one
-    pub(crate) fn rom_bytes_icon(code: &[u8], files: &[(&str, &[u8])], icon: Option<&[u8]>) -> Vec<u8> {
+    pub(crate) fn rom_bytes_icon(
+        code: &[u8],
+        files: &[(&str, &[u8])],
+        icon: Option<&[u8]>,
+    ) -> Vec<u8> {
         // NCCH header (never encrypted), exheader after it, ExeFS at 0x600 w/ .code as its only file
         let mut out = vec![0; 0x800];
         put(&mut out, 0x100, b"NCCH");
@@ -500,8 +763,15 @@ pub(crate) mod tests {
         out[0x18F] = 0x04;
         put(&mut out, 0x1A0, &3u32.to_le_bytes());
         put(&mut out, 0x200, b"test");
-        let text = [0x0010_0000, code.len().div_ceil(0x1000) as u32, code.len() as u32];
+        let text = [
+            0x0010_0000,
+            code.len().div_ceil(0x1000) as u32,
+            code.len() as u32,
+        ];
         put(&mut out, 0x210, &text.map(u32::to_le_bytes).concat());
+        // the stored ExHeader digest, so the probe reads the fixture as plaintext even without NoCrypto
+        let exheader: [u8; 32] = Sha256::digest(&out[0x200..0x600]).into();
+        put(&mut out, 0x160, &exheader);
         put(&mut out, 0x600, b".code");
         put(&mut out, 0x60C, &(code.len() as u32).to_le_bytes());
         out.extend_from_slice(code);
@@ -515,9 +785,20 @@ pub(crate) mod tests {
             out.extend_from_slice(icon);
         }
         if !files.is_empty() {
-            let (at, romfs) = (out.len().next_multiple_of(MEDIA_UNIT as usize), romfs(files));
-            put(&mut out, 0x1B0, &((at as u64 / MEDIA_UNIT) as u32).to_le_bytes());
-            put(&mut out, 0x1B4, &((romfs.len() as u64).div_ceil(MEDIA_UNIT) as u32).to_le_bytes());
+            let (at, romfs) = (
+                out.len().next_multiple_of(MEDIA_UNIT as usize),
+                romfs(files),
+            );
+            put(
+                &mut out,
+                0x1B0,
+                &((at as u64 / MEDIA_UNIT) as u32).to_le_bytes(),
+            );
+            put(
+                &mut out,
+                0x1B4,
+                &((romfs.len() as u64).div_ceil(MEDIA_UNIT) as u32).to_le_bytes(),
+            );
             out.resize(at, 0);
             out.extend(romfs);
         }
@@ -533,7 +814,11 @@ pub(crate) mod tests {
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             let (mut parent, mut at) = (0, String::new());
             for part in folder.split('/').filter(|part| !part.is_empty()) {
-                at = if at.is_empty() { part.to_owned() } else { format!("{at}/{part}") };
+                at = if at.is_empty() {
+                    part.to_owned()
+                } else {
+                    format!("{at}/{part}")
+                };
                 parent = match dirs.iter().position(|(known, _)| *known == at) {
                     Some(index) => index,
                     None => {
@@ -544,8 +829,12 @@ pub(crate) mod tests {
             }
             leaves.push((parent, name, bytes));
         }
-        let utf16 = |name: &str| -> Vec<u8> { name.encode_utf16().flat_map(u16::to_le_bytes).collect() };
-        let dir_names: Vec<Vec<u8>> = dirs.iter().map(|(path, _)| utf16(path.rsplit('/').next().unwrap_or(""))).collect();
+        let utf16 =
+            |name: &str| -> Vec<u8> { name.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let dir_names: Vec<Vec<u8>> = dirs
+            .iter()
+            .map(|(path, _)| utf16(path.rsplit('/').next().unwrap_or("")))
+            .collect();
         let file_names: Vec<Vec<u8>> = leaves.iter().map(|(_, name, _)| utf16(name)).collect();
         // where each entry starts in its table
         let offsets = |names: &[Vec<u8>], header: usize| -> Vec<u32> {
@@ -564,11 +853,22 @@ pub(crate) mod tests {
 
         let mut dir_table = Vec::new();
         for (index, &(_, parent)) in dirs.iter().enumerate() {
-            let next = if index == 0 { None } else { (index + 1..dirs.len()).find(|&other| dirs[other].1 == parent) };
+            let next = if index == 0 {
+                None
+            } else {
+                (index + 1..dirs.len()).find(|&other| dirs[other].1 == parent)
+            };
             let child = (1..dirs.len()).find(|&other| dirs[other].1 == index);
             let file = (0..leaves.len()).find(|&other| leaves[other].0 == index);
             let name = &dir_names[index];
-            let words = [dir_at[parent], first(next, &dir_at), first(child, &dir_at), first(file, &file_at), NONE, name.len() as u32];
+            let words = [
+                dir_at[parent],
+                first(next, &dir_at),
+                first(child, &dir_at),
+                first(file, &file_at),
+                NONE,
+                name.len() as u32,
+            ];
             dir_table.extend(words.iter().flat_map(|word| word.to_le_bytes()));
             dir_table.extend_from_slice(name);
             dir_table.resize(dir_table.len().next_multiple_of(4), 0);
@@ -578,9 +878,21 @@ pub(crate) mod tests {
             data.resize(data.len().next_multiple_of(16), 0);
             let next = (index + 1..leaves.len()).find(|&other| leaves[other].0 == parent);
             let name = &file_names[index];
-            file_table.extend([dir_at[parent], first(next, &file_at)].iter().flat_map(|word| word.to_le_bytes()));
-            file_table.extend([data.len() as u64, bytes.len() as u64].iter().flat_map(|word| word.to_le_bytes()));
-            file_table.extend([NONE, name.len() as u32].iter().flat_map(|word| word.to_le_bytes()));
+            file_table.extend(
+                [dir_at[parent], first(next, &file_at)]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes()),
+            );
+            file_table.extend(
+                [data.len() as u64, bytes.len() as u64]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes()),
+            );
+            file_table.extend(
+                [NONE, name.len() as u32]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes()),
+            );
             file_table.extend_from_slice(name);
             file_table.resize(file_table.len().next_multiple_of(4), 0);
             data.extend_from_slice(bytes);
@@ -593,7 +905,18 @@ pub(crate) mod tests {
         out[0x4C] = 4;
         let (dirs_at, files_at) = (0x28, 0x28 + dir_table.len());
         let data_at = (files_at + file_table.len()).next_multiple_of(16);
-        let header = [0x28, dirs_at, 0, dirs_at, dir_table.len(), files_at, 0, files_at, file_table.len(), data_at];
+        let header = [
+            0x28,
+            dirs_at,
+            0,
+            dirs_at,
+            dir_table.len(),
+            files_at,
+            0,
+            files_at,
+            file_table.len(),
+            data_at,
+        ];
         out.extend(header.iter().flat_map(|&word| (word as u32).to_le_bytes()));
         out.extend(dir_table);
         out.extend(file_table);
@@ -604,9 +927,8 @@ pub(crate) mod tests {
 
     /// a tiny SMDH: one title (short, long, publisher, UTF-16) and a 48x48 RGB565 icon of one colour
     pub(crate) fn smdh(short: &str, long: &str, publisher: &str, pixel: u16) -> Vec<u8> {
-        let utf16 = |text: &str| -> Vec<u8> {
-            text.encode_utf16().flat_map(u16::to_le_bytes).collect()
-        };
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
         let mut out = vec![0u8; 0x36C0];
         put(&mut out, 0, b"SMDH");
         put(&mut out, 0x10, &utf16(short));
@@ -622,12 +944,13 @@ pub(crate) mod tests {
     #[test]
     fn the_exefs_icon_reads_back() {
         let icon = smdh("Fixture", "Fixture Long", "nxrs", 0xF800);
-        let path = std::env::temp_dir().join(format!(
-            "3dsrecomp-icon-fixture-{}.cxi",
-            std::process::id()
-        ));
-        std::fs::write(&path, rom_bytes_icon(&[1, 2, 3, 4], &[("static.crs", b"crs")], Some(&icon)))
-            .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("3dsrecomp-icon-fixture-{}.cxi", std::process::id()));
+        std::fs::write(
+            &path,
+            rom_bytes_icon(&[1, 2, 3, 4], &[("static.crs", b"crs")], Some(&icon)),
+        )
+        .unwrap();
         let title = Title::load(&path).unwrap();
         assert_eq!(title.icon().unwrap(), icon);
         assert_eq!(title.code().unwrap(), [1, 2, 3, 4]);
@@ -645,7 +968,15 @@ pub(crate) mod tests {
     /// the fixture reads back as the title it describes
     #[test]
     fn a_title_made_for_tests_reads_back() {
-        let path = rom("fixture", &[1, 2, 3, 4], &[("static.crs", b"crs"), ("cro/Battle.cro", b"battle"), ("cro/Field.cro", b"field")]);
+        let path = rom(
+            "fixture",
+            &[1, 2, 3, 4],
+            &[
+                ("static.crs", b"crs"),
+                ("cro/Battle.cro", b"battle"),
+                ("cro/Field.cro", b"field"),
+            ],
+        );
         let title = Title::load(&path).unwrap();
         assert_eq!(title.program_id(), PROGRAM_ID);
         assert_eq!(title.code().unwrap(), [1, 2, 3, 4]);
@@ -662,24 +993,71 @@ pub(crate) mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// a dump encrypted w/ the original key (method 0, no NoCrypto) says so, and one decrypted w/o fixing its flags still loads
+    /// the ExHeader hash is the probe: a dump decrypted w/o fixing its flags still loads, an
+    /// ExeFS whose table is unreadable is told straight, and a real encrypted dump names the keys
     #[test]
-    fn an_encrypted_dump_says_so() {
-        let path = rom("encrypted", &[1, 2, 3, 4], &[]);
+    fn the_exheader_hash_decides_plaintext() {
+        let path = rom("flags-left", &[1, 2, 3, 4], &[]);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[0x18F] = 0;
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(Title::load(&path).unwrap().code().unwrap(), [1, 2, 3, 4]);
-        // the ExeFS as encryption leaves it, garbage where the names were
-        put(&mut bytes, 0x600, &[0x8F, 0x13, 0xA2, 0x07, 0x51, 0xE4, 0x3C, 0x90]);
+        // the ExeFS as a botched decryption leaves it, garbage where the names were
+        put(
+            &mut bytes,
+            0x600,
+            &[0x8F, 0x13, 0xA2, 0x07, 0x51, 0xE4, 0x3C, 0x90],
+        );
         std::fs::write(&path, &bytes).unwrap();
-        let message = Title::load(&path).err().unwrap().to_string();
-        assert!(message.starts_with("the dump is encrypted"), "{message}");
-        // decrypted and flagged, but no .code, gets told straight
-        bytes[0x18F] = 0x04;
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(Title::load(&path).err().unwrap().to_string(), "the ExeFS has no .code");
+        assert_eq!(
+            Title::load(&path).err().unwrap().to_string(),
+            "the ExeFS has no .code"
+        );
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// an encrypted `.cxi` reads with the synthetic keys, and the built-in or a wrong key bag
+    /// is refused by name
+    #[test]
+    fn an_encrypted_cxi_names_the_keys() {
+        let fixture = crate::testfix::build(&[1, 2, 3, 4], &[("static.crs", b"crs")], None);
+        let path = crate::testfix::Temp::new("encrypted-cxi", &fixture.cxi);
+        let title = Title::load_with(path.path(), &fixture.keys).unwrap();
+        assert!(title.is_encrypted());
+        assert!(title.key_token().is_some());
+        assert_eq!(title.code().unwrap(), [1, 2, 3, 4]);
+        let romfs = title.romfs.as_ref().unwrap();
+        let file = romfs.lookup("static.crs").unwrap();
+        assert_eq!(
+            title.read_romfs(&file, 0, file.data_size as usize).unwrap(),
+            b"crs"
+        );
+        drop(title);
+
+        let builtin = Title::load(path.path()).err().unwrap().to_string();
+        assert_eq!(
+            builtin,
+            "the built-in 3DS key set cannot decrypt this title (ExHeader SHA-256 mismatch)"
+        );
+        let wrong = Title::load_with(path.path(), &crate::testfix::cia::wrong_primary_keys());
+        let wrong = wrong.err().unwrap().to_string();
+        assert_eq!(wrong, builtin);
+    }
+
+    /// an encrypted `.cxi` with no stored ExHeader digest has nothing to probe: the donor refusal
+    /// line is kept
+    #[test]
+    fn a_dump_without_a_stored_exheader_digest_keeps_the_donor_line() {
+        let fixture = crate::testfix::build(&[1, 2, 3, 4], &[], None);
+        let mut bytes = fixture.cxi.clone();
+        bytes[0x160..0x180].fill(0);
+        let path = crate::testfix::Temp::new("no-probe", &bytes);
+        let message = Title::load(path.path()).err().unwrap().to_string();
+        assert!(
+            message.starts_with("the dump is encrypted, it has to be decrypted first"),
+            "{message}"
+        );
+        assert!(message.contains("ExHeader SHA-256 mismatch"), "{message}");
     }
 
     /// a literal and a run, the tiniest stream that hits both
