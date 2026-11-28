@@ -30,7 +30,8 @@ Rules (owner, 2026-11-28):
 | M2 | MKW pop-in during races | owner | open: objects drawn in exactly one present (`20261128-112438-base-span`, `-120448-fix-span3`); P1/P2 measured 0; P3 race fixed, visible share unproven | MKW-TEXLIFE, MKW-FLICK running |
 | M3 | MKW missing textures, broken character screen | owner | fixed, not verified by owner since MKW-RENDER | MKW-RENDER |
 | M4 | MKW near-black roadside shrubs/cacti | seen | fixed, not verified by owner (lead compared `63-pop` before/after) | MKW-SHRUB2 |
-| M5 | MKW FSWZADD codes 1/2 swapped (37 programs) | suspected (audit; mkw-recomp `1bd32ff`) | in progress, no game runs | SM86-FIX (narrowed to this item) |
+| M5 | MKW FSWZADD codes 1/2 swapped (37 programs) | suspected (audit; mkw-recomp `1bd32ff`) | fixed in source, not verified: wrong only for mask `0xeb` (17 particle programs, sign cancels in `\|ddx\|+\|ddy\|`, no visible change expected); translator tool not rebuilt yet (waits for no wave on a title); upstream's fix negates `0x66`/`0x5a` | SM86-FIX merged |
+| M7 | CI/release translator pin `e4b0d9b` differs from the local tool's `7ebb76ed` (10,343 of 11,609 MKW modules translate differently) | seen (SM86-FIX) | open: owner's call; recommendation move CI to `7ebb76ed` | SM86-FIX |
 | M6 | MKW peak memory 17.7 -> 18.5 GB after MKW-SHRUB2 | seen (run numbers) | open, untraced | with M1 |
 | S1 | `commit_rw` vs lazy write-back stale read | suspected (audit) | parked: untested work on branch `commitrw` `200175e` | COMMIT-RW stopped by owner |
 | S2 | Shadow sampler on colour texture, exit before barrier, NaN saturation, point size | suspected (audit) | parked | MKW-AUDIT |
