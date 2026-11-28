@@ -2363,7 +2363,7 @@ impl Gpu {
                         .get(s)
                         .is_some_and(|im| im.gpu_owned && tex_identity(&im.tex) == key)
                 })?;
-            if (super::gate::all() || super::gate::takeovers_gated()) && !super::gate::pass(true) {
+            if super::gate::all() && !super::gate::pass(true) {
                 refused.set(true);
                 return None;
             }

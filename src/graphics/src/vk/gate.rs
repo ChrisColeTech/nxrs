@@ -180,13 +180,6 @@ pub fn all() -> bool {
     *ON.get_or_init(|| std::env::var("NXGFX_TRANSLATE_GATE").as_deref() == Ok("all"))
 }
 
-/// `NXGFX_GATE_TAKEOVER=1` (diagnosis, OOT-FLASH2): an image taken over by a new texture object counts as a change of
-/// shared state that only the frontier makes (as in the reference mode), nothing else does.
-pub fn takeovers_gated() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NXGFX_GATE_TAKEOVER").as_deref() == Ok("1"))
-}
-
 /// Whether this thread is translating a segment of a parallel run.
 pub fn parallel() -> bool {
     CTX.with(|c| !c.get().0.is_null())
