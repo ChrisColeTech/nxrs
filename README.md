@@ -23,7 +23,8 @@
 </p>
 
 > [!IMPORTANT]
-> No games, keys or firmware are included. Use your own legally obtained dumps and keys.
+> No games or firmware are included. Use your own legally obtained dumps. Switch titles need your own
+> `prod.keys`; encrypted 3DS dumps are read with the built-in retail key set, which a key file can replace.
 
 ## Key features
 

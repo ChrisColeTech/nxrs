@@ -26,8 +26,14 @@ pub mod image;
 pub mod natives;
 pub mod overrides;
 pub mod rom;
+#[cfg(test)]
+mod testfix;
 mod thumb;
 pub mod title;
+
+/// the 3DS crypto crate the engine hook reads encrypted dumps through (the CLI loads key
+/// files with it too, so `nxrs-cli` needs no direct dependency)
+pub use cia3ds;
 
 use discover::Program;
 use rom::{DirEntry, Error, FileEntry, RomFs, Title};

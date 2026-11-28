@@ -2651,7 +2651,9 @@ dependencies = [
 name = "translator3ds"
 version = "0.1.0"
 dependencies = [
+ "cia3ds",
  "libc",
+ "sha2",
  "translator",
 ]
 

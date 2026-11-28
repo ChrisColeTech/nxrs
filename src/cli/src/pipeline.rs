@@ -31,6 +31,8 @@ pub struct BuildArgs {
     pub jobs: usize,
     pub update: UpdateChoice,
     pub keys: Option<PathBuf>,
+    /// `--3ds-keys`: aes_keys.txt or boot9.bin replacing the built-in 3DS retail key set
+    pub keys_3ds: Option<PathBuf>,
     /// `--cc`: used only when it names a clang
     pub cc: Option<String>,
     /// generate the C and stage the data folder, compile nothing
@@ -815,6 +817,86 @@ fn head_of(input: &Path, len: usize) -> Result<Vec<u8>> {
     Ok(head)
 }
 
+/// the 3DS key bag: `--3ds-keys`, then `NXRS_3DS_KEYS`, then the built-in retail set. The
+/// label is what the build log names it by. A file with no 3DS key markers is a Switch
+/// `prod.keys` by mistake: it is ignored with a warning and the built-in set stays in effect.
+fn three_ds_keys(
+    a: &BuildArgs,
+    out: &Out,
+) -> Result<(
+    translator3ds::cia3ds::KeyBag,
+    String,
+    Option<translator3ds::cia3ds::seeddb::SeedDb>,
+)> {
+    let path = a
+        .keys_3ds
+        .clone()
+        .or_else(|| std::env::var_os("NXRS_3DS_KEYS").map(PathBuf::from));
+    let (keys, label) = match path {
+        Some(path) => match read_3ds_keys(&path)? {
+            Some(keys) => (keys, path.display().to_string()),
+            None => {
+                out.say(&format!(
+                    "nxrs-build: ignored --3ds-keys {} (no 3DS key markers; using the built-in 3DS keys)",
+                    path.display()
+                ));
+                (builtin_3ds_keys()?, "builtin".to_string())
+            }
+        },
+        None => (builtin_3ds_keys()?, "builtin".to_string()),
+    };
+    Ok((keys, label, three_ds_seeddb()?))
+}
+
+fn builtin_3ds_keys() -> Result<translator3ds::cia3ds::KeyBag> {
+    translator3ds::cia3ds::KeyBag::builtin()
+        .map_err(|e| anyhow!("the built-in 3DS keys could not be read: {e}"))
+}
+
+/// an `aes_keys.txt` (community format) or a `boot9.bin`; `None` for a file with neither's markers
+fn read_3ds_keys(path: &Path) -> Result<Option<translator3ds::cia3ds::KeyBag>> {
+    use translator3ds::cia3ds::keys::{parse_aes_keys, parse_boot9, BOOT9_MIN_LEN};
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading 3DS keys {}", path.display()))?;
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if text.contains(":AES")
+            || text.contains("slot0x")
+            || text.contains("generatorConstant")
+            || text.contains("common0")
+        {
+            return Ok(Some(parse_aes_keys(text)?));
+        }
+    }
+    if bytes.len() >= BOOT9_MIN_LEN {
+        return Ok(Some(parse_boot9(&bytes)?));
+    }
+    Ok(None)
+}
+
+/// `NXRS_3DS_SEEDDB`, else the launcher keys folder's `seeddb.bin`; absent is fine
+fn three_ds_seeddb() -> Result<Option<translator3ds::cia3ds::seeddb::SeedDb>> {
+    let explicit = std::env::var_os("NXRS_3DS_SEEDDB").map(PathBuf::from);
+    let path = match &explicit {
+        Some(path) => path.clone(),
+        None => match std::env::var_os("LOCALAPPDATA") {
+            Some(base) => PathBuf::from(base)
+                .join("nxrs")
+                .join("keys")
+                .join("seeddb.bin"),
+            None => return Ok(None),
+        },
+    };
+    if !path.is_file() {
+        if explicit.is_some() {
+            bail!("the 3DS seeddb {} does not exist", path.display());
+        }
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("reading the 3DS seeddb {}", path.display()))?;
+    Ok(Some(translator3ds::cia3ds::seeddb::SeedDb::parse(&bytes)?))
+}
+
 /// the data file the 3DS runtime's interpreter writes its interpreted addresses to (3DS-W2);
 /// this build reads them back as function starts when a previous run left them
 const HINTS_FILE: &str = "discovered.tsv";
@@ -826,7 +908,9 @@ const HINTS_FILE: &str = "discovered.tsv";
 fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     let mut timings = vec![];
     if a.web {
-        bail!("the 3DS web lane is a later wave (3DS-W7): build this title with --no-build for now");
+        bail!(
+            "the 3DS web lane is a later wave (3DS-W7): build this title with --no-build for now"
+        );
     }
     if a.interp_only {
         bail!("--interp-only is the Switch interpreter's diagnostic; the 3DS one is a later wave (3DS-W2)");
@@ -837,13 +921,17 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     if a.chunk.is_some() {
         out.say("nxrs-build: ignored (--chunk: the 3DS translator sizes its chunks itself)");
     }
-    out.say("nxrs - use your own copy of the game. No games or keys included.");
+    out.say("nxrs - use your own copy of the game. No games included; Switch titles need your own prod.keys. Encrypted 3DS dumps are read with the built-in keys.");
     if let Some(i) = &a.ignored {
         out.say(i);
     }
     out.progress("open", 0, 0);
-    let game = translator3ds::title::open(&a.input)
+    let (keys, keys_label, seeddb) = three_ds_keys(a, out)?;
+    let game = translator3ds::title::open_with_seeddb(&a.input, &keys, seeddb.as_ref())
         .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+    if game.title.is_encrypted() {
+        out.say(&format!("3DS keys: {keys_label}"));
+    }
     let mods = translator3ds::Mods::default();
     // module lines: the exe and every CRO the RomFS carries, where each runs and how big it is
     let programs = translator3ds::programs(&game.title, mods)
@@ -1000,7 +1088,7 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     } else {
         Some(cc::find_clang(a.cc.as_deref())?)
     };
-    out.say("nxrs - use your own copy of the game. No games or keys included.");
+    out.say("nxrs - use your own copy of the game. No games included; Switch titles need your own prod.keys. Encrypted 3DS dumps are read with the built-in keys.");
     if let Some(i) = &a.ignored {
         out.say(i);
     }
@@ -1606,6 +1694,40 @@ mod tests {
         n[0x20..0x30].fill(0);
         n[0x20..0x24].copy_from_slice(b"Game");
         assert_eq!(npdm_name(&n).as_deref(), Some("Game"));
+    }
+
+    /// `--3ds-keys` overrides the built-in set; a Switch `prod.keys` has no 3DS markers and is
+    /// ignored with the built-in set staying in effect
+    #[test]
+    fn three_ds_keys_use_the_override_and_ignore_a_switch_key_file() {
+        let out = Out::new(true, false);
+        let dir = std::env::temp_dir().join(format!("nxrs-3ds-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let keys_path = dir.join("aes_keys.txt");
+        std::fs::write(
+            &keys_path,
+            ":AES\nslot0x2CKeyX=00112233445566778899aabbccddeeff\n",
+        )
+        .unwrap();
+        let a = BuildArgs {
+            keys_3ds: Some(keys_path.clone()),
+            ..BuildArgs::default()
+        };
+        let (keys, label, _) = three_ds_keys(&a, &out).unwrap();
+        assert_eq!(label, keys_path.display().to_string());
+        assert!(keys.key_x(0x2C).is_some());
+
+        let prod = dir.join("prod.keys");
+        std::fs::write(&prod, "master_key_00 = 00112233445566778899aabbccddeeff\n").unwrap();
+        let a = BuildArgs {
+            keys_3ds: Some(prod),
+            ..BuildArgs::default()
+        };
+        let (_, label, _) = three_ds_keys(&a, &out).unwrap();
+        assert_eq!(label, "builtin");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// the 3DS family is detected by magic before the Switch package reader sees the bytes, and
