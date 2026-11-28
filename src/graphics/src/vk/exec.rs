@@ -3883,6 +3883,16 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
     let want = target_of(ty);
     let probe = storage && storage_probe_due(id);
     if g.tables.placeholder_at(id) {
+        // the slot's image went (`image.rs` `scrub_slots`): counted and logged as the stand-in it binds (MKW-TEXLIFE)
+        super::image::texlife::PLACEHOLDER_STAND_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_stand_in(id, want, storage, || match g.tables.tex_at(id) {
+            Some((serial, _)) => format!(
+                "its slot names texture ser{serial}, whose image went (a placeholder: {}){}",
+                g.images.lock().unwrap().whereabouts(serial),
+                super::image::textrace::dump(serial)
+            ),
+            None => "a placeholder with nothing registered".to_string(),
+        });
         return dummy_view(g, sub, want, storage);
     }
     g.materialize(id);
@@ -4040,33 +4050,37 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
     if probe {
         crate::vklog!("storage probe ID {id}: ZERO storage stand-in, writes do not reach the registered texture");
     }
-    {
-        // each ID logged at most once every 600 frames, with what its slot holds (no registration, or a texture whose
-        // image is gone: Mario Kart 8 Deluxe's black stretches are a tone-mapping input bound as the stand-in)
-        static LAST: std::sync::Mutex<Option<std::collections::HashMap<i32, u64>>> =
-            std::sync::Mutex::new(None);
-        let f = super::present::frames();
-        let mut l = LAST.lock().unwrap();
-        let m = l.get_or_insert_with(Default::default);
-        let due = m.get(&id).is_none_or(|&at| f >= at + 600 || super::image::textrace::on() && at != f);
-        if due && m.len() < 4096 {
-            m.insert(id, f);
-            let what = match g.tables.tex_at(id) {
-                Some((serial, _)) => format!(
-                    "its slot names texture ser{serial}, which has no image now ({}){}",
-                    g.images.lock().unwrap().whereabouts(serial),
-                    super::image::textrace::dump(serial)
-                ),
-                None => "nothing is registered there".to_string(),
-            };
-            crate::vklog!(
-                "texture ID {id} (target {want}{}) at frame {f}: {what}: a zero stand-in is bound",
-                if storage { ", image" } else { "" }
-            );
-            super::shot::fault::note("stand-in", &format!("texture ID {id} (target {want}) at frame {f}: {what}"));
-        }
-    }
+    note_stand_in(id, want, storage, || match g.tables.tex_at(id) {
+        Some((serial, _)) => format!(
+            "its slot names texture ser{serial}, which has no image now ({}){}",
+            g.images.lock().unwrap().whereabouts(serial),
+            super::image::textrace::dump(serial)
+        ),
+        None => "nothing is registered there".to_string(),
+    });
     dummy_view(g, sub, want, storage)
+}
+
+/// A bound use of texture ID `id` that binds the zero stand-in: logged (the harness counts these lines) and noted for a
+/// fault capture, each ID at most once every 600 frames, with what its slot holds (no registration, or a texture whose
+/// image is gone: Mario Kart 8 Deluxe's black stretches are a tone-mapping input bound as the stand-in).
+fn note_stand_in(id: i32, want: i32, storage: bool, what: impl FnOnce() -> String) {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<i32, u64>>> =
+        std::sync::Mutex::new(None);
+    let f = super::present::frames();
+    let mut l = LAST.lock().unwrap();
+    let m = l.get_or_insert_with(Default::default);
+    let due = m.get(&id).is_none_or(|&at| f >= at + 600 || super::image::textrace::on() && at != f);
+    if due && m.len() < 4096 {
+        m.insert(id, f);
+        drop(l);
+        let what = what();
+        crate::vklog!(
+            "texture ID {id} (target {want}{}) at frame {f}: {what}: a zero stand-in is bound",
+            if storage { ", image" } else { "" }
+        );
+        super::shot::fault::note("stand-in", &format!("texture ID {id} (target {want}) at frame {f}: {what}"));
+    }
 }
 
 /// 1x1 zero images standing in for unbound textures, one per view type.
