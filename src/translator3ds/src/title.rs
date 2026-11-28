@@ -110,7 +110,7 @@ impl std::fmt::Display for DsKind {
 /// the dump's RomFS as the Switch-side machinery reads it: the 3DS tables walked into
 /// (path, size, id) triples, each file's bytes read from the shared reader on demand
 struct DumpFiles {
-    /// the reader the title was opened through (an override keybag's source, never re-opened)
+    /// the reader the title was opened through (a test key bag's source, never re-opened)
     source: Arc<dyn rom::ReadAt>,
     /// where the RomFS file data starts in the dump
     data: u64,
@@ -351,7 +351,10 @@ mod tests {
         assert_eq!(opened.title.code().unwrap(), code);
         drop(opened);
         let message = open(&path).err().unwrap().to_string();
-        assert!(message.contains("--3ds-keys"), "{message}");
+        assert!(
+            message.contains("the built-in 3DS key set cannot decrypt this title"),
+            "{message}"
+        );
 
         // content 0 behind the ticket's CBC layer
         let mut cbc = crate::testfix::cia::build(crate::testfix::cia::Options {
@@ -538,10 +541,10 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
     }
 
-    /// an encrypted .cia stages with the override key bag: DumpFiles reuses the opened source
+    /// an encrypted .cia stages with an in-memory test key bag: DumpFiles reuses the opened source
     /// (a second open with the built-in keys would refuse), and romfs.source carries the key token
     #[test]
-    fn an_encrypted_cia_stages_with_the_override_keys() {
+    fn an_encrypted_cia_stages_with_a_test_key_bag() {
         use crate::rom::tests::smdh;
 
         let icon = smdh("Encrypted", "Encrypted Long", "nxrs", 0x07E0);

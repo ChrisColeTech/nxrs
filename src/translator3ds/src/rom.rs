@@ -418,7 +418,7 @@ impl Title {
                 if exe.content_cbc {
                     // the content layer hides the NCCH header; the source decrypts it
                     let source = DecryptingSource::open_with_seeddb(&blob.path, keys, seeddb)
-                        .map_err(open_error)?;
+                        .map_err(|error| open_error(error, true))?;
                     if source.content0_offset() != exe.offset {
                         return error(format!(
                             "the .cia's content 0 is at 0x{:X} by the TMD but 0x{:X} by the reader",
@@ -457,6 +457,7 @@ impl Title {
         let header = blob.read_at(ncch, NCCH_HEADER_SIZE)?;
         let magic = &header[0x100..0x104] == b"NCCH";
         let no_crypto = header[0x18F] & 0x04 != 0;
+        let probed = magic && stored_exheader_hash(&header).is_some();
         // the ExHeader hash is the probe: it matches only when the ExHeader is already plaintext
         if magic && (no_crypto || exheader_matches(&blob, ncch, &header)?) {
             return Title::from_source(Arc::new(blob), ncch, &header, false);
@@ -466,7 +467,7 @@ impl Title {
             Err(SourceError::UnknownContainer) if !magic => {
                 return error("the executable partition has no NCCH header");
             }
-            Err(error) => return Err(open_error(error)),
+            Err(error) => return Err(open_error(error, probed)),
         };
         if source.content0_offset() != ncch {
             return error(format!(
@@ -619,16 +620,22 @@ fn exheader_matches(source: &dyn ReadAt, ncch: u64, header: &[u8]) -> Result<boo
     Ok(Sha256::digest(&exheader)[..] == expected)
 }
 
-/// an encrypted dump the keys cannot open: the donor's line, which hash failed, and the key flag
-fn open_error(error: SourceError) -> Error {
+/// an encrypted dump the built-in keys cannot open: the failing region, or the donor's line
+/// when there was no ExHeader digest to probe with
+fn open_error(error: SourceError, probed: bool) -> Error {
     let line = |reason: String| {
-        Error(format!(
-            "the dump is encrypted, it has to be decrypted first; the 3DS keys cannot decrypt this \
-             title ({reason}); pass --3ds-keys <aes_keys.txt|boot9.bin> or set NXRS_3DS_KEYS"
-        ))
+        if probed {
+            Error(format!(
+                "the built-in 3DS key set cannot decrypt this title ({reason})"
+            ))
+        } else {
+            Error(format!(
+                "the dump is encrypted, it has to be decrypted first ({reason})"
+            ))
+        }
     };
     match &error {
-        SourceError::HashMismatch { region, .. } => line(format!("{region} hash mismatch")),
+        SourceError::HashMismatch { region, .. } => line(format!("{region} SHA-256 mismatch")),
         SourceError::Key(_) => line(error.to_string()),
         _ => Error(error.to_string()),
     }
@@ -1028,12 +1035,13 @@ pub(crate) mod tests {
         drop(title);
 
         let builtin = Title::load(path.path()).err().unwrap().to_string();
-        assert!(builtin.starts_with("the dump is encrypted"), "{builtin}");
-        assert!(builtin.contains("--3ds-keys"), "{builtin}");
-        assert!(builtin.contains("NXRS_3DS_KEYS"), "{builtin}");
+        assert_eq!(
+            builtin,
+            "the built-in 3DS key set cannot decrypt this title (ExHeader SHA-256 mismatch)"
+        );
         let wrong = Title::load_with(path.path(), &crate::testfix::cia::wrong_primary_keys());
         let wrong = wrong.err().unwrap().to_string();
-        assert!(wrong.contains("--3ds-keys"), "{wrong}");
+        assert_eq!(wrong, builtin);
     }
 
     /// a literal and a run, the tiniest stream that hits both

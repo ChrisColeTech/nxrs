@@ -149,9 +149,8 @@ impl fmt::Display for SourceError {
                 computed,
             } => write!(
                 f,
-                "the {region} SHA-256 does not verify (stored {}, computed {}); the dump is \
-                 encrypted with a different 3DS key set (pass --3ds-keys <aes_keys.txt|boot9.bin>) \
-                 or is damaged",
+                "the built-in 3DS key set cannot decrypt this title ({region} SHA-256 mismatch: \
+                 stored {}, computed {}); the dump is damaged or was made with a different key set",
                 hex32(expected),
                 hex32(computed)
             ),

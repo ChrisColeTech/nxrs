@@ -130,12 +130,12 @@ or encrypted. Translated and staged with `--no-build`: `<buildDir>\<name>_data\`
 ExeFS `.icon`: SMDH icons + titles; the launcher decodes the 48x48 icon for the card) and
 `romfs.source` (line 1 the dump, `marker romfs.ds`, then the `extracted` / `stamp` rows as for Switch;
 an encrypted dump adds a `keys` row). Decrypted dumps need no keys; an encrypted dump is decrypted by the
-engine with the built-in retail 3DS key set. A key file replaces it with `--3ds-keys <aes_keys.txt|boot9.bin>`
-or `NXRS_3DS_KEYS`, and a seed-crypto title reads `NXRS_3DS_SEEDDB` (else `<data>\keys\seeddb.bin`).
-`--keys` remains the Switch `prod.keys` and is never read as a 3DS key file. A dump the keys cannot open is
-refused by name (`the 3DS keys cannot decrypt this title ...; pass --3ds-keys ...`). Without `--no-build`
-the build says the 3DS engine runtime is not built yet (translate-only waves) and exits 1 — no `.exe`, no
-`<name>_code.dll`.
+engine with the built-in retail 3DS key set. There is no key-file override: `--keys` remains the Switch
+`prod.keys` and is never read as a 3DS key source. A seed-crypto title reads a per-title seed from
+`NXRS_3DS_SEEDDB` (else `<data>\keys\seeddb.bin`); seeds are not keys and do not replace the built-in set.
+A dump the built-in set cannot open is refused by name (`the built-in 3DS key set cannot decrypt this
+title (... SHA-256 mismatch)`). Without `--no-build` the build says the 3DS engine runtime is not built
+yet (translate-only waves) and exits 1 — no `.exe`, no `<name>_code.dll`.
 | Build > Web | the same with `--outdir <webDir>`, then `--shaders-from <buildDir>\<name>_data` (when the game has a build folder) and `--target web` last (`model::args::build_web`); below |
 | Update probe | `update-info --game <source> [--keys <prod.keys>] <pkg>...` |
 | DLC | `dlc sync --datadir <buildDir>\<name>_data [--keys <prod.keys>] [<pkg>...]` (Play, Install DLC, Remove, after a build) |
