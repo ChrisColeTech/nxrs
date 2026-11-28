@@ -9,6 +9,7 @@ pub mod interp;
 pub mod light;
 pub mod pica;
 pub mod tev;
+pub mod transfer;
 
 /// the vec4 offsets inside a uniform block
 pub const UNIFORM_INTS: u32 = 96;

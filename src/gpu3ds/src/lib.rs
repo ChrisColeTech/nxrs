@@ -260,7 +260,7 @@ pub fn profile_line(a: &Profile, b: &Profile) -> String {
         .collect();
     let asm = |i: usize| ms(a.assemble_us[i], b.assemble_us[i]);
     format!(
-        "lists {} ({:.1} ms; assembly {:.1} ms: vertices {:.1}, textures {:.1}, geometry {:.1}), passes {} (draws {}; keep {} clear {} upload {} {:.1} ms; record {:.1} ms, pipelines {:.1} ms), submits {}, waits {} ({:.1} ms), read-backs {} ({} KB, {:.1} ms: {}), transfers+copies {} ({:.1} ms), sets {} new {} reused",
+        "lists {} ({:.1} ms; assembly {:.1} ms: vertices {:.1}, textures {:.1}, geometry {:.1}), passes {} (draws {}; keep {} clear {} upload {} {:.1} ms; record {:.1} ms, pipelines {:.1} ms), submits {}, waits {} ({:.1} ms), read-backs {} ({} KB, {:.1} ms: {}), transfers+copies {} ({:.1} ms; on the GPU {}), sets {} new {} reused, cpu-vertex draws {}",
         b.lists - a.lists,
         ms(a.list_us, b.list_us),
         asm(0),
@@ -284,8 +284,10 @@ pub fn profile_line(a: &Profile, b: &Profile) -> String {
         if why.is_empty() { "-".to_owned() } else { why.join(", ") },
         b.transfers - a.transfers,
         ms(a.transfer_us, b.transfer_us),
+        y.gpu_transfers - x.gpu_transfers,
         y.sets_written - x.sets_written,
-        y.sets_reused - x.sets_reused
+        y.sets_reused - x.sets_reused,
+        y.cpu_vertex_draws - x.cpu_vertex_draws
     )
 }
 
@@ -540,6 +542,14 @@ impl Gpu {
         let mut inner = self.inner.lock().unwrap();
         let began = std::time::Instant::now();
         let ((is, ie), (os, oe)) = (t.input_range(), t.output_range());
+        // 3DS-W5e: a transfer out of a resident target runs on the GPU (no read-back, no CPU loop)
+        if inner.vk.as_mut().is_some_and(|vk| vk.display_transfer_on_gpu(guest, t)) {
+            inner.transfers += 1;
+            inner.profile.transfers += 1;
+            inner.profile.transfer_us += began.elapsed().as_micros() as u64;
+            inner.drain_vk();
+            return Irq::Ppf;
+        }
         if let Some(vk) = inner.vk.as_mut() {
             vk.flush(guest);
             vk.sync_read(guest, is, ie, vk::WHY_TRANSFER);
