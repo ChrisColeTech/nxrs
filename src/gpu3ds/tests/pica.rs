@@ -228,6 +228,8 @@ fn tev_modulate_texture_with_vertex_colour_and_alpha_test() {
         tex2_uses_tc1: false,
         tex0_type: 0,
         alpha_test: Some(6),
+        lighting: None,
+        fog: None,
     };
     let glsl = tev::fragment_glsl(&key);
     assert!(glsl.contains("tex0.rgb * v_color.rgb"), "{glsl}");
@@ -249,9 +251,67 @@ fn tev_every_operation_and_modifier_compiles() {
             scale: 1 | (2 << 16),
         };
     }
-    let key = FsKey { stages, buffer_update: 0xFF, textures: 0b111, tex2_uses_tc1: true, tex0_type: 3, alpha_test: Some(0) };
+    let key = FsKey {
+        stages,
+        buffer_update: 0xFF,
+        textures: 0b111,
+        tex2_uses_tc1: true,
+        tex0_type: 3,
+        alpha_test: Some(0),
+        lighting: None,
+        fog: None,
+    };
     let glsl = tev::fragment_glsl(&key);
     gpu3ds::shader::compile(&glsl, naga::ShaderStage::Fragment).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
+}
+
+#[test]
+fn lit_and_fogged_fragments_compile_for_every_lut_input_and_bump_mode() {
+    use gpu3ds::shader::light::{LightKey, Lut, Slot};
+    // stage 0: primary + secondary fragment colour (sources 1 and 2), then pass
+    let add = Stage { sources: 0x21 | (0x21 << 16), operands: 0, ops: 2 | (2 << 16), scale: 0 };
+    let pass = Stage { sources: 0x000F | (0x000F << 16), operands: 0, ops: 0, scale: 0 };
+    for (config, bump) in [(0u32, 0u32), (4, 1), (8, 2), (5, 0), (6, 1)] {
+        let mut luts = [Lut::default(); 7];
+        for (i, l) in luts.iter_mut().enumerate() {
+            *l = Lut { enable: true, abs: i % 2 == 0, input: (i as u32 + config) % 6, scale: [0, 1, 2, 3, 6, 7, 0][i] };
+        }
+        let slot = |num: u32, directional: bool| Slot { num, directional, two_sided: num == 2, geo0: true, geo1: num == 5, spot: true, dist: !directional };
+        let lighting = LightKey {
+            count: 3,
+            slots: [slot(0, true), slot(2, false), slot(5, false), Slot::default(), Slot::default(), Slot::default(), Slot::default(), Slot::default()],
+            config,
+            bump_mode: bump,
+            bump_selector: 1,
+            bump_renorm: true,
+            clamp_highlights: true,
+            primary_alpha: true,
+            secondary_alpha: true,
+            luts,
+        };
+        let key = FsKey {
+            stages: [add, pass, pass, pass, pass, pass],
+            buffer_update: 0,
+            textures: 0b011,
+            tex2_uses_tc1: false,
+            tex0_type: 0,
+            alpha_test: None,
+            lighting: Some(lighting),
+            fog: Some(config == 8),
+        };
+        let glsl = tev::fragment_glsl(&key);
+        assert!(glsl.contains("primary_.rgb") && glsl.contains("secondary_.rgb"), "{glsl}");
+        assert!(glsl.contains("lut_entry(24u"), "the fog table");
+        gpu3ds::shader::compile(&glsl, naga::ShaderStage::Fragment).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
+    }
+}
+
+#[test]
+fn the_geometry_passthrough_program_compiles() {
+    let key = gpu3ds::gs::passthrough_key(7, [0x0302_0100, 0x0B0A_0908, 0x0D0C_1F1F, 0x1F1F_1F1F, 0, 0, 0]);
+    let glsl = pica::vertex_glsl(&key);
+    assert!(glsl.contains("sem[8] = o[1].x;"), "{glsl}");
+    gpu3ds::shader::compile(&glsl, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
 }
 
 #[test]

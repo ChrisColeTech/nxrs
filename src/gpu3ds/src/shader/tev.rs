@@ -2,7 +2,8 @@
 //! semantics as Citra/Azahar's GLSL generator models them, including the one-stage-delayed combiner
 //! buffer), texture sampling for units 0-2, the alpha test, and the PICA depth (scale/offset).
 
-use super::{FRAG_BORDER, FRAG_BUFFER_COLOR, FRAG_DEPTH, PRELUDE};
+use super::light::{self, LightKey};
+use super::{FRAG_BORDER, FRAG_BUFFER_COLOR, FRAG_DEPTH, FRAG_FOG, PRELUDE};
 use std::fmt::Write;
 
 /// one combiner stage's registers
@@ -28,12 +29,17 @@ pub struct FsKey {
     pub tex0_type: u32,
     /// alpha test: enable + function
     pub alpha_test: Option<u32>,
+    /// fragment lighting (`0x1C6` bit 0 clear): primary and secondary colour, TEV sources 1 and 2
+    pub lighting: Option<LightKey>,
+    /// fog (`0x0E0` mode 5) with its flip bit (16)
+    pub fog: Option<bool>,
 }
 
 fn color_source(source: u32) -> &'static str {
     match source {
         0 => "v_color",
-        1 | 2 => "vec4(0.0)",
+        1 => "primary_",
+        2 => "secondary_",
         3 => "tex0",
         4 => "tex1",
         5 => "tex2",
@@ -106,7 +112,11 @@ pub fn fragment_glsl(key: &FsKey) -> String {
         let _ = writeln!(out, "layout(set = 0, binding = {}) uniform texture2D t{unit};", 1 + unit);
         let _ = writeln!(out, "layout(set = 0, binding = {}) uniform sampler s{unit};", 4 + unit);
     }
-    out.push_str("vec4 fc(uint n) { return data[pc_.tbase + n]; }\nvoid main() {\n");
+    out.push_str("vec4 fc(uint n) { return data[pc_.tbase + n]; }\n");
+    if key.lighting.is_some() || key.fog.is_some() {
+        out.push_str(&light::helpers());
+    }
+    out.push_str("void main() {\n");
     // texture units: memory row 0 is t = 1, so v = 1 - t
     let tc0 = if key.tex0_type == 3 { "(v_tc01.xy / v_tc2w.z)" } else { "v_tc01.xy" };
     let coords = [tc0.to_owned(), "v_tc01.zw".to_owned(), if key.tex2_uses_tc1 { "v_tc01.zw" } else { "v_tc2w.xy" }.to_owned()];
@@ -120,6 +130,10 @@ pub fn fragment_glsl(key: &FsKey) -> String {
         } else {
             let _ = writeln!(out, "    vec4 tex{unit} = fc({}u + {unit}u);", FRAG_BORDER);
         }
+    }
+    match &key.lighting {
+        Some(lighting) => light::lighting_glsl(lighting, &mut out),
+        None => out.push_str("    vec4 primary_ = vec4(0.0); vec4 secondary_ = vec4(0.0);\n"),
     }
     let _ = writeln!(out, "    vec4 last = vec4(0.0); vec4 buffer_ = vec4(0.0); vec4 next_buffer = fc({FRAG_BUFFER_COLOR}u);");
     for (i, stage) in key.stages.iter().enumerate() {
@@ -173,9 +187,18 @@ pub fn fragment_glsl(key: &FsKey) -> String {
             None => {}
         }
     }
-    let _ = writeln!(
-        out,
-        "    vec4 depth = fc({FRAG_DEPTH}u);\n    gl_FragDepth = clamp(gl_FragCoord.z * depth.x + depth.y, 0.0, 1.0);\n    frag_color = last;\n}}"
-    );
+    let _ = writeln!(out, "    vec4 depth = fc({FRAG_DEPTH}u);\n    float z_depth = gl_FragCoord.z * depth.x + depth.y;");
+    // fog (Azahar's generator): the depth indexes the 128-entry fog LUT, the colour mixes in
+    if let Some(flip) = key.fog {
+        let index = if flip { "(1.0 - z_depth) * 128.0" } else { "z_depth * 128.0" };
+        let _ = writeln!(
+            out,
+            "    {{ float fog_index = {index}; float fog_i = clamp(floor(fog_index), 0.0, 127.0); float fog_f = fog_index - fog_i;
+      vec2 fe = lut_entry({}u, int(fog_i)); float fog_factor = clamp(fe.x + fe.y * fog_f, 0.0, 1.0);
+      last.rgb = mix(fc({FRAG_FOG}u).rgb, last.rgb, fog_factor); }}",
+            light::FOG_TABLE
+        );
+    }
+    out.push_str("    gl_FragDepth = clamp(z_depth, 0.0, 1.0);\n    frag_color = last;\n}\n");
     out
 }

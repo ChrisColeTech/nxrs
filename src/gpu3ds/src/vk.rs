@@ -300,14 +300,12 @@ impl Vk {
 
     fn pipeline(&mut self, draw: &Draw) -> Option<vk::Pipeline> {
         let vs_key = 1 ^ shader::hash_words(draw.vs.code.iter().chain(&draw.vs.desc).copied().chain([draw.vs.entry, draw.vs.output_mask]).chain(draw.vs.output_map));
-        let fs = &draw.fs;
-        let fs_words: Vec<u32> = fs
-            .stages
-            .iter()
-            .flat_map(|s| [s.sources, s.operands, s.ops, s.scale])
-            .chain([fs.buffer_update, fs.textures, fs.tex2_uses_tc1 as u32, fs.tex0_type, fs.alpha_test.map_or(0xFF, |f| f)])
-            .collect();
-        let fs_key = 2 ^ shader::hash_words(fs_words.iter().copied());
+        let fs_key = 2 ^ {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            draw.fs.hash(&mut h);
+            h.finish()
+        };
         let blend = draw.raster.blend.unwrap_or([0xFF; 6]);
         let key = shader::hash_words([vs_key as u32, (vs_key >> 32) as u32, fs_key as u32, (fs_key >> 32) as u32, draw.raster.color_mask].into_iter().chain(blend));
         if let Some(&p) = self.pipelines.get(&key) {
@@ -500,8 +498,22 @@ impl Vk {
             }
             views.push(v);
         }
-        // the data buffer: per draw vertices, uniforms, fragment constants
+        // the data buffer: the lookup tables (each distinct one once a pass), then per draw
+        // vertices, uniforms, fragment constants (with the tables' offsets patched in)
         let mut used = 0u64;
+        let mut table_at: HashMap<*const Vec<[f32; 4]>, u32> = HashMap::new();
+        for d in draws {
+            for (_, table) in &d.tables {
+                let key = std::sync::Arc::as_ptr(table);
+                let bytes = (table.len() * 16) as u64;
+                if table_at.contains_key(&key) || used + bytes > DATA_BYTES / 4 {
+                    continue;
+                }
+                std::ptr::copy_nonoverlapping(table.as_ptr() as *const u8, self.data.ptr.add(used as usize), bytes as usize);
+                table_at.insert(key, (used / 16) as u32);
+                used += bytes;
+            }
+        }
         let mut offsets = Vec::new();
         for d in draws {
             let need = ((d.vertices.len() + d.uniforms.len() + d.frag.len()) * 16) as u64;
@@ -514,6 +526,13 @@ impl Vk {
             for block in [&d.vertices, &d.uniforms, &d.frag] {
                 std::ptr::copy_nonoverlapping(block.as_ptr() as *const u8, self.data.ptr.add(at), block.len() * 16);
                 at += block.len() * 16;
+            }
+            let frag_at = at - d.frag.len() * 16;
+            for (id, table) in &d.tables {
+                if let Some(&offset) = table_at.get(&std::sync::Arc::as_ptr(table)) {
+                    let slot = frag_at + (shader::FRAG_LUTS as usize * 4 + *id as usize) * 4;
+                    std::ptr::copy_nonoverlapping((offset as f32).to_le_bytes().as_ptr(), self.data.ptr.add(slot), 4);
+                }
             }
             offsets.push(Some([base, base + d.vertices.len() as u32, base + (d.vertices.len() + d.uniforms.len()) as u32, 0]));
             used = at as u64;

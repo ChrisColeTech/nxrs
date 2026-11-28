@@ -140,6 +140,7 @@ struct FeedState {
     seen: std::collections::HashSet<String>,
     host_log: usize,
     cpu_log: usize,
+    gpu_notes: usize,
     faults: u64,
     /// the interpreter count the hints file was last written at
     hinted: u64,
@@ -185,6 +186,12 @@ fn feed_once(running: &Running, state: &mut FeedState) {
     state.cpu_log = next;
     for line in &lines {
         flog!("3ds cpu: {line}");
+    }
+    // gpu3ds' notes: each new draw shape and geometry set-up (3DS-W5c)
+    let (lines, next) = running.gpu.notes_since(state.gpu_notes);
+    state.gpu_notes = next;
+    for line in &lines {
+        flog!("3ds gpu: {line}");
     }
     let (host_gaps, cpu_gaps, gpu_gaps) = (running.host.gaps(), running.process.gaps(), running.gpu.gaps());
     for ledger in [&host_gaps, &cpu_gaps, &gpu_gaps] {

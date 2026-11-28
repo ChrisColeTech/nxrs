@@ -5,6 +5,7 @@
 //! guest memory physically through `Guest`; render targets live in guest memory as on the
 //! hardware. Parts of the hardware that are not built are named in the gap ledger per draw.
 
+pub mod gs;
 pub mod gx;
 pub mod lcd;
 pub mod regs;
@@ -42,11 +43,72 @@ impl Irq {
     }
 }
 
+/// at most this many notes a run
+const NOTES: usize = 4000;
+/// a draw shape is noted again with other constants this many times
+const SHAPE_REPEATS: u32 = 6;
+
+/// one line describing a draw: target, geometry, lighting, the TEV stages and their constants, the
+/// combiner buffer, blend, masks, tests and textures
+pub fn describe(d: &gx::Draw) -> String {
+    use std::fmt::Write;
+    let t = &d.target;
+    let mut s = format!(
+        "target {:#x} fmt {} {}x{} depth {:#x}; {} vertices topology {}",
+        t.color,
+        t.color_format,
+        t.width,
+        t.height,
+        t.depth,
+        d.vertices.len() / 16,
+        d.topology
+    );
+    if let Some((mode, st)) = d.gs {
+        let _ = write!(s, "; gs mode {mode} ({} runs, {} emits, {} triangles)", st.invocations, st.emitted, st.triangles);
+    }
+    if let Some(l) = &d.fs.lighting {
+        let slots: Vec<String> = l.slots[..l.count.clamp(1, 8) as usize]
+            .iter()
+            .map(|x| format!("{}{}{}", x.num, if x.directional { "d" } else { "p" }, if x.spot { "s" } else { "" }))
+            .collect();
+        let _ = write!(s, "; lighting config {} lights [{}] bump {} luts {:?}", l.config, slots.join(" "), l.bump_mode, l.luts.iter().map(|u| (u.enable as u8, u.input, u.scale)).collect::<Vec<_>>());
+    }
+    if let Some(flip) = d.fs.fog {
+        let _ = write!(s, "; fog flip {flip}");
+    }
+    let rgba = |c: [f32; 4]| format!("{:02x}{:02x}{:02x}{:02x}", (c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8);
+    for (i, st) in d.fs.stages.iter().enumerate() {
+        // a pass-through stage (previous, replace) is left out
+        if st.sources & 0xF0F == 0xF && st.ops & 0xF000F == 0 && (st.sources >> 16) & 0xF == 0xF {
+            continue;
+        }
+        let _ = write!(s, "; tev{i} src {:#x} opnd {:#x} op {:#x} scale {:#x} k {}", st.sources, st.operands, st.ops, st.scale, rgba(d.frag[i]));
+    }
+    let _ = write!(s, "; buffer {:#x} {}", d.fs.buffer_update, rgba(d.frag[shader::FRAG_BUFFER_COLOR as usize]));
+    let r = &d.raster;
+    let _ = write!(s, "; blend {:?} const {} mask {:#x}", r.blend, rgba(r.blend_color), r.color_mask);
+    if let Some(f) = d.fs.alpha_test {
+        let _ = write!(s, "; alpha test {f} ref {:.3}", d.frag[shader::FRAG_DEPTH as usize][2]);
+    }
+    let _ = write!(s, "; depth {:?} write {}", r.depth_test, r.depth_write);
+    for (u, tex) in d.textures.iter().enumerate() {
+        if let Some(tex) = tex {
+            let _ = write!(s, "; tex{u} {:#x} fmt {} {}x{}", tex.address, tex.format, tex.width, tex.height);
+        }
+    }
+    s
+}
+
 struct Inner {
     pica: gx::Pica,
     vk: Option<vk::Vk>,
     gaps: Vec<(String, u64)>,
     log: Vec<String>,
+    /// diagnostic notes (3DS-W5c): one line per new draw shape and per new geometry set-up, read
+    /// by the front end's feed (`notes_since`)
+    notes: Vec<String>,
+    /// draw shapes already noted (structure key -> times noted with other constants)
+    shapes: std::collections::HashMap<u64, u32>,
     /// the GPU external registers written through WriteHWRegs (offset -> value)
     hw: std::collections::BTreeMap<u32, u32>,
     screens: [lcd::Screen; 2],
@@ -69,6 +131,41 @@ impl Inner {
         }
         self.gaps.push((line, 1));
     }
+    fn note(&mut self, line: String) {
+        if self.notes.len() < NOTES {
+            self.notes.push(line);
+        }
+    }
+
+    /// notes a draw whose shape (target, stages, blend, textures' formats, geometry, lighting) was
+    /// not seen, and a seen shape again with other constants up to `SHAPE_REPEATS` times
+    fn note_draw(&mut self, draw: &gx::Draw) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        draw.target.hash(&mut h);
+        draw.fs.hash(&mut h);
+        draw.raster.blend.hash(&mut h);
+        draw.raster.color_mask.hash(&mut h);
+        draw.topology.hash(&mut h);
+        draw.gs.map(|g| g.0).hash(&mut h);
+        for t in draw.textures.iter().flatten() {
+            (t.format, t.width, t.height).hash(&mut h);
+        }
+        let shape = h.finish();
+        let seen = self.shapes.entry(shape).or_insert(0);
+        let first = *seen == 0;
+        *seen += 1;
+        if !first && *seen > SHAPE_REPEATS {
+            return;
+        }
+        if first {
+            if let (Some((mode, _)), Some(line)) = (draw.gs, &draw.gs_line) {
+                self.note(format!("draw shape {shape:016x}: geometry mode {mode}; {line}"));
+            }
+        }
+        self.note(format!("draw shape {shape:016x}{}: {}", if first { "" } else { " (again)" }, describe(draw)));
+    }
+
     fn say(&mut self, line: String) {
         if self.log.len() < 4000 {
             self.log.push(line);
@@ -95,6 +192,8 @@ impl Gpu {
             vk,
             gaps: Vec::new(),
             log: Vec::new(),
+            notes: Vec::new(),
+            shapes: Default::default(),
             hw: Default::default(),
             screens: Default::default(),
             transfers: 0,
@@ -123,6 +222,7 @@ impl Gpu {
             for missing in &draw.missing {
                 inner.gap(format!("gpu3ds: draw needs {missing} (not built, drawn without it)"));
             }
+            inner.note_draw(&draw);
             match inner.vk.as_mut() {
                 Some(vk) => vk.draw(guest, *draw),
                 None => inner.gap("gpu3ds: draw not executed (no Vulkan executor)".to_owned()),
@@ -233,6 +333,13 @@ impl Gpu {
 
     pub fn gaps(&self) -> Vec<(String, u64)> {
         self.inner.lock().unwrap().gaps.clone()
+    }
+
+    /// the notes from `from` on, and the index to ask from next
+    pub fn notes_since(&self, from: usize) -> (Vec<String>, usize) {
+        let inner = self.inner.lock().unwrap();
+        let from = from.min(inner.notes.len());
+        (inner.notes[from..].to_vec(), inner.notes.len())
     }
 
     pub fn log(&self) -> Vec<String> {

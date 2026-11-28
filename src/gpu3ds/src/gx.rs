@@ -5,10 +5,15 @@
 //! `command_processor.cpp`).
 
 use crate::regs::{self, f24, unpack_f24x4, Header};
+use crate::shader::light::{self, LightKey};
 use crate::shader::pica::VsKey;
 use crate::shader::tev::{FsKey, Stage};
-use crate::shader::{FRAG_VEC4S, UNIFORM_VEC4S};
-use crate::{tex, vertex, Guest};
+use crate::shader::{interp, FRAG_VEC4S, UNIFORM_VEC4S};
+use crate::{gs, tex, vertex, Guest};
+use std::sync::Arc;
+
+/// a lookup table as the shaders read it: two (value, difference) entries a vec4
+pub type Table = Arc<Vec<[f32; 4]>>;
 
 /// one shader unit's program memory and uniforms
 #[derive(Clone)]
@@ -92,6 +97,14 @@ pub struct Draw {
     pub target: Target,
     /// the parts of the hardware this draw asked for that are not built (gap lines)
     pub missing: Vec<&'static str>,
+    /// the lookup tables the fragment stage reads (table id, contents)
+    pub tables: Vec<(u32, Table)>,
+    /// `0x25E` bits 8-9
+    pub topology: u32,
+    /// the geometry stage this draw ran: (mode, what it did)
+    pub gs: Option<(u32, gs::Stats)>,
+    /// the geometry registers of a geometry draw (`Pica::gs_line`, for the notes)
+    pub gs_line: Option<String>,
 }
 
 pub enum Event {
@@ -107,6 +120,11 @@ pub struct Pica {
     pub fixed: [[f32; 4]; 16],
     fixed_index: usize,
     fixed_buffer: Vec<u32>,
+    /// the 24 lighting LUTs (256 raw entries each) and the fog LUT (128)
+    pub luts: Vec<[u32; 256]>,
+    pub fog_lut: [u32; 128],
+    /// the tables converted for the shaders, rebuilt after a write (`light::TABLES` ids)
+    tables: Vec<Option<Table>>,
     pub draws: u64,
     pub lists: u64,
 }
@@ -120,6 +138,9 @@ impl Default for Pica {
             fixed: [[0.0, 0.0, 0.0, 1.0]; 16],
             fixed_index: 0,
             fixed_buffer: Vec::new(),
+            luts: vec![[0; 256]; 24],
+            fog_lut: [0; 128],
+            tables: vec![None; light::TABLES],
             draws: 0,
             lists: 0,
         }
@@ -183,6 +204,22 @@ impl Pica {
                 self.draws += 1;
                 sink(Event::Draw(Box::new(draw)));
             }
+            // the LUT data ports: the entry at the index register, which counts up
+            0x1C8..=0x1CF => {
+                let config = self.regs[regs::LIGHT_LUT_CONFIG as usize];
+                let (index, table) = ((config & 0xFF) as usize, ((config >> 8) & 0x1F) as usize);
+                if table < 24 {
+                    self.luts[table][index] = value;
+                    self.tables[table] = None;
+                }
+                self.regs[regs::LIGHT_LUT_CONFIG as usize] = (config & !0xFF) | ((index as u32 + 1) & 0xFF);
+            }
+            0x0E8..=0x0EF => {
+                let index = self.regs[regs::FOG_LUT_INDEX as usize] & 0xFFFF;
+                self.fog_lut[(index % 128) as usize] = value;
+                self.tables[light::FOG_TABLE as usize] = None;
+                self.regs[regs::FOG_LUT_INDEX as usize] = (index + 1) & 0xFFFF;
+            }
             regs::FIXED_ATTRIB_INDEX => {
                 self.fixed_index = (value & 0xF) as usize;
                 self.fixed_buffer.clear();
@@ -221,42 +258,126 @@ impl Pica {
         self.regs[(regs::VS_BASE + offset) as usize]
     }
 
-    /// assembles a draw from the current state
-    pub fn assemble(&self, guest: &dyn Guest, indexed: bool) -> Draw {
-        let r = &self.regs;
-        let mut missing = Vec::new();
-        let layout = vertex::Layout::decode(r);
-        let indices = vertex::indices(guest, r, indexed, layout.base);
-        let input_map = (self.unit_reg(regs::SH_INPUT_MAP_LOW) as u64) | ((self.unit_reg(regs::SH_INPUT_MAP_HIGH) as u64) << 32);
-        let topology = (r[regs::PRIMITIVE_CONFIG as usize] >> 8) & 3;
-        if (r[regs::GEOMETRY_CONFIG as usize] >> 8) & 3 != 0 || topology == 3 {
-            missing.push("geometry shader");
+    fn gs_reg(&self, offset: u16) -> u32 {
+        self.regs[(regs::GS_BASE + offset) as usize]
+    }
+
+    /// a shader unit's uniforms in the shaders' block layout: 96 floats, the 4 int vectors (x and w
+    /// unsigned, y and z signed bytes), the bool mask in .x
+    fn unit_uniforms(&self, unit: &ShaderUnit, base: u16) -> Vec<[f32; 4]> {
+        let reg = |o: u16| self.regs[(base + o) as usize];
+        let mut uniforms = unit.floats.clone();
+        for i in 0..4 {
+            let w = reg(regs::SH_INT + i as u16);
+            uniforms.push([(w & 0xFF) as f32, ((w >> 8) & 0xFF) as u8 as i8 as f32, ((w >> 16) & 0xFF) as u8 as i8 as f32, ((w >> 24) & 0xFF) as f32]);
         }
-        let vertices = vertex::gather(guest, &layout, &self.fixed, input_map, &indices, topology);
-        // the vertex program
+        uniforms.push([(reg(regs::SH_BOOL) & 0xFFFF) as f32, 0.0, 0.0, 0.0]);
+        debug_assert_eq!(uniforms.len(), UNIFORM_VEC4S as usize);
+        uniforms
+    }
+
+    /// a lookup table converted for the shaders (cached until its data is written)
+    fn table(&mut self, id: u32) -> Table {
+        if let Some(t) = &self.tables[id as usize] {
+            return t.clone();
+        }
+        let pairs: Vec<[f32; 2]> = if id == light::FOG_TABLE {
+            self.fog_lut.iter().map(|&w| regs::fog_lut_entry(w)).collect()
+        } else {
+            self.luts[id as usize].iter().map(|&w| regs::light_lut_entry(w)).collect()
+        };
+        let table: Table = Arc::new(pairs.chunks(2).map(|p| [p[0][0], p[0][1], p[1][0], p[1][1]]).collect());
+        self.tables[id as usize] = Some(table.clone());
+        table
+    }
+
+    /// the geometry unit's set-up (`gs.rs`) from `0x229-0x254` and the unit at `0x280`
+    fn gs_setup(&self) -> gs::Setup {
+        let r = &self.regs;
+        let config = r[regs::GS_CONFIG as usize];
+        let input = self.gs_reg(regs::SH_INPUT_COUNT);
+        let code_len = self.gs.code_len.max(1);
+        gs::Setup {
+            mode: config & 0xFF,
+            vs_outputs: (r[regs::VS_OUTPUT_TOTAL_A as usize] & 0xF) as usize + 1,
+            gs_inputs: (input & 0xF) as usize + 1,
+            input_map: (self.gs_reg(regs::SH_INPUT_MAP_LOW) as u64) | ((self.gs_reg(regs::SH_INPUT_MAP_HIGH) as u64) << 32),
+            fixed_vertices: ((config >> 8) & 0xF) as usize + 1,
+            start: ((config >> 16) & 0xFF) as usize,
+            main_vertices: (r[regs::GS_MAIN_VERTICES as usize] & 0xFF) as usize + 1,
+            code: self.gs.code[..code_len].to_vec(),
+            desc: self.gs.desc.clone(),
+            entry: self.gs_reg(regs::SH_ENTRY) & 0xFFFF,
+            output_mask: self.gs_reg(regs::SH_OUTPUT_MASK) & 0xFFFF,
+            uniforms: self.unit_uniforms(&self.gs, regs::GS_BASE),
+        }
+    }
+
+    /// one line naming a geometry set-up (the notes)
+    pub fn gs_line(&self) -> String {
+        let r = &self.regs;
+        format!(
+            "gs: 0x229 {:#x}, 0x244 {:#x}, 0x24A {:#x}, 0x252 {:#x}, 0x254 {:#x}, 0x25E {:#x}, unit 0x289 {:#x} 0x28A {:#x} 0x28B {:#x} 0x28C {:#x} 0x28D {:#x}, code {} words",
+            r[regs::GEOMETRY_CONFIG as usize],
+            r[regs::GS_EXCLUSIVE as usize],
+            r[regs::VS_OUTPUT_TOTAL_A as usize],
+            r[regs::GS_CONFIG as usize],
+            r[regs::GS_MAIN_VERTICES as usize],
+            r[regs::PRIMITIVE_CONFIG as usize],
+            self.gs_reg(regs::SH_INPUT_COUNT),
+            self.gs_reg(regs::SH_ENTRY),
+            self.gs_reg(regs::SH_INPUT_MAP_LOW),
+            self.gs_reg(regs::SH_INPUT_MAP_HIGH),
+            self.gs_reg(regs::SH_OUTPUT_MASK),
+            self.gs.code_len
+        )
+    }
+
+    /// assembles a draw from the current state
+    pub fn assemble(&mut self, guest: &dyn Guest, indexed: bool) -> Draw {
+        let mut missing = Vec::new();
+        let layout = vertex::Layout::decode(&self.regs);
+        let indices = vertex::indices(guest, &self.regs, indexed, layout.base);
+        let input_map = (self.unit_reg(regs::SH_INPUT_MAP_LOW) as u64) | ((self.unit_reg(regs::SH_INPUT_MAP_HIGH) as u64) << 32);
+        let topology = (self.regs[regs::PRIMITIVE_CONFIG as usize] >> 8) & 3;
+        let per_index = vertex::gather_inputs(guest, &layout, &self.fixed, input_map, &indices);
+        // the semantic map of what reaches the rasteriser (the geometry program's outputs when
+        // one runs)
         let mut output_map = [0u32; 7];
         for (i, m) in output_map.iter_mut().enumerate() {
-            *m = r[regs::VS_OUTPUT_MAP as usize + i];
+            *m = self.regs[regs::VS_OUTPUT_MAP as usize + i];
         }
-        let total = (r[regs::VS_OUTPUT_TOTAL as usize] & 7) as usize;
+        let total = (self.regs[regs::VS_OUTPUT_TOTAL as usize] & 7) as usize;
         for m in output_map.iter_mut().skip(total.max(1)) {
             *m = 0x1F1F_1F1F;
         }
         let code_len = self.vs.code_len.max(1);
-        let vs = VsKey {
+        let mut vs = VsKey {
             code: self.vs.code[..code_len].to_vec(),
             desc: self.vs.desc.clone(),
             entry: self.unit_reg(regs::SH_ENTRY) & 0xFFFF,
             output_mask: self.unit_reg(regs::SH_OUTPUT_MASK) & 0xFFFF,
             output_map,
         };
-        let mut uniforms = self.vs.floats.clone();
-        for i in 0..4 {
-            let w = self.unit_reg(regs::SH_INT + i as u16);
-            uniforms.push([(w & 0xFF) as f32, ((w >> 8) & 0xFF) as u8 as i8 as f32, ((w >> 16) & 0xFF) as u8 as i8 as f32, ((w >> 24) & 0xFF) as f32]);
-        }
-        uniforms.push([(self.unit_reg(regs::SH_BOOL) & 0xFFFF) as f32, 0.0, 0.0, 0.0]);
-        debug_assert_eq!(uniforms.len(), UNIFORM_VEC4S as usize);
+        let mut uniforms = self.unit_uniforms(&self.vs, regs::VS_BASE);
+        let gs_line = (self.regs[regs::GEOMETRY_CONFIG as usize] & 3 == 2).then(|| self.gs_line());
+        let (vertices, gs_ran) = if gs_line.is_some() {
+            // the geometry shader: the vertex and geometry programs on the CPU (`gs.rs`)
+            let mut setup = self.gs_setup();
+            let unit = interp::Unit { code: &vs.code, desc: &vs.desc, entry: vs.entry, uniforms: &uniforms };
+            let (vertices, stats) = gs::run(&unit, vs.output_mask, &mut setup, &per_index, &indices, topology);
+            // b15 stays set after the draw's invocations, as the unit's uniform does
+            if stats.invocations > 0 {
+                self.regs[(regs::GS_BASE + regs::SH_BOOL) as usize] |= 0x8000;
+            }
+            vs = gs::passthrough_key(setup.output_mask.count_ones() as usize, output_map);
+            uniforms = vec![[0.0; 4]; UNIFORM_VEC4S as usize];
+            (vertices, Some((setup.mode, stats)))
+        } else {
+            // topology 3 without a geometry program is a list (Azahar `primitive_assembly.cpp`)
+            (vertex::expand(&per_index, topology), None)
+        };
+        let r = &self.regs;
         // textures
         let config = r[regs::TEXTURE_CONFIG as usize];
         if config & regs::PROCTEX_ENABLE_BIT != 0 {
@@ -297,12 +418,27 @@ impl Pica {
                 wrap_t: (params >> 8) & 7,
             });
         }
-        if r[regs::LIGHTING_ENABLE as usize] & 1 != 0 {
-            missing.push("fragment lighting");
+        // fragment lighting (Azahar: on unless `0x1C6` bit 0) and fog (`0x0E0` mode 5)
+        let lighting = (r[regs::LIGHT_DISABLE as usize] & 1 == 0).then(|| LightKey::decode(r));
+        if lighting.is_some() {
+            if r[regs::LIGHT_CONFIG0 as usize] & 1 != 0 {
+                missing.push("shadowed fragment lighting");
+            }
+            for (i, c) in light::constants(r).into_iter().enumerate() {
+                frag[crate::shader::FRAG_LIGHTS as usize + i] = c;
+            }
         }
         let buffer_config = r[regs::TEV_BUFFER_CONFIG as usize];
-        if buffer_config & 7 != 0 {
-            missing.push("fog / gas");
+        let fog = match buffer_config & 7 {
+            5 => Some(buffer_config & (1 << 16) != 0),
+            0 => None,
+            _ => {
+                missing.push("gas");
+                None
+            }
+        };
+        if fog.is_some() {
+            frag[crate::shader::FRAG_FOG as usize] = rgba_word(r[regs::FOG_COLOR as usize]);
         }
         let mut stages = [Stage::default(); 6];
         for (i, s) in stages.iter_mut().enumerate() {
@@ -325,6 +461,8 @@ impl Pica {
             tex2_uses_tc1: config & (1 << 13) != 0,
             tex0_type: (r[regs::TEXTURE_UNIT[0] as usize + 2] >> 28) & 7,
             alpha_test: (alpha & 1 != 0).then_some((alpha >> 4) & 7),
+            lighting,
+            fog,
         };
         // fixed function
         let corner = r[regs::VIEWPORT_CORNER as usize];
@@ -389,7 +527,12 @@ impl Pica {
             width,
             height,
         };
-        Draw { vertices, vs, uniforms, fs, frag, textures, raster, target, missing }
+        let mut ids = fs.lighting.map_or_else(Vec::new, |l| l.tables());
+        if fs.fog.is_some() {
+            ids.push(light::FOG_TABLE);
+        }
+        let tables = ids.into_iter().map(|id| (id, self.table(id))).collect();
+        Draw { vertices, vs, uniforms, fs, frag, textures, raster, target, missing, tables, topology, gs: gs_ran, gs_line }
     }
 }
 

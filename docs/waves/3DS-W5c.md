@@ -5,9 +5,53 @@ Plan: `docs/36-3DS-PORT-PLAN.md` §5, §8 W5 row. Base: `docs/waves/3DS-W5b.md` 
 2026-11-28. Base `8b9c007`, worktree `D:\Projects\RecompLauncherEngine-3DS-W5c`, branch `3DS-W5c`.
 Title: Sonic Generations. GPU: `NXGFX_GPU=1`. Evidence: `D:\Projects\RecompLauncherEngine\build\DS\W5c\`.
 
-**Status: stopped by the lead on 2026-11-28, before any code.** The owner wants a harness wave
-first (play.py scenarios, a real game exe with its window, the control pipe, report.md). W5c
-restarts on top of that harness. This document holds what was read and found so far.
+**Status: restarted 2026-11-28 on gameplay-harness `2977472` (3DS-RUN merged).** The first
+attempt (below, "Plan (as it stood)" and "Findings so far") stopped before code for the harness
+wave. The restart tests only through the real exe and `scripts/play.py sonic3ds --env NXGFX_GPU=1`
+(baseline `D:\Projects\RecompLauncherEngine\build\play\20261128-133121-sonic3ds`: 7.0 FPS of 60,
+Green Hill timer running, top 3D stage black, 383,569 `missing-stage` draws).
+
+## Restart plan
+
+1. **Diagnostics first** (gpu3ds notes, forwarded by front3ds' feed as `3ds gpu:` lines): one
+   line per new draw shape (target, topology, GS mode and its registers, lighting on/off, TEV
+   stages with constants, combiner buffer, blend, colour mask, textures) and one per new GS mode.
+   These name the GS mode Sonic uses and dump the loading card's draw state.
+2. **The geometry shader on the CPU**, all three PICA modes (Citra/Azahar `geometry_pipeline.cpp`:
+   point = VS outputs into the GS input registers; variable primitive = the vertex count from the
+   index stream then VS outputs into float uniforms from c1; fixed primitive = VS outputs into float
+   uniforms from `start_index`). Why the CPU: naga (the in-process GLSL -> SPIR-V compiler) has no
+   geometry stage, the web target has none either (docs/35 §4.4), and the PICA GS's EMIT/SETEMIT
+   with variable output counts maps directly onto a Rust interpreter. A GS draw runs the VS and the
+   GS in `shader/interp.rs` (the same semantics as `shader/pica.rs`'s GLSL), assembles the emitted
+   vertices (SETEMIT winding swaps a triangle, `primitive_assembly.cpp`), and draws them through a
+   synthesized pass-through PICA program (`MOV o_i, v_i`, END) on the existing vertex path and
+   semantic map. Registers per Azahar: `0x229` use_gs (bits 0-1 == 2), variable_primitive (bit 31),
+   `0x24A` VS outputs - 1, `0x252` gs_config, `0x254` main vertex count - 1, GS unit `0x280-0x2AD`
+   (`0x289` input count / input_to_uniform / mode). b15 is set after each GS invocation.
+   Topology 3 ("shader") without a GS is a triangle list, not a gap.
+3. **Fragment lighting** in `shader/tev.rs` (Azahar `regs_lighting.h` + the GLSL generator's
+   lighting): 8 light sources (colours, position f16, spot direction 1.1.11, distance attenuation
+   bias/scale f20, directional/two-sided/geometric factors), the light slot permutation `0x1D9`,
+   config0/config1, the 24 LUTs (`0x1C5` index/type, `0x1C8-0x1CF` data: value 0.0.12, difference
+   0.0.11 + sign) with abs/input/scale selection, LUT support per lighting config, bump/tangent
+   maps, the Fresnel alpha on the last slot, clamp highlights; primary/secondary colour into TEV
+   sources 1/2. LUT tables go to the data buffer once per pass per distinct table, their offsets in
+   the draw's fragment block. Fog (mode 5, the 128-entry fog LUT) the same way; gas and shadows
+   stay named gaps.
+4. **The loading-card wash**: read the card's draw lines from (1) and fix what they show.
+5. **Green Hill steps** in `[sonic3ds]`: run right, jump, spin dash (press/replay), shots; route
+   checks once the stage draws.
+6. **FPS**: report.md against the baseline; then the biggest structural cost if time remains.
+
+Tests: the interpreter (arithmetic, flow, EMIT/SETEMIT into a triangle with winding), each GS mode's
+buffering, the LUT entry decode and lookup math, the light-colour / f16 / f20 decodes, the
+generated GLSL compiling through naga for lit and GS pass-through keys.
+
+Expected files: `src/gpu3ds/src/{gx.rs,lib.rs,regs.rs,vertex.rs,vk.rs}`,
+`src/gpu3ds/src/shader/{mod.rs,pica.rs,tev.rs,interp.rs,light.rs}`, `src/gpu3ds/src/gs.rs`,
+`src/gpu3ds/tests/*.rs`, `src/front3ds/src/{lib.rs,feed.rs}`, `scripts/scenarios.toml`,
+`scripts/checkpoints.json`, this document.
 
 ## Plan (as it stood)
 

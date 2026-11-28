@@ -5,6 +5,8 @@
 //! `vbase` the draw's vertex inputs (16 vec4 per vertex), `ubase` the vertex program's uniforms
 //! (96 float, then 4 int as vec4, then the bool mask in .x), `tbase` the fragment constants.
 
+pub mod interp;
+pub mod light;
 pub mod pica;
 pub mod tev;
 
@@ -13,11 +15,15 @@ pub const UNIFORM_INTS: u32 = 96;
 pub const UNIFORM_BOOLS: u32 = 100;
 pub const UNIFORM_VEC4S: u32 = 101;
 /// the fragment constant block: 6 TEV constants, the buffer colour, (depth scale, depth offset,
-/// alpha reference, -), 3 border colours
+/// alpha reference, -), 3 border colours, the 8 lights (7 vec4 each) and the global ambient, the
+/// table offsets (25 floats: 24 lighting LUTs, the fog LUT), the fog colour
 pub const FRAG_BUFFER_COLOR: u32 = 6;
 pub const FRAG_DEPTH: u32 = 7;
 pub const FRAG_BORDER: u32 = 8;
-pub const FRAG_VEC4S: u32 = 11;
+pub const FRAG_LIGHTS: u32 = 11;
+pub const FRAG_LUTS: u32 = FRAG_LIGHTS + 8 * light::LIGHT_VEC4S + 1;
+pub const FRAG_FOG: u32 = FRAG_LUTS + 7;
+pub const FRAG_VEC4S: u32 = FRAG_FOG + 1;
 
 /// the shared declarations of both stages
 pub const PRELUDE: &str = "#version 450

@@ -303,7 +303,8 @@ void main() {{
     v_tc01 = vec4(sem[12], sem[13], sem[14], sem[15]);
     v_tc2w = vec4(sem[22], sem[23], sem[16], 0.0);
     v_view = vec4(sem[18], sem[19], sem[20], 0.0);
-    v_quat = vec4(sem[4], sem[5], sem[6], sem[7]);
+    vec4 quat = vec4(sem[4], sem[5], sem[6], sem[7]);
+    v_quat = quat.w < 0.0 ? -quat : quat;
 }
 ",
     );
