@@ -144,6 +144,20 @@ pub fn generate(
     };
     std::fs::create_dir_all(&folder)
         .map_err(|error| format!("could not create {}, {error}", folder.display()))?;
+    // C and headers an earlier generate wrote that this one does not (files are named after their first
+    // func, 3DS-MOON2): the build compiles every .c in dir, so a leftover would link twice
+    let written: std::collections::HashSet<&str> = generated
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(native_source.as_ref().map(|_| "natives.c"))
+        .collect();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let generated_kind = name.ends_with(".c") || name.ends_with(".h");
+        if generated_kind && entry.path().is_file() && !written.contains(name.as_str()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     for (name, contents) in &generated {
         write(&dir.join(name), contents.as_bytes())?;
     }

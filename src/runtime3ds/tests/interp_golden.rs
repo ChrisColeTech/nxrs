@@ -721,3 +721,75 @@ fn thumb_blx_immediate_links_a_thumb_return() {
     assert_eq!(machine.ctx.r[2], 7, "and returned into the Thumb code after the pair");
     assert_eq!(machine.ctx.r[14], (BASE + 4) | 1);
 }
+
+/// C-26: Moon's string formatter's putc (0x101284) and getc (0x2fe2ac) and the constructor loop at
+/// 0x103ea6, the Thumb code the interpreter ran while the title looped over 0x5910521
+#[test]
+fn moon_formatter_putc_getc_and_the_clear_loop() {
+    // putc: ldr r3,[r1,#4]; ldr r2,[r1]; cmp r2,r3; bcs +4; adds r3,r2,#1; str r3,[r1]; strb r0,[r2]; bx lr
+    let putc = [0x684B, 0x680A, 0x429A, 0xD202, 0x1C53, 0x600B, 0x7010, 0x4770];
+    let mut machine = setup();
+    machine.memory.write32(HEAP + 0x100, HEAP + 0x200);
+    machine.memory.write32(HEAP + 0x104, HEAP + 0x210);
+    machine.ctx.r[0] = 0x41;
+    machine.ctx.r[1] = HEAP + 0x100;
+    run_thumb(&mut machine, &putc);
+    assert_eq!(machine.memory.read8(HEAP + 0x200), 0x41);
+    assert_eq!(machine.memory.read32(HEAP + 0x100), HEAP + 0x201, "the cursor moves on");
+    // getc: ldr r1,[r0,#16]; adds r2,r1,#1; str r2,[r0,#16]; ldrb r0,[r1]; bx lr
+    let mut machine = setup();
+    machine.memory.write32(HEAP + 0x110, HEAP + 0x200);
+    machine.memory.write8(HEAP + 0x200, b'x');
+    machine.ctx.r[0] = HEAP + 0x100;
+    run_thumb(&mut machine, &[0x6901, 0x1C4A, 0x6102, 0x7808, 0x4770]);
+    assert_eq!(machine.ctx.r[0], u32::from(b'x'));
+    assert_eq!(machine.memory.read32(HEAP + 0x110), HEAP + 0x201);
+    // movs r0,r4; lsls r0,r0,#2; ldr r1,[r5]; subs r0,#4; subs r4,#1; cmp r4,#0; str r6,[r1,r0]; bne; bx lr
+    let mut machine = setup();
+    machine.memory.write32(HEAP + 0x100, HEAP + 0x300);
+    machine.memory.write32(HEAP + 0x300, 0xFFFF_FFFF);
+    machine.memory.write32(HEAP + 0x304, 0xFFFF_FFFF);
+    machine.memory.write32(HEAP + 0x308, 0xFFFF_FFFF);
+    (machine.ctx.r[4], machine.ctx.r[5], machine.ctx.r[6]) = (2, HEAP + 0x100, 0);
+    run_thumb(&mut machine, &[0x0020, 0x0080, 0x6829, 0x1F00, 0x1E64, 0x2C00, 0x500E, 0xD1F7, 0x4770]);
+    assert_eq!(machine.ctx.r[4], 0);
+    assert_eq!(machine.memory.read32(HEAP + 0x300), 0);
+    assert_eq!(machine.memory.read32(HEAP + 0x304), 0);
+    assert_eq!(machine.memory.read32(HEAP + 0x308), 0xFFFF_FFFF, "two words cleared, no more");
+}
+
+/// C-26: the register fields of the Thumb alu (Rm bits 5:3, Rdn bits 2:0) and of the immediate
+/// halfword transfers (Rn bits 5:3, Rt bits 2:0), on operands where a swap shows; and the
+/// high-register add leaves the flags alone
+#[test]
+fn thumb_alu_and_halfword_fields_are_not_swapped() {
+    let mut machine = setup();
+    (machine.ctx.r[1], machine.ctx.r[2], machine.ctx.r[3]) = (0x0F, 5, 9);
+    run_thumb(
+        &mut machine,
+        &[
+            0x429A, // cmp r2, r3     ; 5 - 9 borrows: C clear, N set
+            0x4008, // ands r0, r1    ; r0 = HEAP & 0x0F = 0
+            0x4770, // bx lr
+        ],
+    );
+    assert_eq!(machine.ctx.c, 0, "cmp r2, r3 with 5 < 9 borrows (ands keeps C)");
+    assert_eq!(machine.ctx.r[0], 0, "ands wrote r0");
+    assert_eq!(machine.ctx.r[1], 0x0F, "and left r1");
+    let mut machine = setup();
+    machine.ctx.r[6] = HEAP + 0x40;
+    machine.ctx.r[3] = 0xBEEF;
+    machine.ctx.z = 1;
+    run_thumb(
+        &mut machine,
+        &[
+            0x80B3, // strh r3, [r6, #4]
+            0x88B4, // ldrh r4, [r6, #4]
+            0x4464, // add r4, r12     ; high form: no flags
+            0x4770,
+        ],
+    );
+    assert_eq!(machine.memory.read16(HEAP + 0x44), 0xBEEF);
+    assert_eq!(machine.ctx.r[4], 0xBEEF);
+    assert_eq!(machine.ctx.z, 1, "add (4) leaves Z");
+}

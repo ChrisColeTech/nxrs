@@ -157,19 +157,13 @@ struct FeedState {
 fn write_hints(running: &Running, data: &Path) -> Result<usize, String> {
     let (path, run) = (data.join("discovered.tsv"), data.join("discovered.run.tsv"));
     running.process.recorder.write_hints(&run).map_err(|e| e.to_string())?;
-    let mut lines: std::collections::BTreeSet<String> = std::fs::read_to_string(&path)
-        .unwrap_or_default()
-        .lines()
-        .chain(std::fs::read_to_string(&run).unwrap_or_default().lines())
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let text = runtime3ds::prof::merge_hints(
+        &std::fs::read_to_string(&path).unwrap_or_default(),
+        &std::fs::read_to_string(&run).unwrap_or_default(),
+    );
     let _ = std::fs::remove_file(&run);
-    lines.retain(|l| !l.starts_with('#'));
-    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
-    Ok(lines.len())
+    std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+    Ok(text.lines().count())
 }
 
 /// the anomaly feed: once a second (see `feed`)
