@@ -588,11 +588,15 @@ impl Vk {
         self.profile.pipeline_us += us(began);
         // 3DS-W5d: every new vertex program's form and its first pipeline's time (the stutter)
         if new_vs && self.slow_pipelines.len() < 200 {
-            self.slow_pipelines.push(format!(
-                "vertex program {vs_key:016x}: {} words, {}, first pipeline {total} ms",
-                draw.vs.code.len(),
-                if pica::structured(&draw.vs).is_some() { "structured" } else { "switch" }
-            ));
+            let form = match pica::structure(&draw.vs) {
+                Ok(_) => "structured".to_owned(),
+                Err(why) => format!(
+                    "switch ({why}); entry {} code {:08x?}",
+                    draw.vs.entry,
+                    draw.vs.code.iter().enumerate().filter(|(_, &w)| w != 0).map(|(i, w)| (i, *w)).collect::<Vec<_>>()
+                ),
+            };
+            self.slow_pipelines.push(format!("vertex program {vs_key:016x}: {} words, {form}, first pipeline {total} ms", draw.vs.code.len()));
         }
         if total >= 50 && self.slow_pipelines.len() < 200 {
             self.slow_pipelines.push(format!(

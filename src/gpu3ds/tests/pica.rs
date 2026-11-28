@@ -186,6 +186,9 @@ fn vertex_program_translates_and_compiles() {
     assert!(glsl.contains("case 0: { { vec4 t_ = (v[0].xyzw); o[0].xyzw = t_.xyzw; } pc = 1; break; }"), "{glsl}");
     assert!(glsl.contains("sem[8] = o[1].x;"));
     assert!(glsl.contains("sem[13] = o[2].y;"));
+    // 3DS-W5d: a vertex a rounding step past the far plane is put on it (the sky was clipped)
+    assert!(glsl.contains("if (ndc_z < -1.0 && ndc_z > -1.00001) { p_.z = -p_.w; }"), "{glsl}");
+    assert!(glsl.contains("gl_Position = vec4(p_.x, -p_.y, -p_.z, p_.w);"));
     let spirv = gpu3ds::shader::compile(&glsl, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{glsl}"));
     assert_eq!(spirv[0], 0x0723_0203);
 }

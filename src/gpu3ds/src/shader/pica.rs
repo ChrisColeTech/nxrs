@@ -312,12 +312,13 @@ fn flow_test(opcode: u32, word: u32) -> String {
 /// enclose the region (BREAK needs one); `depth`: inlined calls. `budget` bounds the size (calls
 /// inlined many times). Err: a shape this translation does not nest (a backward jump, a region
 /// that leaves its parent, a BREAK outside a loop); the switch translation runs those.
-fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, depth: u32, budget: &mut usize) -> Result<(), ()> {
+fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, depth: u32, budget: &mut usize) -> Result<(), String> {
     let code = &key.code;
     let mut pc = start;
+    let fail = |pc: usize, word: u32, why: &str| Err(format!("{why} at {pc} ({word:#010x}) in [{start}, {end})"));
     while pc < end {
         if *budget == 0 {
-            return Err(());
+            return fail(pc, 0, "size budget spent");
         }
         *budget -= 1;
         let Some(&word) = code.get(pc) else {
@@ -335,7 +336,7 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
             }
             0x20 | 0x23 => {
                 if loops == 0 {
-                    return Err(());
+                    return fail(pc, word, "BREAK outside a loop");
                 }
                 let _ = write!(out, "if ({}) {{ break; }} ", flow_test(opcode, word));
                 if opcode == 0x20 {
@@ -345,7 +346,7 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
             }
             0x24..=0x26 => {
                 if depth >= CALL_DEPTH || dst + num > code.len() || num == 0 {
-                    return Err(());
+                    return fail(pc, word, "CALL too deep, empty or past the code");
                 }
                 let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
                 region(out, key, dst, dst + num, loops, depth + 1, budget)?;
@@ -354,7 +355,7 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
             }
             0x27 | 0x28 => {
                 if dst < pc + 1 || dst + num > end {
-                    return Err(());
+                    return fail(pc, word, "IF leaving its region");
                 }
                 let _ = write!(out, "if ({}) {{ ", flow_test(opcode, word));
                 region(out, key, pc + 1, dst, loops, depth, budget)?;
@@ -365,7 +366,7 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
             }
             0x29 => {
                 if dst < pc + 1 || dst + 1 > end {
-                    return Err(());
+                    return fail(pc, word, "LOOP leaving its region");
                 }
                 let int_id = (word >> 22) & 3;
                 // the body runs x + 1 times; aL starts at y and steps by z between iterations
@@ -376,7 +377,7 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
             }
             0x2C | 0x2D => {
                 if dst <= pc || dst > end {
-                    return Err(());
+                    return fail(pc, word, "JMP backward or out of its region");
                 }
                 let _ = write!(out, "if (!({})) {{ ", flow_test(opcode, word));
                 region(out, key, pc + 1, dst, loops, depth, budget)?;
@@ -386,7 +387,7 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
             _ => {
                 let body = instruction(pc as u32, word, &key.desc);
                 let tail = format!("pc = {};", pc + 1);
-                let Some(body) = body.strip_suffix(&tail) else { return Err(()) };
+                let Some(body) = body.strip_suffix(&tail) else { return fail(pc, word, "instruction with its own flow") };
                 out.push_str(body);
                 pc += 1;
             }
@@ -399,10 +400,15 @@ fn region(out: &mut String, key: &VsKey, start: usize, end: usize, loops: u32, d
 /// or `None` when its control flow does not nest (3DS-W5c: the `switch (pc)` form of the
 /// 467-word skinning program cost the driver 1.3-1.5 s on its first pipeline build)
 pub fn structured(key: &VsKey) -> Option<String> {
+    structure(key).ok()
+}
+
+/// the structured body, or why the program does not nest (the notes say it)
+pub fn structure(key: &VsKey) -> Result<String, String> {
     let mut out = String::new();
     let mut budget = key.code.len() * 8 + 1024;
-    region(&mut out, key, key.entry as usize, usize::MAX, 0, 0, &mut budget).ok()?;
-    Some(out)
+    region(&mut out, key, key.entry as usize, usize::MAX, 0, 0, &mut budget)?;
+    Ok(out)
 }
 
 const HELPERS: &str = "float sm(float a, float b) { float p = a * b; return (isnan(p) && !isnan(a) && !isnan(b)) ? 0.0 : p; }
@@ -495,7 +501,14 @@ fn routes(out: &mut String, key: &VsKey) {
         let _ = writeln!(out, "    sem[{semantic}] = o[{register}].{};", COMPONENTS[c]);
     }
     out.push_str(
-        "    gl_Position = vec4(sem[0], -sem[1], -sem[2], sem[3]);
+        "    // Azahar's SanitizeVertex (glsl_shader_gen.cpp): a z a hair past the far plane (z/w in
+    // (-1.00001, -1)) is put on it, one a hair in front of the near plane on it. 3DS-W5d: Green
+    // Hill's sky is drawn on the far plane (z = -w up to rounding) and was clipped away (black)
+    vec4 p_ = vec4(sem[0], sem[1], sem[2], sem[3]);
+    float ndc_z = p_.z / p_.w;
+    if (ndc_z > 0.0 && ndc_z < 0.000001) { p_.z = 0.0; }
+    if (ndc_z < -1.0 && ndc_z > -1.00001) { p_.z = -p_.w; }
+    gl_Position = vec4(p_.x, -p_.y, -p_.z, p_.w);
     v_color = min(abs(vec4(sem[8], sem[9], sem[10], sem[11])), vec4(1.0));
     v_tc01 = vec4(sem[12], sem[13], sem[14], sem[15]);
     v_tc2w = vec4(sem[22], sem[23], sem[16], 0.0);
