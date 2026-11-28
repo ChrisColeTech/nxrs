@@ -39,6 +39,38 @@ pub const INITIALIZE_WITH_SDK_VERSION: u32 = 0x0861;
 /// the session's I/O priority, which only orders requests inside the FS sysmodule
 pub const SET_PRIORITY: u32 = 0x0862;
 pub const GET_PRIORITY: u32 = 0x0863;
+/// FS:GetFormatInfo (0x08450102: archive id, path type, path size, the path -> result, total size,
+/// directories, files, duplicate data) and FS:FormatSaveData (0x084C0242: archive id, path type, path
+/// size, block size, directories, files, directory buckets, file buckets, duplicate data, the path).
+/// A title asks the first of its save data at boot and formats an unformatted one (3dbrew; Azahar's
+/// `FS_USER::GetFormatInfo`/`FormatSaveData` over `ArchiveSource_SDSaveData`'s metadata file)
+pub const GET_FORMAT_INFO: u32 = 0x0845;
+pub const FORMAT_SAVEDATA: u32 = 0x084C;
+/// 3dbrew `FS` result for save data that has never been formatted (Azahar `ResultNotFormatted`)
+pub const R_NOT_FORMATTED: u32 = 0xC8A0_4554;
+/// the save data's format, kept beside its files as the format info words (total size, directories,
+/// files, duplicate data), as Azahar keeps a metadata file per save
+const FORMAT_FILE: &str = ".nxrs-format";
+/// the other archives that live under the save data root here, kept by a format
+const SAVE_ROOT_KEEPS: [&str; 3] = [FORMAT_FILE, "extdata", "sysdata"];
+
+/// the save data's format info: the format file's words, else (a save written before the format file
+/// existed) the files' own count as formatted, else None (never formatted)
+fn save_format(root: &Path) -> Option<[u32; 4]> {
+    if let Ok(bytes) = std::fs::read(root.join(FORMAT_FILE)) {
+        if bytes.len() >= 16 {
+            let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            return Some([word(0), word(1), word(2), word(3)]);
+        }
+    }
+    let files = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !SAVE_ROOT_KEEPS.contains(&e.file_name().to_string_lossy().as_ref()))
+        .count() as u32;
+    (files > 0).then_some([0x10_0000, files, files, 0])
+}
 
 // file-session commands
 pub const FILE_READ: u32 = 0x0802;
@@ -113,11 +145,12 @@ fn resolve(root: &Path, path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// the names in a hosted directory, sorted
+/// the names in a hosted directory, sorted (the save data's format file is the host's, not the title's)
 fn list_dir(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(root)
         .map(|dir| dir.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
+    names.retain(|name| name != FORMAT_FILE);
     names.sort();
     names
 }
@@ -446,6 +479,49 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             0,
         ),
         IS_SDMC_DETECTED | IS_SDMC_WRITABLE => Reply::new(vec![R_OK, 1], 0),
+        GET_FORMAT_INFO => {
+            let kind = request.word(0);
+            if kind != ARCHIVE_SAVEDATA {
+                host.gap(format!("fs: GetFormatInfo of archive {kind:#x} not implemented"));
+                return Reply::new(vec![R_INVALID_CMD, 0, 0, 0, 0], 0);
+            }
+            match save_format(&host.save_dir) {
+                Some([size, dirs, files, duplicate]) => {
+                    host.say(format!("fs: GetFormatInfo save data: {size:#x} bytes, {dirs} dirs, {files} files"));
+                    Reply::new(vec![R_OK, size, dirs, files, (duplicate != 0) as u32], 0)
+                }
+                None => {
+                    host.say("fs: GetFormatInfo save data: not formatted".to_string());
+                    Reply::new(vec![R_NOT_FORMATTED, 0, 0, 0, 0], 0)
+                }
+            }
+        }
+        FORMAT_SAVEDATA => {
+            let (kind, path_type) = (request.word(0), request.word(1));
+            if kind != ARCHIVE_SAVEDATA || path_type != 1 {
+                host.gap(format!("fs: FormatSaveData of archive {kind:#x} (path type {path_type}) refused"));
+                return Reply::err(R_INVALID_CMD);
+            }
+            let (blocks, dirs, files, duplicate) =
+                (request.word(3), request.word(4), request.word(5), request.word(8) & 0xFF);
+            let root = &host.save_dir;
+            // a format empties the save data (not the other archives kept under its folder here)
+            for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+                if SAVE_ROOT_KEEPS.contains(&entry.file_name().to_string_lossy().as_ref()) {
+                    continue;
+                }
+                let path = entry.path();
+                let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            }
+            let _ = std::fs::create_dir_all(root);
+            let words = [blocks.wrapping_mul(512), dirs, files, duplicate];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            host.say(format!("fs: FormatSaveData {blocks} blocks, {dirs} dirs, {files} files"));
+            match std::fs::write(root.join(FORMAT_FILE), bytes) {
+                Ok(()) => Reply::ok(),
+                Err(_) => Reply::err(R_WRITE_DENIED),
+            }
+        }
         other => {
             host.gap(format!("fs: command {other:#010x} not implemented"));
             Reply::err(R_INVALID_CMD)

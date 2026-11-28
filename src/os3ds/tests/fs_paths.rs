@@ -135,6 +135,32 @@ fn initialize_with_sdk_version_and_the_priority_answer() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// C-27 (Moon): a fresh save reads as not formatted, FormatSaveData formats it (and empties it, keeping
+/// extdata), after which GetFormatInfo answers what the format asked; a save from before reads formatted
+#[test]
+fn save_data_formats_and_tells_its_format() {
+    let (dir, host) = save_host("fs-format");
+    let process = process();
+    let call = |cmd: u32, params: Vec<u32>| fs::command(&host, &process, TLS, &request(cmd, params, vec![0, 0])).words;
+    let _ = std::fs::remove_dir_all(&host.save_dir);
+    std::fs::create_dir_all(host.save_dir.join("extdata")).unwrap();
+    let info = |call: &dyn Fn(u32, Vec<u32>) -> Vec<u32>| call(fs::GET_FORMAT_INFO, vec![fs::ARCHIVE_SAVEDATA, 1, 0]);
+    assert_eq!(info(&call), vec![fs::R_NOT_FORMATTED, 0, 0, 0, 0]);
+    std::fs::write(host.save_dir.join("old"), b"stale").unwrap();
+    // archive, path type empty, size 0, 0x80 blocks, 10 dirs, 20 files, buckets, duplicate data
+    let format = vec![fs::ARCHIVE_SAVEDATA, 1, 0, 0x80, 10, 20, 10, 20, 1];
+    assert_eq!(call(fs::FORMAT_SAVEDATA, format), vec![R_OK]);
+    assert_eq!(info(&call), vec![R_OK, 0x80 * 512, 10, 20, 1]);
+    assert!(!host.save_dir.join("old").exists(), "a format empties the save");
+    assert!(host.save_dir.join("extdata").is_dir(), "and keeps the other archives");
+    // a save written before the format file reads as formatted
+    std::fs::remove_file(host.save_dir.join(".nxrs-format")).unwrap();
+    std::fs::write(host.save_dir.join("main"), b"save").unwrap();
+    assert_eq!(info(&call)[0], R_OK);
+    assert!(host.gaps().is_empty(), "nothing refused");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn control_archive_commits_the_save_data() {
     let (dir, host) = save_host("fs-commit");
