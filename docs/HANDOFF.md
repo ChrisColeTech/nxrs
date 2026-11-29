@@ -1,5 +1,7 @@
 # Handoff — 2026-11-25 (lead session -> next session)
 
+> **3DS and web tracks:** see `docs/HANDOFF-3DS-WEB.md` (2026-11-28). This file covers the Switch work.
+
 Read this, then `AGENTS.md`, `docs/31-DELEGATION-PROTOCOL.md` (binding) and the **current** section of
 `docs/32-REMAINING-WORK-PLAN.md` (the to-do list). Older sections of 32/33/34 and `docs/waves/*` are history.
 
