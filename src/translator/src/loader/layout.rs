@@ -24,8 +24,9 @@ pub const ADDRESS_LIMIT: u64 = 1 << 39;
 /// The 32-bit layout (A32-W1): an AArch32 program (NPDM META +0xC bit 0 clear; NSMBU Deluxe is `0x04`, address
 /// space type 2, 32-bit with no alias region) sees only the low 4 GiB, and the host keeps guest = host addresses
 /// there (AARCH32-PLAN §3, os `guest.rs`), so every region below is reserved at those addresses on Windows
-/// (`runtime/src/bin/low4g_probe.rs` checks it). Fixed, not randomised, and clear of KUSER_SHARED_DATA, the one
-/// page Windows maps at a fixed low address (0x7FFE0000): the window [`A32_HOLE`, 2 GiB) is left to Windows.
+/// (`runtime/src/bin/low4g_probe.rs` checks it). Fixed, not randomised, and clear of the pages Windows maps at
+/// fixed low addresses: KUSER_SHARED_DATA (0x7FFE0000) and, on this machine, one more page at 0x7FFEE000 (the
+/// probe, 2026-11-28: nothing else below 4 GiB at start). The window [`A32_HOLE`, 2 GiB) is left to Windows.
 pub mod a32 {
     /// Below the code region: unmapped (Horizon's first 2 MiB; Windows' first 64 KiB are never allocatable).
     pub const NULL_END: u64 = 0x20_0000;
