@@ -822,6 +822,107 @@ fn head_of(input: &Path, len: usize) -> Result<Vec<u8>> {
     Ok(head)
 }
 
+/// `nxrs-build a32-info`: each module of a 32-bit program at its place in the a32 layout, its Elf32 symbols and
+/// relocations, then translator3ds' Switch32 discovery: functions, text reached, tables, and where the named
+/// symbols (`find`, default the boot entry points) are and whether a function starts there (A32-W1).
+pub fn a32_info(input: &Path, update: &UpdateChoice, keys: Option<PathBuf>, find: &[String]) -> Result<()> {
+    use translator::loader::elf32::*;
+    let game = package::open_game(
+        input,
+        &OpenOptions {
+            keys,
+            update: update.clone(),
+        },
+    )?;
+    let files = &game.exefs.files;
+    if let Some(npdm) = files.get("main.npdm") {
+        println!(
+            "main.npdm flags {:#04x}: {}",
+            npdm.get(0xC).copied().unwrap_or(0),
+            match npdm_is_32bit(npdm) {
+                Some(true) => "32-bit",
+                Some(false) => "64-bit",
+                None => "unreadable",
+            }
+        );
+    }
+    let mut nsos = BTreeMap::new();
+    for (name, raw) in files {
+        if let Ok(n) = translator::loader::Nso::parse(raw) {
+            nsos.insert(name.clone(), n);
+        }
+    }
+    let layout = translator::loader::layout::layout_a32(&|n: &str| {
+        nsos.get(n).filter(|m| m.is_a32()).map(|m| m.size)
+    })
+    .map_err(|e| anyhow!(e))?;
+    let wanted: Vec<String> = if find.is_empty() {
+        vec!["_ZN2nn4init5StartEjjPFvvES2_".into(), "nninitStartup".into()]
+    } else {
+        find.to_vec()
+    };
+    let mut found = vec![];
+    for m in &layout {
+        let nso = &nsos[&m.name];
+        let d = nso.dyn32.as_ref().expect("a32 layout holds a32 modules");
+        let base = m.base as u32;
+        let count = |t: u32| d.rels.iter().filter(|r| r.typ == t).count();
+        let program = translator3ds::switch32::program(nso, base).map_err(|e| anyhow!("{}: {e}", m.name))?;
+        let t = Instant::now();
+        let a = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+        let text = program.text.bytes.len();
+        let (code, literal) = (
+            a.count(translator3ds::discover::Byte::Code),
+            a.count(translator3ds::discover::Byte::Literal),
+        );
+        let pct = |n: usize| 100.0 * n as f64 / text.max(1) as f64;
+        println!(
+            "{} at {base:#010x}: text {text} bytes; {} symbols ({} defined STT_FUNC); {} relocations (RELATIVE {}, \
+             ABS32 {}, GLOB_DAT {}, JUMP_SLOT {})",
+            m.name,
+            d.syms.len(),
+            d.syms.iter().filter(|s| s.defined() && s.kind() == STT_FUNC).count(),
+            d.rels.len(),
+            count(R_ARM_RELATIVE),
+            count(R_ARM_ABS32),
+            count(R_ARM_GLOB_DAT),
+            count(R_ARM_JUMP_SLOT),
+        );
+        println!(
+            "  {} seeds; {} functions; code {code} bytes ({:.1}%), literals {literal} ({:.1}%), together {:.1}%; \
+             {} jump tables, {} indirect sites, {} svc sites, {} dead ends ({:.1}s)",
+            program.seeds.len(),
+            a.functions.len(),
+            pct(code),
+            pct(literal),
+            pct(code + literal),
+            a.jump_tables,
+            a.indirect_sites,
+            a.svc_sites,
+            a.dead_ends,
+            t.elapsed().as_secs_f64()
+        );
+        let mut by_source = BTreeMap::new();
+        for f in a.functions.values() {
+            *by_source.entry(format!("{:?}", f.source)).or_insert(0usize) += 1;
+        }
+        println!("  functions by how they were found: {by_source:?}");
+        for (name, addr) in translator3ds::switch32::symbol_addresses(nso, base) {
+            if wanted.contains(&name) {
+                let starts = a.functions.contains_key(&(addr & !1));
+                println!("  {name} at {addr:#010x}: {}", if starts { "a function starts there" } else { "NO function there" });
+                found.push((name, starts));
+            }
+        }
+    }
+    for w in &wanted {
+        if !found.iter().any(|(n, starts)| n == w && *starts) {
+            bail!("{w}: not found as a function");
+        }
+    }
+    Ok(())
+}
+
 /// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
 /// `prod.keys`, and a 3DS title is always decrypted with the keys compiled into the engine.
 fn builtin_3ds_keys() -> Result<translator3ds::cia3ds::KeyBag> {
