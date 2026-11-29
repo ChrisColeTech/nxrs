@@ -658,6 +658,18 @@ recompiler, psxrs is the GPL-2 work and nxrs stays MIT and binary-only.
 | X9 Gameplay | first controllable gameplay at the FPS goal | harness run |
 | X10 Launcher | psxrs builds and plays from the nxrs launcher | launcher tests; a build through it |
 
+**First slices per console** (2026-11-29). X0 and X1 are the same for both: the ported shell, then the probes
+(address reservation, sysv64 bridge, the FS trampoline). The console-specific first slices are X2 and X3:
+
+| | PS4 | PS5 |
+|---|---|---|
+| X2: open a game offline | `eboot.bin` as SELF/FSELF (magic `4F 15 3D 1D`) → ELF; `sce_sys/param.sfo` (title, `CUSA…` id); `sce_module/*.prx`; imports named through NIDs; functions found; patch sites counted by class. `psxrs-build info <folder>` | `eboot.bin` (magic `54 14 F5 EE`; rps5e also accepts the PS4 one, `R/crates/ps5elf/src/header.rs:8-11`); `sce_sys/param.json` instead of `param.sfo` (rps5e reads it, `R/crates/ps5hle/src/app_content.rs`); PRXs, imports, functions, patch sites. Same command |
+| Reference to check against | PS4Recomp's analyzer output (issues #67, #70), or running it (Q6) | rps5e's `imports` and `isa-scan` listings on the same dump (needs rps5e built; ask first) |
+| X3: first shader | the 4-instruction compute shader in GCN gfx7 encodings (§5.2): decode → IR → SPIR-V → Vulkan dispatch over 64 threads, buffer reads 0..63 | the same three operations in RDNA2 (gfx10) encodings, wave64 first (wave32 next): the same check |
+| What it proves | the PS4 loader and the GCN decoder's first encodings | the PS5 loader and the RDNA2 decoder's first encodings |
+
+After these, both reach the same next milestone: X4, the rewritten game running headless to its `main`.
+
 X3 can run beside X1-X2 because it needs no game. Its timing replaces the shader guess in §5.2.
 
 **Owner decision (2026-11-29): psxrs is a clean implementation, not a fork of rps5e.** rps5e, PS4Recomp and shadPS4
