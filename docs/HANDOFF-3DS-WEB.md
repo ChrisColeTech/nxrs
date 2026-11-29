@@ -70,6 +70,18 @@ there, with its source, status and owner wave. The Switch work is a separate ses
 4. **3DS plan**: W6 pipeline polish (profiles, a second 3DS title), W7 web 3DS, W7b web split screens, W8 validation.
 5. Small: D34 (log window focus/keys), W19 (runtime test hang), W7/W8–W10 web red lines.
 
+## Shared code: translator3ds is also the Switch 32-bit translator
+
+The Switch session's AARCH32 plan (`docs/waves/AARCH32-PLAN.md`, first wave A32-W1) reuses `src/translator3ds` for
+32-bit Switch programs (NSMBU Deluxe). Agreed 2026-11-28:
+- every Switch-specific behaviour sits behind a target flag;
+- a test keeps the 3DS titles' generated C (Sonic, Moon, compared as a whole set of files) byte-identical with the flag
+  off, run in both sessions' waves;
+- the ARMv8-only decode bugs they found (MOVW as MRS, NEON loads/stores as pld, D16-D31 masked, LDA/STL as
+  LDREX/STREX) are fixed only under the flag.
+
+While A32 waves run, 3DS waves stay out of `translator3ds/src/discover.rs` and `codegen/arm.rs`.
+
 ## Owner decisions pending
 
 - The GPU-hang root-cause investigation (risk of freezing the PC).
