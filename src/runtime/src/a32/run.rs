@@ -121,9 +121,42 @@ pub fn call_current(addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     }
     // SAFETY: the thread's own state; the host function that calls holds no reference into it (Frame32)
     let t = unsafe { &mut *t };
-    match t.call(addr, args) {
+    let p = process();
+    let a = addr & !1;
+    let ended = if p.hosts.contains_key(&addr) && !(HOSTFN_BASE..HOSTFN_END).contains(&(a as u64)) {
+        // a host function calling the guest's own definition of a name it takes over (os's audren wraps the SDK's
+        // renderer calls): the original runs, as a 64-bit guest call of the symbol does
+        original(p, a, true);
+        t.original = addr;
+        let e = t.call(addr, args);
+        t.original = 0;
+        original(p, a, false);
+        e
+    } else {
+        t.call(addr, args)
+    };
+    match ended {
         Ended::Returned => Some((t.s.ctx.r[0], t.s.ctx.r[1])),
         _ => None,
+    }
+}
+
+/// Lets the taken-over function at `a` run its own code while any host call needs it (counted per address); other
+/// threads' direct calls into it run the original meanwhile too (the generated code's flag is per function).
+fn original(p: &Process32, a: u32, on: bool) {
+    static RUNNING: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+    let mut g = RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = g.get_or_insert_with(HashMap::new).entry(a).or_insert(0);
+    if on {
+        *n += 1;
+        if *n == 1 {
+            p.code.set_original(a, true);
+        }
+    } else {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            p.code.set_original(a, false);
+        }
     }
 }
 
@@ -335,6 +368,8 @@ pub struct Thread32 {
     /// why the thread stops (the first fault, an unknown SVC, an INTERPRET or Undefined instruction)
     stop: Option<String>,
     exited: bool,
+    /// a taken-over function whose original the next entry runs (`call_current` from its host function)
+    original: u32,
 }
 
 /// How a `call` ended.
@@ -373,6 +408,7 @@ impl Thread32 {
             handle: 0,
             stop: None,
             exited: false,
+            original: 0,
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -445,13 +481,18 @@ impl Thread32 {
             if pc == SENTINEL {
                 return Ended::Returned;
             }
-            if let Some(name) = p.returns.get(&pc) {
+            let own = pc == self.original && self.original != 0;
+            if own {
+                // the host's call of the original: its code, once (a later entry is the host's again)
+                self.original = 0;
+            }
+            if let Some(name) = p.returns.get(&pc).filter(|_| !own) {
                 // a function the host took over: it unwound to here at its start, with lr its caller's
                 note(&format!("[t{:x}] takeover {name} ({pc:#010x}): returns at once", self.handle));
                 return_to_lr(ctx);
                 continue;
             }
-            if let Some(h) = p.hosts.get(&pc) {
+            if let Some(h) = p.hosts.get(&pc).filter(|_| !own) {
                 self.host_call(p, h);
                 continue;
             }
