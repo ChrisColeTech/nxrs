@@ -777,6 +777,23 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
   (`eboot.bin` decrypted or fake-signed, `sce_module/*.prx`, `sce_sys/`, assets). No keys and no PKG decryption in
   the first waves. Are fPKG extraction or update and DLC folders wanted later? **Firmware modules are not needed**
   if libc and libkernel are HLE, as PS4Recomp does. Do not supply them unless a later wave asks.
+- **The owner's dumps (2026-11-29, headers read only, nothing extracted or run)** [V]:
+  - **PS5: `E:\Games\PS5\Grand Theft Auto VI PPSA38500 v01.002.001`**, an extracted folder.
+    - `source\eboot.bin` is a plain ELF (`7F 45 4C 46`), so already decrypted. `source\sce_module\` holds
+      `libc.prx` and `libSceNpCppWebApi.prx`.
+    - `app0\` holds the assets (`*.rpf`). `sce_sys\param.json` is present.
+    - The layout is a dump tool's (`app0` + `source` + `sce_sys`), so the loader must map `/app0` and find the
+      executable in `source\`.
+    - **Usable for X2 today.** It is the same title rps5e is working on: its issue #8 is PPSA38500, and its latest
+      commit is "Grand Theft Auto VI reaches its world". That makes rps5e a direct reference. It is a very heavy
+      first title for gameplay, but fine for the offline slices.
+  - **PS5: `…v01.002.001.pkg`** (216.5 GB), magic `7F 46 49 48` ("\x7FFIH"): a PS5 fake package (rps5e reads this
+    kind, `R/crates/ps5pkg/src/lib.rs:19-22`). It is not needed while the extracted folder exists.
+  - **PS4: `P:\Games\PS4\DUMPS\Senran Kagura Estival Versus [CUSA03235].pkg`** (11.9 GB), magic `7F 43 4E 54`
+    ("\x7FCNT"), content ID `UP1023-CUSA03235_00-0000000000000000`.
+    - The all-zero label suggests a fake package (fPKG) [I]. Confirming needs reading its PFS key digest.
+    - It is a package, not a folder. A PS4 start therefore needs one more slice before X2: read the fPKG's PFS
+      (fake-key only, as rps5e and shadPS4 do; nothing retail), or have the owner extract it into a folder first.
 - **Q4. Data**: copy the game's `/app0` into the build's data folder (the current rule) or read it in place (PS4
   folders are tens of GB)?
 - **Q5. The first title.** Ideally one PS4Recomp lists as Playable (Yakuza 0, Driveclub, Gravity Rush Remastered,
