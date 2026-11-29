@@ -336,6 +336,8 @@ struct Rel {
     bytes_released: u64,
     n_reread: u64,
     n_restored: u64,
+    /// made again for a bound use (no stand-in)
+    n_bound: u64,
 }
 static REL: Mutex<Option<Rel>> = Mutex::new(None);
 
@@ -405,6 +407,34 @@ pub fn frame(g: &super::Gpu) {
     }
 }
 
+/// Whether ID `id`'s image is one the release let go.
+pub fn released(id: i32) -> bool {
+    release_on() && REL.lock().unwrap().as_ref().is_some_and(|r| r.released.contains_key(&id))
+}
+
+/// A bound use of ID `id` (a stage binding: the CPU sees it before the draw), whose image the release let go: made
+/// again now, so the draw binds it, not the zero stand-in (`exec::tex_view_uncached`). The first release run bound
+/// the stand-in at every such use, 6,988 times (`20261129-165607-m6-release-oot`): the marks see pool-indexed reads
+/// only. Whether it was made.
+pub fn bound_use(g: &super::Gpu, id: i32) -> bool {
+    let e = {
+        let mut r = REL.lock().unwrap();
+        let Some(r) = r.as_mut() else { return false };
+        let e = r.released.remove(&id);
+        if e.is_some() {
+            r.n_bound += 1;
+            r.last_read.insert(id, super::present::frames());
+        }
+        e
+    };
+    let Some((t, v, serial)) = e else { return false };
+    if g.tables.tex_at(id).map(|e| e.0) != Some(serial) {
+        return false;
+    }
+    g.remake_unread(id, &t, v);
+    !g.tables.placeholder_at(id)
+}
+
 /// The period (the memory line): the IDs read in it noted; images whose every slot went unread for `idle_frames`
 /// since it was first seen or last read are released (at most 1,024 a period).
 fn release_period(g: &super::Gpu, read: &[u64]) -> String {
@@ -454,12 +484,13 @@ fn release_period(g: &super::Gpu, read: &[u64]) -> String {
     r.n_released += n;
     r.bytes_released += bytes;
     format!(
-        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now; read again {}, restored at a load {}",
+        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now; read again through the pool {} (a frame's stand-in each), made again for a bound use {}, restored at a load {}",
         bytes >> 20,
         r.n_released,
         r.bytes_released >> 20,
         r.released.len(),
         r.n_reread,
+        r.n_bound,
         r.n_restored
     )
 }
