@@ -101,6 +101,10 @@ pub struct Pool {
     /// ~4,300 resolves a frame took the lock, the lanes waited 61 ms a frame for it)
     #[cfg(target_os = "emscripten")]
     pub web_ready: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
+    /// (web) the sync each page was last claimed in by a compare without the pools' lock (`compare_free`): one lane
+    /// compares a page per sync; a page claimed and not ready sends the other lanes to the locked path (WEB-W10g)
+    #[cfg(target_os = "emscripten")]
+    pub web_claim: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
     /// (web, `NXGFX_WEB_SYNC_AUDIT=1`) the pages that differed from the snapshot at this sync's start and no use has
     /// compared since (`web_audit_sync`)
     #[cfg(target_os = "emscripten")]
@@ -347,10 +351,75 @@ struct Plain {
     /// first page. Their entries in `v` carry the buffer, but answer only for a range whose every page is marked with
     /// `sync` (this copy's sync generation, `Pools::gen`; every sync moves `POOL_GEN`, so the copy is one sync's)
     #[cfg(target_os = "emscripten")]
-    web: HashMap<u64, (std::sync::Arc<[std::sync::atomic::AtomicU32]>, u64)>,
+    web: HashMap<u64, WebPlain>,
     #[cfg(target_os = "emscripten")]
     sync: u32,
 }
+
+/// (web) A pool compared by use in the lanes' `PLAIN` copy: its pages' ready marks and claims, the offset of its base
+/// from its first page, and its snapshot's bytes (address, length) for `compare_free`. The snapshot is only written in
+/// place while the pool has its buffer (a new one is taken whole when the buffer is made, which moves `POOL_GEN` and
+/// makes the copy again; a pool that goes moves it too), so the address holds for the copy's generation.
+#[cfg(target_os = "emscripten")]
+struct WebPlain {
+    marks: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
+    claims: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
+    head: u64,
+    snap: usize,
+    snap_len: usize,
+}
+
+/// (web, WEB-W10g) The pages of pool offsets [lo, hi) not yet ready in sync `gen` compared with the snapshot without
+/// the pools' lock: each such page is claimed for `gen` (one compare a page a sync) and, found unchanged, marked ready.
+/// True when every page of the range is ready now: the range needs no upload and is answered without the lock. False
+/// at the first page another use claimed and has not marked ready yet, or that differs from the snapshot (left claimed
+/// and not ready: the locked path, `Pool::web_sync`, compares and uploads it). `guest` and `snap` are the pool's bytes
+/// (`snap` may be written meanwhile by a landing under the lock: a torn read only reads as a change, which goes to the
+/// locked path); the marks count pages from the page holding the pool's start, `head` bytes before it.
+#[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
+pub(crate) fn compare_free(
+    guest: &[u8],
+    snap: &[u8],
+    ready: &[std::sync::atomic::AtomicU32],
+    claim: &[std::sync::atomic::AtomicU32],
+    head: u64,
+    gen: u32,
+    lo: u64,
+    hi: u64,
+) -> bool {
+    let size = guest.len().min(snap.len()) as u64;
+    let (lo, hi) = (lo.min(size), hi.min(size));
+    if lo >= hi {
+        return true;
+    }
+    let k0 = ((lo + head) / PAGE) as usize;
+    let k1 = (hi + head).div_ceil(PAGE) as usize;
+    if k1 > ready.len() || k1 > claim.len() {
+        return false;
+    }
+    for k in k0..k1 {
+        if ready[k].load(Ordering::Acquire) == gen {
+            continue;
+        }
+        let c = claim[k].load(Ordering::Acquire);
+        if c == gen || claim[k].compare_exchange(c, gen, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        let s = (k as u64 * PAGE).saturating_sub(head) as usize;
+        let e = ((k as u64 + 1) * PAGE - head).min(size) as usize;
+        WEB_FREE_B.fetch_add((e - s) as u64, Ordering::Relaxed);
+        if bytes_differ(&guest[s..e], &snap[s..e]) {
+            return false;
+        }
+        ready[k].store(gen, Ordering::Release);
+    }
+    true
+}
+
+/// (web) Bytes `compare_free` compared without the pools' lock, and its ranges answered so (`web_summary`).
+static WEB_FREE_B: AtomicU64 = AtomicU64::new(0);
+#[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
+static WEB_FREE_N: AtomicU64 = AtomicU64::new(0);
 
 /// Whether every page of [a, a + n) in a pool at `base` (`head` bytes after its first page, `size` bytes) is marked
 /// `gen` in `marks` (one per page from the first): such a range was compared and uploaded in this sync already.
@@ -447,6 +516,49 @@ mod extents_tests {
         assert!(pages_marked(&marks, base, head, size, 7, base + 0x2f00, 0x100), "page 3 (the pool's last bytes)");
         let none: Vec<AtomicU32> = Vec::new();
         assert!(!pages_marked(&none, base, head, size, 7, base, 4), "no marks made yet");
+    }
+
+    /// WEB-W10g: the per-pool pass split keeps its clock natively (only the web build leaves it out).
+    #[test]
+    fn the_per_pool_pass_is_timed_natively() {
+        assert!(pass_clock().is_some());
+    }
+
+    /// WEB-W10g: a range's first use compares its pages without the lock: unchanged pages are claimed and marked ready
+    /// (the range is answered), a changed page or one another use claimed sends the use to the locked path, and a
+    /// changed page is left claimed and not ready, so every later use goes there too until `web_sync` uploads it.
+    #[test]
+    fn a_first_use_compares_unchanged_pages_without_the_lock_and_leaves_changes_to_it() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let head = 0x100u64;
+        let size = (4 * PAGE - head) as usize; // pages 0..4
+        let snap: Vec<u8> = (0..size).map(|i| (i % 253) as u8).collect();
+        let mut guest = snap.clone();
+        let pg = |k: u64| (k * PAGE - head) as usize;
+        guest[pg(2) + 7] ^= 0x10; // page 2 written by the CPU
+        let marks = |v: [u32; 4]| -> Vec<AtomicU32> { v.into_iter().map(AtomicU32::new).collect() };
+        let (ready, claim) = (marks([4, 4, 4, 4]), marks([4, 4, 4, 4]));
+        // pages 0 and 1, unchanged: compared, claimed and marked ready for sync 5
+        assert!(compare_free(&guest, &snap, &ready, &claim, head, 5, 0, pg(2) as u64));
+        assert_eq!(ready.iter().map(|r| r.load(Ordering::Relaxed)).collect::<Vec<_>>(), vec![5, 5, 4, 4]);
+        // again: answered from the marks, nothing claimed twice
+        assert!(compare_free(&guest, &snap, &ready, &claim, head, 5, 0x10, 0x20));
+        // pages 1-3: page 2 changed: refused, page 2 left claimed and not ready, page 3 not reached
+        assert!(!compare_free(&guest, &snap, &ready, &claim, head, 5, pg(1) as u64, size as u64));
+        assert_eq!(claim[2].load(Ordering::Relaxed), 5);
+        assert_eq!(ready[2].load(Ordering::Relaxed), 4);
+        assert_eq!(claim[3].load(Ordering::Relaxed), 4);
+        // another use of page 2 in this sync: claimed and not ready, so the locked path
+        assert!(!compare_free(&guest, &snap, &ready, &claim, head, 5, pg(2) as u64, pg(2) as u64 + 8));
+        // page 3 alone is fine; the pool's last bytes
+        assert!(compare_free(&guest, &snap, &ready, &claim, head, 5, size as u64 - 4, size as u64));
+        // the next sync compares again: page 2 unchanged once the snapshot took it
+        let mut snap2 = snap.clone();
+        snap2[pg(2) + 7] = guest[pg(2) + 7];
+        assert!(compare_free(&guest, &snap2, &ready, &claim, head, 6, 0, size as u64));
+        assert!(ready.iter().all(|r| r.load(Ordering::Relaxed) == 6));
+        // no marks for the range: the locked path
+        assert!(!compare_free(&guest, &snap, &marks([0; 4])[..2], &claim, head, 7, 0, size as u64));
     }
 }
 
@@ -887,6 +999,8 @@ pub fn pool_add(p: &pool_t) {
         web_seen: Vec::new(),
         #[cfg(target_os = "emscripten")]
         web_ready: std::sync::Arc::from(Vec::new()),
+        #[cfg(target_os = "emscripten")]
+        web_claim: std::sync::Arc::from(Vec::new()),
         #[cfg(target_os = "emscripten")]
         web_audit: Vec::new(),
     };
@@ -1882,6 +1996,9 @@ impl Pool {
             self.web_ready = (0..self.page_gen.len())
                 .map(|_| std::sync::atomic::AtomicU32::new(gen.wrapping_sub(1)))
                 .collect();
+            self.web_claim = (0..self.page_gen.len())
+                .map(|_| std::sync::atomic::AtomicU32::new(gen.wrapping_sub(1)))
+                .collect();
             // the lanes' `PLAIN` copy holds the old marks: made again
             POOL_GEN.fetch_add(1, Ordering::AcqRel);
         }
@@ -1893,6 +2010,16 @@ impl Pool {
         // SAFETY: the pool's guest memory (linear memory on the web: every byte of it is readable)
         let guest = unsafe { core::slice::from_raw_parts(self.base as *const u8, self.size as usize) };
         let head = self.base - self.page_lo;
+        if lo < hi && self.web_ready.len() == self.web_seen.len() {
+            // pages a lane compared without the lock in this sync (`compare_free`, found unchanged) are not compared again
+            let k0 = ((lo + head) / PAGE) as usize;
+            let k1 = ((hi + head).div_ceil(PAGE) as usize).min(self.web_seen.len());
+            for k in k0.min(k1)..k1 {
+                if self.web_ready[k].load(Ordering::Acquire) == gen {
+                    self.web_seen[k] = gen;
+                }
+            }
+        }
         let (changed, looked) = compare_unseen(guest, snap, &mut self.web_seen, head, gen, lo, hi);
         if !self.web_audit.is_empty() && lo < hi {
             // (audit) every page of the range is compared in this sync now
@@ -1985,6 +2112,16 @@ fn web_marks(p: &Pool) -> bool {
         && p.buf.is_some()
         && !p.web_ready.is_empty()
         && p.web_ready.len() == p.web_seen.len()
+        && p.web_claim.len() == p.web_seen.len()
+}
+
+/// (web) `NXGFX_WEB_FREE` (default on; 0: off, as before W10g): a range's first use in a sync compares its pages with
+/// the snapshot without the pools' lock (`compare_free`), and takes the lock only for pages that changed (MK8D's race:
+/// those compares under the lock, one lane at a time, were ~25 ms a frame of the lanes' waiting).
+#[cfg(target_os = "emscripten")]
+fn web_free_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_WEB_FREE").as_deref() != Ok("0"))
 }
 
 /// (web) Resolves of a pool compared by use answered without the pools' lock (`summary`).
@@ -2394,7 +2531,24 @@ fn resolve_in(
                 // (web) a pool compared by use: only a range brought up to date in this sync already, and never kept
                 // in `LAST` (it answers for the whole pool)
                 #[cfg(target_os = "emscripten")]
-                let marked = s.web.get(&pool).map(|(marks, head)| pages_marked(marks, pool, *head, size, s.sync, a, n1));
+                let marked = s.web.get(&pool).map(|w| {
+                    pages_marked(&w.marks, pool, w.head, size, s.sync, a, n1)
+                        || (web_free_on() && {
+                            // WEB-W10g: the range's first use in this sync compares its pages here, without the lock
+                            // SAFETY: the pool's guest memory (linear memory on the web: every byte readable) and its
+                            // snapshot's bytes, which stay where they are for this copy's generation (`WebPlain`)
+                            let guest = unsafe { core::slice::from_raw_parts(pool as *const u8, size as usize) };
+                            let snap = unsafe { core::slice::from_raw_parts(w.snap as *const u8, w.snap_len) };
+                            let lo = a.max(pool) - pool;
+                            let hi = a.saturating_add(n1).min(pool + size) - pool;
+                            let ok = compare_free(guest, snap, &w.marks, &w.claims, w.head, s.sync, lo, hi);
+                            // the copy is still this generation's: the snapshot was not replaced meanwhile
+                            ok && POOL_GEN.load(Ordering::Acquire) == gen && {
+                                WEB_FREE_N.fetch_add(1, Ordering::Relaxed);
+                                true
+                            }
+                        })
+                });
                 #[cfg(not(target_os = "emscripten"))]
                 let marked: Option<bool> = None;
                 match marked {
@@ -2449,7 +2603,11 @@ fn resolve_in(
                 .by_base
                 .values()
                 .filter(|p| p.snapshot.is_some() && web_by_use() && web_marks(p))
-                .map(|p| (p.base, (p.web_ready.clone(), p.base - p.page_lo)))
+                .map(|p| {
+                    let (snap, snap_len) = p.snapshot.as_ref().map(|s| (s.as_ptr() as usize, s.len())).unwrap_or((0, 0));
+                    let w = WebPlain { marks: p.web_ready.clone(), claims: p.web_claim.clone(), head: p.base - p.page_lo, snap, snap_len };
+                    (p.base, w)
+                })
                 .collect();
             *PLAIN.write().unwrap() = Some(std::sync::Arc::new(Plain {
                 gen: now,
@@ -2734,11 +2892,19 @@ pub static PASS_PREHASH_NS: AtomicU64 = AtomicU64::new(0);
 pub static PASS_TAKE_NS: AtomicU64 = AtomicU64::new(0);
 pub static PASS_UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
 pub static PASS_POOLS: AtomicU64 = AtomicU64::new(0);
-struct PassUploadTimer(std::time::Instant);
+struct PassUploadTimer(Option<std::time::Instant>);
 impl Drop for PassUploadTimer {
     fn drop(&mut self) {
-        PASS_UPLOAD_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Some(t) = self.0 {
+            PASS_UPLOAD_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     }
+}
+/// The per-pool pass split's clock, read for each pool it works on: off on the web (WEB-W10g: there every reading is a
+/// call out to JavaScript, ~4,300 a frame over MK8D's ~1,080 mirrors, ~0.8 ms of the replay thread's sync a frame; the
+/// split reads 0 there, the pass's total stays measured). Native: always read, as before.
+fn pass_clock() -> Option<std::time::Instant> {
+    (!cfg!(target_os = "emscripten")).then(std::time::Instant::now)
 }
 struct SyncLoopTimer(std::time::Instant);
 impl Drop for SyncLoopTimer {
@@ -4325,9 +4491,11 @@ pub fn begin_submit_ex(
         {
             return;
         }
-        let tt = std::time::Instant::now();
+        let tt = pass_clock();
         let mut ranges = p.take_cpu_writes(gen, pre);
-        PASS_TAKE_NS.fetch_add(tt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Some(tt) = tt {
+            PASS_TAKE_NS.fetch_add(tt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         PASS_POOLS.fetch_add(1, Ordering::Relaxed);
         // chunk tracking: the chunks written now stay open (hot) a while longer
         if p.tracked && !ranges.is_empty() {
@@ -4360,7 +4528,7 @@ pub fn begin_submit_ex(
             }
         }
         if p.buf.is_some() && (p.placement == Placement::Mirror || p.placement == Placement::Vram) {
-            let _tu = PassUploadTimer(std::time::Instant::now());
+            let _tu = PassUploadTimer(pass_clock());
             let mut deferred_now = false;
             p.bind_written(g, sub, &ranges);
             // pages left out as a lazy write-back's return, unchanged by the CPU since (`upskip::brought_back`)
@@ -5248,7 +5416,9 @@ fn web_summary(f: f64) -> String {
     let mb = WEB_CMP_B.swap(0, Ordering::Relaxed) as f64 / f / 1048576.0;
     let ms = WEB_CMP_NS.swap(0, Ordering::Relaxed) as f64 / f / 1e6;
     let free = WEB_UNLOCKED.swap(0, Ordering::Relaxed) as f64 / f;
-    format!("; compared by use a frame (no write watch): {mb:.2} MB in {ms:.2} ms, {free:.0} uses of compared ranges answered without the pools' lock")
+    let free_mb = WEB_FREE_B.swap(0, Ordering::Relaxed) as f64 / f / 1048576.0;
+    let free_n = WEB_FREE_N.swap(0, Ordering::Relaxed) as f64 / f;
+    format!("; compared by use a frame (no write watch): {mb:.2} MB in {ms:.2} ms, {free:.0} uses of compared ranges answered without the pools' lock, {free_n:.0} of them compared there first ({free_mb:.2} MB, NXGFX_WEB_FREE)")
 }
 #[cfg(not(target_os = "emscripten"))]
 fn web_summary(_f: f64) -> String {
@@ -5512,6 +5682,8 @@ mod seal_tests {
             web_seen: Vec::new(),
             #[cfg(target_os = "emscripten")]
             web_ready: std::sync::Arc::from(Vec::new()),
+            #[cfg(target_os = "emscripten")]
+            web_claim: std::sync::Arc::from(Vec::new()),
             #[cfg(target_os = "emscripten")]
             web_audit: Vec::new(),
         }
