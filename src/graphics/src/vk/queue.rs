@@ -98,8 +98,128 @@ pub struct Sub {
 pub(crate) const DB_CHUNK: u64 = 4 << 20;
 unsafe impl Send for Sub {}
 
-/// A 128-bit content hash (two FNV-1a lanes) for the submission's memos.
 const ARENA_CHUNK: u64 = 64 << 20;
+
+/// (MEM3) Scratch chunks of completed submissions, shared by all: a submission that needs scratch takes one from here
+/// before allocating. Each pooled submission kept its own 64 MB chunk for its next use, so the chunks held were the
+/// submissions that ever used scratch, not the ones using it at once (OoT's house: 20 chunks, 1.28 GB, device-local
+/// memory this driver charges to the process's private bytes; a frame uses a few). At most `scratch_keep()` wait here;
+/// the rest are freed.
+static SCRATCH_FREE: Mutex<Spare<Buf>> = Mutex::new(Spare::new());
+
+/// Free scratch chunks kept for the next submissions: `NXGFX_SCRATCH_KEEP` (default 4).
+fn scratch_keep() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("NXGFX_SCRATCH_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
+    })
+}
+
+/// Spare buffers kept for reuse, at most a given number: `give` hands back what does not fit, for the caller to free.
+pub(crate) struct Spare<T> {
+    list: Vec<T>,
+}
+
+impl<T> Spare<T> {
+    pub(crate) const fn new() -> Self {
+        Spare { list: Vec::new() }
+    }
+    pub(crate) fn take(&mut self) -> Option<T> {
+        self.list.pop()
+    }
+    /// `t` kept when fewer than `keep` are; else back to the caller.
+    pub(crate) fn give(&mut self, t: T, keep: usize) -> Option<T> {
+        if self.list.len() < keep {
+            self.list.push(t);
+            None
+        } else {
+            Some(t)
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.list.len()
+    }
+}
+
+/// (MEM3) Staging chunks of completed submissions, shared as the scratch ones are. A submission kept every staging
+/// chunk it filled until it was used again (`make_sub` let them go only then), so the chunks of every completed
+/// submission waiting in the free lists stayed allocated: in Ocarina of Time's house burst, 3.4-3.8 GB of staging
+/// (host-visible memory, charged to the process) while the textures were made, the run's peak. At most `STAGE_KEEP`
+/// wait here (256 MB).
+static STAGE_FREE: Mutex<Spare<Buf>> = Mutex::new(Spare::new());
+const STAGE_KEEP: usize = 32;
+
+/// (MEM3) Descriptor-buffer chunks of trimmed free submissions (`trim_free`), for the next submission that needs one:
+/// each is a host-visible device allocation of its own (`tables::desc_buffer`, a driver call), so trimmed submissions
+/// hand theirs here instead of freeing them all. At most `DB_KEEP` wait (128 MB).
+static DB_FREE: Mutex<Spare<super::tables::DescBuf>> = Mutex::new(Spare::new());
+const DB_KEEP: usize = 32;
+
+/// Chunks made new (not taken from a spare) so far: staging, scratch, descriptor buffers (the memory line).
+pub static MADE_NEW: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The spares' state for the memory line: kept now and made new so far, per kind.
+pub fn spares_line() -> String {
+    let n = |i: usize| MADE_NEW[i].load(Ordering::Relaxed);
+    format!(
+        "spare chunks kept / made new so far: staging {} / {}, scratch {} / {}, descriptor buffers {} / {}",
+        STAGE_FREE.lock().unwrap().list.len(),
+        n(0),
+        SCRATCH_FREE.lock().unwrap().list.len(),
+        n(1),
+        DB_FREE.lock().unwrap().list.len(),
+        n(2)
+    )
+}
+
+/// A completed submission's staging chunks: the ordinary ones to the shared spares, the rest freed.
+fn give_stage(g: &Gpu, stage: &mut Vec<Buf>) {
+    for b in stage.drain(..) {
+        let over = if b.size == STAGE_CHUNK {
+            STAGE_FREE.lock().unwrap().give(b, STAGE_KEEP)
+        } else {
+            Some(b)
+        };
+        if let Some(b) = over {
+            g.free_buffer(b);
+        }
+    }
+}
+
+/// A completed submission's scratch chunks: the ordinary ones to the shared spares, the rest (and the overflow) freed.
+fn give_scratch(g: &Gpu, arena: &mut Vec<Buf>) {
+    for b in arena.drain(..) {
+        let over = if b.size == ARENA_CHUNK {
+            SCRATCH_FREE.lock().unwrap().give(b, scratch_keep())
+        } else {
+            Some(b)
+        };
+        if let Some(b) = over {
+            g.free_buffer(b);
+        }
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    /// MEM3: spares are kept up to the limit and taken back newest first; past the limit the caller gets them back
+    /// to free (each pooled submission kept a 64 MB scratch chunk of its own before).
+    #[test]
+    fn spares_keep_at_most_the_limit_and_hand_back_the_rest() {
+        let mut s = super::Spare::new();
+        assert_eq!(s.give(1, 2), None);
+        assert_eq!(s.give(2, 2), None);
+        assert_eq!(s.give(3, 2), Some(3), "over the limit: back to the caller");
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.take(), Some(2));
+        assert_eq!(s.take(), Some(1));
+        assert_eq!(s.take(), None);
+        assert_eq!(s.give(4, 0), Some(4), "a limit of 0 keeps none");
+    }
+}
+
+/// A 128-bit content hash (two FNV-1a lanes) for the submission's memos.
 
 pub fn memo_hash(b: &[u8]) -> u128 {
     let (mut a, mut c) = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
@@ -420,16 +540,28 @@ impl Sub {
             }
         }
         let size = n.max(ARENA_CHUNK);
-        let b = g
-            .buffer(
-                size,
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-                "scratch",
-            )
-            .ok()?;
+        // a completed submission's chunk (`give_scratch`), else a new one
+        let spare = if size == ARENA_CHUNK {
+            SCRATCH_FREE.lock().unwrap().take()
+        } else {
+            None
+        };
+        if spare.is_none() {
+            MADE_NEW[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let b = match spare {
+            Some(b) => b,
+            None => g
+                .buffer(
+                    size,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuOnly,
+                    "scratch",
+                )
+                .ok()?,
+        };
         let buf = b.buf;
         // older chunks stay allocated until the submission is recycled
         self.arena.push(b);
@@ -458,6 +590,15 @@ impl Sub {
                 "staging",
             )
         };
+        // a completed submission's chunk (`give_stage`) first
+        if size == STAGE_CHUNK {
+            if let Some(b) = STAGE_FREE.lock().unwrap().take() {
+                self.stage.push(b);
+                self.stage_used = n;
+                return (self.stage.len() - 1, 0);
+            }
+        }
+        MADE_NEW[0].fetch_add(1, Ordering::Relaxed);
         // over the system memory cap: what completed submissions free first, then once more
         let b = mk(g)
             .or_else(|_| {
@@ -577,8 +718,15 @@ impl Sub {
                 self.db_cur += 1;
             }
             if self.db_cur == self.db.len() {
-                let b = super::tables::desc_buffer(&g.d, DB_CHUNK.max(n))
-                    .expect("descriptor buffer chunk");
+                let spare = if n <= DB_CHUNK { DB_FREE.lock().unwrap().take() } else { None };
+                let b = match spare {
+                    Some(b) => b,
+                    None => {
+                        MADE_NEW[2].fetch_add(1, Ordering::Relaxed);
+                        super::tables::desc_buffer(&g.d, DB_CHUNK.max(n))
+                            .expect("descriptor buffer chunk")
+                    }
+                };
                 self.db.push(b);
             }
             self.db_used = 0;
@@ -1662,12 +1810,12 @@ fn completion_loop(g: &'static Gpu) {
         for b in sub.transient.drain(..) {
             g.free_buffer(b);
         }
-        // scratch: one ordinary chunk kept for the next use of this submission
+        // scratch and staging: the ordinary chunks to the shared spares (MEM3: kept per submission until its next use,
+        // they were never in use at once)
         sub.arena_used = 0;
-        while sub.arena.len() > 1 || sub.arena.last().is_some_and(|b| b.size > ARENA_CHUNK) {
-            let b = sub.arena.pop().unwrap();
-            g.free_buffer(b);
-        }
+        give_scratch(g, &mut sub.arena);
+        sub.stage_used = 0;
+        give_stage(g, &mut sub.stage);
         for v in sub.transient_views.drain(..) {
             unsafe { g.dev().destroy_image_view(v, None) };
         }
@@ -1698,10 +1846,9 @@ fn completion_loop(g: &'static Gpu) {
                 g.free_buffer(b);
             }
             c.arena_used = 0;
-            while c.arena.len() > 1 || c.arena.last().is_some_and(|b| b.size > ARENA_CHUNK) {
-                let b = c.arena.pop().unwrap();
-                g.free_buffer(b);
-            }
+            give_scratch(g, &mut c.arena);
+            c.stage_used = 0;
+            give_stage(g, &mut c.stage);
             for v in c.transient_views.drain(..) {
                 unsafe { g.dev().destroy_image_view(v, None) };
             }
@@ -1894,14 +2041,26 @@ fn trim_free(g: &Gpu, free: &mut [Sub], keep: usize) -> u64 {
         if i >= n && (idle == 0 || now.saturating_sub(s.frame) <= idle) {
             continue;
         }
-        for b in s.stage.drain(..) {
+        bytes += s.stage.iter().chain(s.arena.iter()).map(|b| b.size).sum::<u64>();
+        give_stage(g, &mut s.stage);
+        give_scratch(g, &mut s.arena);
+        // (MEM3) and its descriptor-buffer chunks (host-visible device memory of 4 MB each, charged to the process):
+        // pooled submissions are never freed, so each kept every chunk it ever filled for the rest of the run; the
+        // ordinary ones go to the shared spares (`DB_FREE`), the rest are freed
+        for b in s.db.drain(..) {
             bytes += b.size;
-            g.free_buffer(b);
+            let over = if (DB_CHUNK..2 * DB_CHUNK).contains(&b.size) {
+                DB_FREE.lock().unwrap().give(b, DB_KEEP)
+            } else {
+                Some(b)
+            };
+            if let Some(b) = over {
+                super::tables::free_desc_buffer(g.dev(), b);
+            }
         }
-        for b in s.arena.drain(..) {
-            bytes += b.size;
-            g.free_buffer(b);
-        }
+        s.db_cur = 0;
+        s.db_used = 0;
+        s.db_bound = None;
         s.stage_used = 0;
         s.arena_used = 0;
     }

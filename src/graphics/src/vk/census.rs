@@ -73,8 +73,23 @@ pub fn start() {
                 if let Some(l) = probe_device_local() {
                     crate::vklog!("{l}");
                 }
+                // (MEM3) between lines, private bytes every 250 ms: a new high 512 MB over the last one logged gets the
+                // memory line there (the allocator's blocks by name at a peak a line every `secs` misses)
+                #[cfg(windows)]
+                let mut high = win::charged();
                 loop {
-                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    let t = std::time::Instant::now();
+                    while t.elapsed().as_secs() < secs {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        #[cfg(windows)]
+                        {
+                            let p = win::charged();
+                            if p > high + (512 << 20) {
+                                high = p;
+                                crate::vklog!("memory census, a new high: {}", super::perf::memory_line());
+                            }
+                        }
+                    }
                     crate::vklog!("{}", line());
                 }
             });
@@ -140,7 +155,23 @@ pub fn line() -> String {
         if let Some(g) = super::Gpu::try_get() {
             c.vk_reserved = g.alloc.lock().unwrap().generate_report().total_reserved_bytes;
         }
-        c.line(t0.elapsed().as_secs_f64() * 1e3)
+        let mut l = c.line(t0.elapsed().as_secs_f64() * 1e3);
+        if super::vmstacks::on() {
+            let by = win::by_stack(&c.other_all, 4);
+            let parts: Vec<String> = by
+                .iter()
+                .take(16)
+                .map(|(o, n, b)| format!("{} MB x{n}: {o}", b >> 20))
+                .collect();
+            l.push_str(&format!("; other private by commit stack: {}", parts.join(" | ")));
+            let heap: Vec<String> = win::by_stack(&c.heap_all, 8)
+                .iter()
+                .take(12)
+                .map(|(o, n, b)| format!("{} MB x{n}: {o}", b >> 20))
+                .collect();
+            l.push_str(&format!("; process heap by commit stack: {}", heap.join(" | ")));
+        }
+        l
     }
     #[cfg(not(windows))]
     {
@@ -155,6 +186,10 @@ pub struct Census {
     pub owners: Vec<(String, u64)>,
     /// the largest private allocations with no owner: (allocation base, committed bytes)
     pub other_top: Vec<(u64, u64)>,
+    /// every private allocation with no owner, largest first
+    pub other_all: Vec<(u64, u64)>,
+    /// the process heap's allocations (segments and large blocks)
+    pub heap_all: Vec<(u64, u64)>,
     /// the allocations with no owner by committed size: (size class in MB, a power of two; count; bytes)
     pub other_sizes: Vec<(u64, u64, u64)>,
     /// the Vulkan allocator's blocks, all heaps (set by `line`; device-local blocks have no address here)
@@ -218,7 +253,7 @@ mod win {
     use std::collections::{HashMap, HashSet};
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Memory::{
-        GetProcessHeap, GetProcessHeaps, HeapLock, HeapUnlock, HeapWalk, VirtualQuery,
+        GetProcessHeap, HeapLock, HeapUnlock, HeapWalk, VirtualQuery,
         MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_EXECUTE_READWRITE,
         PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
         PROCESS_HEAP_ENTRY,
@@ -240,11 +275,13 @@ mod win {
     }
 
     /// The heaps' allocations (by allocation base), the process heap's apart: (process heap's, others').
+    /// (MEM3) Only the process heap is walked: another heap can be destroyed between `GetProcessHeaps` and `HeapLock`
+    /// (Mario Kart World's census thread died in `RtlLockHeap` on a freed heap, `20261129-064334-m3-final-mkwstill`,
+    /// access violation at 28 s); the process heap lives as long as the process. Other heaps' memory counts as "other
+    /// private".
     fn heap_bases() -> (HashSet<u64>, HashSet<u64>) {
-        let mut hs: Vec<HANDLE> = vec![core::ptr::null_mut(); 256];
-        let n = unsafe { GetProcessHeaps(hs.len() as u32, hs.as_mut_ptr()) } as usize;
-        hs.truncate(n.min(256));
         let main = unsafe { GetProcessHeap() };
+        let hs: Vec<HANDLE> = vec![main];
         let (mut mine, mut others) = (HashSet::new(), HashSet::new());
         for h in hs {
             let set = if h == main { &mut mine } else { &mut others };
@@ -274,7 +311,7 @@ mod win {
     }
 
     /// Committed bytes of the process charged to it (`PrivateUsage`).
-    fn charged() -> u64 {
+    pub(super) fn charged() -> u64 {
         use windows_sys::Win32::System::ProcessStatus::{
             GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
         };
@@ -325,6 +362,32 @@ mod win {
             claimed.push((s, e));
         }
         total
+    }
+
+    /// The allocations `other` (base, bytes) grouped by the stack of the newest commit recorded inside each
+    /// (`vmstacks`): (owner, allocations, bytes), largest first; "(no stack)" for those with none.
+    pub fn by_stack(other: &[(u64, u64)], frames: usize) -> Vec<(String, u64, u64)> {
+        let mut newest: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (base, _, frames) in super::super::vmstacks::entries() {
+            if let Some(m) = query(base) {
+                if m.State == MEM_COMMIT {
+                    newest.insert(m.AllocationBase as u64, frames);
+                }
+            }
+        }
+        let mut by: HashMap<String, (u64, u64)> = HashMap::new();
+        for &(al, b) in other {
+            let o = match newest.get(&al) {
+                Some(f) => super::super::vmstacks::owner_of(f, frames),
+                None => "(no stack)".to_string(),
+            };
+            let e = by.entry(o).or_default();
+            e.0 += 1;
+            e.1 += b;
+        }
+        let mut v: Vec<(String, u64, u64)> = by.into_iter().map(|(o, (n, b))| (o, n, b)).collect();
+        v.sort_by(|x, y| y.2.cmp(&x.2));
+        v
     }
 
     pub fn take(guest: &[(&'static str, u64, u64)], blocks: &[usize]) -> Census {
@@ -383,11 +446,13 @@ mod win {
             .collect();
         let (mut vkb, mut hm, mut ho, mut stacks, mut other) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let mut other_top: Vec<(u64, u64)> = Vec::new();
+        let mut heap_all: Vec<(u64, u64)> = Vec::new();
         for (al, b) in by_alloc {
             if block_alloc.contains(&al) {
                 vkb += b;
             } else if heap_main.contains(&al) {
                 hm += b;
+                heap_all.push((al, b));
             } else if heap_other.contains(&al) {
                 ho += b;
             } else if guarded.contains(&al) {
@@ -406,6 +471,7 @@ mod win {
         }
         let other_sizes: Vec<(u64, u64, u64)> = classes.into_iter().rev().map(|(c, (n, b))| (c, n, b)).collect();
         other_top.sort_by(|x, y| y.1.cmp(&x.1));
+        let other_all = other_top.clone();
         other_top.truncate(6);
         owners.push(("vulkan host-visible blocks".into(), vkb));
         owners.push(("process heap".into(), hm));
@@ -416,6 +482,8 @@ mod win {
         Census {
             owners,
             other_top,
+            other_all,
+            heap_all,
             other_sizes,
             vk_reserved: 0,
             image,
