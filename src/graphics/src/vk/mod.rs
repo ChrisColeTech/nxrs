@@ -277,15 +277,15 @@ impl Gpu {
     }
 }
 
-/// The allocator's device-local block size in MB: `NXGFX_VK_BLOCK_MB` (4-256, default 64; the allocator's own default
-/// was 256). MEM3: this driver charges every device-local byte allocated to the process's private bytes, and a block
-/// goes back only when every allocation in it is freed; Ocarina of Time's house held 11.4 GB of blocks for 9.2 GB
-/// allocated (textures of one scene freed among another's).
+/// The allocator's device-local block size in MB: `NXGFX_VK_BLOCK_MB` (4-256, default 256, the allocator's own).
+/// MEM3 had set 64 (smaller blocks waste less when scenes free textures among each other's), but a burst of new
+/// textures then made four times the device allocations: OoT `oot-saved` 47.2 / 13.9 FPS against 59.3 / 54.5 at 256,
+/// with steady memory unchanged (22.8 vs 22.7 GB; MEM3's saving came from the shared spares), lead 2026-11-29.
 fn device_block_mb() -> u64 {
     std::env::var("NXGFX_VK_BLOCK_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(64)
+        .unwrap_or(256)
         .clamp(4, 256)
 }
 
