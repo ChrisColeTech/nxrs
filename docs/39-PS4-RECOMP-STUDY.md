@@ -546,7 +546,14 @@ run. Cites `Q/...` are into that clone.
 | Inner PFS | inodes 0xA8 bytes, dirents with `entsize`; `flat_path_table` marks the user root; files read sector by sector, decrypted and decompressed | `pkg.cpp:300-416, 416-479`; `pfs.h:7-123` |
 | Np entries | 0x400-0x403 (license.dat, license.info, nptitle.dat, …) decrypted with the IV key from that entry + DK3 (0x401 noted as failing) | `pkg.cpp:216-255` |
 
-The three RSA keysets (FakeKeyset, DebugRifKeyset, PkgDerivedKey3Keyset) are constants in `Q/src/core/crypto/keys.h:7-304`.
+The RSA-2048 private keys are constants in `Q/src/core/crypto/keys.h:7-304`.
+- **Two are used to read a package**: PkgDerivedKey3Keyset decrypts DK3, and FakeKeyset decrypts the image key
+  into EKPFS. `RSA2048Decrypt` picks one by its `is_dk3` flag (`Q/src/core/crypto/crypto.cpp:72-93`).
+- **The third, DebugRifKeyset**, has an initialiser (`crypto.cpp:48-70`) but nothing in the extractor path calls
+  it (grep).
+- These are the fake-package keys that homebrew tools sign and encrypt fPKGs with. A retail package's EKPFS is
+  encrypted with keys held by the console, which none of these is, so a retail package stays unreadable [I: by
+  the design of the chain; no retail package tried].
 
 - **Compared with rps5e** (`R/crates/ps5pkg/src/crypto.rs`), which reads PS4 fake packages in Rust [I: not read]:
   shadPS4Plus is the readable C++ reference for every step.
@@ -560,8 +567,8 @@ The three RSA keysets (FakeKeyset, DebugRifKeyset, PkgDerivedKey3Keyset) are con
 - **§11's updates and DLC gap is narrowed**: the classification (PATCH flags → update, `CATEGORY ac` → DLC by
   entitlement label) and the output layout are known. Delta patches and how an update overlays the base at run
   time are still open.
-- **The keys are a decision for the owner (Q11)**. They are public constants of fake packages, not console or
-  retail keys, and rps5e and shadPS4 embed them. psxrs needs them to read the Senran Kagura package at all (P4).
+- **The keys are a decision for the owner (Q11)**: the two RSA keys above. They are public constants of fake
+  packages, not console or retail keys, and rps5e and shadPS4 embed them. psxrs needs them to read the Senran Kagura package at all (P4).
 - **No §0 decision moves.** The emulator half is an older shadPS4, so it changes no choice of reference for the
   CPU, libraries, GNM or shaders (AnyPS5, rps5e and current shadPS4 stay).
 - **Bugs to avoid, from its issues**: unbounded inode and dirent loops over a 64 KiB block (#40), Np decryption
@@ -1139,8 +1146,8 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
 - **Q10.** AnyPS5 (§2.11) already relinks PS5 titles, and increasingly PS4 ones, into native Windows programs.
   psxrs is a clean reimplementation: is the reason our own stack (Rust, the nxrs front end, the launcher, our
   licence), and should psxrs follow AnyPS5's relink-to-PE model (recommended) rather than a loader at run time?
-- **Q11.** Reading PS4 fake packages needs three public RSA keysets: FakeKeyset, PkgDerivedKey3 and DebugRif
-  (§2.12; `Q/src/core/crypto/keys.h`). They are fake-package constants, not console or retail keys, and rps5e and
+- **Q11.** Reading PS4 fake packages needs two public RSA-2048 keys: PkgDerivedKey3 (DK3) and FakeKeyset
+  (EKPFS) (§2.12; `Q/src/core/crypto/keys.h`; a third, DebugRif, is not used for packages). They are fake-package constants, not console or retail keys, and rps5e and
   shadPS4 embed them. Does psxrs embed them, or read them from a user-supplied file as nxrs does with
   `prod.keys`?
 - **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
