@@ -374,6 +374,48 @@ The owner asked whether the C version exists. **Yes.** The last commit that emit
   imports, sets up TLS (one Windows TLS slot holding the TCB), runs module initialisers, and calls the eboot entry
   with the PS4 process parameters on a guest thread.
 
+### 5.2 Porting shadPS4's shader recompiler to Rust: size [V counts, I effort]
+
+Line counts of PS4Recomp's extract (`P/3rdparty/gcn-recompiler`, shadPS4 `32021e4`), by `wc -l` over `.cpp/.h/.inc`:
+
+| Part | Lines | What it is | In a Rust port |
+|---|---|---|---|
+| `frontend/` (decode, CFG, structurizer) | 10,780 | GCN decoder, control-flow graph (431), structured control flow (812) | port. About 7k of it is tables (`format.cpp` 4,414, `opcodes.h` 2,708), which can be ported mechanically or generated |
+| `frontend/translate/` | 6,480 | GCN instructions → IR: scalar/vector ALU, memory, export, interpolation, data share | port |
+| `ir/` core | 6,712 | IR values, blocks, emitter (`ir_emitter.cpp` 2,278), opcodes | port |
+| `ir/passes/` | 11,400 | 30 passes: SSA, constant propagation, resource discovery and patching, SRT flattening, wave64 lowering, shared memory, hull shader, … | port |
+| `backend/spirv/` | 7,429 | IR → SPIR-V | port onto `rspirv` (or our own builder) |
+| top level (`recompiler`, `info`, `profile`, `runtime_info`, …) | 1,592 | entry points, shader info, host profile | port |
+| `video_core/amdgpu` | 3,124 | pixel formats, register layouts, tiling | port (also needed by gpups4's PM4 executor) |
+| `common/`, `compat/`, `core/` | 1,675 | asserts, bit fields, hashes, small vectors | Rust std and crates |
+| `api/` (PS4Recomp's C API) | 4,843 | the C boundary, MSL, rectlist | not needed: Rust calls Rust |
+| `externals/` sirit, fmt, magic_enum, boost | 119,754 | SPIR-V builder, formatting, containers | not ported (rspirv, std) |
+
+**About 47.5k lines to port** (44.4k recompiler + 3.1k amdgpu), about 7k of them mechanical tables. For scale,
+our own Maxwell → SPIR-V crate `src/shaders` is 25k lines of Rust (wc).
+
+**Effort [I]: about 3-4 waves**:
+1. Decoder, tables and amdgpu formats.
+2. Translate and IR core.
+3. Passes.
+4. The SPIR-V backend and integration.
+
+**How to verify a port**: build the C++ extract once as an opt-in oracle, as the dynarmic oracle is
+(`src/oracle`). Feed both the same shader binaries and registers taken from the title, and compare their IR dumps
+and SPIR-V (structurally, or by running both through `spirv-val` and a render). Every pass then has a reference.
+
+**Compared with the alternatives for W5**:
+- **Link the C++ as it is:** about 1-2 waves, plus the C++ build setup.
+- **Port to Rust with the oracle:** about 3-4 waves, one language, no C++ in the engine.
+- **Our own from AMD's docs:** 3-5 waves to first menus, with more unknowns after that, since there is no
+  reference to check against.
+
+The port keeps shadPS4's design and code structure, so it remains GPL-2 like the C++ (§2.8). It changes the
+language, not the licence.
+
+**Where it lives does not change**: either way it is one crate (`gpups4`'s shader module, or `src/shadersps4`) inside
+nxrs. Reusing shadPS4's code is a decision about one component, not a reason for a separate project.
+
 ## 6. Module inside nxrs, or a separate app "psxrs"
 
 | Criterion | Inside nxrs (sibling crates) | Separate psxrs (its own repo mirroring nxrs's layout) |
@@ -439,7 +481,7 @@ under `build/PS4/`. Sizes are in waves of the repo's usual size.
 | **PS4-W2 Rewrite and headless boot** | The patched image maps and runs: module initialisers, libc start, `main` reached, with an NID/UNIMPL trace | 1-2 | a developer runner (like `boot3ds_os`, `nxos-boot32`) headless on the title; the trace's UNIMPL list named |
 | **PS4-W3 Kernel and libc core** | Threads, sync, equeues, memory (direct, flexible, pools), time, VFS, sysmodule, system and user service: the title reaches `sceVideoOutOpen` and its first `SubmitAndFlip` headless | 2-3 | the headless trace; unit tests per kernel object |
 | **PS4-W4 GPU A: PM4 and the first frame** | DCB/CCB executor, register state, clears, copies, EOP fences, VideoOut flips presented through Vulkan in the front end's window; the full `nxrs-build build` path (`frontps4`) | 1-2 | `play.py <title>`: the first frame (a clear or a splash) in a sheet; the anomaly table counts unknown packets |
-| **PS4-W5 GPU B: GCN shaders and textures** | GCN → SPIR-V for the VS/PS the title's menus use (SOP/VOP, exports, buffer and image fetch, fetch shaders, user data), texture formats and GCN detiling | 3-5 own translator; about 1-2 if shadPS4's recompiler is taken (Q2) [I] | the title's logos and menu drawn correctly (sheets read). `spirv-val` clean on every translated shader; a per-opcode golden test |
+| **PS4-W5 GPU B: GCN shaders and textures** | GCN → SPIR-V for the VS/PS the title's menus use (SOP/VOP, exports, buffer and image fetch, fetch shaders, user data), texture formats and GCN detiling | 1-2 linking shadPS4's C++; 3-4 porting it to Rust against it as oracle; 3-5 our own (§5.2, Q2) [I] | the title's logos and menu drawn correctly (sheets read). `spirv-val` clean on every translated shader; a per-opcode golden test |
 | **PS4-W6 Audio, pad, movies, saves** | AudioOut and Ajm (ATRAC9) audible, the DualSense/DS4 pad driving the menu (touchpad, motion), the intro movies (H.264), save data written and read | 1-2 | `play.py` scenario through the menu with sound measured; a save round-trip |
 | **PS4-W7 Gameplay** | Compute, more ISA, the GNM coverage the title needs: **first controllable gameplay at the title's FPS goal** (the repo's bar, `docs/34`) | 2-4 | `play.py`, route checks, report.md anomalies |
 | **PS4-W8+ Fixes, second title, patches** | whatever the sheets show; a second title; shadPS4-format patch XML | 2-4 | as above |
