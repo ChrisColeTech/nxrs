@@ -1001,6 +1001,89 @@ fn a32_census(
     Ok(())
 }
 
+/// `nxrs-build a32-build <input> --out <dir>` (development, A32-W5): a 32-bit program's modules at their a32 layout
+/// places, each module's Switch32 C under `<dir>\gen\<module>`, compiled with the normal toolchain at the flag set
+/// the translator3ds C is written for (`cc::GEN3DS_FLAGS`, objects kept under their content key in
+/// `<dir>\obj\<module>`) and linked as `<dir>\<module>.dll`; the ExeFS staged in `<dir>\exefs` and the module list in
+/// `<dir>\a32.tsv` (name, base, library) for the headless runner `nxos-boot32 <dir>`.
+pub fn a32_build(input: &Path, update: &UpdateChoice, keys: Option<PathBuf>, out_dir: &Path, cc_hint: Option<&str>, jobs: usize) -> Result<()> {
+    let clang = cc::find_clang(cc_hint)?;
+    // the link runs in the object folder: every path absolute
+    let out_dir = &std::path::absolute(out_dir)?;
+    let game = package::open_game(input, &OpenOptions { keys, update: update.clone() })?;
+    let files = &game.exefs.files;
+    let mut nsos = BTreeMap::new();
+    for (name, raw) in files {
+        if let Ok(n) = translator::loader::Nso::parse(raw) {
+            nsos.insert(name.clone(), n);
+        }
+    }
+    let layout = translator::loader::layout::layout_a32(&|n: &str| nsos.get(n).filter(|m| m.is_a32()).map(|m| m.size))
+        .map_err(|e| anyhow!(e))?;
+    if layout.is_empty() {
+        bail!("{}: no 32-bit modules", input.display());
+    }
+    let exefs = out_dir.join("exefs");
+    std::fs::create_dir_all(&exefs)?;
+    for m in layout.iter().map(|m| m.name.as_str()).chain(["main.npdm"]) {
+        if let Some(raw) = files.get(m) {
+            crate::write_if_changed(&exefs.join(m), raw)?;
+        }
+    }
+    let mut table = String::new();
+    for m in &layout {
+        let nso = &nsos[&m.name];
+        let base = m.base as u32;
+        let t = Instant::now();
+        let program = translator3ds::switch32::program(nso, base).map_err(|e| anyhow!("{}: {e}", m.name))?;
+        let analysis = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+        let units = [translator3ds::codegen::Unit { module: None, program: &program, analysis: &analysis }];
+        let generated = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+        let gen = out_dir.join("gen").join(&m.name);
+        std::fs::create_dir_all(&gen)?;
+        let mut bytes = 0usize;
+        for (name, text) in &generated {
+            bytes += text.len();
+            crate::write_if_changed(&gen.join(name), text.as_bytes())?;
+        }
+        println!(
+            "{} at {base:#010x}: {} functions, {} files, {} MB of C ({:.1}s)",
+            m.name,
+            analysis.functions.len(),
+            generated.len(),
+            bytes >> 20,
+            t.elapsed().as_secs_f64()
+        );
+        let obj = out_dir.join("obj").join(&m.name);
+        std::fs::create_dir_all(&obj)?;
+        let t = Instant::now();
+        let units: Vec<cc::Unit> = units3ds(&clang, &gen, &obj)?
+            .into_iter()
+            .filter(|u| u.src.file_name().is_some_and(|n| n != "nxrs_main3ds.c"))
+            .collect();
+        let rep = cc::compile(&clang, &units, &out_dir.join("_build"), jobs.max(1), &|line: &str| {
+            if line.trim().starts_with("compiled ") && !line.contains("/0") {
+                println!("  {}", line.trim());
+            }
+        })?;
+        cc::remove_stale_objects(&obj, &units);
+        let dll = out_dir.join(format!("{}.dll", m.name));
+        let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
+        cc::link_code_dll(&clang, &objs, &obj, &dll)?;
+        println!(
+            "  {}: {} of {} units compiled, the rest reused; linked ({:.1}s)",
+            dll.display(),
+            rep.compiled,
+            rep.units,
+            t.elapsed().as_secs_f64()
+        );
+        table.push_str(&format!("{}\t{:#x}\t{}.dll\n", m.name, m.base, m.name));
+    }
+    crate::write_if_changed(&out_dir.join("a32.tsv"), table.as_bytes())?;
+    println!("a32.tsv: {} modules; run nxos-boot32 {}", layout.len(), out_dir.display());
+    Ok(())
+}
+
 /// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
 /// `prod.keys`, and a 3DS title is always decrypted with the keys compiled into the engine.
 fn builtin_3ds_keys() -> Result<translator3ds::cia3ds::KeyBag> {

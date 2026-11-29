@@ -1069,6 +1069,34 @@ pub fn link_dll(
     Ok(())
 }
 
+/// A code library with no engine in it (A32-W5): a 32-bit Switch module's generated C, which needs only the C
+/// runtime, linked as a DLL the host loads and reads the recomp.h tables of (`recomp_entries`).
+pub fn link_code_dll(clang: &Clang, objs: &[PathBuf], obj_dir: &Path, dll: &Path) -> Result<()> {
+    let rsp = obj_dir.join("link.rsp");
+    std::fs::write(&rsp, response_file(objs))?;
+    let part = dll.with_file_name(format!("{}.part", dll.file_name().unwrap().to_string_lossy()));
+    let mut args: Vec<String> = vec!["-shared".into(), "-fuse-ld=lld".into()];
+    if !clang.gnu {
+        args.push("-fms-runtime-lib=dll".into());
+    }
+    args.extend([
+        "-o".into(),
+        part.display().to_string(),
+        format!("@{}", rsp.display()),
+        if clang.gnu {
+            format!("-Wl,--out-implib,{}", obj_dir.join("code.dll.a").display())
+        } else {
+            format!("-Wl,/implib:{}", obj_dir.join("code.lib").display())
+        },
+    ]);
+    if clang.gnu {
+        args.extend(["-static-libgcc".into(), "--rtlib=compiler-rt".into()]);
+    }
+    run_link(clang, &args, obj_dir)?;
+    rename_retry(&part, dll).with_context(|| format!("{} is in use", dll.display()))?;
+    Ok(())
+}
+
 /// The loader: `<name>.exe` loads `<name>_code.dll` beside it and calls `nxrs_game_main(argc, argv)`. Its data
 /// folder `<name>_data` is handed over as NXRS_DATA, and its `exefs` as NXRT_EXEFS (the runtime's module folder),
 /// unless the environment sets them already.

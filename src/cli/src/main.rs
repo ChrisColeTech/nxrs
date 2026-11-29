@@ -498,6 +498,20 @@ enum Cmd {
         #[arg(long)]
         gen: Option<PathBuf>,
     },
+    /// (development) A 32-bit program's modules as Switch32 C, compiled into one code DLL per module, with the
+    /// ExeFS staged: what the headless runner nxos-boot32 runs (A32-W5).
+    A32Build {
+        input: PathBuf,
+        #[command(flatten)]
+        pkg: PkgArgs,
+        #[arg(long)]
+        out: PathBuf,
+        /// the C compiler (default: the one nxrs-build finds)
+        #[arg(long)]
+        cc: Option<String>,
+        #[arg(long, default_value_t = pipeline::default_jobs())]
+        jobs: usize,
+    },
     /// (development) Translate to C and stage the data folder: what nxrt-dev's end-to-end tests run.
     Translate {
         input: PathBuf,
@@ -552,6 +566,7 @@ const SUBCOMMANDS: &[&str] = &[
     "shader-xlate",
     "pad-bridge",
     "a32-info",
+    "a32-build",
     "translate",
     "help",
 ];
@@ -690,6 +705,13 @@ fn run_v2(args: Vec<String>) -> i32 {
         Cmd::A32Info { input, pkg, find, gen } => {
             let update = update_choice(&pkg.update, pkg.no_update);
             match pipeline::a32_info(&input, &update, pkg.keys, &find, gen.as_deref()) {
+                Ok(()) => 0,
+                Err(e) => fail(&e),
+            }
+        }
+        Cmd::A32Build { input, pkg, out, cc, jobs } => {
+            let update = update_choice(&pkg.update, pkg.no_update);
+            match pipeline::a32_build(&input, &update, pkg.keys, &out, cc.as_deref(), jobs) {
                 Ok(()) => 0,
                 Err(e) => fail(&e),
             }

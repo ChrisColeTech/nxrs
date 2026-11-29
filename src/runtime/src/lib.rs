@@ -3,6 +3,7 @@
 // ABI in README.md, not a per-function Safety section.
 #![allow(clippy::missing_safety_doc)]
 
+pub mod a32;
 pub mod asm;
 pub mod boundary;
 pub mod cpu;

@@ -436,6 +436,8 @@ pub struct Space {
     lazy: AtomicBool,
     /// The heap's current size, for the fault handler (no lock there).
     heap_end: AtomicU64,
+    /// Where the guest's address space ends: 2^39, or the 32-bit space's end for an AArch32 process (`Space::a32`).
+    limit: u64,
     st: Mutex<State>,
 }
 
@@ -712,6 +714,7 @@ impl Space {
             map_limit: AtomicBool::new(false),
             lazy: AtomicBool::new(false),
             heap_end: AtomicU64::new(0),
+            limit: ADDRESS_LIMIT,
             st: Mutex::new(State {
                 heap_size: 0,
                 kernel_top: kernel_base,
@@ -720,6 +723,41 @@ impl Space {
                 free_tls: vec![],
             }),
         }
+    }
+
+    /// A 32-bit (AArch32) process's space (A32-W5): guest addresses are host addresses in the low 4 GiB, every
+    /// region at its fixed place (`translator::loader::layout::a32`, which W1's probe found free at process start):
+    /// the code region holds the modules, the stack region the thread stacks, the kernel region the TLS pages and the
+    /// host's own objects, the host-function window stays reserved only, the heap grows from its base. No alias
+    /// region (address space type 2); the space ends at `limit`.
+    pub fn a32(code: Range, stack: Range, kernel: Range, hostfn: Range, heap: Range, limit: u64) -> Result<Space, String> {
+        for (name, r) in [("code", code), ("stack", stack), ("kernel", kernel), ("host-function", hostfn), ("heap", heap)] {
+            if r.end() > 1 << 32 || !reserve(r.base, r.size, false) {
+                return Err(format!(
+                    "memory: the 32-bit {name} region {:#x}+{:#x} is taken{}",
+                    r.base,
+                    r.size,
+                    describe_taken(r.base)
+                ));
+            }
+        }
+        let mut s = Space::with(
+            code,
+            Range { base: code.base, size: limit - code.base },
+            stack,
+            heap,
+            Range::default(),
+            kernel.base,
+            0,
+        );
+        s.kernel = kernel;
+        s.limit = limit;
+        Ok(s)
+    }
+
+    /// Where the guest's address space ends (QueryMemory past it is Inaccessible; GetInfo's address space size).
+    pub fn address_limit(&self) -> u64 {
+        self.limit
     }
 
     /// Commits a module's image read-write (the loader copies and relocates it, then `protect_module`).
