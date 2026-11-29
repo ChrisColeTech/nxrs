@@ -535,7 +535,7 @@ steps = ["wait 15", "shot title", "press L+R ; 6", "shot after start", "press A 
          "wait 20", "shot end"]
 
 [nsmbu.checks]
-# A32-W8 references (sheets read, `20261129-032954-nsmbu`)
+# A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)
 title = "the title screen: the New Super Mario Bros. U Deluxe logo, 'Press L + R to start', Toadette, Toad, Luigi and Mario on the flower field"
 after_start = "the file select: Play New Super Luigi U, Story Mode with three NEW! files, Play with Mii (Challenges, Boost Rush, Coin Battle), Title Screen, Hints, Videos"
 
