@@ -48,14 +48,13 @@ pub const IRQ_DMA: u8 = 6;
 const HW_BLOCK: u32 = 0x80;
 
 /// guest memory by physical address (VRAM 0x18000000 = 0x1F000000, FCRAM 0x20000000 = the
-/// linear heap at 0x14000000)
+/// title's LINEAR window, 0x14000000 or 0x30000000)
 pub struct Phys<'a>(pub &'a runtime3ds::mem::Memory);
 
-pub fn phys_to_virt(address: u32) -> Option<u32> {
+pub fn phys_to_virt(memory: &runtime3ds::mem::Memory, address: u32) -> Option<u32> {
     match address {
         0x1800_0000..=0x185F_FFFF => Some(address - 0x1800_0000 + 0x1F00_0000),
-        0x2000_0000..=0x27FF_FFFF => Some(address - 0x2000_0000 + 0x1400_0000),
-        _ => None,
+        _ => memory.fcram_to_virt(address),
     }
 }
 
@@ -71,13 +70,13 @@ pub fn virt_to_phys(address: u32) -> u32 {
 
 impl gpu3ds::Guest for Phys<'_> {
     fn read(&self, address: u32, out: &mut [u8]) {
-        match phys_to_virt(address) {
+        match phys_to_virt(self.0, address) {
             Some(v) => self.0.read_bytes(v, out),
             None => out.fill(0),
         }
     }
     fn write(&self, address: u32, bytes: &[u8]) {
-        if let Some(v) = phys_to_virt(address) {
+        if let Some(v) = phys_to_virt(self.0, address) {
             self.0.write_bytes(v, bytes);
         }
     }

@@ -212,6 +212,26 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
                     state.ctx.r[15], state.ctx.r[0], state.ctx.r[1], state.ctx.r[2], state.ctx.r[3], state.ctx.r[14]
                 ));
             }
+            // 3DS-MOON3: a jump below the exe (a null function pointer: an unresolved import, an
+            // empty vtable slot) names the object in r0, its vtable and the vtable's first slots,
+            // so the module that should have filled the slot can be found
+            if first && state.ctx.r[15] < 0x0010_0000 {
+                let m = &process.memory;
+                let object = state.ctx.r[0];
+                let vtable = m.read32(object);
+                let words = |at: u32, n: u32| -> String {
+                    (0..n).map(|i| format!("{:#x}", m.read32(at.wrapping_add(4 * i)))).collect::<Vec<_>>().join(" ")
+                };
+                process.say(format!(
+                    "null jump to {:#x} from lr {:#x}: r0 {object:#x} [{}] -> vtable {vtable:#x} [{}]; r1 {:#x} [{}]",
+                    state.ctx.r[15],
+                    state.ctx.r[14],
+                    words(object, 8),
+                    words(vtable, 6),
+                    state.ctx.r[1],
+                    words(state.ctx.r[1], 12)
+                ));
+            }
             if probe() && PROBE_ENTRY.fetch_add(1, Ordering::Relaxed) < 3 {
                 process.say(format!(
                     "probe interp resume: pc {:#x} lr {:#x} sp {:#x} r0 {:#x} r1 {:#x} c {} sp: {}",

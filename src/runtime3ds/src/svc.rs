@@ -6,7 +6,7 @@
 
 use crate::context::{self, Context};
 use crate::hostfast;
-use crate::mem::{Kind, Perm, State};
+use crate::mem::{self, Kind, Perm, State};
 use crate::thread::{ThreadState, Waiting};
 use crate::Process3ds;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -108,7 +108,8 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
                     ctx.r[0] = commit_result(process, addr0, size, State::Private, Kind::Heap);
                 }
                 3 => {
-                    // LINEAR: the 0x14000000 window; addr0 = 0 asks the kernel to pick one
+                    // LINEAR: the title's LINEAR window (0x14000000 or 0x30000000 by its
+                    // kernel version); addr0 = 0 asks the kernel to pick one
                     if addr0 == 0 {
                         match process.alloc_linear(size) {
                             Some(base) => {
@@ -448,8 +449,28 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
             ctx.r[2] = (value >> 32) as u32;
             ctx.r[0] = R_OK;
         }
-        // GetProcessInfo / GetThreadInfo / GetHandleInfo: answered with zeros (r1-r2)
-        0x29 | 0x2B | 0x2C => {
+        // GetProcessInfo: r1 process, r2 type -> r1-r2 (s64). Type 20 is the offset from the
+        // LINEAR window to FCRAM's physical address, which the SDK adds to a LINEAR pointer to
+        // give the GPU a physical one (Azahar `svc.cpp` LINEAR_BASE_ADDR_OFFSET: FCRAM_PADDR -
+        // the linear heap's address, in u32). Pokémon Moon wrote its virtual addresses into the
+        // texture registers while this answered 0 (3DS-MOON3). Types 0 and 2 are the memory in
+        // use; the rest stay zeros, each kind named once in the gap ledger.
+        0x2B => {
+            let kind = ctx.r[2];
+            let value: u64 = match kind {
+                0 | 2 => process.used_application_bytes() as u64,
+                20 => mem::FCRAM.wrapping_sub(process.memory.linear_base()) as u64,
+                _ => {
+                    process.gap(&format!("svc 0x2B GetProcessInfo type {kind} answered 0"));
+                    0
+                }
+            };
+            ctx.r[1] = value as u32;
+            ctx.r[2] = (value >> 32) as u32;
+            ctx.r[0] = R_OK;
+        }
+        // GetThreadInfo / GetHandleInfo: answered with zeros (r1-r2)
+        0x29 | 0x2C => {
             ctx.r[1] = 0;
             ctx.r[2] = 0;
             ctx.r[0] = R_OK;
@@ -748,6 +769,46 @@ mod tests {
         let state = ThreadState::new(&*process as *const Process3ds, 0, 0);
         (memory, process, state)
     }
+
+    /// ControlMemory COMMIT|LINEAR with addr0 = 0 picks addresses inside the title's LINEAR
+    /// window: 0x30000000 for a kernel 2.44+ title (Pokémon Moon), whose SDK converts only that
+    /// window to the physical addresses the GPU reads (3DS-MOON3)
+    #[test]
+    fn linear_allocations_land_in_the_titles_linear_window() {
+        let memory = Arc::new(Memory::new().unwrap());
+        memory.set_linear_base(crate::mem::LINEAR_NEW);
+        memory
+            .map(crate::mem::LINEAR_NEW, crate::mem::LINEAR_SIZE, Perm::Rw, State::Continuous, Kind::Linear)
+            .unwrap();
+        let library = unsafe {
+            Library::linked(context::ABI, [].as_ptr(), 0, std::ptr::null(), 0, std::ptr::null(), 0)
+        };
+        let process = Box::new(Process3ds::new(library, memory.clone(), BootOptions::default()));
+        let mut state = ThreadState::new(&*process as *const Process3ds, 0, 0);
+        let mut alloc = |size: u32| {
+            state.ctx.r[..5].copy_from_slice(&[0x10003, 0, 0, size, 3]);
+            dispatch(&process, &mut state, 0x01);
+            (state.ctx.r[0], state.ctx.r[1])
+        };
+        assert_eq!(alloc(0x4_2DC000), (R_OK, 0x3000_0000));
+        assert_eq!(alloc(0x1000), (R_OK, 0x342D_C000));
+        memory.write32(0x342D_C000, 7);
+        assert_eq!(memory.read32(0x342D_C000), 7);
+        assert_ne!(alloc(LINEAR_TOO_BIG).0, R_OK, "the window ends at 128 MiB");
+
+        // GetProcessInfo 20: the pointer plus the offset is the physical address the GPU reads
+        state.ctx.r[1] = 0xFFFF_8001;
+        state.ctx.r[2] = 20;
+        dispatch(&process, &mut state, 0x2B);
+        assert_eq!(state.ctx.r[0], R_OK);
+        assert_eq!(state.ctx.r[2], 0, "u32 arithmetic, as Azahar's");
+        assert_eq!(0x3020_D780u32.wrapping_add(state.ctx.r[1]), 0x2020_D780);
+        memory.set_linear_base(crate::mem::LINEAR_OLD);
+        state.ctx.r[2] = 20;
+        dispatch(&process, &mut state, 0x2B);
+        assert_eq!(0x14EE_5E80u32.wrapping_add(state.ctx.r[1]), 0x20EE_5E80);
+    }
+    const LINEAR_TOO_BIG: u32 = 0x0800_0000;
 
     /// kernel ABI: object-creating svcs answer the handle in r1, never by writing through r0
     #[test]

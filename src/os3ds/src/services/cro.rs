@@ -564,6 +564,30 @@ impl<'g, G: Guest> Cro<'g, G> {
         self.cstring(address, self.get(f::IMPORT_STRINGS_SIZE))
     }
 
+    /// the imports still pointing at the on-unresolved handler: named ones by name, module
+    /// imports as `<module>#<indexed|anonymous><j>` (3DS-MOON3: which import a null call missed)
+    pub fn unresolved_imports(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for i in 0..self.get(f::IMPORT_NAMED_NUM) {
+            let (name, batch) = self.import_named(i);
+            if !self.batch_resolved(batch) {
+                out.push(String::from_utf8_lossy(&self.import_name(name)).into_owned());
+            }
+        }
+        for i in 0..self.get(f::IMPORT_MODULE_NUM) {
+            let (want, indexed, indexed_num, anonymous, anonymous_num) = self.import_module(i);
+            let want = String::from_utf8_lossy(&want).into_owned();
+            for (kind, table, num) in [("indexed", indexed, indexed_num), ("anonymous", anonymous, anonymous_num)] {
+                for j in 0..num {
+                    if !self.batch_resolved(self.g.read32(table + j * 8 + 4)) {
+                        out.push(format!("{want}#{kind}{j}"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// (name, indexed table, indexed num, anonymous table, anonymous num) of import module i
     fn import_module(&self, i: u32) -> (Vec<u8>, u32, u32, u32, u32) {
         let entry = self.get(f::IMPORT_MODULE) + i * 20;

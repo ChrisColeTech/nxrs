@@ -124,7 +124,8 @@ impl Params {
         if !usable {
             return None;
         }
-        let line = if t.crop() { out_w * scale_x } else { in_w };
+        // every input line is the input width long, crop or not (see `transfer::pixels`)
+        let line = in_w;
         Some(Params {
             target_w: width,
             target_h: height,

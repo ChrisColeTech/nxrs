@@ -306,6 +306,23 @@ fn load(host: &Host, process: &Process3ds, g: &Privileged, ro: &mut RoState, a: 
     if !placed {
         host.gap(format!("ldr:ro: CRO {name:?} has no recompiled module"));
     }
+    // 3DS-MOON3: every loaded module's imports still unresolved after this load (a later
+    // module's load resolves an earlier one's), so a call into the on-unresolved handler or a
+    // null slot can be traced to the import it missed
+    // (the CRS's imports of modules not loaded stay unresolved by design: not listed)
+    for loaded in ro.cros.iter().map(|m| m.address) {
+        let other = Cro::new(g, loaded);
+        let missing = other.unresolved_imports();
+        if !missing.is_empty() {
+            let shown: Vec<&str> = missing.iter().take(8).map(String::as_str).collect();
+            host.say(format!(
+                "ldr:ro: after {name:?}: {:?} has {} unresolved imports: {}",
+                other.module_name(),
+                missing.len(),
+                shown.join(", ")
+            ));
+        }
+    }
     Ok(vec![fixed])
 }
 

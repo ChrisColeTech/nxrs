@@ -120,7 +120,7 @@ pub struct Process3ds {
     tick_counter: AtomicU64,
     /// how far the guest tick runs ahead of the instruction count to keep up with wall time
     tick_offset: AtomicU64,
-    /// the bump pointer in the LINEAR window (0x14000000..0x1C000000), for addr0 = 0 requests
+    /// the bump offset inside the LINEAR window (`Memory::linear_base`), for addr0 = 0 requests
     linear_next: AtomicU64,
     /// the hot-set / miss recorder
     pub recorder: Arc<prof::Recorder>,
@@ -219,7 +219,7 @@ impl Process3ds {
             cache_ops: AtomicU64::new(0),
             tick_counter: AtomicU64::new(0),
             tick_offset: AtomicU64::new(0),
-            linear_next: AtomicU64::new(0x1400_0000),
+            linear_next: AtomicU64::new(0),
             recorder: Arc::new(prof::Recorder::new()),
             gaps: Mutex::new(Vec::new()),
             svc_log: Mutex::new(Vec::new()),
@@ -252,19 +252,22 @@ impl Process3ds {
         counted + offset.max(wall.saturating_sub(counted))
     }
 
-    /// svcControlMemory LINEAR with addr0 = 0: bump inside the 0x14000000..0x1C000000 window
-    /// (already mapped Rw as one region; the kernel picks the address and the title uses it)
+    /// svcControlMemory LINEAR with addr0 = 0: bump inside the LINEAR window (0x14000000 or
+    /// 0x30000000 by the title's kernel version, `Memory::linear_base`; already mapped Rw as one
+    /// region; the kernel picks the address and the title uses it)
     pub fn alloc_linear(&self, size: u32) -> Option<u32> {
         let size = size.next_multiple_of(0x1000) as u64;
+        let base = self.memory.linear_base() as u64;
         loop {
-            let current = self.linear_next.load(Ordering::Relaxed);
-            let next = current.checked_add(size)?;
-            if next > 0x1C00_0000 {
+            let offset = self.linear_next.load(Ordering::Relaxed);
+            let current = base + offset;
+            let next = offset.checked_add(size)?;
+            if next > mem::LINEAR_SIZE as u64 {
                 return None;
             }
             if self
                 .linear_next
-                .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange(offset, next, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
                 // the pages are committed and the tables filled now: the generated code hits

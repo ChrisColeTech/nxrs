@@ -118,7 +118,19 @@ pub struct Memory {
     /// the reservation (guest addr + base = host addr), never dereferenced where nothing is committed
     base: *mut u8,
     inner: Mutex<Inner>,
+    /// where the LINEAR window (FCRAM 0x20000000 seen by the process) starts: 0x14000000 for
+    /// titles built for kernels before 2.44, 0x30000000 from it on (`set_linear_base`)
+    linear: std::sync::atomic::AtomicU32,
 }
+
+/// the LINEAR window of titles built for kernels before 2.44 (3dbrew `Memory layout`)
+pub const LINEAR_OLD: u32 = 0x1400_0000;
+/// the LINEAR window from kernel 2.44 (system 8.0) on (Azahar `NEW_LINEAR_HEAP_VADDR`)
+pub const LINEAR_NEW: u32 = 0x3000_0000;
+/// the LINEAR window's size: the Old 3DS FCRAM
+pub const LINEAR_SIZE: u32 = 0x0800_0000;
+/// FCRAM's physical address
+pub const FCRAM: u32 = 0x2000_0000;
 
 struct Tables {
     read: Box<[*mut u8]>,
@@ -156,7 +168,23 @@ impl Memory {
                 hook: None,
                 stats: Stats::default(),
             }),
+            linear: std::sync::atomic::AtomicU32::new(LINEAR_OLD),
         })
+    }
+
+    /// where the LINEAR window starts (`LINEAR_OLD` until the boot sets it)
+    pub fn linear_base(&self) -> u32 {
+        self.linear.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// the boot's choice of LINEAR window (before the first thread runs)
+    pub fn set_linear_base(&self, base: u32) {
+        self.linear.store(base, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// a physical FCRAM address as the process sees it in its LINEAR window
+    pub fn fcram_to_virt(&self, address: u32) -> Option<u32> {
+        (FCRAM..FCRAM + LINEAR_SIZE).contains(&address).then(|| address - FCRAM + self.linear_base())
     }
 
     /// the read table's entry for a page number (what the generated code walks)

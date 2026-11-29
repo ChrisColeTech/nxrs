@@ -262,6 +262,8 @@ fn a_module_loaded_later_resolves_the_imports_of_one_loaded_before_it() {
     b.register(CRS_AT, true);
     let b_code = B_AT + lb.code;
     assert_eq!(g.read32(b_code + 8), b_code + 0x1C, "bar is unresolved while A is not loaded");
+    let missing_before = b.unresolved_imports();
+    assert!(!missing_before.is_empty(), "B names its unresolved import");
     let (image, la) = module_a();
     g.load(A_AT, &image);
     let a = Cro::new(&g, A_AT);
@@ -269,6 +271,7 @@ fn a_module_loaded_later_resolves_the_imports_of_one_loaded_before_it() {
     a.link(CRS_AT, true).expect("A links (LoadCRO_New)");
     a.register(CRS_AT, true);
     assert_eq!(g.read32(b_code + 8), A_AT + la.code + 0x10, "A's export reached B's import");
+    assert_eq!(b.unresolved_imports().len(), missing_before.len() - 1, "and no longer names it: {missing_before:?}");
     let crs = Cro::new(&g, CRS_AT);
     assert_eq!((crs.next(), b.next(), a.next(), Cro::new(&g, B_AT).previous()), (B_AT, A_AT, 0, A_AT));
     a.unlink(CRS_AT).expect("A unlinks");
