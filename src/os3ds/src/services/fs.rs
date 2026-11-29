@@ -123,6 +123,22 @@ pub const ARCHIVE_EXTDATA: u32 = 0x0000_0006;
 pub const ARCHIVE_SHARED_EXTDATA: u32 = 0x0000_0007;
 pub const ARCHIVE_SYSTEM_SAVEDATA: u32 = 0x0000_0008;
 pub const ARCHIVE_SDMC: u32 = 0x0000_0009;
+/// another title's NCCH (system data, shared fonts, the bad-word list): a binary lowpath of the
+/// title id (u64), media type and a reserved word (Azahar `NCCHArchivePath`, 0x10 bytes)
+pub const ARCHIVE_NCCH: u32 = 0x2345_678A;
+
+/// an NCCH archive names a title this console does not have installed: the dump is one title and
+/// no NAND or system titles are staged, so every title is missing, and FS answers as for a
+/// missing title, NotFound (Azahar `NCCHArchive::OpenFile`'s `ResultNotFound`, FS / NotFound /
+/// Status, description 120 = 0xC8804478). 3DS-MOON5 (C-39): Moon's bad-word list
+/// (`000400DB00010302`) was refused as an invalid archive (0xC8804476), which no console says
+fn ncch_title_missing(host: &Host, archive_path: &str) -> Reply {
+    let title = u64::from_str_radix(archive_path.get(..16).unwrap_or(""), 16)
+        .map(|le| format!("{:016X}", le.swap_bytes()))
+        .unwrap_or_else(|_| archive_path.to_owned());
+    host.gap(format!("fs: NCCH archive of title {title}: not installed (no system titles staged) -> NotFound"));
+    Reply::err(R_PATH_NOT_FOUND)
+}
 
 /// archives that keep their bytes in the W3 save root (writable)
 fn is_writable(kind: u32) -> bool {
@@ -403,6 +419,9 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             let kind = archive_kind_of_path(&archive_path)
                 .or_else(|| archive_kind_of_path(&file_path))
                 .unwrap_or(archive_id);
+            if kind == ARCHIVE_NCCH {
+                return ncch_title_missing(host, &archive_path);
+            }
             if archive_root(host, kind).is_none() {
                 host.gap(format!("fs: OpenFileDirectly archive id {kind:#x} is not served"));
                 return Reply::err(R_INVALID_ARCHIVE);

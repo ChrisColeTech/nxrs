@@ -476,14 +476,22 @@ green_hill = "Green Hill ACT 1 in play: checkered terrain, palms and flowers, th
 
 [moon3ds]
 title = "Pokémon Moon"
-about = "3DS (.cia): boot, the first-boot language choice (English, Begin game, settings saved), the opening (AppDemo), A through the text toward character creation"
+about = "3DS (.cia): boot, the first-boot language choice, the professor, the name typed by touch, the 3D opening, then the player's room: up from the bed, walking, the TV"
 # 3DS-MOON. Moon loads its code as CROs (ldr:ro). 3DS-MOON3: a fresh save boots straight into the
 # language choice (LangSelect.cro, before any logo); A takes English, A again "Begin game", the
 # settings are saved and the opening's CROs load (AppDemo, SeqEditor, SequencePlayer, Object) at
 # ~68 s; A advances the text after that. Plus is the 3DS Start. GPU 1. 3DS-MOON4: past C-37 the
 # professor's introduction (~105 s) leads to the name entry (~145 s); the touches type "SUN" on
-# the bottom-screen keyboard (window x - 40, y - 240) and the enter key confirms it.
-seconds = 420
+# the bottom-screen keyboard (window x - 40, y - 240) and the enter key confirms it. 3DS-MOON5:
+# one letter per touch (C-40): the taps type "Sub" (the keyboard shifts to lower case after the
+# first letter). The opening's cutscene runs to the player's room (~354 s) and the player asleep on
+# the bed (~396 s), which waits for the stick: A does nothing there. LDown gets up (first control),
+# the stick walks the room, A at the TV reads it ("They are showing a movie on TV."). GPU 0.
+# Where the stick leaves the player varies a little between runs: in some runs LDown~3 walks out
+# of the room and Mom and Kukui's scene in the living room starts (~492-546 s, "Let's get a move
+# on to the next town over, cousin!"). X was only ever pressed during text (nothing opened); Moon writes no save here
+# (save/main only at boot), so the saved-boot scenario (D32) waits for the first save point.
+seconds = 760
 window = [60, 400]
 fps = 30
 steps = ["wait 10", "shot boot", "wait 15", "shot language", "wait 20", "shot language later", "shot window whole window",
@@ -493,7 +501,14 @@ steps = ["wait 10", "shot boot", "wait 15", "shot language", "wait 20", "shot la
          "touch 68 145 0.15 ; 1", "touch 159 110 0.15 ; 1", "touch 140 180 0.15 ; 1", "shot name typed",
          "touch 259 110 0.15 ; 4", "shot name confirm", "press A ; 4 * 5", "shot after name",
          "press A ; 4 * 10", "shot opening 3", "threads", "gfx", "press A ; 4 * 10", "shot opening 4",
-         "press A ; 4 * 10", "shot opening 5", "gaps", "wait 10", "shot end"]
+         "press A ; 4 * 10", "shot opening 5", "gaps", "wait 10", "shot opening 6",
+         "press A ; 4 * 10", "shot opening 7", "press A ; 4 * 10", "shot opening 8",
+         "press A ; 3 * 10", "shot room 1", "press A ; 3 * 10", "shot room 2", "threads", "gaps",
+         "press LDown~1.5 ; 2", "shot walk 1", "press LLeft~1.5 ; 2", "shot walk 2",
+         "press LUp~1.5 ; 2", "shot walk 3", "press A ; 3 * 5", "shot room 3",
+         "press LDown~3 ; 3", "shot walk 4", "press A ; 3 * 5", "shot room 4", "threads", "gaps",
+         "press A ; 2 * 3", "press B ; 2 * 2", "press LRight~1 ; 2", "shot room 5", "press X ; 3", "shot house 1",
+         "press A ; 3 * 4", "shot house 2", "press A ; 3 * 4", "shot house 3", "press A ; 6", "shot end"]
 
 [moon3ds.checks]
 # 3DS-MOON3 references (sheets read): the first-boot language choice and its confirmation
@@ -503,6 +518,10 @@ confirm = "'Selected language: English' with Begin game / Select language, 'Woul
 opening_1 = "Professor Kukui holding a Poké Ball in a framed panel on the top screen, 'Such mysterious creatures!' below; bottom screen black"
 name_entry = "'Your name?' on the top screen over a sea-blue backdrop; the on-screen keyboard (QWERTY, Delete, Space) on the bottom screen"
 after_name = "Kukui with Rockruff in the framed panel, the player's portrait at the right, 'Can't wait to see you in person then, cousin!'"
+# 3DS-MOON5 references (sheets read, `20261128-223726-moon3ds-w5f-faults`; the same in r4/r5): first gameplay
+opening_8 = "the player asleep face down on the yellow checked bed in their room, desk and globe behind, Meowth at the rug's edge; bottom screen black"
+walk_1 = "the player standing in the room beside the bed (up on the stick), Meowth on the blue rug; the bottom screen gray striped"
+room_3 = "the player facing the TV (green screen, Pikachu doll on the drawers), 'They are showing a movie on TV.'"
 
 [smoke]
 title = "Super Mario Bros Wonders"

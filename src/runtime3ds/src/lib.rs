@@ -107,6 +107,53 @@ struct Kernel {
     handles: BTreeMap<u32, Object>,
     next_handle: u32,
     next_thread_id: u32,
+    /// the TLS slots (0x200 each from `TLS_BASE`) held by live threads; a thread's slot is freed
+    /// when it exits and handed to the next new thread, as the kernel's per-process TLS pages do
+    tls_used: Vec<bool>,
+}
+
+/// the TLS region: 64 pages of eight 0x200-byte slots (slot 0 unused, as before)
+pub const TLS_BASE: u32 = 0x1FF8_2000;
+pub const TLS_SLOT_SIZE: u32 = 0x200;
+pub const TLS_SLOTS: usize = 0x1000 * 64 / TLS_SLOT_SIZE as usize;
+
+/// the lowest free TLS slot (from 1), marked used; `None` when every slot is held
+fn take_tls_slot(used: &mut Vec<bool>) -> Option<usize> {
+    used.resize(TLS_SLOTS, false);
+    let slot = (1..TLS_SLOTS).find(|&s| !used[s])?;
+    used[slot] = true;
+    Some(slot)
+}
+
+/// frees the slot of a thread's TLS address
+fn free_tls_slot(used: &mut [bool], tls: u32) {
+    let slot = (tls.wrapping_sub(TLS_BASE) / TLS_SLOT_SIZE) as usize;
+    if let Some(held) = used.get_mut(slot) {
+        *held = false;
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    /// C-44: an exited thread's slot goes to the next thread; 600 threads that come and go
+    /// (Moon's local-wireless retries) never run past the region
+    #[test]
+    fn tls_slots_are_reused_after_a_thread_exits() {
+        let mut used = Vec::new();
+        assert_eq!(take_tls_slot(&mut used), Some(1), "the main thread");
+        assert_eq!(take_tls_slot(&mut used), Some(2));
+        for _ in 0..600 {
+            let slot = take_tls_slot(&mut used).unwrap();
+            assert_eq!(slot, 3, "the freed slot again");
+            free_tls_slot(&mut used, TLS_BASE + slot as u32 * TLS_SLOT_SIZE);
+        }
+        free_tls_slot(&mut used, TLS_BASE + TLS_SLOT_SIZE);
+        assert_eq!(take_tls_slot(&mut used), Some(1), "the lowest free slot");
+        let mut full = vec![true; TLS_SLOTS];
+        assert_eq!(take_tls_slot(&mut full), None, "every slot held");
+    }
 }
 
 /// a 3DS title's guest process: the code, the memory, the threads, the kernel objects, the
@@ -214,6 +261,7 @@ impl Process3ds {
                 handles: BTreeMap::new(),
                 next_handle: 0x1000,
                 next_thread_id: 1,
+                tls_used: Vec::new(),
             }),
             stats: Stats3ds::default(),
             cache_ops: AtomicU64::new(0),
@@ -470,7 +518,7 @@ impl Process3ds {
     pub fn boot(&self, entry: u32, stack_top: u32, stack_size: u32) -> Result<(), String> {
         self.memory
             .map(
-                0x1FF8_2000,
+                TLS_BASE,
                 0x1000 * 64,
                 mem::Perm::Rw,
                 mem::State::Private,
@@ -489,8 +537,18 @@ impl Process3ds {
         let mut kernel = self.kernel.lock().unwrap();
         let index = kernel.threads.len();
         let id = kernel.next_thread_id;
+        // 3DS-MOON5 (C-44): a slot per thread index ran past the region after 511 threads (Moon's
+        // local-wireless retries in the field start one a try), and the next threads' TLS read
+        // zeros: every IPC from them was command 0 on session 0. Slots are reused once freed,
+        // zeroed for the new thread (Azahar zeroes a thread's TLS entry when it creates one)
+        let Some(slot) = take_tls_slot(&mut kernel.tls_used) else {
+            drop(kernel);
+            self.gap(&format!("CreateThread at {entry:#x}: every TLS slot ({TLS_SLOTS}) is held by a live thread"));
+            return None;
+        };
         kernel.next_thread_id += 1;
-        let tls = 0x1FF8_2000 + (index as u32 + 1) * 0x200;
+        let tls = TLS_BASE + slot as u32 * TLS_SLOT_SIZE;
+        self.memory.write_bytes(tls, &[0u8; TLS_SLOT_SIZE as usize]);
         let thread = Arc::new(GuestThread {
             handle: kernel.next_handle,
             id,
@@ -560,11 +618,15 @@ impl Process3ds {
     pub fn exit_thread(&self, index: usize, at: u32) {
         self.say(format!("thread {index} exited at {at:#x}"));
         self.scheduler.thread_exit(index as u32);
-        let kernel = self.kernel.lock().unwrap();
-        if let Some(thread) = kernel.threads.get(index).and_then(|t| t.as_ref()) {
+        let mut kernel = self.kernel.lock().unwrap();
+        let tls = kernel.threads.get(index).and_then(|t| t.as_ref()).map(|thread| {
             let mut run = thread.state.lock().unwrap();
             run.exited = true;
             run.waiting = Waiting::None;
+            thread.tls
+        });
+        if let Some(tls) = tls {
+            free_tls_slot(&mut kernel.tls_used, tls);
         }
     }
 

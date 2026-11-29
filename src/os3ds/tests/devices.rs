@@ -37,13 +37,14 @@ fn the_hid_script_lands_in_successive_ring_entries() {
     assert_eq!(memory.read32(SHARED_AT + 0x28 + 0x10), 0x21);
     assert_eq!(memory.read32(SHARED_AT + 0x28 + 0x14), 0x21, "pressed");
     assert_eq!(memory.read32(SHARED_AT + 0x1C), 0x21, "raw PAD state");
-    let tick1 = memory.read32(SHARED_AT);
+    let tick0 = memory.read32(SHARED_AT);
     host.input.lock().unwrap().advance(25);
     host.write_pad(&process);
     assert_eq!(memory.read32(SHARED_AT + 0x10), 2);
     assert_eq!(memory.read32(SHARED_AT + 0x28 + 0x20), 0);
     assert_eq!(memory.read32(SHARED_AT + 0x28 + 0x28), 0x21, "released");
-    assert_eq!(memory.read32(SHARED_AT + 0x8), tick1, "previous tick");
+    // 3DS-MOON5 (C-40): the header tick is the ring's reset tick (entry 0), not the latest sample's
+    assert_eq!(memory.read32(SHARED_AT), tick0, "the reset tick stays until the ring wraps");
     assert_eq!(host.input_applied().len(), 3);
 }
 
