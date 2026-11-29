@@ -42,3 +42,39 @@ Deadline ~3 h.
 `scripts/scenarios.toml`, `scripts/checkpoints.json` (if a route reference is taken), this document.
 
 ## Log
+
+### Diagnosis: NSMBU Deluxe is a 32-bit (AArch32) program, in every version
+
+- `main.npdm` META +0xC is `0x04`: bit 0 (64-bit instructions) clear, address space type 2 (32-bit, no reserved
+  region). The same byte is `0x04` in MK8D's 1.0 program (`--no-update`) and `0x07` in MK8D's update. Every other
+  NSP in the library is 64-bit (`0x7`, `0x17`, `0x37`); NSMBU Deluxe is the only 32-bit title there.
+- The modules agree: main's MOD0 dynamic section is Elf32 (`DT_REL` 0x9af048 with `DT_RELENT` 8, `DT_RELCOUNT`
+  0x1fb69, `DT_SYMENT` 0x10, `DT_PLTREL` = `DT_REL`), read as Elf64 pairs by `loader/nso.rs` it yields garbage tags,
+  so no symbols, no relocations (the 0 of WEB-W10d), one seed (the entry), and the 631 "functions" are A32 code
+  decoded as A64 (2.3 M traps). sdk the same (516 functions, 1 seed). No `_init_libc0` because no symbol was read.
+- **Hypothesis (1) is disproved for code.** The 1.0.2 update's ExeFS carries the same `main` (build id
+  `aee6dccc...`, 8,001,591 bytes) and `sdk`: an updated build is the same 32-bit program. The update only patches the
+  RomFS.
+- **The update could not be attached at all**: `update-info` refused it with `a BKTR table is cut short`. Its
+  RomFS patch section is 0xc200 bytes; the indirect table is 0x0+0x8000 (one entry), the AesCtrEx table
+  0x8000+**0x0** (its BucketTree header says 0 entries: every byte comes from the base game). A zero-size table is
+  an empty tree, not a short one.
+
+### Built
+
+1. `package/bktr.rs`: a table of size 0 is an empty tree; counter generations are required only when some
+   relocation reads the patch. `update-info` now accepts the update: `UPDATE ... 0100ea80032ea000 131072 1.0.2`.
+2. `cli/src/pipeline.rs`: `npdm_is_32bit`; a build of a 32-bit program stops at open with `Cannot load the game:
+   <source> is a 32-bit (AArch32) program; nxrs translates 64-bit (AArch64) programs only` (plus, when the
+   package's own update was left out, a hint that the update may be 64-bit: MK8D `--no-update`), instead of
+   translating A32 code into a module of traps that dies at boot.
+
+### Not built: an AArch32 path (plan, for the lead)
+
+Reaching gameplay needs a 32-bit program path end to end, a project of its own (weeks, not a wave):
+- translator: an A32 + T32 (Thumb-2) decoder and C emitter (conditional execution, IT blocks, banked/flag
+  semantics, VFP/NEON-32), interworking (BX/BLX mode switches), Elf32 MOD0/dynamic/`REL` relocations and symbols;
+- runtime: the 32-bit SVC ABI (arguments in r0-r7, 64-bit values in register pairs, the 32-bit SVC table of
+  Horizon), TLS through TPIDRURO, a 32-bit address space (code at 0x200000, 4 GiB) and its stack/heap layout;
+- os: services see 32-bit pointers in IPC buffers (layout unchanged), the 32-bit nnSdk's expectations.
+The only library title it would serve is NSMBU Deluxe (MK8D's update is 64-bit).
