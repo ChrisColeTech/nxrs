@@ -714,8 +714,10 @@ impl Vk {
             self.profile.cpu_vertex_draws += 1;
             return self.stand_in(draw, fs_key);
         }
-        // 3DS-W5e (D6): a switch-form program's pipeline goes to the worker
-        if self.jobs.is_some() && pica::structured(&draw.vs).is_none() {
+        // 3DS-W5e (D6): a switch-form program's pipeline goes to the worker. 3DS-W5f: every new
+        // pipeline does; structured ones also took 0.25-2.3 s in the driver on a cold cache
+        // (20261128-220828: one command list held 7.1 s by three in-line builds)
+        if self.jobs.is_some() {
             let fs = self.module(fs_key, || tev::fragment_glsl(&draw.fs), naga::ShaderStage::Fragment)?;
             let module = self.modules.get(&vs_key).copied().filter(|m| *m != vk::ShaderModule::null());
             let job = Job { key, vs_key, vs: draw.vs.clone(), module, fs, color_mask: draw.raster.color_mask, blend: draw.raster.blend };

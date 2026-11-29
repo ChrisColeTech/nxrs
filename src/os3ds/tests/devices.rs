@@ -227,6 +227,24 @@ fn the_gx_thread_runs_the_queue_and_raises_the_interrupts_when_done() {
     assert_eq!(memory.read8(SHARED_AT + 0xD), gsp::IRQ_PSC0);
 }
 
+/// 3DS-W5f: a command list the GX thread runs later reads the bytes taken at the trigger; the
+/// rest of guest memory reads as it is
+#[test]
+fn a_taken_command_list_overlays_only_its_own_range() {
+    let process = process();
+    let taken = gsp::Taken { phys: gsp::Phys(&process.memory), start: 0x1000, bytes: &[1, 2, 3, 4] };
+    let mut out = [9u8; 8];
+    gpu3ds::Guest::read(&taken, 0xFFE, &mut out);
+    assert_eq!(out, [0, 0, 1, 2, 3, 4, 0, 0], "unbacked memory reads 0, the list its taken bytes");
+    let mut inside = [0u8; 2];
+    gpu3ds::Guest::read(&taken, 0x1001, &mut inside);
+    assert_eq!(inside, [2, 3]);
+    // a process-command-list command takes its list; other commands take nothing
+    assert_eq!(gsp::take_list(&process, &[1, 0x1000, 16, 0, 0, 0, 0, 0]).map(|b| b.len()), Some(16));
+    assert_eq!(gsp::take_list(&process, &[3, 0x1000, 16, 0, 0, 0, 0, 0]), None);
+    assert_eq!(gsp::take_list(&process, &[1, 0x1000, 0, 0, 0, 0, 0, 0]), None, "an empty list");
+}
+
 #[test]
 fn dsp_converts_dram_addresses_and_answers_the_audio_pipe() {
     let host = Host::new(staged("dsp"), Vec::new());

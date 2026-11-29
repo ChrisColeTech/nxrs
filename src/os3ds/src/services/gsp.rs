@@ -194,8 +194,45 @@ pub fn command(host: &Host, process: &Process3ds, tls: u32, request: &Request) -
 /// one GX command as the title queued it (8 words; word 0's low byte the command id)
 pub type GxCommand = [u32; 8];
 
-/// what the GX thread runs: the client's shared block (its interrupt queue) and the commands
-pub type GxBatch = (u32, Vec<GxCommand>);
+/// what the GX thread runs: the client's shared block (its interrupt queue) and the commands,
+/// each process-command-list with its list's bytes as they were at the trigger
+pub type GxBatch = (u32, Vec<(GxCommand, Option<Vec<u8>>)>);
+
+/// the most of a command list taken at the trigger (larger lists are read when they run)
+const LIST_TAKE_MAX: u32 = 0x0040_0000;
+
+/// the bytes of a process-command-list command's list, read at the trigger (3DS-W5f): the GX
+/// thread may run it later, after the title has started reusing a buffer it no longer waits on
+pub fn take_list(process: &Process3ds, command: &GxCommand) -> Option<Vec<u8>> {
+    if command[0] & 0xFF != 1 || command[2] == 0 || command[2] > LIST_TAKE_MAX {
+        return None;
+    }
+    let mut bytes = vec![0u8; command[2] as usize];
+    gpu3ds::Guest::read(&Phys(&process.memory), virt_to_phys(command[1]), &mut bytes);
+    Some(bytes)
+}
+
+/// guest memory, with one range served from bytes taken earlier (a command list's)
+pub struct Taken<'a> {
+    pub phys: Phys<'a>,
+    pub start: u32,
+    pub bytes: &'a [u8],
+}
+
+impl gpu3ds::Guest for Taken<'_> {
+    fn read(&self, address: u32, out: &mut [u8]) {
+        self.phys.read(address, out);
+        let end = self.start.saturating_add(self.bytes.len() as u32);
+        let (lo, hi) = (address.max(self.start), address.saturating_add(out.len() as u32).min(end));
+        if lo < hi {
+            out[(lo - address) as usize..(hi - address) as usize]
+                .copy_from_slice(&self.bytes[(lo - self.start) as usize..(hi - self.start) as usize]);
+        }
+    }
+    fn write(&self, address: u32, bytes: &[u8]) {
+        self.phys.write(address, bytes);
+    }
+}
 
 /// takes the client's queued GX commands out of the shared block and empties the queue (header
 /// byte 0 = index of the next command, byte 1 = pending count; commands are 0x20 bytes from
@@ -228,13 +265,14 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
     if commands.is_empty() {
         return;
     }
-    let commands = match host.gx_send((shared, commands)) {
+    let items = commands.into_iter().map(|command| (command, take_list(process, &command))).collect();
+    let items = match host.gx_send((shared, items)) {
         Ok(()) => return,
-        Err((_, commands)) => commands,
+        Err((_, items)) => items,
     };
     let interrupts = shared + CLIENT_ID * 0x40;
-    for command in &commands {
-        for irq in execute(host, process, command) {
+    for (command, list) in &items {
+        for irq in execute(host, process, command, list.as_deref()) {
             push_interrupt(process, interrupts, irq);
         }
     }
@@ -249,8 +287,8 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
 pub fn run_async(host: &Host, process: &Process3ds, batch: &GxBatch) {
     let (shared, commands) = batch;
     let interrupts = shared + CLIENT_ID * 0x40;
-    for command in commands {
-        let irqs = execute(host, process, command);
+    for (command, list) in commands {
+        let irqs = execute(host, process, command, list.as_deref());
         if irqs.is_empty() {
             continue;
         }
@@ -266,8 +304,9 @@ pub fn run_async(host: &Host, process: &Process3ds, batch: &GxBatch) {
     }
 }
 
-/// runs one GX command; returns the interrupt ids it raises, in order
-pub fn execute(host: &Host, process: &Process3ds, command: &GxCommand) -> Vec<u8> {
+/// runs one GX command (a command list from `list`, its bytes taken at the trigger, when
+/// given); returns the interrupt ids it raises, in order
+pub fn execute(host: &Host, process: &Process3ds, command: &GxCommand, list: Option<&[u8]>) -> Vec<u8> {
     let memory = &process.memory;
     let gpu = host.gpu.get();
     let phys = Phys(memory);
@@ -298,7 +337,14 @@ pub fn execute(host: &Host, process: &Process3ds, command: &GxCommand) -> Vec<u8
             }
             // process command list: address, size (3dbrew GX command 1)
             (1, Some(gpu)) => {
-                let irqs = gpu.process_command_list(&phys, virt_to_phys(word(1)), word(2));
+                let start = virt_to_phys(word(1));
+                let irqs = match list {
+                    Some(bytes) => {
+                        let taken = Taken { phys: Phys(memory), start, bytes };
+                        gpu.process_command_list(&taken, start, word(2))
+                    }
+                    None => gpu.process_command_list(&phys, start, word(2)),
+                };
                 raised.extend(irqs.iter().map(|irq| irq.gsp_id()));
             }
             // memory fill: two buffers (start, value, end) and their control halfwords
