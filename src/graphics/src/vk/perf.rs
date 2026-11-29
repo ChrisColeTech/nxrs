@@ -650,6 +650,10 @@ pub fn frame(frame: u64) {
         super::census::start();
         if let Some(g) = super::Gpu::try_get() {
             crate::vklog!("{}", g.image_census());
+            // (MEM5, NXGFX_POOL_READS=1) the texture-pool IDs the shaders read
+            if let Some(l) = super::poolreads::line(g) {
+                crate::vklog!("{l}");
+            }
         }
         st.rsz_frame = frame;
     }

@@ -36,6 +36,7 @@ pub mod occl;
 pub mod pcache;
 pub mod perf;
 pub mod pipe;
+pub mod poolreads;
 pub mod present;
 pub mod queue;
 pub mod rt;
