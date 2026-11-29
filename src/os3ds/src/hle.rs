@@ -263,6 +263,8 @@ impl FileHandle {
 pub struct DirHandle {
     pub entries: Vec<String>,
     pub index: usize,
+    /// the host directory the entries are in (their kind and size are read at Read)
+    pub path: PathBuf,
 }
 
 /// an opened archive
@@ -677,10 +679,10 @@ impl Host {
         self.open_file_session(FileSource::Image { reader, base, size }, String::new(), false)
     }
 
-    pub fn open_dir_session(&self, entries: Vec<String>) -> (u32, u32) {
+    pub fn open_dir_session(&self, path: PathBuf, entries: Vec<String>) -> (u32, u32) {
         let mut state = self.state.lock().unwrap();
         let id = state.fresh_id();
-        state.dirs.insert(id, DirHandle { entries, index: 0 });
+        state.dirs.insert(id, DirHandle { entries, index: 0, path });
         let handle = state.fresh_handle();
         state.sessions.insert(handle, Service::Dir(id));
         (handle, id)

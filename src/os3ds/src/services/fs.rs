@@ -171,6 +171,31 @@ fn resolve(root: &Path, path: &str) -> Option<PathBuf> {
 }
 
 /// the names in a hosted directory, sorted (the save data's format file is the host's, not the title's)
+/// one 0x228-byte directory entry (3dbrew `FS:Directory Read`): the UTF-16 name, the 8.3 short
+/// name and extension (upper case), 0x21A always 1, 0x21C is-directory, 0x21E is-archive, the file
+/// size at 0x220
+pub fn dir_entry(name: &str, meta: Option<std::fs::Metadata>) -> Vec<u8> {
+    let mut entry = vec![0u8; 0x228];
+    let units: Vec<u16> = name.encode_utf16().take(0x106 - 1).collect();
+    for (i, unit) in units.iter().enumerate() {
+        entry[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    for (i, b) in stem.bytes().take(8).enumerate() {
+        entry[0x20C + i] = b.to_ascii_uppercase();
+    }
+    for (i, b) in ext.bytes().take(3).enumerate() {
+        entry[0x216 + i] = b.to_ascii_uppercase();
+    }
+    entry[0x21A] = 1;
+    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    entry[0x21C] = is_dir as u8;
+    entry[0x21E] = !is_dir as u8;
+    let size = meta.filter(|m| m.is_file()).map_or(0, |m| m.len());
+    entry[0x220..0x228].copy_from_slice(&size.to_le_bytes());
+    entry
+}
+
 fn list_dir(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(root)
         .map(|dir| dir.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
@@ -391,19 +416,29 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             }
         }
         OPEN_DIRECTORY => {
-            let archive = request.word(1);
-            let path_type = request.word(3);
-            let path_size = request.word(4);
+            // 3dbrew FS:OpenDirectory (0x080B0102): words 1-2 archive handle, 3 path type, 4 path
+            // size (no transaction word, unlike OpenFile); 3DS-MOON3: reading the handle from
+            // word 2 refused every OpenDirectory as an invalid archive, and Pokémon Moon took that
+            // for "The SD Card couldn't be recognized"
+            let archive = request.word(0);
+            let path_type = request.word(2);
+            let path_size = request.word(3);
             let path_ptr = request.translated.get(1).copied().unwrap_or(0);
             let path = read_path(process, path_type, path_size, path_ptr);
             let kind = host.state.lock().unwrap().archives.get(&archive).map(|a| a.kind);
             let Some(kind) = kind else {
+                host.say(format!("fs: OpenDirectory {path:?}: archive {archive:#x} not open"));
                 return Reply::err(R_INVALID_ARCHIVE);
             };
             let root = archive_root(host, kind).unwrap_or_default();
             let full = resolve(&root, &path).unwrap_or_default();
+            // a missing directory is not found (Azahar `SDMCArchive::OpenDirectory`)
+            if !full.is_dir() {
+                host.say(format!("fs: OpenDirectory {path:?}: not found"));
+                return Reply::err(R_PATH_NOT_FOUND);
+            }
             let names = list_dir(&full);
-            let (handle, _id) = host.open_dir_session(names);
+            let (handle, _id) = host.open_dir_session(full.clone(), names);
             host.say(format!("fs: OpenDirectory {path:?} -> {handle:#x}"));
             Reply::new(vec![R_OK, 0, handle], 2)
         }
@@ -509,10 +544,11 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             }
         }
         GET_FREE_BYTES => Reply::new(vec![R_OK, 0, 0x4000_0000], 0),
-        GET_SDMC_ARCHIVE_RESOURCE => Reply::new(
-            vec![R_OK, 0, 0x4000_0000, 0x4000_0000, 0x4000_0000, 0x200],
-            0,
-        ),
+        // 3dbrew FS:GetSdmcArchiveResource (0x08140000 -> result, sector bytes, cluster bytes,
+        // capacity in clusters, free clusters); Azahar's 512-byte sectors, 16 KiB clusters, 8 GiB
+        // free (`ArchiveManager::GetArchiveResource`). 3DS-MOON3: the old reply led with a sector
+        // size of 0 and carried a sixth word
+        GET_SDMC_ARCHIVE_RESOURCE => Reply::new(vec![R_OK, 512, 0x4000, 0x8_0000, 0x8_0000], 0),
         IS_SDMC_DETECTED | IS_SDMC_WRITABLE => Reply::new(vec![R_OK, 1], 0),
         GET_FORMAT_INFO => {
             let kind = request.word(0);
@@ -682,10 +718,14 @@ pub fn dir_command(
     match request.cmd {
         DIR_READ => {
             // request: word1 = max entries; translate: static buffer descriptor + pointer
+            // 3dbrew Directory:Read (0x08010042): word 1 entry count, then a mapped write buffer
+            // ((size << 4) | 0xC, pointer). 3DS-MOON3: the size was read as a static buffer's
+            // (`>> 14`), so a mapped buffer of fewer than 30 entries took none
             let max = request.word(0) as usize;
             let descriptor = request.translated.first().copied().unwrap_or(0);
             let buffer = request.translated.get(1).copied().unwrap_or(0);
-            let buffer_entries = ((descriptor >> 14) as usize) / 0x228;
+            let bytes = if descriptor & 0xF == 0x2 { descriptor >> 14 } else { descriptor >> 4 };
+            let buffer_entries = bytes as usize / 0x228;
             let take = if max == 0 { buffer_entries } else { max.min(buffer_entries) };
             let mut state = host.state.lock().unwrap();
             let Some(dir) = state.dirs.get_mut(&id) else {
@@ -694,18 +734,13 @@ pub fn dir_command(
             let start = dir.index;
             let end = (start + take).min(dir.entries.len());
             let names: Vec<String> = dir.entries[start..end].to_vec();
+            let folder = dir.path.clone();
             dir.index = end;
             let count = names.len();
             drop(state);
             for (slot, name) in names.iter().enumerate() {
                 let at = buffer + (slot * 0x228) as u32;
-                let mut entry = vec![0u8; 0x228];
-                let units: Vec<u16> = name.encode_utf16().take(0x106 - 1).collect();
-                for (i, unit) in units.iter().enumerate() {
-                    entry[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
-                }
-                entry[0x21A] = 1;
-                process.memory.write_bytes(at, &entry);
+                process.memory.write_bytes(at, &dir_entry(name, std::fs::metadata(folder.join(name)).ok()));
             }
             Reply::new(vec![R_OK, count as u32], 0)
         }

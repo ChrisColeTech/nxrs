@@ -46,9 +46,27 @@ pub fn keep_line(line: &str) -> bool {
     !line.starts_with("ipc ") && !line.starts_with("srv: session ") && !line.starts_with("gsp: GX memory fill")
 }
 
+/// an IPC line the first time its (service, command, result) is seen, without the call site
+/// (3DS-MOON3: which commands a title uses and what they answered, in a few hundred lines)
+pub fn first_ipc(seen: &mut HashSet<String>, line: &str) -> Option<String> {
+    let call = line.strip_prefix("ipc ")?;
+    let call = call.split(" at ").next().unwrap_or(call);
+    seen.insert(call.to_owned()).then(|| format!("ipc first: {call}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_ipc_command_and_result_is_logged_once() {
+        let mut seen = HashSet::new();
+        let line = "ipc FsUser cmd 0x0814 -> 0x00000000 at 0x1234";
+        assert_eq!(first_ipc(&mut seen, line).as_deref(), Some("ipc first: FsUser cmd 0x0814 -> 0x00000000"));
+        assert_eq!(first_ipc(&mut seen, "ipc FsUser cmd 0x0814 -> 0x00000000 at 0x5678"), None);
+        assert!(first_ipc(&mut seen, "ipc FsUser cmd 0x0814 -> 0xc8804478 at 0x1234").is_some());
+        assert_eq!(first_ipc(&mut seen, "gsp: something"), None);
+    }
 
     #[test]
     fn the_totals_line_keeps_its_shape() {

@@ -145,6 +145,8 @@ fn boot() -> Result<String, String> {
 #[derive(Default)]
 struct FeedState {
     seen: std::collections::HashSet<String>,
+    /// (service, command, result) already logged once
+    ipc_seen: std::collections::HashSet<String>,
     host_log: usize,
     cpu_log: usize,
     gpu_notes: usize,
@@ -180,8 +182,12 @@ fn feed_start(running: &'static Running) {
 fn feed_once(running: &Running, state: &mut FeedState) {
     let (lines, next) = running.host.log_since(state.host_log);
     state.host_log = next;
-    for line in lines.iter().filter(|l| feed::keep_line(l)) {
-        flog!("3ds os: {line}");
+    for line in &lines {
+        if feed::keep_line(line) {
+            flog!("3ds os: {line}");
+        } else if let Some(first) = feed::first_ipc(&mut state.ipc_seen, line) {
+            flog!("3ds os: {first}");
+        }
     }
     let (lines, next) = running.process.log_since(state.cpu_log);
     state.cpu_log = next;

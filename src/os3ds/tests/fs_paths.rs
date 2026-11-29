@@ -228,3 +228,41 @@ fn the_self_ncch_romfs_reads_the_image_range_and_refuses_writes() {
     assert_eq!(result, R_PATH_NOT_FOUND);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 3DS-MOON3: OpenDirectory carries the archive handle in words 1-2 (no transaction word);
+/// reading it from word 2 refused every call as an invalid archive and Pokémon Moon showed "The
+/// SD Card couldn't be recognized". A missing directory is not found; Read fills a mapped buffer
+/// with each entry's kind and size; GetSdmcArchiveResource answers Azahar's four words
+#[test]
+fn a_directory_opens_by_its_archive_handle_and_reads_its_entries() {
+    let (dir, host) = save_host("fs-dir");
+    let process = process();
+    let archive = open_archive(&host, &process, fs::ARCHIVE_SAVEDATA);
+    std::fs::create_dir_all(dir.join("save/box/inner")).unwrap();
+    std::fs::write(dir.join("save/box/data.bin"), [7u8; 5]).unwrap();
+    let open = |text: &str| {
+        let (kind, size, at) = path(&process, HEAP, text);
+        fs::command(&host, &process, TLS, &request(fs::OPEN_DIRECTORY, vec![archive, 0, kind, size], vec![(size << 14) | 2, at]))
+    };
+    assert_eq!(open("/nothing").words[0], R_PATH_NOT_FOUND);
+    let reply = open("/box");
+    assert_eq!(reply.words[0], R_OK, "{:?}", host.log());
+    let id = match host.service_of(reply.words[2]) {
+        Some(Service::Dir(id)) => id,
+        other => panic!("not a directory session: {other:?}"),
+    };
+    // a mapped write buffer for 4 entries
+    let read = request(fs::DIR_READ, vec![4], vec![((4 * 0x228) << 4) | 0xC, HEAP + 0x1000]);
+    assert_eq!(fs::dir_command(&host, &process, TLS, id, &read).words, vec![R_OK, 2]);
+    let mut entries = vec![0u8; 2 * 0x228];
+    process.memory.read_bytes(HEAP + 0x1000, &mut entries);
+    let (first, second) = entries.split_at(0x228);
+    assert_eq!(&first[..6], &[b'd', 0, b'a', 0, b't', 0], "data.bin first");
+    assert_eq!((first[0x21C], first[0x220]), (0, 5), "a 5-byte file");
+    assert_eq!(&second[..4], &[b'i', 0, b'n', 0]);
+    assert_eq!(second[0x21C], 1, "inner is a directory");
+    assert_eq!(fs::dir_command(&host, &process, TLS, id, &read).words, vec![R_OK, 0], "then no more");
+    let resource = fs::command(&host, &process, TLS, &request(fs::GET_SDMC_ARCHIVE_RESOURCE, vec![], vec![]));
+    assert_eq!(resource.words, vec![R_OK, 512, 0x4000, 0x8_0000, 0x8_0000]);
+    let _ = std::fs::remove_dir_all(dir);
+}
