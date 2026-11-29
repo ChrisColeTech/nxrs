@@ -106,3 +106,85 @@ drawn, 3 route checks on route). Issue rows: D4, D6, D21, D22 (`32-REMAINING-WOR
    the output routing, plus the draw's own fragment shader and blend) draws them. No draw waits
    for, or skips, the slow build; the guest thread pays only the CPU vertices of those draws until
    the worker finishes. Structured programs keep the synchronous build (50-120 ms cold).
+6. **Merge** of gameplay-harness `cf2a0bb` (3DS-MOON2: the Thumb interpreter fix, hints with the
+   Thumb bit) at the lead's request, Sonic rebuilt from it with its hints (125 of 126 units, 148
+   s) before the final run.
+
+### Tests
+
+- gpu3ds `tests/gpu_transfer.rs` (5, new): the copy shader builds (naga, compute); Sonic's LCD
+  transfer qualifies with the CPU path's geometry (flip, crop line, the size before a downscale);
+  transfers the GPU cannot read exactly stay on the CPU (linear input, other format, offset input,
+  output over the target, texture-copy flag); a read-back encodes the target's own tiled layout;
+  **`gpu_transfers_equal_the_cpu_path`** (opt-in, `GPU3DS_VK_TEST=1 NXGFX_GPU=1`, run on GPU 1:
+  pass): a gradient drawn into a 48x64 target, nine transfers (every output format, flip, crop,
+  2x1 and 2x2) on the GPU, all nine counted as GPU transfers, byte-equal to the CPU path over the
+  read-back target.
+- gpu3ds `tests/vulkan.rs` (opt-in, GPU 1: pass): its pixel checks now go through the GPU-encoded
+  read-back.
+- gpu3ds `tests/gather.rs` (1, new): the attribute-major gather equals a vertex-by-vertex
+  reference (signed/unsigned byte, short, float, a fixed attribute, two attributes on one register,
+  repeated and unordered indices).
+- gpu3ds `tests/pica.rs` (+1): `the_stand_in_routes_cpu_outputs_like_the_program` (the stand-in's
+  routing text equals the program's own, no program code, compiles; the CPU run gives the outputs).
+- New tests were written with the change; none ran against the old code (the paths did not exist).
+- `cargo test --release -p gpu3ds -p os3ds -p runtime3ds -p front3ds` (after the merge): all pass;
+  `py -m unittest scripts.test_play`: OK. No shared crate changed (only `gpu3ds` and the scripts).
+
+### Verified (`py scripts/play.py sonic3ds --env NXGFX_GPU=1 --faults`, this worktree's `build\play\`)
+
+Machine: shared. Every run waited for GPU 1 to be free of other waves' games for 60 s (3DS-MOON2's
+Moon and an OoT wave's `oot-saved-walk` runs took turns on GPU 1; the last run waited ~15 min). An
+OoT exe started without the harness (no metrics flag, the owner's own session) ran during the
+first runs. Other waves' builds ran at times; FPS is indicative. The profile columns are the mean
+of the once-a-second `3ds gpu profile:` lines over 120-170 s (stage loaded, before the inputs).
+
+| run | build | FPS mean / 5% low | lists/s | transfers ms/s (GPU) | read-back CPU ms/s | vertices ms/s | record ms/s | lives |
+|---|---|---|---|---|---|---|---|---|
+| `...\RecompLauncherEngine\build\play\20261128-175630-sonic3ds` | baseline (W5d) | 28.6 / 24.0 | 739 | 156 (0) | 41 | 87 | 75 | 02 -> 00 |
+| `20261128-181935-sonic3ds` | baseline code, first new route | 27.1 / 22.0 | 709 | 186 (0) | 45 | 82 | 81 | 02 -> 01 (idle tail, Crabmeat) |
+| `20261128-182847-sonic3ds` | + GPU copy engine, worker, gather | **30.8 / 23.0** | 770 | 153 (53) | 3.1 | 68 | 82 | 02 -> 00 (ran on into spikes) |
+| `20261128-191308-sonic3ds` | + dynamic-state cache, route back to the start, merged `cf2a0bb` + hints rebuild | 27.2 / 18.0 | 666 | 180 (46) | 3.9 | 71 | 99 | **02 all through** |
+
+The same-machine pair `181935` -> `182847` (baseline code -> the GPU copy engine, worker, gather)
+is the cleanest comparison: +3.7 FPS, read-back CPU work 45 -> 3 ms/s, gather 82 -> 68 ms/s. The
+last run is slower across every column the change did not touch (waits 108 ms/s against 66-88,
+record 99 against 75-82, lists 666 against 709-770) on a busier machine; it is not a quiet-machine
+number. Route checks: 3 of 3 on route in every run. Longest frame in the window: 194-203 ms (no
+multi-second stall); the first frame of each run ~300 ms as before.
+
+Sheets read (`191308`): logos, title, window shot, menu, Green Hill from 78 s with the sky, sea,
+checkered walls and ground; spin charge (dust), spin dash, running right with jumps (rings 2 -> 4
+-> 9), the boost back left, then Sonic standing at the act's start from ~202 s to the end (HUD
+2:05.60 at 233 s), **lives 02 on every shot**. `182847`: the same pictures through 205 s, then the
+long run into a spiked wall section and 00 lives at the end (the evidence for the route's final
+shape). The LCD pictures, now written by the GPU copy engine, match the CPU-path runs'. Anomalies:
+the known apt/fs gap lines and fault captures (black frame at boot / the loading card), no
+`interp` or guest-fault lines; `182847` had two `[RED] screenshot: the window could not be
+captured` (the harness's window shot; its full-resolution shots were fine).
+
+### Issue rows (for the lead's ledger)
+
+- **D21**: fixed (the route; not a gameplay defect), verified in `191308` (lives 02 all through).
+- **D4**: open, improved: 30.8 / 23.0 in `182847` (27.1 on the same machine before); GPU transfers
+  for resident inputs, GPU read-back encode, attribute-major gather, fewer state calls.
+- **D6**: fixed in design, verified warm only: the four skinning programs' pipelines build on the
+  worker (81 jobs in `191308`, 0-34 ms each with a warm driver cache), their draws drawn with CPU
+  vertices meanwhile (~755 such draws at the stage's first second, a handful after). A cold-cache
+  first run was not reproduced (the driver cache was warm on this machine).
+- **D22**: not started.
+
+### Gaps and next
+
+- FPS 27-31 of 60. The transfers still cost ~150-180 ms/s: each GPU copy (and each remaining
+  read-back) submits and waits for all the queued GPU work, so the CPU waits on the frame's GPU
+  work 2-4 times a frame. Next: complete a transfer without the wait (the output materialised in
+  guest memory only when read: the LCD scan-out, a texture read, a cache op), which needs the PPF
+  interrupt raised when the copy lands (`os3ds` timing; a coordinated change).
+- The texture copy of the top target and the 2x2 capture chain still run on the CPU (the chain's
+  inputs are the copy's output in guest memory). A GPU texture copy into a resident destination,
+  and sampling resident targets directly, would remove the per-frame read-back.
+- Draw assembly ~140 ms/s, vertices ~70: indexed draws still expand to 16 vec4 per triangle-list
+  vertex on the CPU; a vertex-buffer cache across lists and GPU-side index expansion are next.
+- D6 on a cold driver cache is unproven in a run (design: no draw waits for the build).
+- D22 (CPU reads of GPU-resident ranges no GSP call announces) not started.
