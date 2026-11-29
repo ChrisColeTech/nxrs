@@ -1,0 +1,442 @@
+# 39 - PS4 study: PS4Recomp, our stack, and how PS4 support should be added
+
+**Status: study (2026-11-29), read-only.** One delegated study agent; the lead commits. Nothing in the engine was
+changed, built or run, and no game was run. What I did: cloned `https://github.com/wie-project/PS4Recomp` into
+`D:\Projects\PS4Recomp` (HEAD `c27d204`, 2026-11-29, 351 commits since 2026-09-18), read its source and its GitHub
+issues (`gh issue list/view`), read three files of shadPS4 through `gh api` (no clone), and read our docs and code.
+None of PS4Recomp's scripts, builds or tests were run.
+
+Labels: **[V]** I read it in this study (file:line given). **[I]** inferred, not read or not run. Cites `P/...` are
+into `D:\Projects\PS4Recomp`; `S/...` are shadPS4 `main` as of 2026-11-29 (read through `gh api`); bare paths are
+into this repo. (wxrs is not a precedent: the owner says it has since been migrated into nxrs, so a separate app is
+judged on its own merits in §6.)
+
+## 1. Summary
+
+- **PS4Recomp** is an ahead-of-time recompiler from PS4 x86-64 ELF to **macOS on Apple Silicon**: x86-64 is lifted
+  straight to **ARM64 assembly** (it emitted C until 2026-10-19), linked with a C/Objective-C HLE runtime of 86
+  libraries (~2,070 shim functions), and draws through **Metal** with shadPS4's GCN shader recompiler (SPIR-V, then
+  MSL through SPIRV-Cross). Four titles are listed Playable (Yakuza 0, Driveclub, Gravity Rush Remastered, Uncharted
+  1 of the collection), four In-Game. **Licence GPL-2.0** (its shader recompiler is shadPS4's GPL-2.0-or-later code).
+  Its CPU half does not help us: our host is x86-64, so the guest ISA needs no translation. Its HLE layer, its GNM
+  executor, its bring-up order and the shader recompiler it vendors are the useful parts (§2.8 says what using
+  their code would require).
+- **Our host changes the problem.** On Windows x86-64 a PS4 executable's own machine code can run natively, at
+  identity addresses, once a few instruction classes are rewritten ahead of time: `fs:`-relative TLS (Windows user
+  code cannot set FS), SSE4a `EXTRQ`/`INSERTQ` (Intel hosts, including this machine's Core Ultra 9 285K, lack them),
+  and raw `syscall`. shadPS4 does exactly this, at load time (`S/src/core/cpu_patches.cpp:150-200, 941-959`). Done
+  offline, it is a static rewrite with no JIT and no interpreter. Almost all of the work is the OS (libkernel, libc
+  and the Sce* libraries) and the GPU (PM4 command buffers and GCN shaders on Vulkan).
+- **Recommendation: a PS4 target inside nxrs, as sibling crates following the 3DS precedent** (`translatorps4`,
+  `runtimeps4`, `osps4`, `gpups4`, `frontps4`), reached through the unchanged `nxrs-build build <source>`. The
+  launcher keeps one library and one Play / one Build, and Web is disabled for PS4 titles with its reason. The
+  reasons are reuse, the launcher integration and the workflow (§6). Licensing does not decide it. Using
+  PS4Recomp's or shadPS4's GPL code (for example shadPS4's 53k-line shader recompiler) carries the same GPL-2
+  obligations wherever the code lives, because a separate app would link the same MIT front end and pad stack (§2.8,
+  §6). Whether to take that code is a separate owner decision (Q2).
+- **Plan: eight waves to first gameplay (PS4-W0..W7) plus fix waves, roughly 14-24 waves in all.** The
+  shader translator is the largest and least certain part (§7).
+
+## 2. What PS4Recomp is and how it works
+
+### 2.1 Identity, platform, state
+
+- "A macOS Apple Silicon ahead-of-time (AOT) static recompiler that translates PlayStation 4 (x86-64 ELF) binaries
+  into native ARM64 executables and standalone `.app` bundles. No JIT, virtual machines, or MoltenVK required."
+  (`P/README.md:3`) [V]. CI and release run only on `macos-latest` (`P/.github/workflows/ci.yml:15`,
+  `release.yml:23`) [V]. Written in Go 1.27 (`P/go.mod`), with the runtime in C, Objective-C and Objective-C++ [V].
+- **Size [V]** (wc, tests excluded): Go 33k lines, C 96k, headers 22.5k, ObjC 6.6k, ObjC++ 28k, C++ 5k (about 190k
+  lines), plus 15k lines of Go tests and the vendored `3rdparty/gcn-recompiler` (53.5k lines of C++). It was
+  written between 2026-09-18 (initial commit) and 2026-11-29: 236 commits by its main author, 57 + 45 + 13 by three
+  others. That is the best calibration we have for what a PS4 HLE layer costs.
+- **The project's own rules** (`P/AGENTS.md:1`): no JIT, no stubs that return 0, honest tests [V].
+- **Windows** was proposed in issue #2 (closed). The author: "I have only Mac devices… macOS is in any case the main
+  platform… But I'm not against the introduction of other operating systems." [V, `gh issue view 2`]. Note: the
+  issue's premise that "`pkg/lifter`… emits partitioned C" is out of date (§2.3).
+
+### 2.2 Input: packages, SELF/ELF, PRX
+
+- **Only decrypted, extracted game folders** (`eboot.bin` plus assets); PKG extraction is left to outside tools
+  (`P/README.md:25`) [V]. There is **no decryption anywhere**. `ExtractELFFromSELF` rebuilds an ELF from a SELF or
+  FSELF container by its entry table and the embedded program headers (`P/pkg/elfloader/self.go:10-11, 44-139`) and
+  copies segment bytes as they are (`:141-200`). It works for fake-signed or decrypted SELFs; an encrypted retail
+  SELF would produce garbage [V for the code; I for the encrypted case].
+- **PRX modules.** A game's own modules (`sce_module/*.prx|sprx`, and paths found as strings in the image) are
+  found (`P/pkg/elfloader/modules.go:211`), relocated if they overlap, merged into one guest image
+  (`modules.go:415 MergeImages`), and their exports bind the main module's imports (`:530`). They are recompiled
+  with the game [V]. System libraries are never loaded: `libc.prx`, `libSceLibcInternal`, `libkernel` and
+  `libSceFios2` stubs are "provided by host shims; they are not AOT-recompiled" (`modules.go:13-37`;
+  `P/pkg/emitter/asm_emitter.go:936`) [V]. **No firmware modules are needed.**
+- **NIDs** resolve through an embedded name list (`P/pkg/elfloader/nid.go:16-17`, `known_names.txt.gz`, from
+  ps4libdoc per `README.md:263`) hashed into NIDs (`nid.go:24-52`) [V]. ps4libdoc has no licence on GitHub
+  (`gh api repos/idc/ps4libdoc`: none) [V].
+- **Patches**: shadPS4's patch XML format applied to the ELF image before analysis (`P/README.md:122-135`) [V].
+
+### 2.3 Translation: x86-64 to ARM64 assembly
+
+- **Target.** Direct AMD64 to ARM64 assembly text, assembled by clang in parallel (`P/README.md:15`,
+  `P/pkg/lifter/arm64_lifter.go:186-187`) [V]. Until 2026-10-19 it emitted **C**: commit `9f9a6ed` (2026-10-11):
+  "the assembly has accelerated dozens of times and the weight of silk has decreased by 3 times", and commit
+  `f718d2b` "Finally, assembly…" deleted `pkg/emitter/c_emitter.go` (1,209 lines) and `pkg/lifter/lifter.go`
+  (2,135 lines) [V, `git show --stat`]. Lesson: for x86-64 guests, generated C cost them build time and code size.
+- **Register model.** Guest GPRs pinned to ARM64 registers: X19-X25, X8-X15 for the GPRs, **X26 = guest RSP, X27 =
+  guest FS base, X28 = guest memory base** (`arm64_lifter.go:46-52`). Every guest access is `[x28, addr]`
+  (`:735-758`): guest addresses are offsets into one host mapping, not host addresses [V]. YMM registers are split
+  across two NEON registers (v0-v15 low, v16-v31 high; `:170-191`) [V]. x86 TSO is kept with LDAPR/STLR on non-stack
+  accesses (`P/pkg/lifter/arm64_lifter_tso.go:12-20`) [V]. Separate files lower SSE/AVX (`arm64_lifter_simd.go`,
+  4,131 lines), x87 (`_fpu.go`), MMX, BMI, string ops and locked ops [V].
+- **Function discovery.** Roots: the ELF entry, `.init_array`, `main`, every `STT_FUNC`, and in stripped images
+  pointer relocations and read-only data checked against `.eh_frame` extents (`P/pkg/disasm/seed.go:13-60`;
+  `P/pkg/elfloader/ehframe.go`, 805 lines) [V]. The CFG and jump-table recovery are in `pkg/disasm/cfg.go` (1,296)
+  and `jumptable.go` (860) [V]. Analyzer output posted on issues #67 (Infamous Second Son) and #70 (Wipeout Omega
+  Collection): 32,376 and 16,027 reachable functions, **100.00%** of reachable instructions supported, and "0
+  SYSCALL/SYSENTER ops" in the Infamous CFG [V, `gh issue view`].
+- **Indirect branches.** A jump table becomes a local compare chain (`arm64_lifter.go:1256-1300`). Anything else
+  goes to `_recomp_indirect_jump/_call` (`:1303-1357`), a three-level 16-bit-per-level table lookup of the guest
+  RIP, with a slow path through `recomp_dispatch_external` (`P/pkg/emitter/asm_trampoline.go:438-500`) [V]. Calls
+  push the guest return address on the guest stack (`arm64_lifter.go:1324-1330`) and RET pops it, but control
+  returns by the host `ret` (`:1359-1364`) [V].
+- **TLS.** `fs:[disp]` is `x27 + disp` (`arm64_lifter.go:573-596`). The TCB holds the thread object at `+0x10` and
+  the stack-guard value at `+0x28` (`P/pkg/runtime/core/recomp_runtime.c:461`;
+  `P/pkg/runtime/kernel/threading/ps4_threading.c:876`) [V].
+- **Syscalls.** `SYSCALL` lowers to `shim_syscall` (`P/pkg/emitter/hle.go:246-255`,
+  `P/pkg/runtime/kernel/syscalls/ps4_syscalls.c:1479`), with 16 numbers implemented (`hle.go:15-34`: exit, read,
+  write, open, close, getpid, mmap, munmap, mprotect, clock_gettime, thr_self…) [V]. Raw syscalls are rare because
+  libkernel is HLE [I from #67].
+- **Host calls.** A shim is `void shim_X(GuestContext *ctx)` and reads its SysV arguments from the context
+  (`P/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c:2589-2596`). The bridge saves the pinned registers
+  (`asm_trampoline.go:3-30`) [V].
+
+### 2.4 Runtime: memory, threads, kernel
+
+- **Memory.** One 2 TB anonymous mapping holds the whole PS4 address space (system-managed and flexible memory below
+  32 GB, user pools from `0x10_0000_0000`, direct mappings up to about `0xFA_AAA0_0000`). It is mapped *above*
+  2 TB so a host pointer can be told from a guest address by range (`recomp_runtime.c:395-440, 499-524`) [V]. Direct
+  memory, pools and VM extents: `P/pkg/runtime/kernel/memory/ps4_direct_mem.c` (1,391 lines) [V].
+- **Threads.** Guest pthreads are host pthreads (`ps4_threading.c:798-886`, "shadPS4 posix_pthread_create_name_np,
+  ThreadState::CreateStack"), plus fiber-aware sync, semaphores, event flags, equeues, AIO and signals under
+  `P/pkg/runtime/kernel/{sync,equeue,aio,threading}` (about 9k lines) [V].
+- **HLE coverage.** 86 module folders under `P/pkg/runtime/modules` [V]. The big ones: GnmDriver (37k lines), Net
+  (9.5k), Np (5.4k), Http (4.7k), VideoOut (4.3k), libkernel (3.5k), Pad (2.4k), Font (2.4k), Ngs2 (2.2k), Ajm (2k),
+  SaveData (2k), AudioOut (1.7k). About 2,071 distinct `shim_*` functions [V, grep]. NID tables live in
+  `P/pkg/emitter/shims.go` (5,110 lines) [V]. libc is HLE, with one guest-memory `memcpy`/`memset`/`str*` family
+  (`shims.go:2372-2381`) [V]. The analyzer on #70 shows how much a title needs: 823 imports, 569 host shims, 144
+  linked from PRX, 109 unresolved (73 in `libSceNpToolkit2`) [V].
+- **C++ exceptions** in the guest are not solved: Silksong is "Suspended… pending guest C++ exception unwinding in
+  ARM64 backend" (`P/README.md:37`) [V].
+
+### 2.5 Graphics: GNM to Metal; GCN to SPIR-V to MSL
+
+- **Command buffers.** `sceGnmSubmitCommandBuffers` hands the DCB and CCB guest addresses to
+  `ps4_gnm_metal_process_command_buffers` (`ps4_gnmdriver.c:1235-1238`), which queues them and walks the PM4 packets
+  on the host CPU into Metal encoders (`P/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm:1714-1752`;
+  `ps4_gnm_draw.mm` is 15.5k lines, `ps4_gnm_resources.mm` 5.2k) [V]. The libGnm *helpers* that build PM4 in guest
+  memory are reimplemented too (`ps4_gnmdriver.c:255-456, 1926-2012`) [V]. Metal 3 and Metal 4 backends, compute
+  queues, tessellation on compute (`ps4_gnm_tessellator.mm`) [V]. **No AGC** (that is the PS5's library; nothing in
+  the tree) [V, grep].
+- **Shaders.** `3rdparty/gcn-recompiler` is shadPS4's `src/shader_recompiler/**` at commit `32021e4` plus its
+  amdgpu pixel-format, tiling and register headers, GPL-2.0-or-later, with a C API
+  (`P/3rdparty/gcn-recompiler/README.md:1-20`). Changes from shadPS4: the Xbyak SRT walker replaced by a portable
+  bytecode, guest memory reads through a callback, asserts as exceptions (`README.md:22-60`) [V]. Output: SPIR-V
+  (`include/gcn_recompiler.h:312 gcn_shader_spirv`), then MSL through SPIRV-Cross (their fork, Apache-2.0)
+  (`:138, 274, 319`) [V]. The model "mirrors shadPS4 vk_pipeline_cache.cpp + vk_rasterizer.cpp"
+  (`gcn_recompiler.h:9`) [V]. **For a Vulkan host the SPIR-V is the end product. That is what shadPS4 does.**
+
+### 2.6 Audio, input, video, saves, files
+
+- **Audio**: a 48 kHz multi-channel mixer into one AudioToolbox default-output AudioUnit
+  (`P/pkg/runtime/modules/libSceAudioOut/ps4_audioout.c:5, 216, 741`). ATRAC9 through LibAtrac9 (MIT; submodule
+  `shadps4-emu/ext-LibAtrac9`), MP3 through minimp3 (`P/.gitmodules`) [V].
+- **Input**: Apple GameController for DS4, DualSense, Xbox and Switch pads (`P/pkg/runtime/modules/libScePad/ps4_pad.m:165,
+  732-737`). The touchpad and motion are reported, and there is a keyboard map (`P/README.md:139-172`) [V].
+- **Video**: VideoToolbox H.264/HEVC for `libSceVideodec`, `Videodec2`, `Vdecsw` and AvPlayer (`P/README.md:18`) [V].
+- **Files**: `/app0` → the game folder, `/hostapp`, `/data` → the data folder
+  (`P/pkg/runtime/kernel/vfs/ps4_vfs.c:515-581`). PAK and DATX readers (`kernel/vfs/ps4_pak.c`, `ps4_datx.c`) [V].
+- **Saves** under `~/Library/Application Support/PS4Recomp` or `$PS4RECOMP_DATA_DIR`
+  (`P/pkg/runtime/modules/libSceSaveData/ps4_savedata.c:104-111`) [V].
+- **Online**: shadNet (shadPS4's PSN replacement) client, licences (`.rif`), add-ons (`P/README.md:184-225`) [V].
+
+### 2.7 How far it gets (quoted, not assumed)
+
+| Title | Status (`P/README.md:27-38`) | Notes |
+|---|---|---|
+| Yakuza 0 | Playable | "cutscenes and gameplay works in first mission" |
+| Driveclub | Playable | issue #51: "30-50 FPS ingame on an M1 Max"; "on M1 8GB RAM worked at 19-20FPS" |
+| Gravity Rush Remastered | Playable | issue #58: DrawThread spins about 90% of the time on a guest flag loop |
+| Uncharted: TNDC (Drake's Fortune only) | Playable | "intro, cutscenes, gunplay, HUD and 2D overlays at 1080p" |
+| The Last of Us Remastered, The Last Guardian | In-Game | renders 3D |
+| Catherine: Full Body, Bloodborne GOTY | In-Game | graphic artifacts (#50: Catherine reached gameplay) |
+| Hollow Knight: Silksong | Suspended | guest C++ exception unwinding |
+| Hogwarts Legacy | In Progress | "halts during early engine startup"; the last commits (2026-11-29) work on it |
+
+No FPS table exists. The FPS above come from issues [V]. `docs/render-performance.md` measures frame-time stability
+"capped at 60 FPS" on an M4 Max [V].
+
+### 2.8 Licence and prior art
+
+- **PS4Recomp: GPL-2.0** (`P/LICENSE`, `P/README.md:276`, `gh repo view`) [V]. **shadPS4: GPL-2.0** (`gh api`) [V],
+  and the vendored recompiler says GPL-2.0-or-later [V].
+- **What using their code would require** (GPL-2 terms; not legal advice): any binary we distribute that contains it
+  (a game's `<name>_code.dll` statically links the engine library, so that DLL and the engine library) must be
+  offered with its complete corresponding source under GPL-2 terms, with the licence text and notices kept. MIT code
+  may be combined into such a work, so nxrs's own crates could go in as they are. Using their designs without their
+  code carries no such obligation. **Facts on our side**: nxrs is MIT (`LICENSE`), and DECISIONS §9 recommends
+  shipping the engine as binaries without source (`docs/DECISIONS.md:332-361`, "Awaiting owner") [V]. Taking GPL code
+  into the PS4 target would mean shipping at least the PS4 engine library and the PS4 game DLLs with source. Where
+  the code lives (inside nxrs or in a separate app) does not change that.
+- Permissive dependencies (as code: keep their notices): LibAtrac9 (MIT, `gh api`), minimp3 (CC0 [I]), SPIRV-Cross
+  (Apache-2.0: notice and NOTICE file; not needed on Vulkan) [V]. The NID name list from ps4libdoc has no stated
+  licence (§2.2) [V]. Candidates they do not use [I, not checked this session]: `iced-x86`
+  (MIT, `gh api` [V]) for decoding and encoding; AMD's addrlib and Mesa's `amd/common` register headers (MIT [I])
+  for GCN tiling and the PM4/register layouts; `rspirv` for emitting SPIR-V.
+- Prior art named: shadPS4 ("HLE module architecture and system behavior documentation"), OpenOrbis, ps4libdoc
+  (`P/README.md:257-263`) [V]. The repo root's `hello_world.elf` is an OpenOrbis-style homebrew test binary [I].
+- **shadPS4 on Windows already runs PS4 x86-64 code natively.** It patches `mov reg, fs:[disp]` into a GS-based read
+  of a Windows TLS slot, rebuilding `TlsGetValue` inline (`S/src/core/cpu_patches.cpp:150-200`). It patches
+  `EXTRQ`/`INSERTQ` when the host lacks SSE4a (`:416-483, 538-668, 941-942`). Instructions too short for a 5-byte
+  jump are left "to be handled at runtime" (`:1040-1046`), through access-violation and illegal-instruction
+  handlers that patch them lazily (`TryPatchJit`, `:1300, 2981-3028`) [V].
+
+## 3. Our stack: what a PS4 target reuses and what it must add
+
+### 3.1 How the 3DS and the 32-bit Switch were added [V]
+
+- **3DS** (docs/36): five sibling crates (`translator3ds` 12.5k lines, `runtime3ds` 9.6k, `os3ds` 9.1k, `gpu3ds` 7.8k,
+  `front3ds` 1k: wc) in the root workspace (`Cargo.toml` members). Option (c), a separate front end that
+  `nxrs-build` would shell out to, was rejected: "it splits the build into two programs' outputs… loses the
+  generated-C-on-disk reuse contract… contradicts nxrs's 'a built game carries its data in one folder' rule"
+  (`docs/36-3DS-PORT-PLAN.md:166-174`). The input rides the existing `build <source>`, and the contract stays 2
+  (`docs/LAUNCHER_CONTRACT.md:126-142`; `src/cli/src/pipeline.rs:809 is_3ds, 1454 build_3ds`). The game DLL links
+  `nxfront3ds.lib`, one staticlib with front + os3ds + gpu3ds + runtime3ds, "two Rust static libraries cannot share
+  one link" (`src/front3ds/Cargo.toml`). Its entry file maps `nxrs_game_main` to `nxfront3ds_main`
+  (`src/cli/src/cc.rs:96-104`). The loader exe is unchanged (`cc.rs:1113-1153`). It has its own C flag set
+  (`cc.rs:72 GEN3DS_FLAGS`) and engine lookup (`cc.rs:124 find_engine3ds`).
+- **What front3ds reuses**: the Switch front end's setup (ini, log, window, keyboard and pads, control pipe, metrics,
+  graceful exit) (`src/front3ds/src/lib.rs:1-11`). **What it does not**: gpu3ds has its own `ash` device and naga
+  (`src/gpu3ds/Cargo.toml`), and the 3DS screens are read back and blitted with GDI (`src/front3ds/src/present.rs:1-5`).
+  The NVN Vulkan stack (`src/graphics`) is not shared.
+- **32-bit Switch** (AARCH32-PLAN, A32-W5, A32-W8): a second guest ISA inside the *same* runtime, OS and graphics.
+  A host for the 3DS translator's ABI in `src/runtime/src/a32/`, identity memory in the low 4 GiB, guest threads on
+  the runtime kernel's threads, an SVC table in front of `src/os/src/svc.rs`, an AAPCS32 argument reader in `os`, a
+  second wrapper per NVN entry (A32-W8 plan items 1-7), `nxfront32_main` (`src/front/src/lib.rs:577`), and
+  `build_a32` (`pipeline.rs:1208`). It could share so much because the OS (Horizon) and the GPU API (NVN) are the
+  same. **For the PS4 neither is the same**, so the A32 route of plugging into `os` and `graphics` does not apply.
+  The 3DS route of sibling crates does.
+- **No separate-app precedent exists.** Every console target so far (Switch 64-bit, 3DS, Switch 32-bit) lives
+  inside nxrs, and the owner says the one standalone project (wxrs) has since been migrated in. So a separate psxrs
+  is weighed on its own merits in §6, not against an example.
+
+### 3.2 Layer by layer
+
+| Layer | Reusable for PS4? | Where | Notes |
+|---|---|---|---|
+| Package input | no | `src/translator/src/package` | NSP/XCI/NCA/keys are Switch. PS4 is a folder with `eboot.bin` + `sce_sys/param.sfo` |
+| ARM64 → C translator | no | `src/translator` (xlate/aot/loader), `translator/runtime/cpu.h:7-32` | ARM64 `Cpu` with x[32] and v[32]. The PS4 guest is x86-64, and the recommended path does not lift to C at all (§5) |
+| cc toolchain, object cache, loader exe | **yes** | `src/cli/src/cc.rs:53` (flags), `:617 find_engine`, `:1113-1153 STUB_C` | Bundled clang / llvm-mingw, content-keyed objects, the `<name>.exe` → `<name>_code.dll` → `nxrs_game_main` shape |
+| Pipeline, progress lines, data folder | **yes, by pattern** | `src/cli/src/pipeline.rs:1454 build_3ds`, `:1737 build` | A `build_ps4` beside `build_3ds`; the `Analyzing` / `compiled n/m` / `Linking` / `@progress` lines unchanged |
+| Runtime memory reservation | **design yes, code partly** | `src/runtime/src/mem.rs:1, 29, 137-150` | Fixed-address `VirtualAlloc` reservations before the GPU driver loads (`front/src/lib.rs:555 claim_fixed_regions`). PS4 needs about `0x40_0000`…`0xFC_0000_0000`, beyond `ADDRESS_LIMIT` 2^39 |
+| Runtime CPU, dispatch, kernel | no | `src/runtime/src/{cpu,dispatch,kernel,fiber}.rs` | Horizon threads and ARM64 dispatch. PS4 threads are host threads running native code |
+| OS services | no (input and media yes) | `src/os` | HOS IPC and services do not apply. **`os::input` does apply**: DualSense, Edge and DS4 over raw HID with gyro, lightbar and player LEDs (`src/os/src/input/sony.rs:1-11`), XInput, rumble. **`os::media` applies**: the WASAPI sink (`media/sink.rs:1-4`) and H.264 (`media/mf.rs`; FFmpeg on Linux, `media/ff.rs:1-3`) |
+| Front end | **yes** | `src/front` (window, keys, ctl, metrics, capture, help) | As front3ds does. The present path needs Vulkan, not front3ds's GDI readback: 1080p60 readback is the wrong shape |
+| Vulkan graphics | **infrastructure only** | `src/graphics/src/vk/{device,present,pcache,capture}.rs`; `present.rs:721-737` | Device choice (`NXGFX_GPU`), swapchain present, pipeline cache and capture are generic in design. NVN record/replay, Maxwell textures and shaders are not |
+| Shaders | no (tooling yes) | `src/shaders` | Maxwell → SPIR-V. GCN needs its own translator. `spirv-val` in the toolchain and the shader-cache layout carry over |
+| Harness | **yes** | `scripts/play.py`, `scenarios.toml` | Needs exe + ctl pipe + run.log + metrics, as for 3DS. Add PS4 button names (Cross, Circle, Options, touchpad) |
+| Launcher | **yes, small changes** | `src/launcher/src/services/sources.rs:37-56`, contract v2 | A PS4-folder source check, the `sce_sys/icon0.png` card, a title id that is a `CUSA…` code, Web disabled with its reason (`docs/ARCHITECTURE-AND-STYLE-GUIDE.md:110-114`) |
+| Web target | **no** | `docs/35-WEB-TARGET-PLAN.md` | §4 G7 |
+
+## 4. Gaps: what a PS4 target needs that neither project has
+
+1. **An x86-64 → x86-64 static rewriter.** Neither project has one. PS4Recomp targets ARM64; shadPS4 patches at load
+   time and patches lazily from fault handlers (§2.8). We need an offline pass that finds every patch site, emits
+   trampolines, and handles the short-instruction case without a run-time patcher (§5.2).
+2. **SysV ↔ Win64 at every HLE boundary.** Guest code is SysV x86-64; our Rust and C host code is Win64. Imports
+   must bind to `extern "sysv64"` functions (Rust supports it on x86_64-pc-windows) or to C with
+   `__attribute__((sysv_abi))`. Every call from the host into the guest (thread entries, callbacks, `atexit`, qsort
+   comparators) goes the other way. Neither PS4Recomp (AAPCS64 bridge) nor nxrs has this [I].
+3. **The PS4 address space on Windows.** Identity mapping from about `0x40_0000` to `0xFC_0000_0000`, reserved
+   before the GPU driver and the CRT take address space, as our 2^39 runtime does today. PS4Recomp avoids the
+   question with a base register (x28), which native code cannot have. Probe first, as A32-W1 did for the low 4 GiB
+   [I].
+4. **TLS and the TCB on Windows.** FS cannot be pointed at a guest TCB from user mode on Windows x64. Every
+   `fs:`-relative instruction must become a read through a GS-based TLS slot (shadPS4's design, §2.8). That covers
+   more than `mov reg, fs:[0]`: also compares, xors and `fs:[reg+disp]` forms (`cpu_patches.cpp:186-260` shows
+   three).
+5. **A GCN (GFX7 "Liverpool") → SPIR-V shader translator.** It is the largest single gap. shadPS4's is about 53k
+   lines with its support code (§2.5) and already emits SPIR-V for Vulkan. Two ways: take it (PS4Recomp's C-API
+   wrapper shows how it embeds; GPL-2 obligations of §2.8), or write our own from public AMD Sea Islands ISA
+   documentation and the design of its IR passes (SRT flattening, fetch shaders, user-data layout), which is months
+   of work (Q2).
+6. **A PM4 executor on Vulkan**: DCB/CCB, context and SH registers, draws, dispatches, EOP/EOS events and fences,
+   DMA, compute queues, render-target and depth handling with HTILE, GCN tiling and detiling, and VideoOut flips into
+   our present. PS4Recomp's 37k-line Metal version and shadPS4's Vulkan rasterizer are the designs.
+7. **The HLE layer itself**: libkernel (threads, sync, equeues, direct and flexible memory, time, modules), libc, and
+   about 40-80 Sce* libraries per title (#70: 569 shims for one title). This is most of the code.
+8. **Guest C++ exceptions.** With native execution in place the guest's own frames and `.eh_frame` are intact, so an
+   HLE `_Unwind_*` (or the game's statically linked one) walks real frames. That removes PS4Recomp's Silksong blocker
+   in principle [I]. Windows' own unwinder knows nothing of guest code, so a guest fault is caught by a vectored
+   handler and never unwound by SEH [I].
+9. **The TSC.** Raw `rdtsc` in guest code reads the host TSC, so `sceKernelGetTscFrequency` must return the host's
+   frequency (PS4Recomp needed a lowering: `P/docs/rdtsc-lowering.md`) [I].
+
+## 5. The CPU path: lift to C, or rewrite statically in place
+
+| | **R1: lift x86-64 to C** (the nxrs convention) | **R2: static rewrite, native code in place** (recommended) |
+|---|---|---|
+| What runs | clang-compiled C that emulates registers and flags in a context struct | the game's own instructions at their own addresses, with patched sites going through AOT trampolines |
+| Work | a full x86-64 lifter: flags, x87, SSE/AVX, string and locked ops. PS4Recomp's lifter is 18.6k lines | a decoder and patch finder (`iced-x86`), a trampoline emitter, relocation and import binding |
+| Indirect calls and jumps | a dispatch table for every guest address (PS4Recomp §2.3) | native; nothing to do |
+| Speed | well below native; PS4Recomp left C because of build time and size (§2.3) | native speed. A 285K is far faster than the Jaguar (8 cores at 1.6 GHz) [I] |
+| Build time | very long (1.6-1.8M instructions per title, #67/#70) | seconds to minutes [I] |
+| Exceptions, setjmp | must be modelled | guest frames are real |
+| Web (wasm) | possible in principle | impossible: wasm cannot run x86 code |
+| Is it "recompiled"? | yes | the code is rewritten ahead of time and loaded as a prebuilt image, with no JIT or interpreter at run time. It is not translated (owner question Q1) |
+
+**Recommendation: R2.** The web is out of reach for the PS4 anyway (§4 G7). R1 costs months for a slower result. R2
+also keeps the project's "no JIT" line: the patched image is produced by `nxrs-build`, stored in the build, mapped
+RX at start, and never written again [I].
+
+### 5.1 R2 mechanics (design, [I] until W0/W2 prove it)
+
+- **Build**: load eboot and companion PRXs (SELF → ELF as §2.2), choose their bases (eboot at its PS4 base,
+  PRXs packed above it), apply relocations offline, and scan every executable byte reached by discovery for patch
+  classes: `fs:` access, `EXTRQ`/`INSERTQ`, `syscall`/`int`, and anything Jaguar has and the build host lacks
+  (checked with CPUID at run time against a build-time census). Write `<name>_data\ps4\image.bin` (the patched,
+  relocated image) plus a trampoline object compiled into `<name>_code.dll`, an import table (NID → host symbol)
+  and a census (`ps4.tsv`).
+- **Short sites** (an `fs:` load shorter than the 5-byte `jmp rel32`): relocate the enclosing basic block into the
+  trampoline area and patch its first 5+ bytes (the block-copy technique), or `int3` into a vectored handler as the
+  last resort, counted as a red line. Discovery's CFG says where blocks start. The census shows how often this
+  happens.
+- **Run**: `nxfrontps4_main` reserves the PS4 layout first, maps `image.bin` at its bases, makes it RX, binds
+  imports, sets up TLS (one Windows TLS slot holding the TCB), runs module initialisers, and calls the eboot entry
+  with the PS4 process parameters on a guest thread.
+
+## 6. Module inside nxrs, or a separate app "psxrs"
+
+| Criterion | Inside nxrs (sibling crates) | Separate psxrs (its own repo mirroring nxrs's layout) |
+|---|---|---|
+| Fit with architecture and contracts | the 3DS pattern exactly: new input on `build <source>`, contract 2 unchanged, same output layout (`LAUNCHER_CONTRACT.md:39, 52-61`) | needs its own build tool speaking contract v2 (or a new one), and the launcher must find and drive a second engine (`docs/ARCHITECTURE-AND-STYLE-GUIDE.md:21-24` knows one) |
+| Code reuse | direct: `front` (window, ctl, metrics, log), `os::input` (DualSense and DS4 native, which a PS4 title wants most), `os::media`, `config`, `cc.rs` and the loader, the harness (§3.2) | either a git dependency on nxrs's crates (coupling two repos' versions; `front` and `os` drag in the whole Switch stack) or copies of the input layer, front and toolchain to keep at parity |
+| Drops in cleanly | yes: new crates, a `build_ps4` branch, no Switch or 3DS code path changes | yes, and touches nothing of nxrs |
+| Build and CI cost | grows: CI builds `--workspace` on Windows and Linux (`.github/workflows/ci.yml:88-93`). Mitigation: PS4 crates out of `default-members`, their own CI job, `nxfrontps4.lib` built only when asked | own CI, own toolchain bundle (another llvm-mingw in the release) |
+| Repo size | +100-200k lines on 327k (Rust, wc) [I from PS4Recomp's size minus its translator] | separate |
+| Launcher: one library, one Play/Build | free: the chooser already exists, Web disabled with its reason | the launcher must discover and drive a second build tool and a second contract; one Play/Build still possible, but it is new launcher work |
+| Licensing (facts, §2.8) | with only our own code: MIT, binary-only allowed. With shadPS4/PS4Recomp code: the PS4 engine library and PS4 game DLLs ship with source under GPL-2; the Switch and 3DS binaries are untouched as long as they do not link that code | the same: with GPL code it ships with source under GPL-2, and it would still contain nxrs's MIT front end and pad stack. A separate repo makes the boundary easier to see, not the obligation smaller |
+| Team workflow | the same waves, worktrees, delegation protocol, ledger (`docs/31`, `docs/32`) | the delegation protocol, harness and ledger duplicated in a second repo; cross-repo changes when shared code moves |
+
+**Recommendation: inside nxrs.** The reasons:
+1. The reusable layers are exactly the ones that make it one product: the front end, the PlayStation pad stack, the
+   toolchain and loader, the harness and the launcher's library.
+2. The 3DS proved the sibling-crate shape twice, once for its own target and again when the A32 work shared
+   `translator3ds`.
+3. What a separate app buys is an independent build and CI and a repo of its own. Inside nxrs, keeping the PS4
+   crates out of `default-members` with their own CI job gives most of the first. A separate app then costs a
+   second engine in the launcher, copies or cross-repo dependencies of the front end and pad stack, and a second
+   workflow.
+
+**The trade-off we accept**: nxrs's workspace and CI grow, and PS4 work shares the repo's merge traffic. **When
+psxrs would win**: if the PS4 effort is to run on its own release cadence, by a separate team, or under a licence
+the rest of nxrs should not carry, so that the owner wants the boundary to be a repository. Whether to take
+shadPS4's code (Q2) is decided on its merits: it saves most of W5, and it brings §2.8's obligations for the PS4
+binaries. That decision is needed before W5.
+
+### 6.1 The layout it implies
+
+```text
+src/translatorps4   SELF/FSELF → ELF, PRX discovery, param.sfo, NID names, relocations, eh_frame and CFG
+                    discovery, the patch census, the AOT rewriter (iced-x86), image.bin + trampolines + import table
+src/runtimeps4      the PS4 address-space reservation, image mapping, import binding (sysv64), TLS/TCB slot,
+                    guest threads on host threads, the vectored fault handler, TSC
+src/osps4           libkernel, libc, the Sce* libraries (NID-keyed table), /app0 /savedata /temp VFS;
+                    pad → os::input, audio → os::media sink, H.264 → os::media, ATRAC9 (LibAtrac9, MIT)
+src/gpups4          GNM/PM4 executor, GCN → SPIR-V, tiling, render targets, VideoOut flips, own ash device;
+                    present into the front end's window on Vulkan
+src/frontps4        staticlib nxfrontps4.lib = front + osps4 + gpups4 + runtimeps4; exports nxfrontps4_main
+src/cli             is_ps4 (a folder with eboot.bin + sce_sys/param.sfo, or an eboot.bin), build_ps4 beside
+                    build_3ds, cc::find_engineps4 / GENPS4 flags, `nxrs-build ps4-info` (census)
+src/launcher        sources.rs PS4 folder check, icon0.png card, title words, Web disabled for PS4 with its reason
+scripts/play.py     PS4 button names; scenarios per title
+```
+
+Output, as for Switch and 3DS: `<name>.exe` (unchanged loader), `<name>_code.dll` (trampolines + entry file +
+`nxfrontps4.lib`), `<name>_data\` (`ps4\image.bin`, `param.sfo`, `icon0.png`, saves, and the game's `/app0`, as
+owner question Q4 decides). Shared code stays where it lives today: `gpups4` depends on `front`, `os` (input and
+media only) and `config`, never on `graphics` or `runtime`. If a Vulkan piece (device choice, swapchain) is to be
+shared with `graphics`, it is extracted in its own wave, not as a side task (`docs/ARCHITECTURE-AND-STYLE-GUIDE.md:41-43`).
+
+## 7. Waves
+
+Each wave proves one thing, has a wave doc before code (docs/31), seconds-fast unit tests in its crates, and evidence
+under `build/PS4/`. Sizes are in waves of the repo's usual size.
+
+| Wave | Proves | Size | Verified by |
+|---|---|---|---|
+| **PS4-W0 Probes** | The PS4 layout can be reserved at fixed addresses in a Windows process before the GPU driver loads. A `sysv64` import and a `sysv64` callback round-trip. An `fs:`-load trampoline reads a TCB through a TLS slot on a synthetic x86-64 ELF | 0.5-1 | a one-file probe reporting what was already mapped; unit tests on the synthetic ELF |
+| **PS4-W1 Input and discovery, offline** | A real title's folder opens: SELF → ELF, PRXs, param.sfo, imports resolved to names, functions found, and the patch-site census by class (fs, SSE4a, syscall, short sites) | 1 | `nxrs-build ps4-info <folder>`. Counts compared with PS4Recomp's analyzer on the same dump, if the owner allows running it (Q6). Launcher imports the folder with its icon0 card (launcher `cargo test`) |
+| **PS4-W2 Rewrite and headless boot** | The patched image maps and runs: module initialisers, libc start, `main` reached, with an NID/UNIMPL trace | 1-2 | a developer runner (like `boot3ds_os`, `nxos-boot32`) headless on the title; the trace's UNIMPL list named |
+| **PS4-W3 Kernel and libc core** | Threads, sync, equeues, memory (direct, flexible, pools), time, VFS, sysmodule, system and user service: the title reaches `sceVideoOutOpen` and its first `SubmitAndFlip` headless | 2-3 | the headless trace; unit tests per kernel object |
+| **PS4-W4 GPU A: PM4 and the first frame** | DCB/CCB executor, register state, clears, copies, EOP fences, VideoOut flips presented through Vulkan in the front end's window; the full `nxrs-build build` path (`frontps4`) | 1-2 | `play.py <title>`: the first frame (a clear or a splash) in a sheet; the anomaly table counts unknown packets |
+| **PS4-W5 GPU B: GCN shaders and textures** | GCN → SPIR-V for the VS/PS the title's menus use (SOP/VOP, exports, buffer and image fetch, fetch shaders, user data), texture formats and GCN detiling | 3-5 own translator; about 1-2 if shadPS4's recompiler is taken (Q2) [I] | the title's logos and menu drawn correctly (sheets read). `spirv-val` clean on every translated shader; a per-opcode golden test |
+| **PS4-W6 Audio, pad, movies, saves** | AudioOut and Ajm (ATRAC9) audible, the DualSense/DS4 pad driving the menu (touchpad, motion), the intro movies (H.264), save data written and read | 1-2 | `play.py` scenario through the menu with sound measured; a save round-trip |
+| **PS4-W7 Gameplay** | Compute, more ISA, the GNM coverage the title needs: **first controllable gameplay at the title's FPS goal** (the repo's bar, `docs/34`) | 2-4 | `play.py`, route checks, report.md anomalies |
+| **PS4-W8+ Fixes, second title, patches** | whatever the sheets show; a second title; shadPS4-format patch XML | 2-4 | as above |
+
+**Total: 8 named waves to first gameplay (W0-W7), about 14-24 waves with the fix waves (about 12-21 if shadPS4's
+shader recompiler is taken).** The 3DS took W0-W8 and
+the A32 plan estimated 9-15. PS4 is larger mainly because of W5 and the HLE breadth. PS4Recomp needed about 10
+weeks with one main author and three contributors to reach four Playable titles. They had the shader recompiler for
+free and had to write an x86→ARM64 lifter; we have the opposite trade. Dependencies: W0 → W1 → W2 → W3 → W4 → W5 →
+W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). Lanes: CPU and OS (W1-W3) and GPU
+(W4-W5) can overlap once W2 runs code.
+
+## 8. Risks
+
+1. **The GCN translator** (W5). This is the schedule risk if we write our own. Mitigations: public AMD ISA docs,
+   permissive register and tiling sources (Mesa, addrlib, MIT [I]), and a per-opcode golden test lane. Taking
+   shadPS4's recompiler removes most of the risk and brings §2.8's obligations (Q2).
+2. **The address-space reservation** on Windows at PS4 addresses (W0). If an eboot cannot sit at its PS4 base,
+   relocation offline covers code that is relocatable. A non-PIE eboot with absolute addresses could not move [I].
+3. **Short patch sites** without a run-time patcher (§5.1). The W1 census sizes this before W2 commits to a design.
+4. **SysV/Win64 mistakes** are silent corruption: shadow space, the XMM6-15 callee-saved difference, varargs. Every
+   import binds through one generated thunk shape, under unit tests [I].
+5. **Host code on guest stacks.** HLE functions run on the guest thread's stack; Windows' `__chkstk` and stack-limit
+   fields in the TEB must agree with it. Use the host thread's own stack as the guest stack [I].
+6. **HLE breadth.** Each new title brings new libraries (#70: 109 unresolved imports). PS4Recomp's per-library
+   folders show the order work tends to arrive in.
+7. **Data size.** PS4 games are 30-60 GB. Copying `/app0` into `<name>_data` follows the current rule
+   (`LAUNCHER_CONTRACT.md:66-68`) but doubles disk use (Q4).
+8. **CI and `target/` growth** (§6). Keep PS4 crates out of `default-members`.
+
+## 9. Open questions and what we need from the owner
+
+- **Q1. Native code in place (R2): acceptable as "recompiled"?** The game's own x86-64 runs, rewritten and linked
+  ahead of time, with no JIT or interpreter. R1 (lifting to C) is the alternative, slower and much longer.
+- **Q2. Take shadPS4's GPL-2 shader recompiler (and possibly HLE code), or write our own?** Taking it saves most
+  of W5. It also means the PS4 engine library and PS4 game DLLs ship with their source under GPL-2 (§2.8). That
+  holds wherever the code lives. Needed before W5.
+- **Q3. Dumps.** Legally obtained **decrypted** dumps of the owner's own discs or purchases: the game folder
+  (`eboot.bin` decrypted or fake-signed, `sce_module/*.prx`, `sce_sys/`, assets). No keys and no PKG decryption in
+  the first waves. Are fPKG extraction or update and DLC folders wanted later? **Firmware modules are not needed**
+  if libc and libkernel are HLE, as PS4Recomp does. Do not supply them unless a later wave asks.
+- **Q4. Data**: copy the game's `/app0` into the build's data folder (the current rule) or read it in place (PS4
+  folders are tens of GB)?
+- **Q5. The first title.** Ideally one PS4Recomp lists as Playable (Yakuza 0, Driveclub, Gravity Rush Remastered,
+  Uncharted), so its analyzer and issues give reference numbers, and one the owner owns. Which does the owner have?
+- **Q6.** May a later wave build and run PS4Recomp's Go analyzer (`ps4-recomp analyze`; pure Go, does not run the
+  game) on the owner's dump to cross-check W1's counts? This study did not run it.
+- **Q7.** Web stays disabled for PS4 titles, shown in the Play/Build chooser with its reason. Is that agreed?
+- **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
+
+## 10. What was verified and what was inferred
+
+**Verified (read this session)**: everything marked [V]. That covers PS4Recomp's input, lifter, dispatch, TLS,
+syscall, memory, threads, HLE census, GNM path, shader-recompiler origin and changes, audio, pad, VFS and saves; its
+README status table, issues #2, #50, #51, #58, #67 and #70, its licence and the commit history of the C → asm switch;
+shadPS4's licence and its Windows `fs:` and SSE4a patching (`cpu_patches.cpp`); and our crates, contracts, 3DS and
+A32 documents with the cites given. (wxrs was read early in the study, before the owner's correction; nothing in this
+document rests on it.)
+
+**Inferred (not run, not read)**: everything marked [I]. That covers R2's feasibility on Windows (address
+reservation, short-site handling, sysv64 bridging, exceptions, stack), the wave sizes, the repo-size and build-time
+estimates, the licences of Mesa, addrlib and minimp3, the encrypted-SELF behaviour, and the claim that PS4 title
+code rarely issues raw syscalls beyond #67's census. No build of ours and no build or run of PS4Recomp was done.
