@@ -27,7 +27,10 @@ judged on its own merits in §6.)
   and raw `syscall`. shadPS4 does exactly this, at load time (`S/src/core/cpu_patches.cpp:150-200, 941-959`). Done
   offline, it is a static rewrite with no JIT and no interpreter. Almost all of the work is the OS (libkernel, libc
   and the Sce* libraries) and the GPU (PM4 command buffers and GCN shaders on Vulkan).
-- **Recommendation: a PS4 target inside nxrs, as sibling crates following the 3DS precedent** (`translatorps4`,
+- **Owner direction (2026-11-29): a standalone psxrs that ports pieces from nxrs**, so nxrs development is not
+  slowed and the work can go in small, throwaway experiments. That plan is §6.2. The original recommendation
+  follows, with the reasons it was made.
+- **First recommendation: a PS4 target inside nxrs, as sibling crates following the 3DS precedent** (`translatorps4`,
   `runtimeps4`, `osps4`, `gpups4`, `frontps4`), reached through the unchanged `nxrs-build build <source>`. The
   launcher keeps one library and one Play / one Build, and Web is disabled for PS4 titles with its reason. The
   reasons are reuse, the launcher integration and the workflow (§6). Licensing does not decide it. Using
@@ -507,6 +510,89 @@ Output, as for Switch and 3DS: `<name>.exe` (unchanged loader), `<name>_code.dll
 owner question Q4 decides). Shared code stays where it lives today: `gpups4` depends on `front`, `os` (input and
 media only) and `config`, never on `graphics` or `runtime`. If a Vulkan piece (device choice, swapchain) is to be
 shared with `graphics`, it is extracted in its own wave, not as a side task (`docs/ARCHITECTURE-AND-STYLE-GUIDE.md:41-43`).
+
+### 6.2 Alternative plan: a standalone psxrs (owner's direction, 2026-11-29)
+
+**Why §6 first said nxrs.** It optimised for reuse without copies and for launcher integration for free: one
+library, one Play/Build, contract 2 unchanged, and the 3DS shape proven twice. It did not weigh three owner
+priorities:
+- **nxrs development must not be slowed.** PS4 crates in the workspace add CI time, `target/` size and merge
+  traffic.
+- **The work is experimental.** The rewrite approach, the address-space probe and the shader port are open
+  questions answered by spikes. A spike in its own repo can be thrown away without touching nxrs.
+- **Small iterations.** A new repo can start with a window and one probe, not with a slot in nxrs's pipeline.
+
+With those priorities, a standalone app is the cleaner start. The cost is copies of the nxrs pieces and a later
+launcher change.
+
+**Shape**:
+
+```text
+D:\Projects\psxrs                    own git repo, own Cargo workspace, own target/, own CI, own docs
+  crates/loader     SELF/FSELF → ELF, PRXs, param.sfo, NIDs, relocations, discovery, patch census, AOT rewriter
+  crates/runtime    PS4 address space, image mapping, sysv64 import binding, TLS/TCB, threads, fault handler
+  crates/os         libkernel, libc, Sce* libraries, VFS, saves; pad, audio, movies through the ported pieces
+  crates/gpu        PM4 executor, Vulkan (ash), tiling, VideoOut present
+  crates/shader     GCN → SPIR-V (port of shadPS4's recompiler, or linked C++ while it is ported)
+  crates/front      window, ini, log, control pipe, metrics, captures (ported from nxrs front)
+  crates/build      psxrs-build: the CLI, compile and link (ported from nxrs cc.rs), output folder
+  scripts/play.py   ported from nxrs's harness with PS4 button names
+```
+
+**Pieces ported from nxrs** (copied once at a recorded nxrs commit; both repos are the owner's and nxrs is MIT, so
+copying is free; a provenance file lists each copied file and its source commit; no git or path dependency on
+nxrs, so nxrs changes never break psxrs and vice versa):
+
+| From nxrs | To psxrs | Changes |
+|---|---|---|
+| `src/front` (window, keys, ctl, metrics, capture, help) | `crates/front` | Switch-only hooks removed (NVN present, docked mode) |
+| `src/os/src/input` (sony, xinput, hidio, rumble, motion) | `crates/os` input | buttons in PS4 order instead of Switch order; touchpad report kept |
+| `src/os/src/media` (sink, mf, ff, yuv) | `crates/os` media | none expected |
+| `src/config` | `crates/front` or its own crate | PS4 settings |
+| `src/cli/src/cc.rs` toolchain, object cache, `STUB_C` loader | `crates/build` | PS4 flags; the `<name>.exe` + `<name>_code.dll` shape kept |
+| `src/graphics/src/vk` device choice, present, pipeline cache | `crates/gpu` | only the generic parts |
+| `scripts/play.py` | `scripts/play.py` | PS4 buttons, title list from psxrs builds |
+
+**Cost of copies**: a fix in nxrs's pad or front code does not reach psxrs by itself. The provenance file makes the
+diff easy to find. Port a fix when it matters, as nxrs did with nxnative's code.
+
+**Launcher, later and small**: psxrs-build speaks nxrs's launcher contract v2 shape (`build <source> --outdir … -o …
+--machine`, `contract`, `doctor`, `@progress`, `@result`; `docs/LAUNCHER_CONTRACT.md:97-161`). Once psxrs reaches a
+first frame, one launcher wave adds:
+- a second engine path (`PSXRS_BUILD`, a Settings entry, or `psxrs-engine\` beside `nxrs.exe`);
+- the PS4 folder as a source kind routed to it;
+- the icon0 card.
+
+The library, one Play/Build and the chooser stay as they are. Until that wave, psxrs runs from its own CLI and
+harness. nxrs has no changes at all before then.
+
+**Licence (fact)**: psxrs can take its own licence independently of nxrs. If it links or ports shadPS4's shader
+recompiler, psxrs is the GPL-2 work and nxrs stays MIT and binary-only.
+
+**Iterative waves (psxrs)**: small, each visible or measurable. Spikes are allowed to fail and be dropped.
+
+| Step | Proves | Verified by |
+|---|---|---|
+| X0 Shell | repo, workspace and CI; the ported front end opens a window with ini, log, control pipe and F-keys; the ported pad layer reads a DualSense | a window capture; pad input in the log |
+| X1 Probes | the PS4 address layout reserves on Windows before the GPU driver; a sysv64 call and callback; an `fs:` trampoline on a synthetic ELF | probe output; unit tests |
+| X2 Census | a real title's folder opens offline: ELF, PRXs, imports, functions, patch sites by class | `psxrs-build info <folder>` |
+| X3 Shader spike | slice 1 (the 4-instruction compute shader) through the Rust port, checked against the C++ oracle, dispatched on Vulkan; timed | buffer reads 0..63; oracle match; hours recorded → the shader estimate |
+| X4 Headless boot | rewritten image runs to `main` with an import trace | the trace |
+| X5 Kernel/libc | to `sceVideoOutOpen` and the first flip, headless | the trace |
+| X6 First frame | PM4 executor + present in the window | a capture of the first frame |
+| X7 Shaders | slice 2 (full-screen copy), then the title's first real shaders | the title's logos and menu |
+| X8 Audio, pad, movies, saves | menu navigation with sound and movies | harness run |
+| X9 Gameplay | first controllable gameplay at the FPS goal | harness run |
+| X10 Launcher | psxrs builds and plays from the nxrs launcher | launcher tests; a build through it |
+
+X3 can run beside X1-X2 because it needs no game. Its timing replaces the shader guess in §5.2.
+
+**Trade-offs against §6**: psxrs costs copies that drift, a second toolchain bundle in a release, its own docs and
+CI, and one later launcher wave. It gains:
+- zero impact on nxrs;
+- throwaway experiments;
+- a free licence choice;
+- a repo sized to what has been proven so far.
 
 ## 7. Waves
 
