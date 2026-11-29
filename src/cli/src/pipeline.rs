@@ -1107,7 +1107,10 @@ pub fn a32_fixture(out_dir: &Path, cc_hint: Option<&str>, jobs: usize) -> Result
     crate::write_if_changed(&src, include_str!("a32fixture.c").as_bytes())?;
     let (obj, elf, bin) = (arm.join("fixture.o"), arm.join("fixture.elf"), arm.join("fixture.bin"));
     run(std::process::Command::new(&clang.path)
-        .args(["--target=armv8a-none-eabi", "-marm", "-mfloat-abi=soft", "-O1", "-ffreestanding", "-fno-builtin", "-fno-pic"])
+        // softfp: the core-register calling convention, with VFP for the one AAPCS-VFP (`pcs`) call the host-function
+        // checks make; no vectorizing (no NEON)
+        .args(["--target=armv8a-none-eabi", "-marm", "-mfloat-abi=softfp", "-O1", "-ffreestanding", "-fno-builtin", "-fno-pic"])
+        .args(["-fno-vectorize", "-fno-slp-vectorize"])
         .args(["-fno-exceptions", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c"])
         .arg(&src)
         .arg("-o")
@@ -2145,6 +2148,10 @@ mod tests {
         assert!(log.contains("main thread: nn::init::Start returned r0 0x0"), "{log}");
         assert!(trace.contains("fixture: all checks passed"), "{trace}");
         assert!(!trace.contains("FAIL") && !trace.contains("UNKNOWN"), "{trace}");
+        // the os layer's host functions through their AAPCS32 adapters (A32-W7)
+        for c in ["host-size_t-out", "host-hidden-result", "host-pointer-out", "host-float-result", "host-calendar"] {
+            assert!(trace.contains(&format!("check {c} ok")), "{c}: {trace}");
+        }
         for svc in ["0x1a ArbitrateLock", "0x1b ArbitrateUnlock", "0x1c WaitProcessWideKeyAtomic", "0x34 WaitForAddress"] {
             assert!(log.contains(svc), "{svc} ran: {log}");
         }

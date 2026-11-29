@@ -99,8 +99,21 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
         }
         code.load(name, &dir.join(lib))?;
     }
+    // a raw image's symbols (the fixture): <name>.sym (address, name)
+    let mut raw_symbols = vec![];
+    for (name, _, _) in &raws {
+        let syms = String::from_utf8_lossy(&read(dir.join(format!("{name}.sym")))?).into_owned();
+        for l in syms.lines() {
+            if let Some((a, n)) = l.split_once('\t') {
+                if let Ok(a) = u32::from_str_radix(a.trim_start_matches("0x"), 16) {
+                    raw_symbols.push((n.to_string(), a));
+                }
+            }
+        }
+    }
     // the os layer's host functions on the modules' names (hle32); imports that bind to the host get host slots
-    let bound = bind_names(dir, &files)?;
+    let raw_names: Vec<String> = raw_symbols.iter().map(|s| s.0.clone()).collect();
+    let bound = bind_names(dir, &files, &raw_names)?;
     let mut slots: HashMap<String, u32> = HashMap::new();
     let slot_names = bound
         .binds
@@ -114,18 +127,11 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
         slots.entry(n).or_insert_with(|| run::host_slot(next));
     }
     let mut loaded = a32::load_with(space, &files, &|s| slots.get(&s.name).copied())?;
-    // a raw image (the fixture): loaded as it is, its symbols from <name>.sym (address, name)
+    // a raw image (the fixture): loaded as it is
     for (name, base, bytes) in &raws {
         loaded.modules.push(a32::load_raw(space, name, *base, bytes)?);
-        let syms = String::from_utf8_lossy(&read(dir.join(format!("{name}.sym")))?).into_owned();
-        for l in syms.lines() {
-            if let Some((a, n)) = l.split_once('\t') {
-                if let Ok(a) = u32::from_str_radix(a.trim_start_matches("0x"), 16) {
-                    loaded.symbols.insert(n.to_string(), a);
-                }
-            }
-        }
     }
+    loaded.symbols.extend(raw_symbols);
     for (name, n) in &code.libraries {
         eprintln!("[a32] {name}: {n} code entries");
     }
@@ -294,7 +300,7 @@ struct Bound {
 
 /// Sets the process (the data folder a32-build staged beside the modules, a save folder beside it), registers
 /// everything the 64-bit boot registers, and binds it to the modules' names.
-fn bind_names(dir: &Path, files: &[(String, u32, Vec<u8>)]) -> Result<Bound, String> {
+fn bind_names(dir: &Path, files: &[(String, u32, Vec<u8>)], raw_names: &[String]) -> Result<Bound, String> {
     let save = std::env::var("NXOS_SAVE").map(PathBuf::from).unwrap_or_else(|_| dir.join("save"));
     nxos::boot::set_process(nxos::boot::Process {
         data_dir: dir.join("data"),
@@ -309,7 +315,8 @@ fn bind_names(dir: &Path, files: &[(String, u32, Vec<u8>)]) -> Result<Bound, Str
     // the nv driver glue under NVN (recording only, no device)
     nxos::nvn::nv::register_nv(&mut reg);
     let index = hle32::Index::new(&reg);
-    let (defined, imports) = a32::names(files)?;
+    let (mut defined, imports) = a32::names(files)?;
+    defined.extend(raw_names.iter().cloned());
     let (mut binds, mut unimpl) = hle32::plan(&index, &defined, &imports);
     let mut natives = vec![];
     for (name, kind) in hle32::NATIVES {
@@ -333,7 +340,7 @@ fn plan_report(dir: &Path) -> Result<String, String> {
         let base = u32::from_str_radix(f[1].trim_start_matches("0x"), 16).map_err(|e| format!("a32.tsv: {e}"))?;
         files.push((f[0].to_string(), base, read(dir.join("exefs").join(f[0]))?));
     }
-    let b = bind_names(dir, &files)?;
+    let b = bind_names(dir, &files, &[])?;
     let mut out = String::new();
     let (mut forced, mut forced_alias) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
     let (mut hle, mut refused, mut fixes) = (0, vec![], 0);

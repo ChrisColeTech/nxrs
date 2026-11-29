@@ -81,7 +81,9 @@ const RET_AGG: &[(&str, u32)] = &[
     ("nn::os::GetSystemTick", 8),
     ("nn::os::ConvertToTimeSpan", 8),
     ("nn::os::ConvertToTick", 8),
-    ("nn::account::GetLastOpenedUser", 16),
+    ("nn::time::ToCalendarTimeInUtc", 8),
+    ("nn::time::ToPosixTimeFromUtc", 8),
+    ("nn::time::CalculateStandardUserSystemClockDifferenceByUser", 8),
 ];
 
 /// The AAPCS32 class of a parameter type.
