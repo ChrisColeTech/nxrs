@@ -180,13 +180,14 @@ const GOLDEN: &[(u32, &str, &str, &str)] = &[
     (0xF5D0_F000, "pld [r0]", "hint", ""),
     (0xF590_F004, "pldw [r0, #4]", "hint", ""),
     (0xF4D0_F000, "pli [r0]", "hint", ""),
-    // NEON stays the interpreter's until W4, never dropped (the 3DS lowering drops vld1/vst1 as a "pld")
-    (0xF420_0A0F, "vld1.8 {d0, d1}, [r0]", "neon", "INTERPRET(0x00100000u, 0xF4200A0Fu);"),
-    (0xF441_078D, "vst1.32 {d16}, [r1]!", "neon", "INTERPRET(0x00100000u, 0xF441078Du);"),
-    (0xF222_0844, "vadd.i32 q0, q1, q2", "neon", "INTERPRET(0x00100000u, 0xF2220844u);"),
-    (0xEEA0_0B10, "vdup.32 q0, r0", "neon", "INTERPRET(0x00100000u, 0xEEA00B10u);"),
-    (0xEE00_0B70, "vmov.16 d0[1], r0", "neon", "INTERPRET(0x00100000u, 0xEE000B70u);"),
-    (0xF3B0_0302, "aese.8 q0, q1", "neon", "INTERPRET(0x00100000u, 0xF3B00302u);"),
+    // NEON is lowered since A32-W4 (tests/neon.rs has its goldens), never dropped (the 3DS lowering drops vld1/vst1
+    // as a "pld")
+    (0xF420_0A0F, "vld1.8 {d0, d1}, [r0]", "neon", "const uint8_t *span = mem_read_span(ctx, p, 16u);"),
+    (0xF441_078D, "vst1.32 {d16}, [r1]!", "neon", "reg1_ = p + 8u;"),
+    (0xF222_0844, "vadd.i32 q0, q1, q2", "neon", "s32n_int(S32N_ADD, 32, 0, n0, m0, &qc)"),
+    (0xEEA0_0B10, "vdup.32 q0, r0", "neon", "uint32_t v = reg0_; vfp0_ = v; vfp1_ = v; vfp2_ = v; vfp3_ = v;"),
+    (0xEE00_0B70, "vmov.16 d0[1], r0", "neon", "vfp0_ = (vfp0_ & 0x0000FFFFu) | ((reg0_ & 0xFFFFu) << 16);"),
+    (0xF3B0_0302, "aese.8 q0, q1", "crypto", "s32n_aes(S32N_AESE, d0, d1, m0, m1).lo"),
 ];
 
 #[test]
@@ -195,7 +196,7 @@ fn each_encoding_has_its_class_and_its_c() {
         assert_eq!(census::class(op), class, "{op:08X} {mnemonic}");
         let lowered = lowered(op);
         assert!(lowered.contains(c), "{op:08X} {mnemonic}: {lowered}");
-        assert_eq!(lowered.contains("INTERPRET("), class == "neon", "{op:08X} {mnemonic}: {lowered}");
+        assert!(!lowered.contains("INTERPRET("), "{op:08X} {mnemonic}: {lowered}");
     }
 }
 
@@ -478,9 +479,10 @@ int main(void) {
     check("vfnms.f64", d_of(20), 0xBFE4000000000000ull);
 
     reset();
+    set_d(1, 0x0000000500000007ull); set_d(2, 0xFFFFFFFF00000003ull);
     run(f_00100168, 0x00100168u);
-    check("neon to the interpreter", interprets, 1);
-    check("neon opcode", last_interpret, 0xF2210802u);
+    check("neon lowered, not interpreted", interprets, 0);
+    check("vadd.i32 d0", d_of(0), 0x000000040000000Aull);
 
     reset();
     vfp[1] = bits(-0.3f); vfp[3] = bits(-0.3f); set_d(17, 0xBFD3333333333333ull); /* -0.3 */
@@ -511,7 +513,7 @@ fn the_lowered_c_computes_what_armv8_does() {
     let units = [Unit { module: None, program: &program, analysis: &analysis }];
     let files: BTreeMap<String, String> = codegen::generate_for(&units, &[], Target::Switch32).into_iter().collect();
     let code = &files["code_00100000.c"];
-    assert_eq!(code.matches("INTERPRET(").count(), 1, "only the NEON add");
+    assert_eq!(code.matches("INTERPRET(").count(), 0, "the NEON add is lowered too (A32-W4)");
     if std::env::var_os("NXRS_3DS_CC_TESTS").is_none() {
         return;
     }
