@@ -220,6 +220,21 @@ fn the_self_ncch_romfs_reads_the_image_range_and_refuses_writes() {
     let mut out = [0u8; 4];
     process.memory.read_bytes(HEAP + 0x100, &mut out);
     assert_eq!(&out, b"IVFC");
+    // 3DS-MOON3: OpenLinkFile hands a second session over the same image (Moon at boot)
+    let link = fs::file_command(&host, &process, TLS, id, &request(fs::FILE_OPEN_LINK, vec![], vec![]));
+    assert_eq!((link.words[0], link.words[1]), (R_OK, 0x10));
+    let linked = file_id(&host, link.words[2]);
+    assert_ne!(linked, id);
+    let read_at_5 = request(fs::FILE_READ, vec![5, 0, 5], vec![(5 << 4) | 0xC, HEAP + 0x180]);
+    assert_eq!(fs::file_command(&host, &process, TLS, linked, &read_at_5).words, vec![R_OK, 5]);
+    let mut level = [0u8; 5];
+    process.memory.read_bytes(HEAP + 0x180, &mut level);
+    assert_eq!(&level, b"level");
+    // and its session priority (Moon sets it on the linked file next)
+    let set = request(fs::FILE_SET_PRIORITY, vec![3], vec![]);
+    assert_eq!(fs::file_command(&host, &process, TLS, linked, &set).words, vec![R_OK]);
+    let get = request(fs::FILE_GET_PRIORITY, vec![], vec![]);
+    assert_eq!(fs::file_command(&host, &process, TLS, linked, &get).words, vec![R_OK, 3]);
     let write = request(fs::FILE_WRITE, vec![0, 0, 1, 0], vec![(1 << 4) | 0xA, HEAP]);
     assert_eq!(fs::file_command(&host, &process, TLS, id, &write).words[0], fs::R_WRITE_DENIED);
     // an ASCII path on SelfNCCH is not a RomFS lowpath

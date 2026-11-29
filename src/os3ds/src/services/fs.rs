@@ -105,6 +105,12 @@ pub const FILE_SET_SIZE: u32 = 0x0805;
 pub const FILE_GET_ATTRIBUTES: u32 = 0x0806;
 pub const FILE_CLOSE: u32 = 0x0808;
 pub const FILE_FLUSH: u32 = 0x0809;
+/// FSFile:OpenLinkFile (0x080C0000 -> result, a move-handle descriptor, a new session to the
+/// same file; 3dbrew `File Service`). Pokémon Moon links its RomFS file this way at boot
+pub const FILE_OPEN_LINK: u32 = 0x080C;
+/// FSFile:SetPriority (0x080A0040: priority) and GetPriority (0x080B0000 -> result, priority)
+pub const FILE_SET_PRIORITY: u32 = 0x080A;
+pub const FILE_GET_PRIORITY: u32 = 0x080B;
 
 // directory-session commands
 pub const DIR_READ: u32 = 0x0801;
@@ -616,6 +622,41 @@ pub fn file_command(
     request: &Request,
 ) -> Reply {
     match request.cmd {
+        FILE_SET_PRIORITY | FILE_GET_PRIORITY => {
+            let mut state = host.state.lock().unwrap();
+            let Some(file) = state.files.get_mut(&id) else {
+                return Reply::err(R_INVALID_ARCHIVE);
+            };
+            if request.cmd == FILE_SET_PRIORITY {
+                file.priority = request.word(0);
+                Reply::ok()
+            } else {
+                Reply::new(vec![R_OK, file.priority], 0)
+            }
+        }
+        FILE_OPEN_LINK => {
+            // a read-only file (the RomFS image, a read-only open) gets a session of its own over
+            // the same bytes; a writable one would need shared contents between two sessions
+            let linked = {
+                let state = host.state.lock().unwrap();
+                state.files.get(&id).map(|file| match (&file.source, file.writable) {
+                    (FileSource::Image { reader, base, size }, _) => Some(FileSource::Image { reader: reader.clone(), base: *base, size: *size }),
+                    (FileSource::Memory(bytes), false) => Some(FileSource::Memory(bytes.clone())),
+                    (FileSource::Memory(_), true) => None,
+                }).map(|source| (source, state.files[&id].path.clone()))
+            };
+            match linked {
+                None => Reply::err(R_INVALID_ARCHIVE),
+                Some((None, path)) => {
+                    host.gap(format!("fs: OpenLinkFile of the writable file {path:?} not built"));
+                    Reply::err(R_INVALID_CMD)
+                }
+                Some((Some(source), path)) => {
+                    let (handle, _) = host.open_file_session(source, path, false);
+                    Reply::new(vec![R_OK, 0x10, handle], 2)
+                }
+            }
+        }
         FILE_READ => {
             // 3dbrew FSFile:Read: words 1-2 = offset, word 3 = size, translate = buffer
             let offset = (request.word(0) as u64) | ((request.word(1) as u64) << 32);

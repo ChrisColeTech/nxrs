@@ -236,6 +236,8 @@ pub struct FileHandle {
     pub path: String,
     pub writable: bool,
     pub dirty: bool,
+    /// FSFile:SetPriority's value (it orders requests inside the FS sysmodule only)
+    pub priority: u32,
 }
 
 impl FileHandle {
@@ -668,7 +670,7 @@ impl Host {
     pub fn open_file_session(&self, source: FileSource, path: String, writable: bool) -> (u32, u32) {
         let mut state = self.state.lock().unwrap();
         let id = state.fresh_id();
-        state.files.insert(id, FileHandle { source, pos: 0, path, writable, dirty: false });
+        state.files.insert(id, FileHandle { source, pos: 0, path, writable, dirty: false, priority: 0 });
         let handle = state.fresh_handle();
         state.sessions.insert(handle, Service::File(id));
         (handle, id)
