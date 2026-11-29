@@ -253,9 +253,16 @@ pub fn fault(a: u64) -> bool {
     if a >= e.end {
         return false;
     }
+    let pg = a & !4095;
+    // (WB-CHUNKS) an open chunk is read-write, so this handler never protected the page: a page held by lazy write-back
+    // (inaccessible, `lazy`) lives only in open chunks and is lazy's to bring back, never opened here (that would show
+    // the guest's stale bytes). A fault raised before another thread opened the chunk finds the page writable: retried
+    let (c, _) = chunk_of(lo, e.end, a);
+    if e.open.binary_search(&c).is_ok() {
+        return writable(pg);
+    }
     // the page first: one that will not open (not committed) is not this handler's (the runtime commits it, which
     // wakes the pool through `host_write`); retried here it would fault for ever
-    let pg = a & !4095;
     if !protect(pg, pg + 4096, true) {
         return false;
     }
@@ -285,6 +292,60 @@ fn open_chunk(e: &mut Entry, c: u64) {
     }
 }
 
+/// (WB-CHUNKS, `NXGFX_WB_CHUNKS`, default on with chunk tracking) A write-back is about to land on [a, a + n) of a
+/// tracked pool: the chunks it covers are opened (read-write) instead of the pool being unsealed whole, and the pool is
+/// woken (its scans ask its open chunks, so a CPU store into them is still found). A chunk already open is left as it
+/// is: it may hold pages lazy write-back made inaccessible, whose protection is lazy's (`lazy`), and a closed chunk
+/// holds none (`close_quiet` never closes one that does). The landing's own stores are no CPU write: the caller lands
+/// them under the watch lock and resets them, as before. Not a CPU write either for the chunk's quiet count: it closes
+/// again when the scans find it unwritten.
+pub fn open_for_landing(a: u64, n: u64) {
+    if !on() || n == 0 || !installed() || HOLDING.with(|h| h.get()) {
+        return;
+    }
+    let mut r = reg();
+    let Reg { by_lo, woken } = &mut *r.0;
+    let first = by_lo
+        .range(..=a)
+        .next_back()
+        .map(|(&lo, _)| lo)
+        .unwrap_or(a);
+    for (&lo, e) in by_lo.range_mut(first..a.saturating_add(n)) {
+        if e.end <= a {
+            continue;
+        }
+        let mut at = a.max(lo);
+        let end = a.saturating_add(n).min(e.end);
+        while at < end {
+            let (c, ce) = chunk_of(lo, e.end, at);
+            if let Err(i) = e.open.binary_search(&c) {
+                protect_some(c, ce, true);
+                // counted open from long ago: a landing is no CPU write, the next quiet check may close it
+                e.open.insert(i, c);
+                e.last.insert(i, 0);
+                LANDING_OPENS.fetch_add(1, Ordering::Relaxed);
+                RUNS_GEN.fetch_add(1, Ordering::AcqRel);
+            }
+            at = ce;
+        }
+        if e.armed {
+            e.armed = false;
+            woken.push(e.pool);
+            ANY_WOKEN.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Chunks opened for a landing (`open_for_landing`).
+pub static LANDING_OPENS: AtomicU64 = AtomicU64::new(0);
+
+/// `NXGFX_WB_CHUNKS` (default on; `0`: a landing unseals its pool whole and a pool with landings is not armed, as
+/// before). Needs chunk tracking.
+pub fn wb_chunks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    chunks() && *ON.get_or_init(|| std::env::var("NXGFX_WB_CHUNKS").as_deref() != Ok("0"))
+}
+
 /// The host is about to write or recommit [a, a + n) without the protection seeing it (a recommit makes committed pages
 /// read-write): every entry over it is woken and its chunks there opened.
 pub fn host_write(a: u64, n: u64) {
@@ -306,7 +367,10 @@ pub fn host_write(a: u64, n: u64) {
         let end = a.saturating_add(n).min(e.end);
         while at < end {
             let (c, ce) = chunk_of(lo, e.end, at);
-            protect_some(c, ce, true);
+            // an open chunk is read-write already, but for pages lazy write-back holds there (WB-CHUNKS): theirs
+            if e.open.binary_search(&c).is_err() {
+                protect_some(c, ce, true);
+            }
             open_chunk(e, c);
             at = ce;
         }
@@ -437,7 +501,13 @@ pub fn close_quiet(lo: u64, frame: u64, quiet: u64) -> (Vec<(u64, u64)>, bool) {
     let mut closed = Vec::new();
     let (mut open, mut last) = (Vec::with_capacity(e.open.len()), Vec::with_capacity(e.open.len()));
     for (&c, &l) in e.open.iter().zip(&e.last) {
-        if frame.saturating_sub(l) >= quiet {
+        // (WB-CHUNKS) a chunk holding a page lazy write-back keeps on the device stays open: closing it would make that
+        // inaccessible page readable (the guest's stale bytes); it closes once the page came back
+        let held = || {
+            let (a, b) = chunk_of(lo, e.end, c);
+            super::lazy::holds_any(a, b - a)
+        };
+        if frame.saturating_sub(l) >= quiet && !held() {
             let (a, b) = chunk_of(lo, e.end, c);
             protect_some(a, b, false);
             match closed.last_mut() {
@@ -557,10 +627,10 @@ pub fn summary(frames: f64) -> String {
     let u = UNSEALS.load(Ordering::Relaxed);
     let chunks = if chunks() {
         let (on, ob) = open_total();
-        let (o, c) = (t(&OPENS), t(&CLOSES));
+        let (o, c, lo) = (t(&OPENS), t(&CLOSES), t(&LANDING_OPENS));
         let sb = OPEN_SCAN_B.swap(0, Ordering::Relaxed) as f64 / frames / 1048576.0;
         format!(
-            "; chunk tracking{}: {on} chunks open ({} MB), a frame {o:.1} opened, {c:.1} closed, {sb:.2} MB of open chunks scanned; {} written pages missed in closed chunks so far",
+            "; chunk tracking{}: {on} chunks open ({} MB), a frame {o:.1} opened, {lo:.1} opened for landings (NXGFX_WB_CHUNKS), {c:.1} closed, {sb:.2} MB of open chunks scanned; {} written pages missed in closed chunks so far",
             if verify() { " (verify)" } else { "" },
             ob >> 20,
             MISSES.load(Ordering::Relaxed)
@@ -693,6 +763,20 @@ fn protect(_a: u64, _b: u64, _open: bool) -> bool {
     false
 }
 
+/// Whether the committed page at `pg` is read-write now (a store there no longer faults: retry it).
+#[cfg(windows)]
+fn writable(pg: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READWRITE};
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+    // SAFETY: a query of this process's own address space
+    let n = unsafe { VirtualQuery(pg as *const _, &mut mbi, core::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0 && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE
+}
+#[cfg(not(windows))]
+fn writable(_pg: u64) -> bool {
+    false
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -796,6 +880,109 @@ mod tests {
         unsafe { (lo as *mut u8).write_volatile(1) };
         assert!(!armed(lo));
         assert_eq!(written(lo, hi), vec![lo]);
+    }
+
+    /// The page's protection now (VirtualQuery).
+    fn prot(pg: u64) -> u32 {
+        use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        unsafe { VirtualQuery(pg as *const _, &mut mbi, core::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        mbi.Protect
+    }
+
+    /// WB-CHUNKS: a landing into a tracked pool opens only the chunks it writes and wakes the pool; its other chunks stay
+    /// read-only (a store there still faults), and the landed chunk takes stores without a fault, in the write watch.
+    #[test]
+    fn a_landing_opens_only_its_chunks() {
+        if !on() {
+            return;
+        }
+        let m = alloc(4 * CHUNK);
+        let (lo, hi) = (m.0, m.0 + m.1);
+        assert!(arm1(lo, lo, hi));
+        written(lo, hi);
+        let lands = LANDING_OPENS.load(Ordering::Relaxed);
+        open_for_landing(lo + CHUNK + 16, 100);
+        assert!(LANDING_OPENS.load(Ordering::Relaxed) > lands);
+        assert_eq!(reg().0.by_lo[&lo].open, vec![lo + CHUNK], "only the landing's chunk");
+        assert!(!armed(lo), "woken: its scans ask the open chunk");
+        // the landed chunk takes a store without a fault
+        let opens = OPENS.load(Ordering::Relaxed);
+        unsafe { ((lo + CHUNK + 64) as *mut u8).write_volatile(5) };
+        assert_eq!(OPENS.load(Ordering::Relaxed), opens, "no fault in the open chunk");
+        assert_eq!(written(lo, hi), vec![lo + CHUNK]);
+        // the others are still read-only: a store there faults and opens its chunk
+        unsafe { ((lo + 3 * CHUNK) as *mut u8).write_volatile(6) };
+        assert!(OPENS.load(Ordering::Relaxed) > opens);
+        assert_eq!(reg().0.by_lo[&lo].open, vec![lo + CHUNK, lo + 3 * CHUNK]);
+        // a second landing over an open chunk changes nothing
+        let lands = LANDING_OPENS.load(Ordering::Relaxed);
+        open_for_landing(lo + CHUNK, 8);
+        assert_eq!(LANDING_OPENS.load(Ordering::Relaxed), lands);
+    }
+
+    /// WB-CHUNKS: once a landed chunk closes again (quiet), a host write into it (a plain store from host code, as the
+    /// OS layer's file reads into guest buffers are) is caught by the fault: the chunk opens, the pool wakes, and the
+    /// write is in the write watch for the next scan.
+    #[test]
+    fn a_host_write_into_a_write_back_pool_is_caught_by_the_fault() {
+        if !on() {
+            return;
+        }
+        let m = alloc(2 * CHUNK);
+        let (lo, hi) = (m.0, m.0 + m.1);
+        assert!(arm1(lo, lo, hi));
+        open_for_landing(lo, 4096);
+        let f0 = super::super::present::frames();
+        // the landing's chunk counts as quiet from the start: closed at the next quiet check, armed again
+        let (closed, armed_now) = close_quiet(lo, f0 + 100, 5);
+        assert_eq!(closed, vec![(lo, lo + CHUNK)]);
+        assert!(armed_now && armed(lo));
+        written(lo, hi);
+        // a host write: a store from this (host) code into the guest range
+        let host = vec![0xa5u8; 256];
+        unsafe { core::ptr::copy_nonoverlapping(host.as_ptr(), (lo + 512) as *mut u8, host.len()) };
+        assert!(!armed(lo), "the fault woke the pool");
+        assert_eq!(reg().0.by_lo[&lo].open, vec![lo]);
+        assert_eq!(written(lo, hi), vec![lo], "the host write is in the write watch");
+        assert_eq!(unsafe { ((lo + 600) as *const u8).read_volatile() }, 0xa5);
+    }
+
+    /// WB-CHUNKS: a page lazy write-back holds on the device (inaccessible) in a landed chunk keeps lazy's protection:
+    /// the chunk does not close while it holds it, a landing or a host write over the open chunk does not make it
+    /// accessible, and this module's fault handler leaves its faults to lazy's.
+    #[test]
+    fn lazy_held_pages_stay_protected() {
+        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+        if !on() {
+            return;
+        }
+        let m = alloc(2 * CHUNK);
+        let (lo, hi) = (m.0, m.0 + m.1);
+        assert!(arm1(lo, lo, hi));
+        open_for_landing(lo, 2 * 4096);
+        let pg = lo + 4096;
+        let held = super::super::lazy::make_lazy(&[pg], ash::vk::Buffer::null(), lo, 0, lo);
+        assert_eq!(held, vec![pg]);
+        assert_eq!(prot(pg), PAGE_NOACCESS);
+        // quiet for long: the chunk stays open while it holds the page
+        let f0 = super::super::present::frames();
+        let (closed, armed_now) = close_quiet(lo, f0 + 100, 5);
+        assert!(closed.is_empty() && !armed_now, "a chunk holding a lazy page is not closed");
+        assert_eq!(prot(pg), PAGE_NOACCESS);
+        // a landing and a host write over the open chunk leave the held page alone
+        open_for_landing(lo, CHUNK);
+        host_write(lo, CHUNK);
+        assert_eq!(prot(pg), PAGE_NOACCESS, "still lazy's");
+        // a fault on it is not this handler's (lazy brings it back)
+        assert!(!fault(pg + 8));
+        assert_eq!(prot(pg), PAGE_NOACCESS);
+        // released: accessible, then the chunk may close
+        assert_eq!(super::super::lazy::unhold(&[pg]), vec![pg]);
+        assert_eq!(prot(pg), PAGE_READWRITE);
+        let (closed, _) = close_quiet(lo, f0 + 200, 5);
+        assert_eq!(closed, vec![(lo, lo + CHUNK)]);
+        let _ = hi;
     }
 
     /// Chunk tracking: stores open only their chunks (listed by `open_runs`, adjacent ones as one run); a chunk found

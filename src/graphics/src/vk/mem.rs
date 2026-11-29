@@ -513,6 +513,7 @@ mod watch {
     /// watch. A range over several allocations is asked per allocation (GetWriteWatch fails across them: such a pool
     /// fell back to comparing a snapshot of all of it every submission, 40-50 ms a frame in Pokemon Violet).
     pub fn take(lo: u64, hi: u64, reset: bool) -> Option<Vec<u64>> {
+        super::WATCH_SCAN_B.fetch_add(hi.saturating_sub(lo), std::sync::atomic::Ordering::Relaxed);
         // one allocation (the usual case): one call; the region walk only where that fails (a walk over a pool split
         // into thousands of regions by page protections took 1.9 s a frame in Mario Kart 8 Deluxe)
         if let Some(v) = take_one(lo, hi, reset) {
@@ -2727,6 +2728,18 @@ pub static LAND_FIRST_N: AtomicU64 = AtomicU64::new(0);
 pub static LAND_FIRST_NS: AtomicU64 = AtomicU64::new(0);
 /// Pool syncs by the submission that asked: a stream's replay, a present, a one-off (texel reads, tools, decodes)
 pub static SYNC_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// (HOOKSHOT-EXEC, the per-pool pass split) inside the pass: hashing the written pages ahead (`upskip::prehash`), taking
+/// each pool's CPU writes (`take_cpu_writes`), binding and uploading or GPU-copying them; and the pools it worked on.
+pub static PASS_PREHASH_NS: AtomicU64 = AtomicU64::new(0);
+pub static PASS_TAKE_NS: AtomicU64 = AtomicU64::new(0);
+pub static PASS_UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
+pub static PASS_POOLS: AtomicU64 = AtomicU64::new(0);
+struct PassUploadTimer(std::time::Instant);
+impl Drop for PassUploadTimer {
+    fn drop(&mut self) {
+        PASS_UPLOAD_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
 struct SyncLoopTimer(std::time::Instant);
 impl Drop for SyncLoopTimer {
     fn drop(&mut self) {
@@ -3600,7 +3613,14 @@ fn sharing_pools(m: &Pools) -> std::collections::HashSet<u64> {
 /// write-back landing for `quiet` frames, nothing waiting to go up.
 /// With chunk tracking (`chunks`) a pool the CPU writes is armed too (its written chunks open again at their first
 /// store), and pages waiting to go up do not hold it back (arming adds to them anyway).
+#[cfg(test)]
 fn seal_eligible(p: &Pool, frame: u64, quiet: u64, chunks: bool) -> bool {
+    seal_eligible_with(p, frame, quiet, chunks, false)
+}
+
+/// As `seal_eligible`; with `wb` (WB-CHUNKS, `seal::wb_chunks`) and chunk tracking a pool with recent landings is armed
+/// too (a landing opens only the chunks it writes).
+fn seal_eligible_with(p: &Pool, frame: u64, quiet: u64, chunks: bool, wb: bool) -> bool {
     p.watched
         && p.placement == Placement::Mirror
         && !p.sealed
@@ -3608,7 +3628,8 @@ fn seal_eligible(p: &Pool, frame: u64, quiet: u64, chunks: bool) -> bool {
         && p.alloc_base != 0
         && p.size > 0
         && (chunks || frame.saturating_sub(p.dirty_frame) >= quiet)
-        && frame.saturating_sub(p.wb_frame) >= quiet
+        // (WB-CHUNKS) with chunk tracking a pool the GPU writes is armed too: a landing opens only its chunks
+        && (chunks && wb || frame.saturating_sub(p.wb_frame) >= quiet)
         && (chunks || p.pending.is_empty())
         && p.deferred.is_empty()
         && p.tex_dirty.is_empty()
@@ -3651,7 +3672,7 @@ fn seal_some(g: &Gpu) {
                 "two allocations"
             } else if shared.contains(&p.base) {
                 "shares a page"
-            } else if frame.saturating_sub(p.wb_frame) < quiet {
+            } else if frame.saturating_sub(p.wb_frame) < quiet && !super::seal::wb_chunks() {
                 "write-backs"
             } else if frame.saturating_sub(p.dirty_frame) < quiet {
                 "CPU writes"
@@ -3674,6 +3695,7 @@ fn seal_some(g: &Gpu) {
     // chunk tracking: the tracked pools' open chunks quiet for a while are closed again (protected, then their write
     // watch taken: a store made before the protection goes up at the next sync); one left with no open chunk is sealed
     let chunks = super::seal::chunks();
+    let wb = super::seal::wb_chunks();
     if chunks {
         let cq = super::seal::quiet_chunk_frames();
         let open: Vec<u64> = m.by_base.values().filter(|p| p.tracked && !p.sealed).map(|p| p.base).collect();
@@ -3704,7 +3726,7 @@ fn seal_some(g: &Gpu) {
         .by_base
         .range(start..)
         .chain(m.by_base.range(..start))
-        .filter(|(b, p)| seal_eligible(p, frame, quiet, chunks) && !shared.contains(b))
+        .filter(|(b, p)| seal_eligible_with(p, frame, quiet, chunks, wb) && !shared.contains(b))
         .map(|(&b, _)| b)
         .collect();
     let mut budget = super::seal::budget();
@@ -4246,7 +4268,9 @@ pub fn begin_submit_ex(
         } else {
             m.by_base.values().for_each(&mut pend);
         }
+        let tp = std::time::Instant::now();
         super::upskip::prehash(&pages);
+        PASS_PREHASH_NS.fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     // (MKW-SYNC, `sync_lean`) the pools a scan found written or could not read, for the per-pool pass below
     let scan_keys: Vec<u64> = if !covered && sync_lean() {
@@ -4301,7 +4325,10 @@ pub fn begin_submit_ex(
         {
             return;
         }
+        let tt = std::time::Instant::now();
         let mut ranges = p.take_cpu_writes(gen, pre);
+        PASS_TAKE_NS.fetch_add(tt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        PASS_POOLS.fetch_add(1, Ordering::Relaxed);
         // chunk tracking: the chunks written now stay open (hot) a while longer
         if p.tracked && !ranges.is_empty() {
             super::seal::stamp(p.page_lo, &ranges, frame);
@@ -4333,6 +4360,7 @@ pub fn begin_submit_ex(
             }
         }
         if p.buf.is_some() && (p.placement == Placement::Mirror || p.placement == Placement::Vram) {
+            let _tu = PassUploadTimer(std::time::Instant::now());
             let mut deferred_now = false;
             p.bind_written(g, sub, &ranges);
             // pages left out as a lazy write-back's return, unchanged by the CPU since (`upskip::brought_back`)
@@ -4784,7 +4812,14 @@ pub fn apply_writebacks(
         // the GPU writes it: unsealed whole before its bytes land (lazy write-back owns its held pages' protection, and a
         // landing's stores are no CPU writes), and not sealed again while write-backs keep coming
         p.wb_frame = super::present::frames();
-        if p.seal_entry {
+        if p.seal_entry && p.tracked && super::seal::wb_chunks() {
+            // (WB-CHUNKS) only the chunks this landing writes open; the pool stays tracked, its other chunks out of the
+            // scans (`seal::open_for_landing`). Pages held on the device live in open chunks only, their protection
+            // lazy's
+            super::seal::open_for_landing(a, n);
+            p.sealed = false;
+            SEAL_GEN.fetch_add(1, Ordering::AcqRel);
+        } else if p.seal_entry {
             let (lo, hi) = page_range(p.base, p.size);
             super::seal::remove(lo, hi);
             p.seal_entry = false;
@@ -5194,7 +5229,18 @@ pub fn summary(g: &Gpu, frames: u64) -> String {
             "; CPU flushes queued instead of waiting for the pool lock: {:.1} a frame",
             FLUSHES_QUEUED.swap(0, Ordering::Relaxed) as f64 / f
         )
+        + &format!(
+            "; per-pool pass split a frame: prehash {:.2} ms, taking CPU writes {:.2} ms, binding and uploading {:.2} ms, {:.0} pools worked on; write-watch scan bytes {:.0} MB",
+            t(&PASS_PREHASH_NS),
+            t(&PASS_TAKE_NS),
+            t(&PASS_UPLOAD_NS),
+            PASS_POOLS.swap(0, Ordering::Relaxed) as f64 / f,
+            WATCH_SCAN_B.swap(0, Ordering::Relaxed) as f64 / f / 1048576.0
+        )
 }
+
+/// Bytes the write-watch calls of the pool syncs and their pieces were asked over (HOOKSHOT-EXEC: what WB-CHUNKS cuts).
+pub static WATCH_SCAN_B: AtomicU64 = AtomicU64::new(0);
 
 /// (web) What the compare by use read a frame, and its time.
 #[cfg(target_os = "emscripten")]
@@ -5593,6 +5639,9 @@ mod seal_tests {
         p.wb_frame = 150;
         assert!(!seal_eligible(&p, 160, q, false), "a landing 10 frames ago");
         assert!(!seal_eligible(&p, 160, q, true), "a landing 10 frames ago, chunk tracking");
+        // WB-CHUNKS: with chunk tracking a pool with landings is armed too (a landing opens only its chunks)
+        assert!(seal_eligible_with(&p, 160, q, true, true), "a landing 10 frames ago, WB-CHUNKS");
+        assert!(!seal_eligible_with(&p, 160, q, false, true), "WB-CHUNKS needs chunk tracking");
         p.wb_frame = 0;
         for (what, f) in [
             ("pending", (|p: &mut Pool| p.pending.push((0x10000, 8))) as fn(&mut Pool)),
