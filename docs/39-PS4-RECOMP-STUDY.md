@@ -681,12 +681,24 @@ After these, both reach the same next milestone: X4, the rewritten game running 
      icon0.
   4. The fake-or-retail check from the package header (the PFS key digest), so a retail package is refused by
      name.
+  5. **Both consoles from day one** (owner, 2026-11-29). One console-neutral interface, `probe(source) → Game
+     { console: Ps4 | Ps5, title_id, title, version, icon, layout }`, with one module per console and source
+     kind:
+     - PS4 `.pkg` (`\x7FCNT`) → `param.sfo`;
+     - a PS4 folder → `sce_sys/param.sfo`;
+     - a PS5 folder → `sce_sys/param.json` + `icon0.png`, with the dump tool's `app0` / `source` / `sce_sys`
+       layout found by its files, not by name order;
+     - PS5 `.pkg` (`\x7FFIH`): detected and named, read in a later slice.
+
+     Nothing in `front` or `build` names a console. They take a `Game`.
+- **Verified by**: `info` on the Senran Kagura package (PS4) and on the GTA VI folder (PS5) both printing title,
+  id and version, and both opening the window with their icon. The PS5 folder needs no package or decryption
+  work, so this costs little and proves the neutral interface with a real game of each console.
 - **Does not build**: PFS decryption or extraction, `eboot.bin`, any guest code, any GPU work.
 - **Proves**: the repo stands on its own, the ported front end works outside nxrs, and the owner's package is a
   readable fake package.
-- **Verified by**: `info` on the Senran Kagura package printing `CUSA03235` and its title; a window capture
-  (PrintWindow) showing the icon; unit tests on synthetic PKG and SFO bytes. Visible first, as the owner's builds
-  are.
+- **Also verified by**: a window capture (PrintWindow) of each, and unit tests on synthetic PKG, SFO and JSON
+  bytes. Visible first, as the owner's builds are.
 - **Slice 2**: the fake-key PFS (the inner image) read in place, the file tree listed, `eboot.bin` and
   `sce_module` taken out. After that, X2 (the census) runs on it.
 
