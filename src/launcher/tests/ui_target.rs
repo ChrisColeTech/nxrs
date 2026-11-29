@@ -130,6 +130,12 @@ fn build_asks_and_web_builds() {
     assert!(h.query_by_label("Close Build").is_some());
     assert!(h.query_by_label_contains("Build Kart natively").is_some());
     assert!(h.query_by_label("Cancel").is_none() && h.query_by_label("No").is_none());
+    // W13 (owner: "in chrome isn't important"): the text names no browser
+    assert!(
+        h.query_by_label_contains("builds the browser version")
+            .is_some()
+    );
+    assert!(h.query_by_label_contains("Chrome").is_none());
     // built and up to date: Native is disabled (its reason its tooltip), Web can build
     assert!(disabled(&h, t::NATIVE) && !disabled(&h, t::WEB));
     h.get_by_role_and_label(Role::Button, t::WEB).click();
