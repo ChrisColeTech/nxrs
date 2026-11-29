@@ -629,6 +629,15 @@ fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
     if len < 0x20 {
         return vec![];
     }
+    // a 32-bit SDK's command list header holds 4-byte pointers: its layout is not read yet (A32-W8), so its frames
+    // are rendered by the SDK and given to the sound card as silence, said once
+    if nxrt::a32::run::on_a32_thread() {
+        crate::log_once!(
+            "audren a32 capture",
+            "[RED] audren: a 32-bit SDK's command list layout is not read yet: the renderer runs, its output is silent"
+        );
+        return vec![];
+    }
     let ncmd = r32(cl + 4);
     let samples = r32(cl + 0x14) as usize;
     let rate = r32(cl + 0x18);
@@ -852,6 +861,9 @@ fn lock_in(f: Option<u64>) -> Option<(u64, bool)> {
     let f = f?;
     let lock_mutex = crate::hle::sym("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE");
     let sdk_lock = crate::hle::sym("_ZN2nn2os12SdkMutexType4LockEv");
+    if nxrt::a32::run::on_a32_thread() {
+        return lock_in_a32(f, lock_mutex, sdk_lock);
+    }
     let mut this = 1u32;
     let mut add = [-1i64; 32];
     let mut x0 = -1i64;
@@ -884,6 +896,56 @@ fn lock_in(f: Option<u64>) -> Option<(u64, bool)> {
                 return None;
             }
             return Some((x0 as u64, t == lock_mutex));
+        }
+    }
+    None
+}
+
+/// A rotated A32 immediate (`imm8 ror 2*rot`).
+fn a32_imm(w: u32) -> u64 {
+    (w & 0xff).rotate_right(2 * ((w >> 8) & 0xf)) as u64
+}
+
+/// An A32 PLT entry (`add ip, pc, #a; add ip, ip, #b; ldr pc, [ip, #c]!`) -> the function its GOT slot holds; else
+/// the address itself.
+fn plt_target_a32(pc: u64) -> u64 {
+    let (a, b, l) = (r32(pc), r32(pc + 4), r32(pc + 8));
+    if a & 0x0fff_f000 != 0x028f_c000 || b & 0x0fff_f000 != 0x028c_c000 || l & 0x0fff_f000 != 0x05bc_f000 {
+        return pc;
+    }
+    r32(pc + 8 + a32_imm(a) + a32_imm(b) + (l & 0xfff) as u64) as u64
+}
+
+/// `lock_in` for a 32-bit SDK: `this` (r0, and registers it is moved to) plus an immediate (`add rd, rn, #imm`)
+/// moved to r0 before the first `bl`, to LockMutex or SdkMutexType::Lock (A32-W8: Update takes `this` + 0x11c).
+fn lock_in_a32(f: u64, lock_mutex: Option<u64>, sdk_lock: Option<u64>) -> Option<(u64, bool)> {
+    let mut this = 1u32;
+    let mut add = [-1i64; 16];
+    let mut r0 = -1i64;
+    for i in 0..24u64 {
+        let w = r32(f + 4 * i);
+        let (rd, rn, rm) = (((w >> 12) & 15) as usize, ((w >> 16) & 15) as usize, (w & 15) as usize);
+        if w & 0x0fff_0ff0 == 0x01a0_0000 {
+            // mov rd, rm
+            if this >> rm & 1 != 0 {
+                this |= 1 << rd;
+            }
+            add[rd] = add[rm];
+            if rd == 0 {
+                r0 = add[rm];
+            }
+        } else if w & 0x0ff0_0000 == 0x0280_0000 && this >> rn & 1 != 0 {
+            add[rd] = a32_imm(w) as i64;
+            if rd == 0 {
+                r0 = add[rd];
+            }
+        } else if w & 0x0f00_0000 == 0x0b00_0000 {
+            let off = (((w & 0x00ff_ffff) << 8) as i32 >> 6) as i64;
+            let t = Some(plt_target_a32((f + 4 * i + 8).wrapping_add(off as u64)));
+            if r0 < 0 || (t != lock_mutex && t != sdk_lock) {
+                return None;
+            }
+            return Some((r0 as u64, t == lock_mutex));
         }
     }
     None
@@ -1013,7 +1075,7 @@ fn impl_sys_off() -> u64 {
             // a 32-bit SDK (A32): `add r0, r0, #imm` (a rotated 8-bit immediate) before the first `b`
             for i in 0..16 {
                 let w = r32(f + 4 * i);
-                if w & 0x0fff_f000 == 0x0280_0000 {
+                if w & 0x0fff_0000 == 0x0280_0000 {
                     off = (w & 0xff).rotate_right(2 * ((w >> 8) & 0xf)) as u64;
                     break;
                 }

@@ -1262,13 +1262,18 @@ fn build_a32(
     out.say("Analyzing the code...");
     out.progress("analyze", 0, 0);
     out.say("Translating ARM32 to C...");
+    // this translator: its discovery can change without the C layout changing (the build of nxrs-build itself)
+    let translator = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
+        .unwrap_or_default();
     for (i, m) in layout.iter().enumerate() {
         let nso = &nsos[&m.name];
         let gen = gen_root.join(&m.name);
         std::fs::create_dir_all(&gen)?;
         let mut key = Sha256::new();
         key.update(&files[&m.name]);
-        key.update(format!("|base:{:#x}|layout:{}", m.base, translator3ds::codegen::LAYOUT));
+        key.update(format!("|base:{:#x}|layout:{}|translator:{translator}", m.base, translator3ds::codegen::LAYOUT));
         let key = format!("{:x}", key.finalize());
         let stamp = gen.join("nxrs.gen.key");
         if std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str()) {
@@ -1284,6 +1289,13 @@ fn build_a32(
             for (file, text) in &generated {
                 bytes += text.len();
                 crate::write_if_changed(&gen.join(file), text.as_bytes())?;
+            }
+            // files are named after their functions' content: a previous translation's are not this one's
+            for e in std::fs::read_dir(&gen)?.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if (n.ends_with(".c") || n.ends_with(".h")) && !generated.iter().any(|(f, _)| *f == n) {
+                    std::fs::remove_file(e.path())?;
+                }
             }
             out.say(&format!(
                 "  {}: {} functions, {} files, {:.1} MB of C ({:.0}s)",

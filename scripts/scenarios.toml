@@ -525,12 +525,14 @@ room_3 = "the player facing the TV (green screen, Pikachu doll on the drawers), 
 
 [nsmbu]
 title = "New Super Mario Bros U Deluxe"
-about = "a 32-bit (AArch32) title (A32-W8): boot, the logos, the title screen; no input until the title"
-seconds = 120
-window = [60, 110]
+about = "a 32-bit (AArch32) title (A32-W8): the title screen (up by ~10 s), L+R past it, A through what follows"
+# the title's attract demo (airships, the world map flight) starts ~40 s in when nothing is pressed
+seconds = 100
+window = [40, 95]
 fps = 60
-steps = ["wait 15", "shot boot", "wait 15", "shot logos", "wait 20", "shot intro", "wait 20", "shot title",
-         "wait 20", "shot title later", "press A ; 10", "shot after A", "wait 10", "shot end"]
+steps = ["wait 15", "shot title", "press L+R ; 6", "shot after start", "press A ; 4 * 3", "shot menu 1",
+         "press A ; 4 * 3", "shot menu 2", "press A ; 4 * 3", "shot menu 3", "wait 20", "shot later",
+         "wait 20", "shot end"]
 
 [smoke]
 title = "Super Mario Bros Wonders"
