@@ -695,8 +695,10 @@ impl Discovery<'_> {
                 return (self.text.contains(table) && self.text.contains(last)).then_some((table, entries));
             }
         }
-        // the bound checked in another block (A32-W8: the SDK's MixContext::TsortInfo, `add r1, pc, #12` right
-        // before): the table runs up to its first case, every entry a word-aligned place in the text
+        // the bound checked in another block (A32-W8: the SDK's MixContext::TsortInfo and zlib's inflate, `add r1,
+        // pc, #k` a few instructions before): the table runs while its words are offsets to word-aligned places in the
+        // text within 1 MiB, outside the table, and before the first case that follows it (code and padding read as
+        // offsets land far away or inside the table: an A32 instruction word is 0xE....... for `always`)
         let (table, _) = (table?, index?);
         let (mut entries, mut first) = (0u32, u32::MAX);
         while entries < PIC_TABLE_MAX {
@@ -705,13 +707,17 @@ impl Discovery<'_> {
                 break;
             }
             let target = self.text.read32(at).map(|o| table.wrapping_add(o));
-            match target.filter(|&t| t & 3 == 0 && t > at && self.text.contains(t)) {
-                Some(t) => first = first.min(t),
+            let case = |t: u32| {
+                t & 3 == 0 && (t < table || t > at) && t.abs_diff(table) < 0x10_0000 && self.text.contains(t)
+            };
+            match target.filter(|&t| case(t)) {
+                Some(t) if t > at => first = first.min(t),
+                Some(_) => {}
                 None => break,
             }
             entries += 1;
         }
-        (entries >= 2 && first == table + entries * 4).then_some((table, entries))
+        (entries >= 2).then_some((table, entries))
     }
 
     /// add pc, pc, rm lsl 2 jumps into a run of branches, default case first right after it
@@ -1062,6 +1068,28 @@ mod tests {
             assert!(labels.contains(&case), "case {case:#x} in {labels:x?}");
         }
         assert_eq!(analyze_for(&program, Target::Ctr).jump_tables, 0);
+        // a padding word between the table and its first case (zlib's inflate in the SDK)
+        let padded = super::tests::program(&[
+            0xE352_0002, // cmp r2, #2
+            0x8A00_000B, // bhi 0x100038 (bx lr)
+            0xEA00_0000, // b 0x100010
+            0xE12F_FF1E, // bx lr
+            0xE28F_100C, // 0x100010: add r1, pc, #12 (table at 0x100024)
+            0xE1A0_0100, // lsl r0, r0, #2
+            0xE59D_5008, // ldr r5, [sp, #8]
+            0xE790_0001, // ldr r0, [r0, r1]
+            0xE080_F001, // add pc, r0, r1
+            0x0000_0010, // case 0: 0x100034
+            0x0000_0014, // case 1: 0x100038
+            0x0000_0018, // case 2: 0x10003c
+            0x0000_0000, // padding
+            0xE3A0_0001, // 0x100034: mov r0, #1
+            0xE12F_FF1E, // bx lr
+            0xE3A0_0002, // mov r0, #2
+            0xE12F_FF1E, // bx lr
+        ]);
+        let switch = analyze_for(&padded, Target::Switch32);
+        assert_eq!((switch.jump_tables, switch.indirect_sites), (1, 0), "padded table");
     }
 
     /// Switch32 takes `mov lr, pc` then b / bx as a call: the code after it is the same func, the target its own

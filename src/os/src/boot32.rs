@@ -76,6 +76,84 @@ fn spare_name(a: u32) -> String {
         .unwrap_or_else(|| format!("nvn spare slot {a:#x}"))
 }
 
+/// The NVN object guard (`NXGFX_A32_GUARD=1`, a diagnostic for AARCH32-PLAN §2.6's in-place-offset risk): the
+/// host's NVN objects live in the game's memory; a 32-bit SDK's inlined code may touch them at its own offsets. After
+/// each call on an object (r0) its bytes, as far as the host's layout goes, are kept; at the next call they are
+/// compared, and each changed byte range is logged once per kind and offset with the caller.
+#[derive(Clone, Copy)]
+struct Guarded {
+    kind: &'static str,
+    size: usize,
+}
+
+fn guarded_kind(name: &str) -> Option<Guarded> {
+    use core::mem::size_of;
+    use nxgfx::nvn::obj::*;
+    let builder = name.contains("Builder");
+    let g = |kind, size| Some(Guarded { kind, size });
+    if name.starts_with("nvnCommandBuffer") {
+        g("NVNcommandBuffer", size_of::<cmd_t>())
+    } else if name.starts_with("nvnBuffer") && !builder {
+        g("NVNbuffer", size_of::<buf_t>())
+    } else if name.starts_with("nvnMemoryPool") && !builder {
+        g("NVNmemoryPool", size_of::<pool_t>())
+    } else if name.starts_with("nvnProgram") && !builder {
+        g("NVNprogram", size_of::<prog_t>())
+    } else if name.starts_with("nvnSampler") && !builder && !name.starts_with("nvnSamplerPool") {
+        g("NVNsampler", size_of::<samp_t>())
+    } else if name.starts_with("nvnDevice") && !builder {
+        g("NVNdevice", size_of::<dev_t>())
+    } else {
+        None
+    }
+}
+
+static GUARD: Mutex<Option<HashMap<u32, Vec<u8>>>> = Mutex::new(None);
+
+unsafe fn guard_snapshot(k: Guarded, obj: u32, name: &str) {
+    if obj == 0 || !run::mapped(obj, k.size as u32, false) {
+        return;
+    }
+    let mut g = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = g.get_or_insert_with(HashMap::new);
+    if name.ends_with("Finalize") {
+        m.remove(&obj);
+    } else {
+        m.insert(obj, core::slice::from_raw_parts(obj as u64 as *const u8, k.size).to_vec());
+    }
+}
+
+unsafe fn guard_check(k: Guarded, obj: u32, name: &str, lr: u32) {
+    if obj == 0 || name.ends_with("Initialize") || !run::mapped(obj, k.size as u32, false) {
+        return;
+    }
+    let g = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(before) = g.as_ref().and_then(|m| m.get(&obj)) else { return };
+    let now = core::slice::from_raw_parts(obj as u64 as *const u8, k.size);
+    let mut i = 0;
+    while i < k.size {
+        if before[i] == now[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < k.size && before[i] != now[i] {
+            i += 1;
+        }
+        static SAID: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+        let mut s = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !s.contains(&(k.kind, start)) {
+            s.push((k.kind, start));
+            crate::log!(
+                "[RED] a32 guard: {} {obj:#x} +{start:#x}..+{i:#x} changed outside the host since its last call ({:02x?} -> {:02x?}), seen at {name} from lr {lr:#010x}",
+                k.kind,
+                &before[start..i],
+                &now[start..i]
+            );
+        }
+    }
+}
+
 /// Boots the program on `space` (reserved by the caller, before anything else took the low 4 GiB): installs the
 /// process and starts its main thread; returns once it runs.
 pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
@@ -223,16 +301,29 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
             run::host_slot(next - 1)
         };
         let mut known = HashMap::new();
+        let guard = std::env::var("NXGFX_A32_GUARD").is_ok_and(|v| v == "1");
+        if guard {
+            crate::log!("a32: NVN object guard on (NXGFX_A32_GUARD=1): bytes the game changes in the host's objects between calls are logged");
+        }
         for e in nxgfx::nvn::procs32() {
             let address = take();
             known.insert(e.name, address);
             let f = e.f;
+            let kind = guard.then(|| guarded_kind(e.name)).flatten();
+            let name = e.name;
             let call: run::HostCall = Box::new(move |fr: &mut run::Frame32| {
                 // SAFETY: the frame's own thread; the wrapper reads its arguments before any guest call it makes
                 unsafe {
                     let r: *mut [u32; 16] = fr.r();
                     let v: *mut [u32; 64] = fr.vfp();
-                    f(r, v)
+                    let (obj, lr) = ((*r)[0], (*r)[14]);
+                    if let Some(k) = kind {
+                        guard_check(k, obj, name, lr);
+                    }
+                    f(r, v);
+                    if let Some(k) = kind {
+                        guard_snapshot(k, obj, name);
+                    }
                 }
             });
             hosts.push(run::HostEntry { name: format!("nvn:{}", e.name), address, call });
