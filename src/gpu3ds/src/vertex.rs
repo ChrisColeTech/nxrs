@@ -168,27 +168,57 @@ pub fn gather_inputs(
             Some((start, bytes))
         })
         .collect();
-    for &index in indices {
-        let mut inputs = [[0.0, 0.0, 0.0, 1.0]; 16];
-        for attribute in 0..layout.count.min(12) as usize {
-            let register = ((input_map >> (4 * attribute)) & 0xF) as usize;
-            let value = if layout.fixed_mask & (1 << attribute) != 0 {
-                fixed[attribute]
-            } else if let Some((offset, stride)) = layout.sources[attribute] {
-                let (format, n) = layout.formats[attribute];
-                let address = base.wrapping_add(offset).wrapping_add(index.wrapping_mul(stride));
-                match &spans[attribute] {
-                    Some((start, bytes)) => decode_attribute(&bytes[(address - start) as usize..], format, n),
-                    None => read_attribute(guest, address, format, n),
+    // 3DS-W5e: attribute by attribute over all the vertices, the format chosen once per attribute
+    // (a per-vertex, per-attribute, per-component `match` was most of the gather time); a later
+    // attribute routed to the same register still wins, as in the vertex-by-vertex order
+    per_index.resize(indices.len(), [[0.0, 0.0, 0.0, 1.0]; 16]);
+    for attribute in 0..layout.count.min(12) as usize {
+        let register = ((input_map >> (4 * attribute)) & 0xF) as usize;
+        let source = if layout.fixed_mask & (1 << attribute) != 0 { None } else { layout.sources[attribute] };
+        let Some((offset, stride)) = source else {
+            for inputs in per_index.iter_mut() {
+                inputs[register] = fixed[attribute];
+            }
+            continue;
+        };
+        let (format, n) = layout.formats[attribute];
+        match &spans[attribute] {
+            Some((_, bytes)) => {
+                let at = |index: u32| (index.wrapping_sub(lo).wrapping_mul(stride)) as usize;
+                match format {
+                    0 => fill::<0>(&mut per_index, indices, register, n, bytes, at),
+                    1 => fill::<1>(&mut per_index, indices, register, n, bytes, at),
+                    2 => fill::<2>(&mut per_index, indices, register, n, bytes, at),
+                    _ => fill::<3>(&mut per_index, indices, register, n, bytes, at),
                 }
-            } else {
-                fixed[attribute]
-            };
-            inputs[register] = value;
+            }
+            None => {
+                for (inputs, &index) in per_index.iter_mut().zip(indices) {
+                    let address = base.wrapping_add(offset).wrapping_add(index.wrapping_mul(stride));
+                    inputs[register] = read_attribute(guest, address, format, n);
+                }
+            }
         }
-        per_index.push(inputs);
     }
     per_index
+}
+
+/// one attribute of every vertex from its span, the format a constant
+fn fill<const F: u32>(per_index: &mut [[[f32; 4]; 16]], indices: &[u32], register: usize, n: u32, bytes: &[u8], at: impl Fn(u32) -> usize) {
+    let n = n.min(4) as usize;
+    for (inputs, &index) in per_index.iter_mut().zip(indices) {
+        let b = &bytes[at(index)..];
+        let mut value = [0.0, 0.0, 0.0, 1.0];
+        for (c, slot) in value.iter_mut().enumerate().take(n) {
+            *slot = match F {
+                0 => b[c] as i8 as f32,
+                1 => b[c] as f32,
+                2 => i16::from_le_bytes([b[2 * c], b[2 * c + 1]]) as f32,
+                _ => f32::from_le_bytes([b[4 * c], b[4 * c + 1], b[4 * c + 2], b[4 * c + 3]]),
+            };
+        }
+        inputs[register] = value;
+    }
 }
 
 /// an attribute range larger than this is read per vertex instead

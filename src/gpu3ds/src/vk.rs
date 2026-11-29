@@ -16,7 +16,7 @@
 
 use crate::gx::{Draw, Target, Texture};
 use crate::resident::{self, Start, Table};
-use crate::shader::{self, pica, tev};
+use crate::shader::{self, pica, tev, transfer};
 use crate::{tex, Guest};
 use ash::vk;
 use std::collections::HashMap;
@@ -98,6 +98,10 @@ pub struct Profile {
     pub pipeline_us: u64,
     pub sets_written: u64,
     pub sets_reused: u64,
+    /// display transfers the GPU copy engine ran (3DS-W5e)
+    pub gpu_transfers: u64,
+    /// draws drawn with CPU vertices while their pipeline built on the worker (3DS-W5e)
+    pub cpu_vertex_draws: u64,
     /// read-backs by why: transfer/copy input, DMA, texture, LCD, cache, fill/write merge, alias,
     /// eviction
     pub why: [u64; 8],
@@ -131,8 +135,20 @@ pub struct Vk {
     readback: Buffer,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
+    /// the PPF copy engine on the GPU (3DS-W5e, `shader::transfer`): its set layout, pipeline
+    /// layout and pipeline (null when it did not build: the CPU path then does all transfers)
+    copy_set_layout: vk::DescriptorSetLayout,
+    copy_layout: vk::PipelineLayout,
+    copy_pipeline: vk::Pipeline,
+    copy_sampler: vk::Sampler,
     modules: HashMap<u64, vk::ShaderModule>,
     pipelines: HashMap<u64, vk::Pipeline>,
+    /// 3DS-W5e: pipelines of switch-form vertex programs (1.2-1.5 s in the driver when cold)
+    /// build on a worker; their draws use the stand-in meanwhile (`stand_in`)
+    jobs: Option<std::sync::mpsc::Sender<Job>>,
+    compiled: std::sync::mpsc::Receiver<Done>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    compiling: std::collections::HashSet<u64>,
     samplers: HashMap<u32, vk::Sampler>,
     dummy: Image,
     depths: HashMap<(u32, u32, u32), DepthTarget>,
@@ -235,7 +251,7 @@ impl Vk {
         let memory_types = instance.get_physical_device_memory_properties(physical);
         let data = make_buffer(&device, &memory_types, DATA_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         let staging = make_buffer(&device, &memory_types, STAGING_BYTES, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        let readback = make_buffer(&device, &memory_types, READBACK_BYTES, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let readback = make_buffer(&device, &memory_types, READBACK_BYTES, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER)?;
         let mut bindings = vec![vk::DescriptorSetLayoutBinding::default()
             .binding(0)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -284,6 +300,15 @@ impl Vk {
             slots.push(Slot { cmd, fence, descriptors, pending: false, sets: HashMap::new(), sets_used: 0 });
         }
         let dummy = make_image(&device, &memory_types, 1, 1, COLOR, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageAspectFlags::COLOR)?;
+        let (copy_set_layout, copy_layout, copy_pipeline, copy_sampler) = copy_engine(&device)?;
+        let copy_missing = copy_pipeline == vk::Pipeline::null();
+        let (jobs, job_rx) = std::sync::mpsc::channel::<Job>();
+        let (done_tx, compiled) = std::sync::mpsc::channel::<Done>();
+        let worker_device = device.clone();
+        let worker = std::thread::Builder::new()
+            .name("gpu3ds pipelines".to_owned())
+            .spawn(move || pipeline_worker(worker_device, layout, job_rx, done_tx))
+            .ok();
         let mut vk = Vk {
             _entry: entry,
             instance,
@@ -301,8 +326,16 @@ impl Vk {
             readback,
             set_layout,
             layout,
+            copy_set_layout,
+            copy_layout,
+            copy_pipeline,
+            copy_sampler,
             modules: HashMap::new(),
             pipelines: HashMap::new(),
+            jobs: worker.is_some().then_some(jobs),
+            compiled,
+            worker,
+            compiling: Default::default(),
             samplers: HashMap::new(),
             dummy,
             depths: HashMap::new(),
@@ -320,6 +353,9 @@ impl Vk {
             slow: Vec::new(),
             slow_pipelines: Vec::new(),
         };
+        if copy_missing {
+            vk.shader_errors.push("the GPU copy engine did not build: transfers run on the CPU".to_owned());
+        }
         // the dummy texture: one transparent black texel, shader-readable
         vk.begin()?;
         let (cmd, dummy_image) = (vk.cmd(), vk.dummy.image);
@@ -448,8 +484,8 @@ impl Vk {
         if self.pass.is_empty() {
             return;
         }
-        let draws = std::mem::take(&mut self.pass);
-        if let Err(e) = unsafe { self.run_pass(guest, &draws) } {
+        let mut draws = std::mem::take(&mut self.pass);
+        if let Err(e) = unsafe { self.run_pass(guest, &mut draws) } {
             self.shader_errors.push(format!("pass: {e}"));
         }
     }
@@ -512,6 +548,23 @@ impl Vk {
         let Some(color) = self.colors.get(&key) else { return Err("no image".into()) };
         let image = color.image.image;
         let began = Instant::now();
+        // 3DS-W5e: the GPU encodes the image into the guest's tiled layout; the CPU only copies
+        if let Some(params) = transfer::Params::encode(w, h, format).filter(|_| self.copy_pipeline != vk::Pipeline::null()) {
+            let encoded = self.copy_on_gpu(key, &params)?;
+            let waited = Instant::now();
+            guest.write(address, &encoded);
+            self.table.synced(key, resident::fast_hash(&encoded));
+            let p = &mut self.profile;
+            p.readbacks += 1;
+            p.readback_bytes += encoded.len() as u64;
+            p.readback_us += us(waited);
+            p.why[why.min(7)] += 1;
+            let total = began.elapsed();
+            if total.as_millis() >= 10 && self.slow.len() < 40 {
+                self.slow.push(format!("gpu3ds read back {w}x{h} at {address:#x} ({}): {} ms", WHY[why.min(7)], total.as_millis()));
+            }
+            return Ok(());
+        }
         self.begin()?;
         let cmd = self.cmd();
         let device = self.device.clone();
@@ -543,6 +596,84 @@ impl Vk {
         Ok(())
     }
 
+    /// runs the GPU copy engine over a resident target (`shader::transfer`): records the dispatch,
+    /// submits, waits, and returns the output bytes (guest layout)
+    unsafe fn copy_on_gpu(&mut self, key: resident::Key, params: &transfer::Params) -> Result<Vec<u8>, String> {
+        if params.out_bytes as u64 > READBACK_BYTES {
+            return Err(format!("copy of {} bytes too large", params.out_bytes));
+        }
+        let Some(color) = self.colors.get(&key) else { return Err("no image".into()) };
+        if !color.initialized {
+            return Err("image never drawn".into());
+        }
+        let (image, view) = (color.image.image, color.image.view);
+        if self.recording && self.slots[self.slot].sets_used + 1 > SLOT_SETS {
+            self.submit(false)?;
+        }
+        self.begin()?;
+        let cmd = self.cmd();
+        let device = self.device.clone();
+        let slot = &mut self.slots[self.slot];
+        let layouts = [self.copy_set_layout];
+        let set = device
+            .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(slot.descriptors).set_layouts(&layouts))
+            .map_err(vkerr("copy set"))?[0];
+        slot.sets_used += 1;
+        let image_info = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
+        let sampler_info = [vk::DescriptorImageInfo { sampler: self.copy_sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
+        let buffer_info = [vk::DescriptorBufferInfo { buffer: self.readback.buffer, offset: 0, range: READBACK_BYTES }];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image_info),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler_info),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer_info),
+        ];
+        device.update_descriptor_sets(&writes, &[]);
+        barrier(&device, cmd, image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.copy_pipeline);
+        device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.copy_layout, 0, &[set], &[]);
+        let push: Vec<u8> = params.words().iter().flat_map(|w| w.to_le_bytes()).collect();
+        device.cmd_push_constants(cmd, self.copy_layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+        device.cmd_dispatch(cmd, params.groups(), 1, 1);
+        barrier(&device, cmd, image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let to_host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_host));
+        self.submit(true)?;
+        Ok(std::slice::from_raw_parts(self.readback.ptr, params.out_bytes as usize).to_vec())
+    }
+
+    /// a display transfer run on the GPU when its input is one dirty resident target the copy
+    /// engine can read exactly as the CPU path would (`transfer::Params::display_transfer`): the
+    /// output bytes land in guest memory and the target stays dirty (no read-back, no CPU pixel
+    /// loop). Returns false when the CPU path must run it.
+    pub fn display_transfer_on_gpu(&mut self, guest: &dyn Guest, t: &crate::transfer::DisplayTransfer) -> bool {
+        if self.copy_pipeline == vk::Pipeline::null() {
+            return false;
+        }
+        self.flush(guest);
+        let (is, ie) = t.input_range();
+        let dirty = self.table.dirty_in(is, ie, None);
+        let [key] = dirty[..] else { return false };
+        let Some(params) = transfer::Params::display_transfer(t, key) else { return false };
+        let (os, oe) = t.output_range();
+        self.sync_read(guest, os, oe, WHY_WRITE);
+        match unsafe { self.copy_on_gpu(key, &params) } {
+            Ok(bytes) => {
+                guest.write(t.output, &bytes);
+                self.table.written(os, oe);
+                self.profile.gpu_transfers += 1;
+                true
+            }
+            Err(e) => {
+                self.shader_errors.push(format!("gpu transfer: {e}"));
+                false
+            }
+        }
+    }
+
     fn module(&mut self, key: u64, glsl: impl FnOnce() -> String, stage: naga::ShaderStage) -> Option<vk::ShaderModule> {
         if let Some(&m) = self.modules.get(&key) {
             return (m != vk::ShaderModule::null()).then_some(m);
@@ -563,7 +694,10 @@ impl Vk {
         module
     }
 
-    fn pipeline(&mut self, draw: &Draw) -> Option<vk::Pipeline> {
+    /// a draw's pipeline, and whether its vertices must first run through the program on the CPU
+    /// (the stand-in while the worker builds the draw's own pipeline)
+    fn pipeline(&mut self, draw: &Draw) -> Option<(vk::Pipeline, bool)> {
+        self.poll_compiled();
         let vs_key = 1 ^ shader::hash_words(draw.vs.code.iter().chain(&draw.vs.desc).copied().chain([draw.vs.entry, draw.vs.output_mask]).chain(draw.vs.output_map));
         let fs_key = 2 ^ {
             use std::hash::{Hash, Hasher};
@@ -574,8 +708,31 @@ impl Vk {
         let blend = draw.raster.blend.unwrap_or([0xFF; 6]);
         let key = shader::hash_words([vs_key as u32, (vs_key >> 32) as u32, fs_key as u32, (fs_key >> 32) as u32, draw.raster.color_mask].into_iter().chain(blend));
         if let Some(&p) = self.pipelines.get(&key) {
-            return (p != vk::Pipeline::null()).then_some(p);
+            return (p != vk::Pipeline::null()).then_some((p, false));
         }
+        if self.compiling.contains(&key) {
+            self.profile.cpu_vertex_draws += 1;
+            return self.stand_in(draw, fs_key);
+        }
+        // 3DS-W5e (D6): a switch-form program's pipeline goes to the worker
+        if self.jobs.is_some() && pica::structured(&draw.vs).is_none() {
+            let fs = self.module(fs_key, || tev::fragment_glsl(&draw.fs), naga::ShaderStage::Fragment)?;
+            let module = self.modules.get(&vs_key).copied().filter(|m| *m != vk::ShaderModule::null());
+            let job = Job { key, vs_key, vs: draw.vs.clone(), module, fs, color_mask: draw.raster.color_mask, blend: draw.raster.blend };
+            if self.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok()) {
+                self.compiling.insert(key);
+                if self.slow_pipelines.len() < 200 {
+                    let why = pica::structure(&draw.vs).err().unwrap_or_default();
+                    self.slow_pipelines.push(format!("pipeline {key:016x}: vertex program {vs_key:016x} ({} words, switch: {why}) builds on the worker; CPU vertices meanwhile", draw.vs.code.len()));
+                }
+                self.profile.cpu_vertex_draws += 1;
+                return self.stand_in(draw, fs_key);
+            }
+        }
+        self.pipeline_now(draw, vs_key, fs_key, key).map(|p| (p, false))
+    }
+
+    fn pipeline_now(&mut self, draw: &Draw, vs_key: u64, fs_key: u64, key: u64) -> Option<vk::Pipeline> {
         let began = Instant::now();
         let new_vs = !self.modules.contains_key(&vs_key);
         let vs = self.module(vs_key, || pica::vertex_glsl(&draw.vs), naga::ShaderStage::Vertex);
@@ -614,6 +771,114 @@ impl Vk {
     }
 
     unsafe fn create_pipeline(&self, vs: vk::ShaderModule, fs: vk::ShaderModule, draw: &Draw) -> Option<vk::Pipeline> {
+        make_pipeline(&self.device, self.layout, vs, fs, draw.raster.color_mask, draw.raster.blend)
+    }
+
+    /// takes the pipelines the worker finished (3DS-W5e)
+    fn poll_compiled(&mut self) {
+        while let Ok(done) = self.compiled.try_recv() {
+            self.compiling.remove(&done.key);
+            if let Some(module) = done.module {
+                match self.modules.get(&done.vs_key) {
+                    Some(_) => unsafe { self.device.destroy_shader_module(module, None) },
+                    None => {
+                        self.modules.insert(done.vs_key, module);
+                    }
+                }
+            }
+            if let Some(e) = done.error {
+                if self.shader_errors.len() < 16 {
+                    self.shader_errors.push(e);
+                }
+            }
+            if self.slow_pipelines.len() < 200 {
+                self.slow_pipelines.push(format!("pipeline {:016x}: built on the worker in {} ms (its draws used CPU vertices until now)", done.key, done.ms));
+            }
+            self.pipelines.insert(done.key, done.pipeline.unwrap_or(vk::Pipeline::null()));
+        }
+    }
+
+    /// the stand-in while a draw's own pipeline builds on the worker: the vertex program runs on
+    /// the CPU and the precomputed-outputs vertex shader (`pica::precomputed_glsl`) feeds the
+    /// draw's own fragment shader with its own blend state. Returns (pipeline, CPU vertices).
+    fn stand_in(&mut self, draw: &Draw, fs_key: u64) -> Option<(vk::Pipeline, bool)> {
+        let pre_key = 3 ^ shader::hash_words(draw.vs.output_map.iter().copied().chain([draw.vs.output_mask]));
+        let vs = self.module(pre_key, || pica::precomputed_glsl(&draw.vs), naga::ShaderStage::Vertex)?;
+        let fsm = self.module(fs_key, || tev::fragment_glsl(&draw.fs), naga::ShaderStage::Fragment)?;
+        let blend = draw.raster.blend.unwrap_or([0xFF; 6]);
+        let key = 5 ^ shader::hash_words([pre_key as u32, (pre_key >> 32) as u32, fs_key as u32, (fs_key >> 32) as u32, draw.raster.color_mask].into_iter().chain(blend));
+        if let Some(&p) = self.pipelines.get(&key) {
+            return (p != vk::Pipeline::null()).then_some((p, true));
+        }
+        let began = Instant::now();
+        let p = unsafe { self.create_pipeline(vs, fsm, draw) };
+        self.profile.pipeline_us += us(began);
+        self.pipelines.insert(key, p.unwrap_or(vk::Pipeline::null()));
+        p.map(|p| (p, true))
+    }
+
+    /// runs each vertex of a draw through its vertex program on the CPU: the 16 input slots of
+    /// every vertex become its 16 output registers (for the stand-in pipeline)
+    fn cpu_vertices(draw: &mut Draw) {
+        let unit = shader::interp::Unit { code: &draw.vs.code, desc: &draw.vs.desc, entry: draw.vs.entry, uniforms: &draw.uniforms };
+        for v in draw.vertices.chunks_exact_mut(16) {
+            let mut inputs = [[0.0f32; 4]; 16];
+            inputs.copy_from_slice(v);
+            let o = shader::interp::run(&unit, &inputs, None);
+            v.copy_from_slice(&o);
+        }
+    }
+}
+
+/// a pipeline job for the worker (3DS-W5e)
+struct Job {
+    key: u64,
+    vs_key: u64,
+    vs: pica::VsKey,
+    /// the vertex module when it exists already
+    module: Option<vk::ShaderModule>,
+    fs: vk::ShaderModule,
+    color_mask: u32,
+    blend: Option<[u32; 6]>,
+}
+
+/// what the worker built
+struct Done {
+    key: u64,
+    vs_key: u64,
+    /// a vertex module it made (the executor keeps it)
+    module: Option<vk::ShaderModule>,
+    pipeline: Option<vk::Pipeline>,
+    error: Option<String>,
+    ms: u128,
+}
+
+/// the pipeline worker: GLSL -> SPIR-V and the driver's pipeline build off the guest thread
+fn pipeline_worker(device: ash::Device, layout: vk::PipelineLayout, jobs: std::sync::mpsc::Receiver<Job>, done: std::sync::mpsc::Sender<Done>) {
+    for job in jobs {
+        let began = Instant::now();
+        let mut error = None;
+        let mut made = None;
+        let module = job.module.or_else(|| match shader::compile(&pica::vertex_glsl(&job.vs), naga::ShaderStage::Vertex) {
+            Ok(words) => {
+                made = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).ok() };
+                made
+            }
+            Err(e) => {
+                error = Some(format!("Vertex shader {:016x}: {e}", job.vs_key));
+                None
+            }
+        });
+        let pipeline = module.and_then(|vs| unsafe { make_pipeline(&device, layout, vs, job.fs, job.color_mask, job.blend) });
+        let result = Done { key: job.key, vs_key: job.vs_key, module: made, pipeline, error, ms: began.elapsed().as_millis() };
+        if done.send(result).is_err() {
+            break;
+        }
+    }
+}
+
+unsafe fn make_pipeline(device: &ash::Device, layout: vk::PipelineLayout, vs: vk::ShaderModule, fs: vk::ShaderModule, mask: u32, blend: Option<[u32; 6]>) -> Option<vk::Pipeline> {
+    {
         let main = c"main";
         let stages = [
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(main),
@@ -625,7 +890,6 @@ impl Vk {
         let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0).polygon_mode(vk::PolygonMode::FILL);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-        let mask = draw.raster.color_mask;
         let mut write = vk::ColorComponentFlags::empty();
         for (bit, flag) in [(1, vk::ColorComponentFlags::R), (2, vk::ColorComponentFlags::G), (4, vk::ColorComponentFlags::B), (8, vk::ColorComponentFlags::A)] {
             if mask & bit != 0 {
@@ -633,7 +897,7 @@ impl Vk {
             }
         }
         let mut attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(write);
-        if let Some([eq_rgb, eq_a, src_rgb, dst_rgb, src_a, dst_a]) = draw.raster.blend {
+        if let Some([eq_rgb, eq_a, src_rgb, dst_rgb, src_a, dst_a]) = blend {
             let op = |e: u32| vk::BlendOp::from_raw(e.min(4) as i32);
             let factor = |f: u32| vk::BlendFactor::from_raw(f.min(14) as i32);
             attachment = attachment
@@ -678,11 +942,13 @@ impl Vk {
             .depth_stencil_state(&depth)
             .color_blend_state(&blend)
             .dynamic_state(&dynamic)
-            .layout(self.layout)
+            .layout(layout)
             .push_next(&mut rendering);
-        self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).ok().map(|p| p[0])
+        device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).ok().map(|p| p[0])
     }
+}
 
+impl Vk {
     fn sampler(&mut self, texture: Option<&Texture>) -> vk::Sampler {
         let (mag, min, ws, wt) = texture.map_or((false, false, 0, 0), |t| (t.mag_linear, t.min_linear, t.wrap_s, t.wrap_t));
         let key = (mag as u32) | ((min as u32) << 1) | (ws << 4) | (wt << 8);
@@ -724,13 +990,13 @@ impl Vk {
                 self.table.forget(old);
             }
         }
-        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
         let image = make_image(&self.device, &self.memory_types, key.2, key.3, COLOR, usage, vk::ImageAspectFlags::COLOR)?;
         self.colors.insert(key, ColorImage { image, initialized: false, last_pass: self.passes });
         Ok(())
     }
 
-    unsafe fn run_pass(&mut self, guest: &dyn Guest, draws: &[Draw]) -> Result<(), String> {
+    unsafe fn run_pass(&mut self, guest: &dyn Guest, draws: &mut [Draw]) -> Result<(), String> {
         let pass_began = Instant::now();
         let target: Target = draws[0].target;
         let (w, h) = (target.width, target.height);
@@ -746,7 +1012,15 @@ impl Vk {
         }
         self.color_image(guest, key)?;
         // pipelines first (they may compile)
-        let pipelines: Vec<Option<vk::Pipeline>> = draws.iter().map(|d| self.pipeline(d)).collect();
+        let chosen: Vec<Option<(vk::Pipeline, bool)>> = draws.iter().map(|d| self.pipeline(d)).collect();
+        // 3DS-W5e: a draw whose own pipeline is still building runs its vertex program here
+        for (d, how) in draws.iter_mut().zip(&chosen) {
+            if how.is_some_and(|(_, cpu)| cpu) {
+                Self::cpu_vertices(d);
+            }
+        }
+        let pipelines: Vec<Option<vk::Pipeline>> = chosen.iter().map(|c| c.map(|(p, _)| p)).collect();
+        let draws: &[Draw] = draws;
         let samplers: Vec<[vk::Sampler; 3]> =
             draws.iter().map(|d| [0, 1, 2].map(|unit| self.sampler(d.textures[unit].as_ref()))).collect();
         // room in this batch: textures to upload, the colour upload, the data blocks, the sets
@@ -938,6 +1212,15 @@ impl Vk {
         device.cmd_begin_rendering(cmd, &rendering);
         let mut bound_pipeline = vk::Pipeline::null();
         let mut bound_set = vk::DescriptorSet::null();
+        // 3DS-W5e: dynamic state is set when it changes (most draws of a pass share it); each is
+        // set once at the pass's first draw
+        device.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
+        let mut last_viewport: Option<[u32; 4]> = None;
+        let mut last_scissor: Option<vk::Rect2D> = None;
+        let mut last_cull: Option<vk::CullModeFlags> = None;
+        let mut last_depth: Option<(bool, bool, Option<u32>)> = None;
+        let mut last_stencil: Option<Option<[u32; 7]>> = None;
+        let mut last_blend: Option<[u32; 4]> = None;
         for (i, d) in draws.iter().enumerate() {
             let (Some(pipeline), Some(offsets)) = (pipelines[i], offsets[i]) else { continue };
             if pipeline != bound_pipeline {
@@ -948,11 +1231,19 @@ impl Vk {
                 device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[sets[i]], &[]);
                 bound_set = sets[i];
             }
-            let push: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut push = [0u8; 16];
+            for (slot, v) in push.chunks_exact_mut(4).zip(offsets) {
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
             device.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &push);
             let r = &d.raster;
             let [vx, vy, vw, vh] = r.viewport;
-            device.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: vx, y: h as f32 - vy - vh, width: vw.max(1.0), height: vh.max(1.0), min_depth: 0.0, max_depth: 1.0 }]);
+            let viewport = vk::Viewport { x: vx, y: h as f32 - vy - vh, width: vw.max(1.0), height: vh.max(1.0), min_depth: 0.0, max_depth: 1.0 };
+            let viewport_bits = [viewport.x, viewport.y, viewport.width, viewport.height].map(f32::to_bits);
+            if last_viewport != Some(viewport_bits) {
+                device.cmd_set_viewport(cmd, 0, &[viewport]);
+                last_viewport = Some(viewport_bits);
+            }
             let scissor = match r.scissor {
                 Some([x0, y0, x1, y1]) => {
                     let (x1, y1) = (x1.min(w - 1), y1.min(h - 1));
@@ -961,9 +1252,14 @@ impl Vk {
                 }
                 None => area,
             };
-            device.cmd_set_scissor(cmd, 0, &[scissor]);
-            device.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
-            device.cmd_set_cull_mode(cmd, cull_mode(r.cull));
+            if last_scissor != Some(scissor) {
+                device.cmd_set_scissor(cmd, 0, &[scissor]);
+                last_scissor = Some(scissor);
+            }
+            if last_cull != Some(cull_mode(r.cull)) {
+                device.cmd_set_cull_mode(cmd, cull_mode(r.cull));
+                last_cull = Some(cull_mode(r.cull));
+            }
             let compare = |f: u32| match f & 7 {
                 0 => vk::CompareOp::NEVER,
                 1 => vk::CompareOp::ALWAYS,
@@ -975,11 +1271,17 @@ impl Vk {
                 _ => vk::CompareOp::GREATER_OR_EQUAL,
             };
             let depth_on = r.depth_test.is_some() || r.depth_write;
-            device.cmd_set_depth_test_enable(cmd, depth_on);
-            device.cmd_set_depth_write_enable(cmd, r.depth_write);
-            device.cmd_set_depth_compare_op(cmd, r.depth_test.map_or(vk::CompareOp::ALWAYS, compare));
+            if last_depth != Some((depth_on, r.depth_write, r.depth_test)) {
+                device.cmd_set_depth_test_enable(cmd, depth_on);
+                device.cmd_set_depth_write_enable(cmd, r.depth_write);
+                device.cmd_set_depth_compare_op(cmd, r.depth_test.map_or(vk::CompareOp::ALWAYS, compare));
+                last_depth = Some((depth_on, r.depth_write, r.depth_test));
+            }
             let face = vk::StencilFaceFlags::FRONT_AND_BACK;
+            let stencil_changed = last_stencil != Some(r.stencil);
+            last_stencil = Some(r.stencil);
             match r.stencil {
+                _ if !stencil_changed => {}
                 Some([func, reference, input, write, fail, zfail, zpass]) => {
                     let op = |o: u32| vk::StencilOp::from_raw(o.min(7) as i32);
                     device.cmd_set_stencil_test_enable(cmd, true);
@@ -996,7 +1298,11 @@ impl Vk {
                     device.cmd_set_stencil_reference(cmd, face, 0);
                 }
             }
-            device.cmd_set_blend_constants(cmd, &r.blend_color);
+            let blend_bits = r.blend_color.map(f32::to_bits);
+            if last_blend != Some(blend_bits) {
+                device.cmd_set_blend_constants(cmd, &r.blend_color);
+                last_blend = Some(blend_bits);
+            }
             device.cmd_draw(cmd, (d.vertices.len() / 16) as u32, 1, 0, 0);
             self.draws += 1;
         }
@@ -1107,6 +1413,12 @@ fn uniform_color(guest: &dyn Guest, key: resident::Key) -> Option<[f32; 4]> {
 
 impl Drop for Vk {
     fn drop(&mut self) {
+        // the worker finishes its job in hand; what it built is destroyed with the rest
+        self.jobs = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.poll_compiled();
         unsafe {
             let _ = self.device.device_wait_idle();
             for (_, d) in self.depths.drain() {
@@ -1139,11 +1451,55 @@ impl Drop for Vk {
             }
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);
+            self.device.destroy_pipeline(self.copy_pipeline, None);
+            self.device.destroy_pipeline_layout(self.copy_layout, None);
+            self.device.destroy_descriptor_set_layout(self.copy_set_layout, None);
+            self.device.destroy_sampler(self.copy_sampler, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// the GPU copy engine (`shader::transfer`): set layout (target image, sampler, output words),
+/// pipeline layout, compute pipeline (null if the shader does not build) and its nearest sampler
+unsafe fn copy_engine(device: &ash::Device) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline, vk::Sampler), String> {
+    let binding = |b: u32, ty: vk::DescriptorType| {
+        vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)
+    };
+    let bindings = [
+        binding(0, vk::DescriptorType::SAMPLED_IMAGE),
+        binding(1, vk::DescriptorType::SAMPLER),
+        binding(2, vk::DescriptorType::STORAGE_BUFFER),
+    ];
+    let set_layout = device
+        .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
+        .map_err(vkerr("copy set layout"))?;
+    let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(64)];
+    let set_layouts = [set_layout];
+    let layout = device
+        .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&ranges), None)
+        .map_err(vkerr("copy pipeline layout"))?;
+    let sampler = device
+        .create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST).min_filter(vk::Filter::NEAREST).max_lod(0.0), None)
+        .map_err(vkerr("copy sampler"))?;
+    let pipeline = match shader::compile(&shader::transfer::glsl(), naga::ShaderStage::Compute) {
+        Ok(words) => {
+            let module = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).map_err(vkerr("copy module"))?;
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            let made = device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+            device.destroy_shader_module(module, None);
+            made.map_err(|(_, e)| format!("copy pipeline: {e}"))?[0]
+        }
+        // the CPU path stays for every transfer; the ledger names why
+        Err(e) => {
+            eprintln!("gpu3ds: copy shader: {e}");
+            vk::Pipeline::null()
+        }
+    };
+    Ok((set_layout, layout, pipeline, sampler))
 }
 
 fn memory_type(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

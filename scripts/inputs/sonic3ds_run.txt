@@ -1,18 +1,60 @@
-# Sonic Generations (3DS), Green Hill ACT 1: run right (circle pad), jump (A), stop, spin dash (hold Down,
-# press A three times, release Down), boost right (Y), run on. Switch bits as the 3DS front end maps them.
+# Sonic Generations (3DS), Green Hill ACT 1. Switch bits as the 3DS front end maps them.
+# 3DS-W5e: a route that does not depend on the frame rate. The replay is wall-clock and the title's
+# clock runs per rendered frame (0.5 game s per wall s at 18 FPS, 0.84 at 29 FPS), so where Sonic is
+# at a given second moves with the FPS (D21: with no rings he ran into the first Motobug in every
+# run after W5d's speed-up). So every move is an attack, and the run ends where it began:
+# - a spin dash first (rolling destroys the first Motobug wherever it walks),
+# - running right with a jump / homing attack every 0.8 s to 10 s,
+# - then holding left more than twice as long (jumps, a boost 13-16 s) back over the stretch just
+#   cleared, to the wall at the act's start, where Sonic stood 100 s unharmed in every run.
+# Running on instead (20261128-181935, -182847) met a Crabmeat and spikes, a life lost in each.
 # ms buttons(hex: A=1 B=2 X=4 Y=8 Down=8000) lx ly rx ry
-0 0 32767 0 0 0
-3000 1 32767 0 0 0
-3300 0 32767 0 0 0
-6000 0 0 0 0 0
-6500 8000 0 0 0 0
-7000 8001 0 0 0 0
-7200 8000 0 0 0 0
-7500 8001 0 0 0 0
-7700 8000 0 0 0 0
-8000 8001 0 0 0 0
-8200 8000 0 0 0 0
-8800 0 0 0 0 0
-11000 8 32767 0 0 0
-14000 0 32767 0 0 0
-16000 0 0 0 0 0
+0 0 0 0 0 0
+500 8000 0 0 0 0
+800 8001 0 0 0 0
+1000 8000 0 0 0 0
+1300 8001 0 0 0 0
+1500 8000 0 0 0 0
+1800 8001 0 0 0 0
+2000 8000 0 0 0 0
+2300 0 0 0 0 0
+4500 0 32767 0 0 0
+5000 1 32767 0 0 0
+5200 0 32767 0 0 0
+5800 1 32767 0 0 0
+6000 0 32767 0 0 0
+6600 1 32767 0 0 0
+6800 0 32767 0 0 0
+7400 1 32767 0 0 0
+7600 0 32767 0 0 0
+8200 1 32767 0 0 0
+8400 0 32767 0 0 0
+9000 1 32767 0 0 0
+9200 0 32767 0 0 0
+10000 0 -32767 0 0 0
+10600 1 -32767 0 0 0
+10800 0 -32767 0 0 0
+11400 1 -32767 0 0 0
+11600 0 -32767 0 0 0
+12200 1 -32767 0 0 0
+12400 0 -32767 0 0 0
+13000 8 -32767 0 0 0
+16000 0 -32767 0 0 0
+16600 1 -32767 0 0 0
+16800 0 -32767 0 0 0
+17400 1 -32767 0 0 0
+17600 0 -32767 0 0 0
+18200 1 -32767 0 0 0
+18400 0 -32767 0 0 0
+19000 1 -32767 0 0 0
+19200 0 -32767 0 0 0
+19800 1 -32767 0 0 0
+20000 0 -32767 0 0 0
+20600 1 -32767 0 0 0
+20800 0 -32767 0 0 0
+21400 1 -32767 0 0 0
+21600 0 -32767 0 0 0
+22200 1 -32767 0 0 0
+22400 0 -32767 0 0 0
+23000 0 -32767 0 0 0
+24000 0 0 0 0 0

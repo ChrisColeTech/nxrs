@@ -232,6 +232,29 @@ fn control_flow_and_every_alu_opcode_compile() {
 }
 
 #[test]
+fn the_stand_in_routes_cpu_outputs_like_the_program() {
+    // 3DS-W5e (D6): while a switch-form program's pipeline builds on the worker, its vertices run
+    // on the CPU and the precomputed form only routes the output registers. Same routing text as
+    // the program's own form, no program code, and it compiles.
+    let back = key(vec![mov(0, 0), (0x2D << 26) | (0 << 10), END]);
+    assert!(pica::structured(&back).is_none(), "the worker path is for switch-form programs");
+    let stand_in = pica::precomputed_glsl(&back);
+    let own = pica::switch_glsl(&back);
+    let routing = |s: &str| s[s.find("float sem[24]").unwrap()..].to_owned();
+    assert_eq!(routing(&stand_in), routing(&own));
+    assert!(!stand_in.contains("switch (pc)") && stand_in.contains("o[i] = data[pc_.vbase"));
+    gpu3ds::shader::compile(&stand_in, naga::ShaderStage::Vertex).unwrap_or_else(|e| panic!("{e}\n{stand_in}"));
+    // the CPU run gives the output registers the stand-in reads: o0 = v0
+    let k = key(vec![mov(0, 0), mov(1, 1), END]);
+    let unit = gpu3ds::shader::interp::Unit { code: &k.code, desc: &k.desc, entry: 0, uniforms: &[] };
+    let mut inputs = [[0.0f32; 4]; 16];
+    inputs[0] = [0.5, -0.25, 0.75, 1.0];
+    inputs[1] = [0.1, 0.2, 0.3, 0.4];
+    let o = gpu3ds::shader::interp::run(&unit, &inputs, None);
+    assert_eq!((o[0], o[1]), (inputs[0], inputs[1]));
+}
+
+#[test]
 fn a_program_that_does_not_nest_keeps_the_switch() {
     // a backward JMPU (a hand-written loop) and a BREAK outside any loop do not nest
     let back = key(vec![mov(0, 0), (0x2D << 26) | (0 << 10), END]);

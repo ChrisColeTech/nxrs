@@ -581,6 +581,22 @@ pub fn switch_glsl(key: &VsKey) -> String {
     out
 }
 
+/// the precomputed form (3DS-W5e): the vertex program already ran on the CPU (`interp::run`, the
+/// same semantics) and each vertex's 16 slots hold its output registers; only the routing to the
+/// semantics is left. Small and the same for every program with this output map, so it compiles
+/// in milliseconds while the program's own pipeline builds on the worker.
+pub fn precomputed_glsl(key: &VsKey) -> String {
+    let mut out = header();
+    out.push_str(
+        "void main() {
+    vec4 o[16];
+    for (int i = 0; i < 16; i++) { o[i] = data[pc_.vbase + uint(gl_VertexIndex) * 16u + uint(i)]; }
+",
+    );
+    routes(&mut out, key);
+    out
+}
+
 /// the end of `main`: the output registers routed to their semantics and the varyings
 fn routes(out: &mut String, key: &VsKey) {
     out.push_str("    float sem[24]; for (int i = 0; i < 24; i++) { sem[i] = 0.0; }\n    sem[3] = 1.0;\n");
