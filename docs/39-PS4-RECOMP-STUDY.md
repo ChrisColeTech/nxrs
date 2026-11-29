@@ -688,12 +688,20 @@ After these, both reach the same next milestone: X4, the rewritten game running 
      - a PS4 folder → `sce_sys/param.sfo`;
      - a PS5 folder → `sce_sys/param.json` + `icon0.png`, with the dump tool's `app0` / `source` / `sce_sys`
        layout found by its files, not by name order;
-     - PS5 `.pkg` (`\x7FFIH`): detected and named, read in a later slice.
+     - PS5 `.pkg` (`\x7FFIH`) → its embedded `\x7FCNT` container → `param.json`, icon0. The FIH header's u64 at
+       0x58 is the container's offset, and byte 0x05 is 0x80 for retail and 0x00 for development
+       (`R/crates/ps5pkg/src/pkg.rs` header notes). On the owner's GTA VI package [V, header read]: byte 0x05 =
+       0x00, the container at 0x32_4B88_0000 starts `\x7FCNT`, content ID `EP1004-PPSA38500_00-GRANDTHEFTAUTO00`.
+       The **same CNT entry-table reader serves both consoles' packages**. Only the outer header differs.
 
      Nothing in `front` or `build` names a console. They take a `Game`.
-- **Verified by**: `info` on the Senran Kagura package (PS4) and on the GTA VI folder (PS5) both printing title,
-  id and version, and both opening the window with their icon. The PS5 folder needs no package or decryption
-  work, so this costs little and proves the neutral interface with a real game of each console.
+- **Verified by**: `info` on the owner's three inputs:
+  - the Senran Kagura `.pkg` (PS4);
+  - the GTA VI `.pkg` (PS5);
+  - the GTA VI folder (PS5).
+
+  Each prints title, id and version and opens the window with its icon. This proves the neutral interface with
+  both consoles' packages and a folder.
 - **Does not build**: PFS decryption or extraction, `eboot.bin`, any guest code, any GPU work.
 - **Proves**: the repo stands on its own, the ported front end works outside nxrs, and the owner's package is a
   readable fake package.
