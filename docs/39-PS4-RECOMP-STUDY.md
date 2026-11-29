@@ -11,6 +11,24 @@ into `D:\Projects\PS4Recomp`; `S/...` are shadPS4 `main` as of 2026-11-29 (read 
 into this repo. (wxrs is not a precedent: the owner says it has since been migrated into nxrs, so a separate app is
 judged on its own merits in §6.)
 
+## 0. Where the decisions stand (read this first; updated 2026-11-29)
+
+This document grew through a conversation with the owner. Several early sections describe options that were later
+set aside. They are kept as the record, and this table says what holds now:
+
+| Question | Now | Superseded text |
+|---|---|---|
+| Inside nxrs or separate | **A separate project, psxrs**, porting pieces from nxrs (§6.2) | §1's first recommendation, §6.1 layout, §7 PS4-W0..W7 waves (nxrs-internal) |
+| Fork or clean | **A clean implementation**; rps5e, AnyPS5, PS4Recomp, shadPS4 and pkg-to-anyps5 are references (§6.2) | §6.2 "Option B" (fork) |
+| CPU path | Native x86-64 with build-time rewriting, **relinked into a Windows PE as AnyPS5 does** (§2.11), with rps5e's run-time pieces | §5.1's "image.bin mapped at run time" mechanics |
+| Consoles | **Both from day one**; PS4 first for the GPU, PS5 alongside where it costs little (§6.2, Q9) | "PS5 as a second target" |
+| Shaders | Our own GCN/RDNA → SPIR-V with a per-generation decoder into one IR, AnyPS5's design (§2.11) | §5.2's link-or-port of shadPS4's recompiler (kept as sizing data) |
+| First slices | P1-P4 package slices (§2.10), then X2-X10 (§6.2) | — |
+| Owner's inputs | Senran Kagura `.pkg` (PS4 fake package [I]); GTA VI folder and `.pkg` (PS5) (§9) | — |
+
+Open: Q4 (data in place or copied), Q5 (gameplay title), Q6 (running reference tools), Q7 (Web disabled), Q8
+(naming), Q10 (why psxrs over AnyPS5, and the relink model), and the gaps in §11.
+
 ## 1. Summary
 
 - **PS4Recomp** is an ahead-of-time recompiler from PS4 x86-64 ELF to **macOS on Apple Silicon**: x86-64 is lifted
@@ -925,7 +943,7 @@ CI, and one later launcher wave. It gains:
 - a free licence choice;
 - a repo sized to what has been proven so far.
 
-## 7. Waves
+## 7. Waves (for the nxrs-internal option; superseded by §2.10 P1-P4 and §6.2 X0-X10, see §0)
 
 Each wave proves one thing, has a wave doc before code (docs/31), seconds-fast unit tests in its crates, and evidence
 under `build/PS4/`. Sizes are in waves of the repo's usual size.
@@ -1067,3 +1085,61 @@ document rests on it.)
 reservation, short-site handling, sysv64 bridging, exceptions, stack), the wave sizes, the repo-size and build-time
 estimates, the licences of Mesa, addrlib and minimp3, the encrypted-SELF behaviour, and the claim that PS4 title
 code rarely issues raw syscalls beyond #67's census. No build of ours and no build or run of PS4Recomp was done.
+
+## 11. Gaps: what this study has not covered or settled (2026-11-29)
+
+**The plan itself**
+- **This document lives in nxrs, but psxrs is a separate project.** psxrs needs its own plan doc, AGENTS.md,
+  architecture and style guide, and delegation protocol (adapted from nxrs's `docs/31`), plus a ledger. §0 and
+  §6.2 are the seed. Sections 6.1, 7 and parts of 3.2, 5.1 and 8 describe the superseded nxrs-internal option.
+- **psxrs's own licence** is undecided. It matters for what it may later take as code (Q10).
+- **The repo, toolchain and CI are unspecified**: MSVC or gnullvm (nxrs ships both; rps5e and AnyPS5 use MinGW on
+  Windows), Rust edition, Windows-only CI or Linux as well.
+- **The relink model needs its own slice.** AnyPS5 writes a PE whose imports the OS loader binds by NID to one
+  DLL per library. psxrs must choose between one DLL per Sce library (AnyPS5) and one engine library (nxrs's
+  `nxfront.lib` shape). That is not decided.
+
+**CPU and runtime**
+- **The full list of AMD-only instructions to lower is not compiled.** It goes beyond SSE4a: MONITORX/MWAITX,
+  CLZERO, RDPRU, and the PS5's Zen 2 extensions. The lists in AnyPS5's `--to-intel` (`A/docs/user/USAGE.md:190`)
+  and rps5e's `x64emu` are the references. This machine's Core Ultra 9 285K is the host to check against.
+- **Code a title generates at run time** cannot be lowered at build time (AnyPS5 says so). A run-time fallback,
+  rps5e's SIGILL emulation, is still needed for the rare case.
+- **C++ exceptions and unwinding** through guest frames on Windows: AnyPS5 reads exception tables, and
+  PS4Recomp's Silksong was blocked on this. Not studied.
+- **Memory**: the PS5 has 16 GB, and Windows charges committed memory up front (rps5e's 13.5 GiB pagefile-backed
+  section). The PS4 and PS5 address layouts on Windows are unprobed.
+
+**Formats and data**
+- **The PS4 fake-package PFS decryption** (P4) has no format study yet. rps5e's `ps5pkg/crypto.rs` is the
+  reference and was not read.
+- **PS4 and PS5 updates (patches) and DLC** are not covered. pkg-to-anyps5 says delta updates and DLC are
+  unsupported. The launcher's Updates and DLC windows would show their empty state.
+- **Game-file compression on PS5** (Kraken inside the game's own files, AMPR/APR I/O command buffers) is separate
+  from package Kraken. AnyPS5's `libkernel/Apr` is the reference.
+- **Saves, trophies, user and online**: save-data layout per console, trophies (PS5 `trophy2/` is in the owner's
+  folder), user service, and PSN (none; shadNet exists for PS4). Not discussed.
+
+**Graphics and media**
+- **NVIDIA-only hardware.** Both references ask for Vulkan features (rps5e: Vulkan 1.3 +
+  `VK_KHR_fragment_shader_barycentric`). The RTX 5090 has them [I]. AnyPS5 notes NVIDIA's Windows driver reads
+  host-imported memory slowly and copies instead (`ARCHITECTURE.md:166`). The shader hardware oracle needs an AMD
+  GPU this machine lacks.
+- **Movies and audio formats**: AvPlayer H.264/HEVC (nxrs `os::media` has H.264; HEVC is not checked), Bink (PS5
+  titles, an MPL/commercial question), ATRAC9 (LibAtrac9, MIT), Opus and Vorbis.
+- **PS4 Pro / PS5 performance modes** (Neo mode, `sceKernelIsNeoMode`) and which mode psxrs reports. Not decided.
+
+**Product**
+- **Launcher integration details**:
+  - title IDs that are `CUSA…`/`PPSA…`, not 16 hex digits;
+  - cards from `icon0.png`;
+  - saves kept on Remove;
+  - Web shown as disabled;
+  - how `psxrs-build` is found (a second engine path).
+
+  These are sketched in §6.2 X10, not specified.
+- **The harness**: a `play.py` port with PS button names (Cross, Circle, Options, touchpad) and route checks.
+- **Disk space**: the GTA VI folder is about 541 GB, and a full extraction needs the unpacked size free (§2.10).
+  Reading in place avoids copies.
+- **Machine rules carried over from nxrs**: GPU 1 for test runs, one heavy run at a time, kill by PID, no
+  throwaway builds of games. They are not yet written for psxrs.
