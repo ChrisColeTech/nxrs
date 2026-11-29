@@ -660,7 +660,15 @@ recompiler, psxrs is the GPL-2 work and nxrs stays MIT and binary-only.
 
 X3 can run beside X1-X2 because it needs no game. Its timing replaces the shader guess in §5.2.
 
-**Option B: start psxrs from rps5e (§2.9) instead of from scratch.**
+**Owner decision (2026-11-29): psxrs is a clean implementation, not a fork of rps5e.** rps5e, PS4Recomp and shadPS4
+are reference designs to read: what the console does, and how each problem was solved. psxrs's code is written new,
+in its own crates, with the nxrs pieces ported in. rps5e is the main reference for the CPU and runtime (native
+execution, the Windows TLS trampolines, the red-zone copy, SIGILL emulation, import stubs). It is also the
+reference for the PS5's AGC, PM4 and RDNA2 shaders, which makes PS5 a possible second psxrs target after PS4.
+PS4Recomp and shadPS4 are the references for GNM, GCN and the PS4 libraries. The fork option below is kept only as
+the record of what was weighed.
+
+**Option B (not taken): start psxrs from rps5e (§2.9) instead of from scratch.**
 - **Gained at once**: PS5 titles at rps5e's state, and its Rust runtime for native execution on Windows: TLS
   trampolines, the red-zone fix, SIGILL emulation, import stubs, thread model. Also its HLE kernel, libc, pad, audio
   and saves, its PM4 interpreter, and an RDNA2 → SPIR-V shader stack on `ash`.
@@ -764,9 +772,8 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
 - **Q6.** May a later wave build and run PS4Recomp's Go analyzer (`ps4-recomp analyze`; pure Go, does not run the
   game) on the owner's dump to cross-check W1's counts? This study did not run it.
 - **Q7.** Web stays disabled for PS4 titles, shown in the Play/Build chooser with its reason. Is that agreed?
-- **Q9. Should psxrs start from rps5e** (option B in §6.2: PS5 now, PS4 graphics added, GPL-2.0-only, an emulator
-  that loads at run time) **or from scratch** with pieces ported from nxrs? If rps5e: track upstream as a fork, or
-  diverge? And should the first test be its current Windows build on the owner's PS5 dump?
+- **Q9. Answered (owner, 2026-11-29): a clean implementation**, with rps5e, PS4Recomp and shadPS4 as references.
+  Still open: is PS5 a planned second target (rps5e as its reference), or PS4 only for now?
 - **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
 
 ## 10. What was verified and what was inferred
