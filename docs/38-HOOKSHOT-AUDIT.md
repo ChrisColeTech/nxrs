@@ -255,6 +255,14 @@ The ranking weighs the expected effect on O1 first (the owner's goal, open), the
 
 ### H-07 (enhancement, lower gain than it looks): soft write marks instead of `GetWriteWatch`
 
+> **Not safe in nxrs: host writes** (HOOKSHOT-EXEC, 2026-11-28; dropped by the lead). Guest addresses are host
+> addresses here, and ~200 sites in `src/os`, `src/runtime` and `src/graphics` write guest memory directly (file reads
+> into game buffers, services, codecs, cheats). Lifted-store marks would not see those writes; Hookshot marks its own
+> host writes by hand (`hos_mark_written`), and nxrs has no such audit. A missed host write is stale data on the GPU.
+> nxrs already has the safe equivalent: sealed pools and chunk tracking (`vk/seal.rs`) catch a first write, guest or
+> host, by a page fault. The scan cost that remained went to that mechanism instead (WB-CHUNKS,
+> `docs/waves/HOOKSHOT-EXEC.md`). Do not re-chase.
+
 - **Hookshot (verified):**
   - Every lifted store also stores a mark byte for its 4 KB page. With `A64_MARK_BITMAP` (default) it does so only
     when a per-page "GPU page" bit is set (`nx2/rtgen.py:55-80`; `nx2/build.py:1188-1195`). Host-side writes mark

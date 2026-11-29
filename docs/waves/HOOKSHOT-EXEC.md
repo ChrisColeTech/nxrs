@@ -232,3 +232,44 @@ latency of submission -> replay -> GPU -> fence, not on the replay thread's thro
 first draw. The game registers them seconds before. Their storage read, deswizzle and pack lookup could run on a worker
 thread at registration and be checked against the storage's page hashes at first use, as `decode_unlocked` does. The
 fence latency is a separate, larger item.
+
+### 3. SOFT-MARKS (H-07): dropped, not safe in nxrs
+
+Lifted-store marks see only the translated game's stores. Guest addresses are host addresses here, and ~200 sites in
+`src/os`, `src/runtime` and `src/graphics` write guest memory directly: file reads into game buffers (streamed texture
+data into GPU pools among them), services, codecs, cheats. The OS write watch catches those today. Marks would miss
+them unless each one were marked by hand, as Hookshot's own host does (`hos_mark_written`). A missed one is stale data
+on the GPU. nxrs already has the safe equivalent: sealed pools and chunk tracking (`vk/seal.rs`) catch the first write,
+guest or host, by a page fault. Dropped by the lead; docs/38 H-07 is marked so.
+
+### 4. WB-CHUNKS: write-back pools under chunk tracking, and the per-pool pass split (plan, written first)
+
+What the OoT walk's pools line says (`185417-hx-v1b-walk`): write-watch scan 3.1-3.5 ms a frame and per-pool pass
+3.0-3.2 ms. What the scans still walk: 665 tracked pools' open chunks (269 MB) and **69 write-back pools (503 MB)**,
+about 2 scans a frame. A landing unseals its pool whole (`mem.rs` `apply_writebacks`: `seal::remove`, `tracked =
+false`), and `seal_eligible` refuses a pool with a landing in the last `quiet` frames. So a pool the GPU writes ~1.5 MB
+of a frame is walked whole, every scan.
+
+1. **The change** (`NXGFX_WB_CHUNKS`, default on).
+   - A landing into a tracked pool opens only the chunks it writes (`seal::host_write` over its range, before its
+     bytes land) instead of unsealing the pool. The pool stays tracked; the landing's own stores are reset from the write
+     watch as now, so they are no CPU write. Its chunks close again when quiet (`close_quiet`).
+   - With chunk tracking, `seal_eligible` lets a pool with landings be armed.
+   - **Lazy write-back's held pages:** they are kept out of every chunk this mechanism protects or opens.
+     - A pool holding pages held on the device is not armed while it holds any.
+     - A held page's protection stays lazy's: arming never protects a range lazy holds, and opening a chunk never
+       unprotects one.
+   - Expected files: `vk/mem.rs` (`apply_writebacks`, `seal_eligible`, `seal_some`), `vk/seal.rs` (chunk opening that
+     skips held pages if needed), `vk/lazy.rs` (a query), tests in `mem.rs` / `seal.rs`, `docs/env_switches.tsv`.
+2. **Tests:**
+   - a landing opens only its chunks;
+   - a host write into a write-back pool is caught by the fault;
+   - lazy write-back's held pages stay protected.
+3. **Per-pool pass split** (diagnosis): its parts timed in the pools line (`land_first`'s fence waits, `prehash`, the
+   staged uploads, the `Vec` growth, the per-pool loop), then cut the largest if it is ours to cut.
+4. **Verify:**
+   - `--faults` runs of `oot-saved` and `oot-saved-walk` (GPU 1), against group 1's baseline pools line (scanned
+     bytes, scan ms, per-pool ms) and FPS;
+   - an MKW regression (`mkw`, GPU 0).
+
+Disproof: the scanned bytes and scan ms don't fall, or a fault capture or a sheet shows stale or white data.
