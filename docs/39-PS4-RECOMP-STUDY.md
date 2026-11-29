@@ -182,6 +182,14 @@ No FPS table exists. The FPS above come from issues [V]. `docs/render-performanc
   - **shadPS4's shader recompiler**, which is C++ with a C API (PS4Recomp's `3rdparty/gcn-recompiler`); and
   - **PS4Recomp's C runtime files** (the HLE modules), less so, since they are written around its macOS bridge.
 
+  "Unchanged" means compiled as C++ and called from Rust through its C API (FFI), the way we already link
+  dynarmic's C++ in the oracle (`src/oracle/build.rs:28-30`, `cc::Build::new().cpp(true)`) and opus, vpx and dav1d
+  in `os` (`src/os/third_party`, `src/os/build.rs:96-97`). A `build.rs` compiles the library with clang into a
+  static library. Rust declares its few `extern "C"` functions (`gcn_compile`, `gcn_shader_spirv`, …) and links it.
+  The shader comes back as SPIR-V words that our Vulkan code uses. PS4Recomp already cut it out of shadPS4's tree
+  into a standalone library with a C API. We would set it to a Vulkan profile instead of its Metal one; its sources
+  stay as they are.
+
   The licence only matters for those two. There is one other case, a line-by-line port. Copyright covers the code
   someone wrote, not the facts it contains.
   - **Facts, free to use:** what a PS4 function must do and return, struct layouts, register offsets, packet
