@@ -179,6 +179,72 @@ fn the_frame_clock_writes_the_interrupt_queue_only_on_the_core() {
     assert_eq!(process.memory.read8(SHARED_AT + 1), 2, "the VBlanks land once it is free");
 }
 
+/// 3DS-W5f (D4): with the GX thread the trigger only takes the queued commands; they run on that
+/// thread, beside the guest, and their interrupts land when each is done, in order, written only
+/// while the GX thread holds the core
+#[test]
+fn the_gx_thread_runs_the_queue_and_raises_the_interrupts_when_done() {
+    let host = Host::new(staged("gsp-gx"), Vec::new());
+    let process: &'static runtime3ds::Process3ds = Box::leak(process());
+    let register = request(gsp::REGISTER_INTERRUPT_RELAY_QUEUE, vec![1], vec![0, process.create_event(0)]);
+    let reply = gsp::command(&host, process, TLS, &register);
+    assert!(host.map_block(process, reply.words[3], SHARED_AT));
+    host.attach_process(process);
+    host.start_gx();
+    let memory = &process.memory;
+    let queue = SHARED_AT + gsp::COMMAND_QUEUE;
+    memory.write_bytes(HEAP, b"gx!!");
+    for (i, word) in [0, HEAP, HEAP + 0x100, 4].iter().enumerate() {
+        memory.write32(queue + 0x20 + 4 * i as u32, *word);
+    }
+    for (i, word) in [2, HEAP + 0x200, 0x5566_7788, HEAP + 0x208, 0, 0, 0, 0x201].iter().enumerate() {
+        memory.write32(queue + 0x40 + 4 * i as u32, *word);
+    }
+    memory.write8(queue + 1, 2);
+    // the calling guest thread holds the core through the trigger
+    process.core.acquire(0x30);
+    gsp::command(&host, process, TLS, &request(gsp::TRIGGER_CMD_REQ_QUEUE, vec![], vec![]));
+    assert_eq!(memory.read8(queue + 1), 0, "the queue is taken at the trigger");
+    let until = |done: &dyn Fn() -> bool| {
+        let began = std::time::Instant::now();
+        while !done() && began.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        done()
+    };
+    let copied = || {
+        let mut out = [0u8; 4];
+        memory.read_bytes(HEAP + 0x100, &mut out);
+        &out == b"gx!!"
+    };
+    assert!(until(&copied), "the DMA ran on the GX thread while the guest held the core");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(memory.read8(SHARED_AT + 1), 0, "no interrupt written while a guest thread holds the core");
+    process.core.release();
+    assert!(until(&|| memory.read8(SHARED_AT + 1) == 2), "the interrupts land once the core is free");
+    assert_eq!(memory.read32(HEAP + 0x204), 0x5566_7788, "the fill ran after the DMA");
+    assert_eq!(memory.read8(SHARED_AT + 0xC), gsp::IRQ_DMA);
+    assert_eq!(memory.read8(SHARED_AT + 0xD), gsp::IRQ_PSC0);
+}
+
+/// 3DS-W5f: a command list the GX thread runs later reads the bytes taken at the trigger; the
+/// rest of guest memory reads as it is
+#[test]
+fn a_taken_command_list_overlays_only_its_own_range() {
+    let process = process();
+    let taken = gsp::Taken { phys: gsp::Phys(&process.memory), start: 0x1000, bytes: &[1, 2, 3, 4] };
+    let mut out = [9u8; 8];
+    gpu3ds::Guest::read(&taken, 0xFFE, &mut out);
+    assert_eq!(out, [0, 0, 1, 2, 3, 4, 0, 0], "unbacked memory reads 0, the list its taken bytes");
+    let mut inside = [0u8; 2];
+    gpu3ds::Guest::read(&taken, 0x1001, &mut inside);
+    assert_eq!(inside, [2, 3]);
+    // a process-command-list command takes its list; other commands take nothing
+    assert_eq!(gsp::take_list(&process, &[1, 0x1000, 16, 0, 0, 0, 0, 0]).map(|b| b.len()), Some(16));
+    assert_eq!(gsp::take_list(&process, &[3, 0x1000, 16, 0, 0, 0, 0, 0]), None);
+    assert_eq!(gsp::take_list(&process, &[1, 0x1000, 0, 0, 0, 0, 0, 0]), None, "an empty list");
+}
+
 #[test]
 fn dsp_converts_dram_addresses_and_answers_the_audio_pipe() {
     let host = Host::new(staged("dsp"), Vec::new());
