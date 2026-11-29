@@ -3271,6 +3271,8 @@ fn present_now(
     let frame = present_frame(t, crop, origin_ll, true);
     // images made again for slots naming released textures, released once they had their frames (MKW-RENDER)
     g.sweep_remade(frame);
+    // (MEM6) released pool images a shader read since: made again for the next submission
+    super::poolreads::frame(g);
     let mut st = g.q.sub.lock().unwrap();
     take_recycled(g, &mut st);
     present_locked(g, &mut st, qserial, origin_ll, t, crop, frame, due, due.is_some())

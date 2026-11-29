@@ -30,6 +30,7 @@ const OP_SELECTION_MERGE: u32 = 247;
 const OP_LABEL: u32 = 248;
 const OP_BRANCH: u32 = 249;
 const OP_BRANCH_CONDITIONAL: u32 = 250;
+const OP_ATOMIC_IADD: u32 = 234;
 const OP_ACCESS_CHAIN: u32 = 65;
 const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
 const OP_DECORATE: u32 = 71;
@@ -47,10 +48,24 @@ const SC_PSB: u32 = 5349;
 const MEM_ALIGNED: u32 = 2;
 const EXT_PSB: &str = "SPV_KHR_physical_storage_buffer";
 
-/// `NXGFX_POOL_READS=1`.
+/// `NXGFX_POOL_READS=1`, or the release on (it needs the marks).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NXGFX_POOL_READS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("NXGFX_POOL_READS").as_deref() == Ok("1") || release_on())
+}
+
+/// (MEM6) `NXGFX_POOL_RELEASE=1`: images no shader read through the pool for `NXGFX_POOL_RELEASE_S` seconds (60) go
+/// (`release_period`); a read of one makes it again (`frame`).
+pub fn release_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_POOL_RELEASE").as_deref() == Ok("1"))
+}
+
+fn idle_frames() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("NXGFX_POOL_RELEASE_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(60) * 60
+    })
 }
 
 fn ins(op: u32, ops: &[u32]) -> Vec<u32> {
@@ -163,6 +178,11 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
     decls.extend(ins(OP_CONSTANT, &[ulong, ctwo, 2, 0]));
     decls.extend(ins(OP_CONSTANT, &[uint, cone, 1]));
     decls.extend(ins(OP_CONSTANT, &[uint, czero, 0]));
+    // the word after the IDs counts the marks made (a store into a word that was 0): the host reads that one word a
+    // frame to know whether to look at the released IDs' words
+    let count_at = addr + ids * 4;
+    let ccount = new_id();
+    decls.extend(ins(OP_CONSTANT, &[ulong, ccount, count_at as u32, (count_at >> 32) as u32]));
     // a block split by a mark: its original label -> the label of its last part (its successors' OpPhi name it)
     let mut renamed: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
 
@@ -216,6 +236,10 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
                 out.extend(ins(OP_BRANCH_CONDITIONAL, &[zero, then, merge]));
                 out.extend(ins(OP_LABEL, &[then]));
                 out.extend(ins(OP_STORE, &[p, cone, MEM_ALIGNED, 4]));
+                // the count (device scope, no ordering: the host reads it after the submission completed)
+                let (pc, r) = (new_id(), new_id());
+                out.extend(ins(OP_CONVERT_U_TO_PTR, &[ptr, pc, ccount]));
+                out.extend(ins(OP_ATOMIC_IADD, &[uint, r, pc, cone, czero, cone]));
                 out.extend(ins(OP_BRANCH, &[merge]));
                 out.extend(ins(OP_LABEL, &[merge]));
                 renamed.insert(c.1, merge);
@@ -267,9 +291,10 @@ fn bitmap() -> Option<(u64, u64)> {
         let ids = (g.layout.tex_cap as u64).next_power_of_two();
         // device-local and host-visible (ReBAR): every pixel's store stays in video memory. In system memory
         // (GpuToCpu) each went over PCIe and the house ran at 3.4 FPS (GPU 270 ms a frame; `m5-reads-saved`)
-        match g.buffer(ids * 4, ash::vk::BufferUsageFlags::STORAGE_BUFFER, gpu_allocator::MemoryLocation::CpuToGpu, "pool reads") {
+        // the IDs' words and the count after them (`instrument`)
+        match g.buffer(ids * 4 + 4, ash::vk::BufferUsageFlags::STORAGE_BUFFER, gpu_allocator::MemoryLocation::CpuToGpu, "pool reads") {
             Ok(buf) if buf.addr != 0 && !buf.ptr.is_null() => {
-                unsafe { core::ptr::write_bytes(buf.ptr, 0, (ids * 4) as usize) };
+                unsafe { core::ptr::write_bytes(buf.ptr, 0, (ids * 4 + 4) as usize) };
                 crate::vklog!("pool reads: shaders that index the texture pool mark the IDs they read ({ids} IDs; NXGFX_POOL_READS)");
                 *b = Some(Bitmap { buf, ids });
             }
@@ -298,6 +323,147 @@ pub fn module(words: &[u32]) -> Option<Vec<u32>> {
     Some(w)
 }
 
+/// (MEM6) What the release keeps: when each ID was last read (frame), when it was first seen naming its serial, and
+/// the released IDs with their registrations.
+#[derive(Default)]
+struct Rel {
+    last_read: std::collections::HashMap<i32, u64>,
+    first_seen: std::collections::HashMap<i32, (u64, u64)>,
+    released: std::collections::HashMap<i32, (crate::nvn::obj::tex_t, Option<crate::nvn::obj::view_t>, u64)>,
+    count_seen: u32,
+    load: bool,
+    n_released: u64,
+    bytes_released: u64,
+    n_reread: u64,
+    n_restored: u64,
+}
+static REL: Mutex<Option<Rel>> = Mutex::new(None);
+
+/// A shader indexing the pool made `n` waiting images at once (`image::materialize_all`): a scene's load. Every
+/// released image comes back at the next frame, so a texture's first use after a load never finds it gone.
+pub fn note_load(n: usize) {
+    if release_on() && n >= 256 {
+        REL.lock().unwrap().get_or_insert_with(Rel::default).load = true;
+    }
+}
+
+/// Whether ID `id`, first seen at `first` and last read at `last` (if ever), has gone unread `idle` frames at `now`.
+fn idle(now: u64, first: u64, last: Option<u64>, idle: u64) -> bool {
+    now.saturating_sub(last.unwrap_or(0).max(first)) >= idle
+}
+
+/// Once a frame (a present): released IDs a shader read since are made again for the next submission (their slots
+/// named the zero stand-in for the submissions that read them), found by the mark count moving; after a load, every
+/// released one.
+pub fn frame(g: &super::Gpu) {
+    if !release_on() {
+        return;
+    }
+    let todo: Vec<(i32, crate::nvn::obj::tex_t, Option<crate::nvn::obj::view_t>, u64)> = {
+        let mut r = REL.lock().unwrap();
+        let Some(r) = r.as_mut() else { return };
+        if r.released.is_empty() {
+            r.load = false;
+            return;
+        }
+        if std::mem::take(&mut r.load) {
+            let all: Vec<_> = r.released.drain().map(|(id, (t, v, s))| (id, t, v, s)).collect();
+            r.n_restored += all.len() as u64;
+            all
+        } else {
+            let b = BITMAP.lock().unwrap();
+            let Some(b) = b.as_ref() else { return };
+            // SAFETY: the bitmap's mapping, ids + 1 words long
+            let words = unsafe { core::slice::from_raw_parts(b.buf.ptr as *const u32, b.ids as usize + 1) };
+            let c = unsafe { core::ptr::read_volatile(&words[b.ids as usize]) };
+            if c == r.count_seen {
+                return;
+            }
+            r.count_seen = c;
+            let read: Vec<i32> = r
+                .released
+                .keys()
+                .copied()
+                .filter(|&id| unsafe { core::ptr::read_volatile(&words[id as usize & (b.ids as usize - 1)]) } != 0)
+                .collect();
+            r.n_reread += read.len() as u64;
+            read.into_iter()
+                .filter_map(|id| r.released.remove(&id).map(|(t, v, s)| (id, t, v, s)))
+                .collect()
+        }
+    };
+    let f = super::present::frames();
+    for (id, t, v, serial) in todo {
+        // the slot still names that texture and its stand-in (not registered again since)
+        if g.tables.tex_at(id).map(|e| e.0) == Some(serial) && g.tables.placeholder_at(id) {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+                crate::vklog!("pool release: ID {id} (ser{serial}, {}x{}) read again at frame {f}: made again (its slot named the zero stand-in for that frame)", t.d.width, t.d.height);
+            }
+            g.remake_unread(id, &t, v);
+        }
+    }
+}
+
+/// The period (the memory line): the IDs read in it noted; images whose every slot went unread for `idle_frames`
+/// since it was first seen or last read are released (at most 1,024 a period).
+fn release_period(g: &super::Gpu, read: &[u64]) -> String {
+    let f = super::present::frames();
+    let mut r = REL.lock().unwrap();
+    let r = r.get_or_insert_with(Rel::default);
+    for &id in read {
+        r.last_read.insert(id as i32, f);
+    }
+    let slots = g.tables.texture_slots();
+    let mut by_serial: std::collections::HashMap<u64, Vec<(i32, Option<crate::nvn::obj::view_t>)>> = Default::default();
+    // a released ID registered again since (another texture there now) is no longer ours to make again
+    let slot_of: std::collections::HashMap<i32, u64> = slots.iter().map(|e| (e.0, e.1)).collect();
+    r.released.retain(|id, e| slot_of.get(id) == Some(&e.2));
+    for (id, serial, v) in slots {
+        let e = r.first_seen.entry(id).or_insert((serial, f));
+        if e.0 != serial {
+            *e = (serial, f);
+        }
+        by_serial.entry(serial).or_default().push((id, v));
+    }
+    let lim = idle_frames();
+    let mut cands: Vec<(u64, Vec<(i32, Option<crate::nvn::obj::view_t>)>)> = by_serial
+        .into_iter()
+        .filter(|(_, ids)| {
+            ids.iter().all(|(id, _)| {
+                !r.released.contains_key(id) && idle(f, r.first_seen[id].1, r.last_read.get(id).copied(), lim)
+            })
+        })
+        .collect();
+    cands.truncate(1024);
+    let texs: Vec<Option<crate::nvn::obj::tex_t>> = {
+        let imgs = g.images.lock().unwrap();
+        cands.iter().map(|(s, _)| imgs.by_serial.get(s).map(|im| im.tex)).collect()
+    };
+    let (mut n, mut bytes) = (0u64, 0u64);
+    for ((serial, ids), t) in cands.into_iter().zip(texs) {
+        let Some(t) = t else { continue };
+        if let Some(b) = g.release_unread(serial) {
+            n += 1;
+            bytes += b;
+            for (id, v) in ids {
+                r.released.insert(id, (t, v, serial));
+            }
+        }
+    }
+    r.n_released += n;
+    r.bytes_released += bytes;
+    format!(
+        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now; read again {}, restored at a load {}",
+        bytes >> 20,
+        r.n_released,
+        r.bytes_released >> 20,
+        r.released.len(),
+        r.n_reread,
+        r.n_restored
+    )
+}
+
 /// The IDs set in `words`, cleared.
 fn take(words: &mut [u32]) -> Vec<u64> {
     let mut v = Vec::new();
@@ -316,6 +482,8 @@ pub fn line(g: &super::Gpu) -> Option<String> {
     if !on() {
         return None;
     }
+    // the released IDs read since the last frame first (the take below clears their words)
+    frame(g);
     let now = {
         let b = BITMAP.lock().unwrap();
         let b = b.as_ref()?;
@@ -349,11 +517,13 @@ pub fn line(g: &super::Gpu) -> Option<String> {
             imgs.by_serial.values().map(|im| im.alloc.as_ref().map_or(0, |a| a.size())).sum::<u64>(),
         )
     };
+    drop(seen);
+    let rel = if release_on() { release_period(g, &now) } else { String::new() };
+    let seen = SEEN.lock().unwrap().len();
     Some(format!(
-        "pool reads: {} IDs read in this period ({pn} with an image, {} MB), {} since the start ({sn} with an image, {} MB); live images {live}, {} MB",
+        "pool reads: {} IDs read in this period ({pn} with an image, {} MB), {seen} since the start ({sn} with an image, {} MB); live images {live}, {} MB{rel}",
         now.len(),
         pb >> 20,
-        seen.len(),
         sb >> 20,
         live_bytes >> 20
     ))
@@ -486,6 +656,16 @@ mod tests {
         assert!(n > 0);
         let bytes: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(get("POOLREADS_OUT"), bytes).unwrap();
+    }
+
+    /// MEM6: an ID is idle once `idle` frames passed since the later of its first sighting and its last read.
+    #[test]
+    fn an_id_is_idle_after_the_interval_since_its_last_read_or_first_sighting() {
+        assert!(!super::idle(3_000, 100, None, 3_600), "seen at 100, never read: 2,900 frames");
+        assert!(super::idle(3_700, 100, None, 3_600));
+        assert!(!super::idle(3_700, 100, Some(500), 3_600), "read at 500");
+        assert!(super::idle(4_100, 100, Some(500), 3_600));
+        assert!(!super::idle(4_100, 1_000, Some(500), 3_600), "seen again (another texture) at 1,000");
     }
 
     #[test]

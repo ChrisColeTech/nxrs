@@ -3512,6 +3512,8 @@ impl Gpu {
                 self.release_after_use(t.serial);
             }
         }
+        // (MEM6) a scene's load: the pool images released for being unread come back too
+        super::poolreads::note_load(n);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             crate::vklog!(
@@ -3718,6 +3720,51 @@ impl Gpu {
             self.scrub_slots(im.tex.serial, im.tex.d.target);
             self.destroy_released(im);
         }
+    }
+
+    /// (MEM6, `poolreads::release_unread`) The image of live texture object `serial`, which no shader read through its
+    /// pool slots for a long time, goes now: its slots name the zero stand-in (as an image that goes, `scrub_slots`)
+    /// and its memory is freed once the GPU is done with it. Only an image the CPU filled from its storage (not one
+    /// the GPU wrote, an alias or an owner of aliases, a sparse one), so making it again from the same registration
+    /// gives the same texels. A bound use makes it again as for any texture (`ensure_image`); a pool read is seen in
+    /// the pool-read bitmap and `remake_unread` makes it again for the next submission. Returns its bytes, or None
+    /// (kept).
+    pub(crate) fn release_unread(&self, serial: u64) -> Option<u64> {
+        let mut imgs = self.images.lock().unwrap();
+        let ok = imgs.by_serial.get(&serial).is_some_and(|im| {
+            !im.gpu_owned
+                && im.alias_of.is_none()
+                && im.sparse.is_none()
+                && im.alloc.is_some()
+                && !im.needs_upload
+                && !im.tex.mem.is_null()
+        }) && !imgs.by_serial.values().any(|a| a.alias_of == Some(serial));
+        if !ok {
+            return None;
+        }
+        let im = imgs.by_serial.remove(&serial)?;
+        textrace::ev(serial, || "unread through the pool for long: released (MEM6)".to_string());
+        if let Some(v) = imgs.by_addr.get_mut(&(im.tex.mem as u64)) {
+            v.retain(|s| *s != serial);
+        }
+        imgs.addr_gen += 1;
+        let lo = im.tex.mem as u64;
+        imgs.span_edit(lo, lo + im.tex.l.size, serial, false);
+        drop(imgs);
+        self.tables.invalidate_images();
+        self.forget_cube_twin(serial);
+        super::viewfast::bump(serial);
+        let bytes = im.alloc.as_ref().map_or(0, |a| a.size());
+        self.scrub_slots(serial, im.tex.d.target);
+        self.destroy_released(im);
+        Some(bytes)
+    }
+
+    /// (MEM6) A pool slot whose image `release_unread` let go was read: its image is made again from the registration
+    /// (the slot named the zero stand-in for the submissions that read it before this).
+    pub(crate) fn remake_unread(&self, id: i32, t: &tex_t, v: Option<view_t>) {
+        let _making = lazy::make_lock();
+        self.reg_tex_now(id, t, v, false);
     }
 
     /// VRAM budget (on by default; `NXGFX_VRAM_EVICT=0` off): once a frame, the device-local heaps'
