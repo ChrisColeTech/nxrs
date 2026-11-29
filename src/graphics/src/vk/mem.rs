@@ -518,6 +518,12 @@ mod extents_tests {
         assert!(!pages_marked(&none, base, head, size, 7, base, 4), "no marks made yet");
     }
 
+    /// WEB-W10g: the per-pool pass split keeps its clock natively (only the web build leaves it out).
+    #[test]
+    fn the_per_pool_pass_is_timed_natively() {
+        assert!(pass_clock().is_some());
+    }
+
     /// WEB-W10g: a range's first use compares its pages without the lock: unchanged pages are claimed and marked ready
     /// (the range is answered), a changed page or one another use claimed sends the use to the locked path, and a
     /// changed page is left claimed and not ready, so every later use goes there too until `web_sync` uploads it.
@@ -2886,11 +2892,19 @@ pub static PASS_PREHASH_NS: AtomicU64 = AtomicU64::new(0);
 pub static PASS_TAKE_NS: AtomicU64 = AtomicU64::new(0);
 pub static PASS_UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
 pub static PASS_POOLS: AtomicU64 = AtomicU64::new(0);
-struct PassUploadTimer(std::time::Instant);
+struct PassUploadTimer(Option<std::time::Instant>);
 impl Drop for PassUploadTimer {
     fn drop(&mut self) {
-        PASS_UPLOAD_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Some(t) = self.0 {
+            PASS_UPLOAD_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     }
+}
+/// The per-pool pass split's clock, read for each pool it works on: off on the web (WEB-W10g: there every reading is a
+/// call out to JavaScript, ~4,300 a frame over MK8D's ~1,080 mirrors, ~0.8 ms of the replay thread's sync a frame; the
+/// split reads 0 there, the pass's total stays measured). Native: always read, as before.
+fn pass_clock() -> Option<std::time::Instant> {
+    (!cfg!(target_os = "emscripten")).then(std::time::Instant::now)
 }
 struct SyncLoopTimer(std::time::Instant);
 impl Drop for SyncLoopTimer {
@@ -4477,9 +4491,11 @@ pub fn begin_submit_ex(
         {
             return;
         }
-        let tt = std::time::Instant::now();
+        let tt = pass_clock();
         let mut ranges = p.take_cpu_writes(gen, pre);
-        PASS_TAKE_NS.fetch_add(tt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Some(tt) = tt {
+            PASS_TAKE_NS.fetch_add(tt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         PASS_POOLS.fetch_add(1, Ordering::Relaxed);
         // chunk tracking: the chunks written now stay open (hot) a while longer
         if p.tracked && !ranges.is_empty() {
@@ -4512,7 +4528,7 @@ pub fn begin_submit_ex(
             }
         }
         if p.buf.is_some() && (p.placement == Placement::Mirror || p.placement == Placement::Vram) {
-            let _tu = PassUploadTimer(std::time::Instant::now());
+            let _tu = PassUploadTimer(pass_clock());
             let mut deferred_now = false;
             p.bind_written(g, sub, &ranges);
             // pages left out as a lazy write-back's return, unchanged by the CPU since (`upskip::brought_back`)
