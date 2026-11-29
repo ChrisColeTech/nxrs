@@ -233,6 +233,79 @@ No FPS table exists. The FPS above come from issues [V]. `docs/render-performanc
   jump are left "to be handled at runtime" (`:1040-1046`), through access-violation and illegal-instruction
   handlers that patch them lazily (`TryPatchJit`, `:1300, 2981-3028`) [V].
 
+### 2.9 rps5e (RustPS5Emu): a second reference, asked for by the owner [V unless marked]
+
+I cloned `https://github.com/keklick1337/rps5e` into `D:\Projects\rps5e` (33 public commits, 2026-10-26 to
+2026-11-27, one author; the README says work began in 2025). I read it only; nothing was built or run. Cites `R/...`
+are into that clone.
+
+- **What it is**: "A PlayStation 5 emulator written in Rust, for Linux and Windows… in the spirit of Wine: the
+  game's x86-64 code runs **natively** on the host CPU; the system libraries… are implemented in Rust (HLE); the GPU
+  command stream is translated to **Vulkan**, and RDNA shaders are recompiled to SPIR-V" (`R/README.md:13-19`).
+- **Licence**: GPL-2.0-only (`R/Cargo.toml` `license`, `gh repo view`). It is GPL-2.0-*only*, not "or later". Every
+  source file carries a GPL header by its rules (`R/AGENTS.md` §1 "Source headers").
+- **State** (`R/README.md:25-34`):
+
+  | Title | Status |
+  |---|---|
+  | Terminator 2D | works perfectly |
+  | Silent Hill: The Short Message, Astro Bot | playable, shader glitches |
+  | Demon's Souls | playable, low fps |
+  | GTA V | playable, about 37 fps in the city (Performance mode) |
+  | Spider-Man 2 | not playable |
+  | GTA VI | "reaches its world" (last commit) |
+
+  "Nearly all" 2D games start and play through. It takes decrypted folders, fake PKGs and exFAT/PFS images read in
+  place (`:36`).
+- **Size**: about 523k lines of Rust in 12 crates: `ps5hle` 181k, `ps5shader` 159k, `ps5gpu` 134k, `rps5e-gui`
+  15.6k, `ps5pkg` 9k, `ps5input` 8.9k, `ps5cpu` 6.1k, `ps5core` 3.4k, `ps5vm` 2.4k, `rps5e-cli` 1.9k, `ps5elf`
+  1.2k, `ps5nid` 0.2k (wc).
+- **Platform**: Linux first; Windows through `x86_64-pc-windows-gnu`, natively or cross-built
+  (`R/BUILD.md:3, 32-55`). On Windows it needs `SDL3.dll` and charges a 13.5 GiB pagefile-backed guest section up
+  front (`BUILD.md:37-38`). "Windows on par with Linux" is listed under Later (`R/ROADMAP.md`). CI runs on Ubuntu
+  only (`.github/workflows/ci.yml:21, 45`). Hosts need x86-64-v3 and Vulkan 1.3 with
+  `VK_KHR_fragment_shader_barycentric` (`README.md:86`).
+
+**Its CPU layer is the R2 design of §5, already built in Rust, including Windows**:
+- **Native execution**: one host thread per guest thread. The guest's return address is a sentinel, so leaving
+  guest code always goes through the signal handler and `siglongjmp` (`R/crates/ps5cpu/src/exec.rs:1-8`). Imports
+  are `lea r11,[rip-7]; jmp [entry]` stubs into an entry that switches to the host stack and dispatches the HLE
+  call (`exec.rs:10-18`).
+- **TLS**: on Linux the FS→GS prefix byte is rewritten (`R/crates/ps5cpu/src/tls_patch.rs:1-10`). On Windows every
+  FS-relative instruction moves into a trampoline that loads the guest thread pointer from a TEB TLS slot
+  (`R/crates/ps5cpu/src/tls_win.rs:1-15`). This is §4 G4, solved.
+- **Rewriting**: a load-time decode pass per executable segment, before any guest code runs
+  (`R/crates/ps5cpu/src/code_patch.rs`). Same-length replacements where they exist; `EXTRQ`/`INSERTQ`, SHA-NI and
+  others are emulated from SIGILL (`R/crates/ps5cpu/src/x64emu.rs`).
+- **The red zone on Windows**: a gap §4 missed. Windows builds the exception frame directly below the faulting
+  RSP and overwrites the SysV red zone, so on Windows every function that uses the red zone runs from a copy with
+  RSP lowered (`R/crates/ps5cpu/src/redzone.rs`).
+- **A static ISA survey**: `rps5e-cli isa-scan` (`R/crates/ps5cpu/src/isa_scan.rs`), our W1 census.
+- **Loader**: accepts both the PS4 SELF magic `4F 15 3D 1D` and the PS5 one `54 14 F5 EE`
+  (`R/crates/ps5elf/src/header.rs:8-11`).
+
+**Its GPU and shaders are PS5 only**:
+- **Command buffers**: `ps5hle/src/agc` (16k lines) implements libSceAgc and a PM4 interpreter on a GPU thread
+  (`R/crates/ps5hle/src/agc/pm4/mod.rs:1-8`). There is no libSceGnmDriver: grep finds no GNM.
+- **Shaders**: the decoder is "gfx10 / RDNA2" (`R/crates/ps5shader/src/lib.rs:1`), with its own IR, CFG, wave64
+  half-mask analysis and resource planning. SPIR-V is emitted in `ps5gpu/src/shader` (22.8k lines) through `rspirv`
+  (`R/crates/ps5gpu/Cargo.toml`). The renderer is `ash`, `winit` and `egui`.
+
+**Closer to what we need?** For the CPU, runtime and OS, yes, much closer than PS4Recomp. It is Rust, it runs
+native code on Windows, and it solves G4, the red zone and the SSE4a cases. Its kernel and libc layers serve a
+PS4 title in large part, because the PS5 OS grew out of the PS4's and the NID scheme is the same [I]. Three things
+differ from our goal:
+1. **It is an emulator, not a per-game build.** It patches at load time and has its own launcher. The patch pass
+   runs before any guest code, so it could run offline in a build step instead [I].
+2. **PS4 graphics would be new work.** That means GNM HLE, the gfx7 (GCN) register maps, and a gfx7 decoder feeding
+   its shader IR. GCN gfx7 and RDNA2 share most instruction semantics and both run wave64, so the IR, passes and
+   SPIR-V backend are the parts that would carry [I].
+3. **Its conventions are its own**: per-file GPL headers, Linux-first, and a "one emulator at a time" lock.
+
+**PS5 support**: yes. rps5e *is* PS5 support at alpha quality, with several AAA titles playable. A psxrs built on
+it starts with PS5 working and adds PS4. A psxrs built from scratch would need everything above written for each
+console.
+
 ## 3. Our stack: what a PS4 target reuses and what it must add
 
 ### 3.1 How the 3DS and the 32-bit Switch were added [V]
@@ -587,6 +660,30 @@ recompiler, psxrs is the GPL-2 work and nxrs stays MIT and binary-only.
 
 X3 can run beside X1-X2 because it needs no game. Its timing replaces the shader guess in §5.2.
 
+**Option B: start psxrs from rps5e (§2.9) instead of from scratch.**
+- **Gained at once**: PS5 titles at rps5e's state, and its Rust runtime for native execution on Windows: TLS
+  trampolines, the red-zone fix, SIGILL emulation, import stubs, thread model. Also its HLE kernel, libc, pad, audio
+  and saves, its PM4 interpreter, and an RDNA2 → SPIR-V shader stack on `ash`.
+- **Still to do for PS4**:
+  - GNM HLE and the gfx7 register maps;
+  - a gfx7 (GCN) decoder into its shader IR (shadPS4's frontend is the reference);
+  - the PS4-only libraries.
+- **Still to do for the nxrs shape**:
+  - move the load-time patch pass into a build step, if per-game builds are wanted;
+  - a `psxrs-build` speaking the launcher contract;
+  - the nxrs front end and pad layer, or keep rps5e's SDL3 and egui.
+- **Facts that come with it**:
+  - The licence is GPL-2.0-only, with per-file headers.
+  - The upstream is one author's alpha, moving quickly. We would either track it as a fork or diverge.
+  - Windows is its second platform.
+  - It is an emulator by its own description (owner question Q1 applies more strongly).
+- **Steps change**:
+  - X1 and X4-X5 become "build and run rps5e's runtime on Windows with a PS4 title's eboot" (its loader already
+    accepts the PS4 SELF magic).
+  - X3 becomes "a gfx7 decoder front end for slice 1 into ps5shader's IR".
+  - X6-X7 become GNM on its PM4 interpreter.
+  - The PS5 path needs only a run on the owner's PS5 dump to check where it stands [I].
+
 **Trade-offs against §6**: psxrs costs copies that drift, a second toolchain bundle in a release, its own docs and
 CI, and one later launcher wave. It gains:
 - zero impact on nxrs;
@@ -667,6 +764,9 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
 - **Q6.** May a later wave build and run PS4Recomp's Go analyzer (`ps4-recomp analyze`; pure Go, does not run the
   game) on the owner's dump to cross-check W1's counts? This study did not run it.
 - **Q7.** Web stays disabled for PS4 titles, shown in the Play/Build chooser with its reason. Is that agreed?
+- **Q9. Should psxrs start from rps5e** (option B in §6.2: PS5 now, PS4 graphics added, GPL-2.0-only, an emulator
+  that loads at run time) **or from scratch** with pieces ported from nxrs? If rps5e: track upstream as a fork, or
+  diverge? And should the first test be its current Windows build on the owner's PS5 dump?
 - **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
 
 ## 10. What was verified and what was inferred
@@ -675,7 +775,9 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
 syscall, memory, threads, HLE census, GNM path, shader-recompiler origin and changes, audio, pad, VFS and saves; its
 README status table, issues #2, #50, #51, #58, #67 and #70, its licence and the commit history of the C → asm switch;
 shadPS4's licence and its Windows `fs:` and SSE4a patching (`cpu_patches.cpp`); and our crates, contracts, 3DS and
-A32 documents with the cites given. (wxrs was read early in the study, before the owner's correction; nothing in this
+A32 documents with the cites given; and rps5e's README, build notes, roadmap, crate sizes, CPU layer
+(`exec`, `tls_patch`, `tls_win`, `code_patch`, `x64emu`, `redzone`, `isa_scan`), SELF magics, the AGC/PM4 module and
+the shader crate's ISA scope (§2.9). rps5e was not built or run. (wxrs was read early in the study, before the owner's correction; nothing in this
 document rests on it.)
 
 **Inferred (not run, not read)**: everything marked [I]. That covers R2's feasibility on Windows (address
