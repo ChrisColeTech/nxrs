@@ -6,6 +6,7 @@
 //! - `fullres [path]`: both LCDs at their own resolution, stacked (400x480), as a PNG, now;
 //! - `touch <x> <y> [seconds]`: a press on the bottom screen (320x240), held that long (0.1);
 //! - `layout [name]`: the screen layout (stacked, side, top, bottom, split), set or shown;
+//! - `pad`: the pad state the HID service reads now (buttons, circle pad, touch);
 //! - `threads`: every guest thread's pc and wait; `gfx`: gpu3ds' counters, the LCD set-up and its
 //!   gaps; `gaps`: the gap ledgers of the services, the kernel and the GPU.
 
@@ -44,6 +45,13 @@ pub fn register() {
     register("layout", "[stacked|side|top|bottom|split]: the screen layout, set (kept in the ini) or shown", |a| {
         layout_command(a)
     });
+    register("pad", ": the 3DS pad state the HID service reads now (buttons, circle pad, touch)", |_| match running() {
+        Some(r) => {
+            let now = &r.host.input.lock().unwrap().now;
+            format_pad(now.buttons, now.cx, now.cy, now.touch)
+        }
+        None => "the title is not running".into(),
+    });
     register("threads", ": every guest thread's pc and wait", |_| match running() {
         Some(r) => threads(r),
         None => "the title is not running".into(),
@@ -65,6 +73,12 @@ pub fn parse_touch(a: &[&str]) -> Result<(u16, u16, f64), String> {
     let y = a.get(1).and_then(|v| v.parse::<u16>().ok()).filter(|y| *y < 240).ok_or_else(usage)?;
     let seconds = a.get(2).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.1).clamp(0.0, 30.0);
     Ok((x, y, seconds))
+}
+
+/// `pad`'s reply: `buttons 0x0001 circle 0,0 touch 160,120` (`touch none` when not touched)
+pub fn format_pad(buttons: u32, cx: i16, cy: i16, touch: Option<(u16, u16)>) -> String {
+    let touch = touch.map_or("none".to_owned(), |(x, y)| format!("{x},{y}"));
+    format!("buttons {buttons:#06x} circle {cx},{cy} touch {touch}")
 }
 
 /// `layout [name]`: the layout set through `ds::screens` (logged `ctl: screens <name>`), or shown
@@ -170,6 +184,14 @@ mod tests {
         assert_eq!(parse_touch(&["1", "1", "99"]).unwrap().2, 30.0);
         assert!(parse_touch(&["320", "10"]).is_err(), "off the bottom screen");
         assert!(parse_touch(&["10"]).is_err());
+    }
+
+    #[test]
+    fn pad_and_layout_replies() {
+        assert_eq!(format_pad(1, 0, -156, Some((160, 120))), "buttons 0x0001 circle 0,-156 touch 160,120");
+        assert_eq!(format_pad(0, 0, 0, None), "buttons 0x0000 circle 0,0 touch none");
+        assert!(layout_command(&["diagonal"]).starts_with("usage"));
+        assert_eq!(layout_command(&["split"]), "not a 3DS title", "screens not enabled in a test");
     }
 
     #[test]
