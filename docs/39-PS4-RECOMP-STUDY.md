@@ -670,6 +670,26 @@ recompiler, psxrs is the GPL-2 work and nxrs stays MIT and binary-only.
 
 After these, both reach the same next milestone: X4, the rewritten game running headless to its `main`.
 
+**Slice 1 with PS4 first (owner direction 2026-11-29; the owner's PS4 dump is the Senran Kagura `.pkg`)**:
+- **Builds**:
+  1. The `psxrs` repo and workspace, `crates/front` ported from nxrs (window, ini, log, control pipe, metrics),
+     and `crates/build` with `psxrs-build`.
+  2. A PS4 PKG reader for the container only: the `\x7FCNT` header, content ID, the entry table, and the
+     plaintext entries (`param.sfo`, `icon0.png`) [I that these two are plaintext; the slice finds out].
+     `param.sfo` is parsed into title, title id and version.
+  3. `psxrs-build info <pkg>` prints them. `psxrs <pkg>` opens the window titled with the game, showing its
+     icon0.
+  4. The fake-or-retail check from the package header (the PFS key digest), so a retail package is refused by
+     name.
+- **Does not build**: PFS decryption or extraction, `eboot.bin`, any guest code, any GPU work.
+- **Proves**: the repo stands on its own, the ported front end works outside nxrs, and the owner's package is a
+  readable fake package.
+- **Verified by**: `info` on the Senran Kagura package printing `CUSA03235` and its title; a window capture
+  (PrintWindow) showing the icon; unit tests on synthetic PKG and SFO bytes. Visible first, as the owner's builds
+  are.
+- **Slice 2**: the fake-key PFS (the inner image) read in place, the file tree listed, `eboot.bin` and
+  `sce_module` taken out. After that, X2 (the census) runs on it.
+
 X3 can run beside X1-X2 because it needs no game. Its timing replaces the shader guess in §5.2.
 
 **Owner decision (2026-11-29): psxrs is a clean implementation, not a fork of rps5e.** rps5e, PS4Recomp and shadPS4
