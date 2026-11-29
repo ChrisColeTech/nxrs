@@ -176,6 +176,14 @@ No FPS table exists. The FPS above come from issues [V]. `docs/render-performanc
 
 - **PS4Recomp: GPL-2.0** (`P/LICENSE`, `P/README.md:276`, `gh repo view`) [V]. **shadPS4: GPL-2.0** (`gh api`) [V],
   and the vendored recompiler says GPL-2.0-or-later [V].
+- **What "using their code" can mean for a Rust engine.** PS4Recomp's lifter is Go, so it cannot go into our
+  build. We can only read it and write our own Rust. Two things can go in unchanged, because our build already
+  compiles and links C/C++ (`cc.rs`, the C runtimes, `ffdec.c`):
+  - **shadPS4's shader recompiler**, which is C++ with a C API (PS4Recomp's `3rdparty/gcn-recompiler`); and
+  - **PS4Recomp's C runtime files** (the HLE modules), less so, since they are written around its macOS bridge.
+
+  The licence only matters for those two, or for a line-by-line port. A close translation of GPL code into another
+  language is generally still a derivative work. Writing our own Rust after reading theirs is not affected.
 - **What using their code would require** (GPL-2 terms; not legal advice): any binary we distribute that contains it
   (a game's `<name>_code.dll` statically links the engine library, so that DLL and the engine library) must be
   offered with its complete corresponding source under GPL-2 terms, with the licence text and notices kept. MIT code
