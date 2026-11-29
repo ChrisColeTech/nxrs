@@ -358,6 +358,73 @@ process." It is C++, GPL-2.0, created 2026-08-03, pushed 2026-11-29, with about 
 recompiler to SPIR-V, and SDL input. **It is the closest thing to the nxrs/psxrs product shape** (one native
 executable per game) found so far, and it has not been studied yet.
 
+### 2.11 AnyPS5: a static relinker, PS5 (and growing PS4) to native Linux, Windows and macOS [V unless marked]
+
+Shallow-cloned (last 200 commits) into `D:\Projects\AnyPS5` (owner, 2026-11-29). Read only; nothing built or run.
+Cites `A/...` are into that clone.
+
+- **What it is**: "AnyPS5 relinks PS5 executables into native Linux or Windows programs that run against
+  reimplemented system libraries; it is not an emulator" (`A/AGENTS.md:3`). "Nothing is emulated: the converted
+  executable runs as a normal process and calls native implementations of the system libraries"
+  (`A/docs/dev/ARCHITECTURE.md:4`). **This is the nxrs/psxrs product shape**: a build step that turns a game into
+  a native program.
+- **The pipeline** (`A/docs/dev/ARCHITECTURE.md:6-48`; `Conversion::Convert` in
+  `A/core/relinker/relinker/src/pipeline/Conversion.cpp`):
+  1. **`--to-intel`** rewrites AMD-only instructions in the executable and its bundled modules at *relink time*
+     (the static form of what rps5e and shadPS4 do at load time), and replaces CLFLUSH/CLFLUSHOPT/CLWB with NOPs
+     of the same length. `--to-avx` and `--to-rosetta` lower further for weaker hosts
+     (`A/docs/user/USAGE.md:128-131, 190-192`). Instructions a title generates at run time cannot be covered.
+  2. **RelinkerPipeline** reads imports by NID, checks syscalls (syscall traps), filters unused NIDs and builds a
+     SysV dynamic section.
+  3. **GuestModuleBuilder** converts the bundled modules (`sce_module/`), which become `app0/sce_module/*`.
+  4. **LinuxElfPatcher / WindowsPePatcher** write `app.elf` or `app.exe`. A Windows entry stub
+     (`WindowsEntryStubBuilder.cpp`) sets up argc/argv and loads the libraries. Look-up order: bundled modules
+     first, then the host libraries, with libc special-cased (`ARCHITECTURE.md:48, 50-60`).
+  5. The **system libraries** (`A/core/libs/prx/*`, 413 library folders) build as shared libraries. After the
+     build, `nid_patcher` renames every export to its NID, so the **OS loader binds the game's imports by NID**
+     with no runtime of its own (`ARCHITECTURE.md:47`). A function not implemented calls
+     `NotImplemented_nid_no_patch`, never a faked success; no per-title special cases (`A/AGENTS.md:6-7`).
+  6. Also: a red-zone option (`--frame-red-zone`), TOML game patches checked against every rewritten byte
+     (`ARCHITECTURE.md:62-64`), deferred module initialisation on Windows (`:66-72`), a guest heap separate from
+     the host allocator, and mimalloc (`:74-101`).
+- **Graphics**: `libSceAgcDriver` takes DCB and ACB submissions, runs a PM4 executor (state, draws,
+  dispatches), and builds Vulkan pipelines with shader and pipeline disk caches and a pipeline journal replayed
+  at start-up (`ARCHITECTURE.md:123-168`). The shader recompiler (`A/core/shader/recompiler`) runs RdnaDecoder →
+  ControlFlow (graph and structurize) → Translation (RDNA to IR) → Optimization (SSA, resources, bindings) →
+  SpirvBackend. It checks the output with SPIRV-Tools when built with it.
+- **PS4 is already partly there** [V, debt notes and sources]:
+  - a PS4 `libSceGnmDriver` whose command writers follow shadPS4; the submitted buffers run on the AGC executor,
+    with PS4 packet forms lowered to PS5 ones (`A/docs/dev/debt/libSceGnmDriver.md:5-16`);
+  - Neo (PS4 Pro) default-state sequences and the alternate tiling of Neo surfaces (noted as a gap;
+    `A/docs/dev/debt/changes/feat-gcn-msaa-color-layout.md:9`);
+  - a **GCN instruction decoder that maps GCN opcodes onto the RDNA ones, so GCN shaders enter the same IR**
+    (`A/core/shader/recompiler/RdnaDecoder/src/GcnInstructionDecoder.cpp:80-103`, `GcnOpcodeTables.hpp`);
+  - PS4 module dynamic tables read through the SCE tags (`A/docs/user/USAGE.md:910`);
+  - PS4 titles named in its notes: GTA V (CUSA00419), inFAMOUS Second Son (CUSA00223), CUSA00900.
+
+  **This confirms the §6.2 design rule**: one pipeline, with a per-generation decoder and registers feeding a
+  shared IR, backend and Vulkan layer.
+- **Size and activity**: C++. The relinker is 54k lines, the shader recompiler 98k, `core/libs/prx` 1.36M (much
+  of it declared stubs and inventories [I]), `libSceAgcDriver` 495k, libkernel 47k, libc 64k (wc). The repo was
+  created 2026-08-03 and last pushed 2026-11-29, with pull request numbers past 28,000, 6,176 forks and 2,434
+  open issues (`gh api`). It is a very large, fast-moving, many-contributor project.
+- **Licence**: GPL-2.0-only (`gh api`, README "License"). Its rules require third-party code as submodules and
+  verbatim upstream notices on adapted files (`A/AGENTS.md:5, 8`).
+- **What it does not do**: extract or decrypt packages. It needs a decrypted ELF and its modules
+  (`A/docs/user/USAGE.md:43-46`), which is why pkg-to-anyps5 exists.
+
+**What it means for psxrs**:
+- **The CPU and runtime model to follow is AnyPS5's, not rps5e's.** That means a relink step that writes a
+  Windows PE and resolves imports through the OS loader by NID, with the AMD-only lowering done at build time. It
+  is §5 R2 done as a build step, and it fits a per-game `<name>.exe` like nxrs's.
+- rps5e stays the Rust reference for the run-time pieces: TLS trampolines, signals, the red zone.
+- **The graphics and shader design to follow for both consoles is AnyPS5's**: a GCN decoder mapped into the RDNA
+  IR, and PS4 PM4 forms lowered onto one executor.
+- **An honest question for the owner (Q10)**: AnyPS5 already produces native Windows programs from PS5 titles,
+  and increasingly PS4 ones. psxrs is a clean reimplementation by choice; what it adds over AnyPS5 is our stack
+  (Rust, the nxrs front end, pad layer and harness, the launcher, our licence). That is worth stating before the
+  waves start.
+
 ### How psxrs reimplements it (plan detail)
 
 A console-neutral `crates/package` (the slice-1 `probe` lives here) with one module per layer.
@@ -960,6 +1027,9 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
   - **Scale**: in rps5e the GPU and shader crates are 293k of its 523k lines (56%; wc). That is the half a PS4 start
     covers least. It would carry a lot more if psxrs's shader IR, passes, SPIR-V backend and Vulkan layer take
     per-generation front ends (decoder and register tables) from day one.
+- **Q10.** AnyPS5 (§2.11) already relinks PS5 titles, and increasingly PS4 ones, into native Windows programs.
+  psxrs is a clean reimplementation: is the reason our own stack (Rust, the nxrs front end, the launcher, our
+  licence), and should psxrs follow AnyPS5's relink-to-PE model (recommended) rather than a loader at run time?
 - **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
 
 ## 10. What was verified and what was inferred
