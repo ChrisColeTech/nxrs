@@ -1030,6 +1030,16 @@ pub fn a32_build(input: &Path, update: &UpdateChoice, keys: Option<PathBuf>, out
             crate::write_if_changed(&exefs.join(m), raw)?;
         }
     }
+    // the data folder nxos-boot32 gives the os layer (A32-W7): the RomFS marker (the package's RomFS, read in place,
+    // not extracted) and control.nacp
+    let data = out_dir.join("data");
+    std::fs::create_dir_all(&data)?;
+    if game.marker.0 != package::marker::NONE {
+        crate::write_if_changed(&data.join(game.marker.0), game.marker.1.as_bytes())?;
+    }
+    if let Some(nacp) = game.control.get("control.nacp") {
+        crate::write_if_changed(&data.join("control.nacp"), nacp)?;
+    }
     let mut table = String::new();
     for m in &layout {
         let nso = &nsos[&m.name];
