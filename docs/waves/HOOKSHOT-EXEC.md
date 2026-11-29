@@ -159,3 +159,76 @@ then OOT-TAAU, then OOT-MEM2.
 Standing `oot-saved` is at target: 59.0 / 54.0 (OOT-FPS3's v3: 59.3 / 54.0). Walking is still bound by the pool sync
 (5.7-8 ms) and the lane joins (2-4 ms), which group 1 does not touch: that is H-07's ground (`watch::take` ~1.2 ms of it),
 and the joins are translation's.
+
+### 2.0 MKW-HITCH baseline and diagnosis (group 1's build, `deec16d` merged; MKW relinked with a PDB; GPU 0)
+
+| run | what | [250, 325] FPS / 5 % low | notes |
+|---|---|---|---|
+| `20261128-191923-hx-mkw-base` | baseline, `NXGFX_POOL_LOG=1` | 52.7 / 35.9 | 3/3 on route, sheets read (race, items, HUD right); load: kyty 1-4 cores, rustc/nxrs-build of other sessions from 260 s |
+| `20261128-192633-hx-mkw-prof` | + host profile of `vk replay` [245, 330] | 54.1 / 38.0 | 3/3 on route |
+| `20261128-193253-hx-mkw-lanes` | + host profile of the five `vk translate` lanes | | 3/3 on route |
+
+**What a hitch is.** Frames CSV of the baseline over the window: 3,958 frames, mean 18.95 ms (1,861 draws, GPU 4.42,
+replay 11.45, prep 3.30). 185 frames over 25 ms:
+
+- 90 of them made new images (30-72 in a frame against 0.85 on average) and 93 uploaded textures (3-35 ms of
+  `tex_upload_ms`, 1,438 ms in one frame). The new images are **streamed textures** uploaded from storage: `images_reused`
+  stays ~0, and the uploads line names 1024x1024 ASTC textures. They are not render targets made by a dynamic
+  resolution (docs/38 H-06's hypothesis: **disproved**).
+- The rest are frames of 30-45 ms with an ordinary replay (8-10 ms). They are the frame step's late frames: 1,703 of
+  1,800 frames counted late, debt paid back, the hold at 1 vsync. The game's interval toggles 1 <-> 2 (532 times in the
+  window) are its step following the paid-back debt (MATCH_FRAME_STEP). Pacing stays at the frame step's hold (the
+  forced interval), so the toggles do not show on screen.
+
+**Where an upload hitch goes** (lane profile, `prepare_image_in` inside `tex_view` on a lane, under the images' lock):
+`astc::dispatch` 54 %, of it the ASTC -> BC7 pack's `get` 41 %. That is a synchronous file read **holding the pack's one
+lock**, which the cache writer thread also held for every append. The rest is guest reads (`guest_bytes`) 16 %, the
+driver's allocations ~15 % and page hashes 7.5 %. The replay thread itself is idle 28 % of the window and the lanes
+79 %: on average MKW is not bound by the replay thread. The 19 ms mean frame lies elsewhere: the game's threads or
+their waits, to be read with `NXRS_WAIT_ACCT`.
+
+### 2.1 Change: the ASTC pack read and written outside its lock (`23d8512`)
+
+`tex/astc_cache.rs`: the pack's file is shared. A lookup takes the lock only for the index entry. The read is
+positional (`seek_read`) without the lock. The writer reserves its offset under the lock, writes the blocks and the
+index record without it, and makes the entry visible only after its blocks are written. New test
+`readers_and_the_writer_share_the_pack`. New `ASTC pack up to frame N: levels read, ms reading` line.
+
+### 2.2 Runs after the change (build `665abc5`, MKW relinked, GPU 0)
+
+| run | course | [250, 325] FPS / 5 % low | draws a frame | frames over 25 ms | upload ms per new image | other sessions' load |
+|---|---|---|---|---|---|---|
+| `191923-hx-mkw-base` (before) | Mario Bros. Circuit | 52.7 / 35.9 | 1,861 | 185 (90 with new images) | **0.75** (3,383 images) | kyty 1-4, compilers from 260 s |
+| `194823-hx-mkw-v2` (+ `NXRS_WAIT_ACCT=1`) | another course: the menus' A presses landed elsewhere | 56.9 / 50.2 | 1,482 | 70 | | light |
+| `195501-hx-mkw-v2b` | Mario Bros. Circuit | 51.4 / 37.0 | 1,814 | 257 (157 with new images) | **0.40** (4,843 images) | rustc up to 6.5 cores, nxrs-build up to 7.7, kyty 2 |
+
+All 3/3 on route; sheets read (race, items, HUD, scenery right). ASTC pack reads in `v2b`'s window: 1,790 levels in
+259 ms, 0.14 ms a level.
+
+**Reading.**
+- The change moved its stage: the upload time per new streamed image fell from 0.75 to 0.40 ms on the same course.
+- It did not remove the hitches. `v2b` streamed more new images (1.25 a frame against 0.85) and ran under the heaviest
+  load of these runs. Upload frames are still ~60 % of the frames over 25 ms: a burst of 30-70 new textures in one
+  frame still costs 12-28 ms.
+- `v2` (another course, light load) is not comparable.
+- The remaining classes in `v2`'s slow frames: two pipeline compiles (70-73 ms), two pool-sync spikes (50-57 ms of
+  prep), and frames whose replay was 9-15 ms but which took 120-190 ms (the game's own waits).
+- The H-10 counter: 167-177 of ~180 pool syncs per 600 frames ran with no present queued behind them, 3-14 with one,
+  none with two. The replay rarely lags a whole frame, so a write-ahead read of guest memory has little room.
+
+**The 19 ms mean frame** (`v2`'s wait accounting, main thread `0x1001`, 290-310 s, ms a second):
+
+| wait | ms a second |
+|---|---|
+| its job threads (address `0x2edb49b84`, ended by `0x1063`/`0x1064`/`0x1065`) | 336-373 |
+| `nvnSyncWait` on GPU fences | 297-327 (~5.5 ms a frame) |
+| the virtual core | 42-47 |
+| `mutex 0x1336085c8` (ended by `0x1004`) | 26-89 |
+
+The replay thread itself is idle 28 % (profile) and GPU time is 4.3-6 ms a frame. So the main thread waits on the
+latency of submission -> replay -> GPU -> fence, not on the replay thread's throughput.
+
+**Next step for M1, not built.** The remaining upload hitches need the streamed textures' CPU work done before their
+first draw. The game registers them seconds before. Their storage read, deswizzle and pack lookup could run on a worker
+thread at registration and be checked against the storage's page hashes at first use, as `decode_unlocked` does. The
+fence latency is a separate, larger item.

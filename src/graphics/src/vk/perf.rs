@@ -578,6 +578,19 @@ pub fn frame(frame: u64) {
             super::present::take_present_call_ns() as f64 / 1e6 / df,
             if super::present::present_thread_on() { "present" } else { "replay" }
         );
+        {
+            // (HOOKSHOT-EXEC, MKW-HITCH) the ASTC -> BC7 pack's reads: hits since the last line and their time
+            static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+            let (h, _, _) = crate::tex::astc_cache::stats();
+            let ns = crate::tex::astc_cache::READ_NS.load(Ordering::Relaxed);
+            let mut l = LAST.lock().unwrap();
+            crate::vklog!(
+                "ASTC pack up to frame {frame}: {} levels read, {:.2} ms reading in all",
+                h - l.0,
+                (ns - l.1) as f64 / 1e6
+            );
+            *l = (h, ns);
+        }
         let lag: Vec<u64> = super::queue::SYNC_LAG
             .iter()
             .map(|c| c.swap(0, Ordering::Relaxed))
