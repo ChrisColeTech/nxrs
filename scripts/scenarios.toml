@@ -527,17 +527,32 @@ room_3 = "the player facing the TV (green screen, Pikachu doll on the drawers), 
 title = "New Super Mario Bros U Deluxe"
 about = "a 32-bit (AArch32) title (A32-W8): the title screen (up by ~10 s), L+R past it, A through what follows"
 # the title's attract demo (airships, the world map flight) starts ~40 s in when nothing is pressed
-seconds = 100
-window = [40, 95]
+seconds = 240
+window = [172, 185]
 fps = 60
+# A32-W9: the opening (castle, plain) runs to ~105 s, the flight over the world to ~160 s, then the Acorn Plains map
+# with Mario at its start (~165 s); Right walks him to Acorn Plains-1, A enters it (an iris wipe, the course by ~172 s);
+# in the course he walks, jumps and hops to the right (Right+A held 0.8 s, again and again). The blind hops meet the
+# Waddlewing by the first cliff at ~185 s and Mario loses a life (back to the map, in again, and so on): the window is
+# the first stretch in the course
 steps = ["wait 15", "shot title", "press L+R ; 6", "shot after start", "press A ; 4 * 3", "shot menu 1",
          "press A ; 4 * 3", "shot menu 2", "press A ; 4 * 3", "shot menu 3", "wait 20", "shot later",
-         "wait 20", "shot end"]
+         "wait 20", "shot end", "press A ; 8 * 4", "shot flight", "press A ; 8 * 4", "shot map",
+         "press Right~2 ; 1", "shot at 1 1", "press A ; 8", "shot course", "press Right~0.5 ; 0.1", "shot walk",
+         "press A~0.3 ; 0.1", "shot jump", "press Right+A~0.8 ; 0.2 * 4", "shot hop 1", "press Right+A~0.8 ; 0.2 * 4",
+         "shot hop 2", "press Right+A~0.8 ; 0.2 * 4", "shot hop 3", "press Right+A~0.8 ; 0.2 * 4", "shot hop 4",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 5", "press Right+A~0.8 ; 0.2 * 4", "shot hop 6",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
+         "press Right+A~0.8 ; 0.2 * 4", "shot course end"]
 
 [nsmbu.checks]
 # A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)
 title = "the title screen: the New Super Mario Bros. U Deluxe logo, 'Press L + R to start', Toadette, Toad, Luigi and Mario on the flower field"
 after_start = "the file select: Play New Super Luigi U, Story Mode with three NEW! files, Play with Mii (Challenges, Boost Rush, Coin Battle), Title Screen, Hints, Videos"
+# A32-W9 references (sheets read, `20261129-041225-nsmbu`, the launcher's build)
+map = "the Acorn Plains world map: 'Acorn Plains' start label, x05 lives, Mario at the start beside the acorn house, the red and yellow pipes, the tower top right, Map View and Items buttons"
+course = "Acorn Plains-1: Mario at the start on the grass, the big striped tree, ? blocks and bricks, the slanted rock pillars, HUD x05, coins 00, time ~396"
+hop_1 = "Acorn Plains-1 further right: Mario past the big tree, the four coins in the air, the first rock cliff with a Waddlewing on it and the green pipe"
 
 [smoke]
 title = "Super Mario Bros Wonders"

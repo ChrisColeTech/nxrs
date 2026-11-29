@@ -11,7 +11,8 @@
 //!   SDK's `CommandListProcessor` runs it on the CPU, then the host finds the DeviceSink command in the list (a
 //!   no-op for the CPU processor) and folds its input mix buffers to stereo for the sound card. Command headers in
 //!   the SDK 4/6, 8-20 and 21 layouts; DeviceSink of SDK 4 (0x130 bytes, s8 inputs), 5 (0x138), 8-20 (0x148)
-//!   and 21 (0x140); 32 kHz renderers upsampled 3:2 by the host (the SDK makes no upsampler for CPU rendering).
+//!   and 21 (0x140); a 32-bit SDK 4's list header (4-byte mix pointer, commands from +0x18) and DeviceSink (0x128);
+//!   32 kHz renderers upsampled 3:2 by the host (the SDK makes no upsampler for CPU rendering).
 //! * `AudioRenderSystem::Update` renders a catch-up frame first when nothing was rendered since the last update
 //!   (an effect's initialization must reach the DSP between two updates); catch-up frames queue for the render
 //!   thread, which keeps them in real time.
@@ -554,8 +555,53 @@ fn sink_body(l: &Layout) -> i64 {
         0
     }
 }
-fn cmd_walks(l: &Layout, cl: u64, ncmd: u32, end: u64) -> bool {
-    let mut q = cl + 0x20;
+/// The command list's header. A 64-bit SDK: +4 command count, +8 the mix buffers (a pointer), +0x14 samples a
+/// frame, +0x18 the sample rate, commands from +0x20. A 32-bit SDK (A32-W9; nxnative's ARM32 capture): the pointer
+/// takes 4 bytes, so +8 the mix buffers, +0xc their count, +0x10 samples, +0x14 rate, commands from +0x18.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Head {
+    ncmd: u32,
+    mix: u64,
+    samples: usize,
+    rate: u32,
+    first: u64,
+}
+
+fn head(cl: u64, a32: bool) -> Head {
+    if a32 {
+        Head {
+            ncmd: r32(cl + 4),
+            mix: r32(cl + 8) as u64,
+            samples: r32(cl + 0x10) as usize,
+            rate: r32(cl + 0x14),
+            first: 0x18,
+        }
+    } else {
+        Head {
+            ncmd: r32(cl + 4),
+            mix: r64(cl + 8),
+            samples: r32(cl + 0x14) as usize,
+            rate: r32(cl + 0x18),
+            first: 0x20,
+        }
+    }
+}
+
+/// Where the DeviceSink's input count and input indices sit, and whether the indices are bytes. SDK 4: 0x130
+/// bytes, count +0x120, s8 at +0x124; its 32-bit build (A32-W9): 0x128 bytes (the buffer pointer at +0x118 takes 4),
+/// count +0x11c, s8 at +0x120; SDK 5: 0x138, s16 at +0x124; later SDKs: count +0x130, s16 at +0x134.
+fn sink_fields(l: &Layout, a32: bool) -> (u64, u64, bool) {
+    if l.sink4 && a32 {
+        (0x11c, 0x120, true)
+    } else if l.sink4 {
+        (0x120, 0x124, !l.sink5)
+    } else {
+        (0x130, 0x134, false)
+    }
+}
+
+fn cmd_walks(l: &Layout, cl: u64, ncmd: u32, end: u64, first: u64) -> bool {
+    let mut q = cl + first;
     for _ in 0..ncmd {
         if !cmd_ok(l, q, end) {
             return false;
@@ -626,22 +672,22 @@ fn up_3_2(up: &mut Up, input: &[i32]) -> Vec<i32> {
 
 /// The DeviceSink's inputs folded to stereo 16-bit (48 kHz), or nothing when the list has no usable sink.
 fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
-    if len < 0x20 {
+    capture_in(a, cl, len, nxrt::a32::run::on_a32_thread())
+}
+
+/// `capture` for a list in a 32-bit SDK's layout (`a32`, `Head`) or a 64-bit one's.
+fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
+    let h = head(cl, a32);
+    if len < h.first {
         return vec![];
     }
-    // a 32-bit SDK's command list header holds 4-byte pointers: its layout is not read yet (A32-W8), so its frames
-    // are rendered by the SDK and given to the sound card as silence, said once
-    if nxrt::a32::run::on_a32_thread() {
-        crate::log_once!(
-            "audren a32 capture",
-            "[RED] audren: a 32-bit SDK's command list layout is not read yet: the renderer runs, its output is silent"
-        );
-        return vec![];
-    }
-    let ncmd = r32(cl + 4);
-    let samples = r32(cl + 0x14) as usize;
-    let rate = r32(cl + 0x18);
-    let mix = r64(cl + 8);
+    let Head {
+        ncmd,
+        mix,
+        samples,
+        rate,
+        first,
+    } = h;
     let end = cl + len;
     let mut l = LAYOUT.lock().unwrap();
     if !l.done && ncmd != 0 {
@@ -650,12 +696,12 @@ fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
         let mut t = *l;
         t.hdr6 = false;
         t.hdr21 = false;
-        let w16 = cmd_walks(&t, cl, ncmd, end);
+        let w16 = cmd_walks(&t, cl, ncmd, end, first);
         t.hdr6 = true;
-        let w6 = cmd_walks(&t, cl, ncmd, end);
+        let w6 = cmd_walks(&t, cl, ncmd, end, first);
         t.hdr6 = false;
         t.hdr21 = true;
-        let w21 = cmd_walks(&t, cl, ncmd, end);
+        let w21 = cmd_walks(&t, cl, ncmd, end, first);
         if w16 as u32 + w6 as u32 + w21 as u32 == 1 {
             l.done = true;
             if w6 {
@@ -681,7 +727,7 @@ fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
     if !l.done {
         return vec![];
     }
-    let mut q = cl + 0x20;
+    let mut q = cl + first;
     for i in 0..ncmd {
         if !cmd_ok(&l, q, end) {
             if !l.malformed_logged {
@@ -697,18 +743,27 @@ fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
         let mut hist = [0u32; 64];
         let (mut cand, mut ncand, mut cand4, mut ncand4) = (-1, 0, -1, 0);
         let sink_sz = 0x148 + sink_body(&l) as i32;
-        let mut q = cl + 0x20;
+        let mut q = cl + first;
         for _ in 0..ncmd {
             let sz = cmd_size(&l, q);
             hist[(cmd_id(&l, q) & 63) as usize] += 1;
-            if sz == sink_sz && r32((q as i64 + 0x130 + sink_body(&l)) as u64).wrapping_sub(1) < 6 {
+            if !a32
+                && sz == sink_sz
+                && r32((q as i64 + 0x130 + sink_body(&l)) as u64).wrapping_sub(1) < 6
+            {
                 cand = cmd_id(&l, q);
                 ncand += 1;
             }
-            if l.hdr6 && (sz == 0x130 || sz == 0x138) && r32(q + 0x120).wrapping_sub(1) < 6 {
+            if l.hdr6 && !a32 && (sz == 0x130 || sz == 0x138) && r32(q + 0x120).wrapping_sub(1) < 6
+            {
                 cand4 = cmd_id(&l, q);
                 ncand4 += 1;
                 l.sink5 = sz == 0x138;
+            }
+            // the 32-bit SDK 4 DeviceSink: 0x128 bytes, its input count at +0x11c
+            if l.hdr6 && a32 && sz == 0x128 && r32(q + 0x11c).wrapping_sub(1) < 6 {
+                cand4 = cmd_id(&l, q);
+                ncand4 += 1;
             }
             q += sz as u64;
         }
@@ -727,8 +782,14 @@ fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
             crate::log!(
                 "audren: no command with ID {:#x}; the only {:#x}-byte command is ID {cand4:#x}, taken as the SDK {} DeviceSink",
                 l.sink_id,
-                if l.sink5 { 0x138 } else { 0x130 },
-                if l.sink5 { 5 } else { 4 }
+                if a32 {
+                    0x128
+                } else if l.sink5 {
+                    0x138
+                } else {
+                    0x130
+                },
+                if l.sink5 { "5" } else if a32 { "4 (32-bit)" } else { "4" }
             );
             l.sink_id = cand4;
             l.sink4 = true;
@@ -737,18 +798,19 @@ fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
         }
     }
     let l = *l;
-    let mut q = cl + 0x20;
+    let mut q = cl + first;
     for _ in 0..ncmd {
         let size = cmd_size(&l, q);
         if cmd_id(&l, q) == l.sink_id && cmd_on(&l, q) {
             let b = (q as i64 + sink_body(&l)) as u64;
-            let nin = r32(b + if l.sink4 { 0x120 } else { 0x130 });
+            let (count_at, inputs_at, bytes) = sink_fields(&l, a32);
+            let nin = r32(b + count_at);
             let mut inp = [0i64; 6];
             for (j, v) in inp.iter_mut().enumerate() {
-                *v = if l.sink4 && !l.sink5 {
-                    r8(b + 0x124 + j as u64) as i8 as i64
+                *v = if bytes {
+                    r8(b + inputs_at + j as u64) as i8 as i64
                 } else {
-                    r16(b + if l.sink4 { 0x124 } else { 0x134 } + 2 * j as u64) as i16 as i64
+                    r16(b + inputs_at + 2 * j as u64) as i16 as i64
                 };
             }
             if !a.sink_logged.swap(true, Ordering::Relaxed) {
@@ -1300,9 +1362,89 @@ mod tests {
         }
     }
 
+    /// The layout is found once a process; each test starts from none, one at a time.
+    fn fresh_layout() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut l = LAYOUT.lock().unwrap();
+        *l = Layout {
+            done: false,
+            hdr6: false,
+            hdr21: false,
+            sink4: false,
+            sink5: false,
+            sink_id: 0x13,
+            hist_logged: false,
+            malformed_logged: false,
+            skipped_logged: false,
+        };
+        g
+    }
+
+    /// A 32-bit SDK 4 (New Super Mario Bros. U Deluxe, A32-W9): the header with a 4-byte mix pointer (commands from
+    /// +0x18), SDK 6 command headers, DeviceSink ID 0xf of 0x128 bytes, input count +0x11c, s8 inputs +0x120.
+    #[test]
+    fn sdk4_device_sink_32bit() {
+        let _g = fresh_layout();
+        let samples = 240usize;
+        // the list and the mix buffers where a 32-bit pointer names them (guest memory is identity-mapped): 64 KiB
+        // reserved somewhere below 2 GiB
+        const LOW: u64 = 0x1_0000;
+        let low = (1..0x7f_u64)
+            .rev()
+            .map(|k| k << 24)
+            .find(|&at| nxrt::mem::reserve(at, LOW, false))
+            .expect("64 KiB free below 2 GiB");
+        assert!(nxrt::mem::commit(low, LOW));
+        let mix_at = low + 0x8000;
+        for s in 0..samples as u64 {
+            w32(mix_at + 4 * (samples as u64 + s), 700u32); // buffer 1: left
+            w32(mix_at + 4 * (2 * samples as u64 + s), (-700i32) as u32); // buffer 2: right
+        }
+        let mut list = vec![0u8; 0x18];
+        for id in [1i16, 2, 3, 4, 5] {
+            list.extend(cmd6(id, 0x40));
+        }
+        let mut sinkc = cmd6(0xf, 0x128);
+        sinkc[0x11c..0x120].copy_from_slice(&2u32.to_le_bytes());
+        sinkc[0x120] = 1;
+        sinkc[0x121] = 2;
+        list.extend(sinkc);
+        list[4..8].copy_from_slice(&6u32.to_le_bytes());
+        list[8..12].copy_from_slice(&(mix_at as u32).to_le_bytes());
+        list[0xc..0x10].copy_from_slice(&3u32.to_le_bytes());
+        list[0x10..0x14].copy_from_slice(&(samples as u32).to_le_bytes());
+        list[0x14..0x18].copy_from_slice(&48000u32.to_le_bytes());
+        assert!(list.len() <= 0x8000);
+        let cl = low;
+        for (k, b) in list.iter().enumerate() {
+            crate::guest::w8(cl + k as u64, *b);
+        }
+        let h = head(cl, true);
+        assert_eq!(
+            (h.ncmd, h.mix, h.samples, h.rate, h.first),
+            (6, mix_at, samples, 48000, 0x18)
+        );
+        // the 64-bit reading of the same bytes is wrong (what A32-W8 left silent)
+        assert_ne!(head(cl, false).rate, 48000);
+        let a = ar();
+        let pcm = capture_in(&a, cl, list.len() as u64, true);
+        let l = *LAYOUT.lock().unwrap();
+        assert!(
+            l.done && l.hdr6 && l.sink4 && l.sink_id == 0xf,
+            "the 0x128-byte command is the DeviceSink"
+        );
+        assert_eq!(sink_fields(&l, true), (0x11c, 0x120, true));
+        assert_eq!(pcm.len(), samples * 2);
+        assert_eq!((pcm[0], pcm[1]), (700, -700));
+        assert_eq!(a.nonsilent.load(Ordering::Relaxed), 1);
+        nxrt::mem::release(low);
+    }
+
     /// SDK 4 (Mario Kart 8 Deluxe): SDK 6 headers, DeviceSink ID 0xf of 0x130 bytes with s8 inputs.
     #[test]
     fn sdk4_device_sink() {
+        let _g = fresh_layout();
         let samples = 240usize;
         let mut mix = vec![0i32; samples * 4];
         for s in 0..samples {
