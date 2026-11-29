@@ -1,5 +1,6 @@
 //! NSO loading, module seeds and the guest layout.
 
+pub mod elf32;
 pub mod layout;
 pub mod module;
 pub mod nso;
