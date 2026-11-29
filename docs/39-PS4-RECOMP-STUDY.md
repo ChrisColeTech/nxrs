@@ -295,6 +295,36 @@ No FPS table exists. The FPS above come from issues [V]. `docs/render-performanc
 also keeps the project's "no JIT" line: the patched image is produced by `nxrs-build`, stored in the build, mapped
 RX at start, and never written again [I].
 
+### 5.0 PS4Recomp's C-emitting version (in its history) [V]
+
+The owner asked whether the C version exists. **Yes.** The last commit that emits only C is **`63510f6`
+(2026-10-08)**. The ARM64 backend was added beside it in `9f9a6ed` (2026-10-11), and the C files were deleted in
+`f718d2b` (2026-10-19). Check it out with `git -C D:\Projects\PS4Recomp worktree add <dir> 63510f6`.
+
+- **What it is**: `pkg/emitter/c_emitter.go` (1,209 lines: chunked C files, a functions header, the dispatch
+  shims) and a C lifter in `pkg/lifter` of 12,851 lines (`lifter.go` 2,135, `alu.go` 1,509, `simd.go` 4,014,
+  `simd_avx.go` 1,625, `simd_avx_ext.go` 1,918, `fpu.go` 661, `bmi.go` 334, `registers.go` 271,
+  `control_flow.go` 188, `memory.go` 128, `flags.go` 68), plus about 2,100 lines of lifter tests.
+- **Generated shape**: guest registers as `ctx->rax`… fields, and guest memory as `ctx->mem_base + addr` macros
+  (`MEM_U8..U64`, `recomp_context.h:159-162` at that commit). Flags are computed eagerly per instruction
+  (`set_flags_add_u%d(ctx, a, b, res)` unless liveness skips them, `alu.go:103-106`) and tested as `ctx->zf`… in
+  branches (`flags.go`). `fs:` is `ctx->fs_base + …` (`memory.go`). It is the same family as our translator's
+  `Cpu`-struct C.
+- **How far it got**: the README at that commit shows one milestone, Hollow Knight: Silksong reaching `_start`
+  and its first screen (`README.md:110+`, `images/silk_test_01.png`). The four Playable titles all came after the
+  switch to assembly. The author left C for build speed and size ("accelerated dozens of times… weight… decreased
+  by 3 times", `9f9a6ed`).
+- **What it would mean for us**:
+  - It is closer to our code in shape: C chunks compiled by clang into a code DLL, as `cc.rs` already does.
+  - It is not closer in code. Our translator is ARM64-only (§3.2), so either way the reuse is the cc pipeline, not
+    the lifter.
+  - It is GPL-2 (§2.8 obligations if taken).
+  - On an x86-64 host it is slower than running the game's own code (R2): a register file in memory, eagerly
+    computed flags, a dispatch table for every indirect branch.
+  - **Its one real gain is the web lane.** C is what Emscripten compiles, so only R1 could ever give a PS4 title
+    Web Play. That would also need a PS4's 5+ GB in the 16 GiB linear memory and GCN on WebGPU (docs/35). If Web
+    for PS4 matters to the owner, that is the reason to choose R1; else R2.
+
 ### 5.1 R2 mechanics (design, [I] until W0/W2 prove it)
 
 - **Build**: load eboot and companion PRXs (SELF → ELF as §2.2), choose their bases (eboot at its PS4 base,
