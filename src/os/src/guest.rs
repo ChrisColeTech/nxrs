@@ -139,6 +139,19 @@ impl<'a> Args<'a> {
 /// # Safety
 /// `c` is the calling thread's own guest state; the guest stack below sp is free.
 pub unsafe fn call(c: *mut Cpu, addr: u64, args: &[u64]) -> Option<u64> {
+    if nxrt::a32::run::on_a32_thread() {
+        // a 32-bit thread: the A32 loop runs the call (arguments as words; r0 the result, r1 in x1)
+        // the SVCs it makes go through this `Cpu`: the host function's registers are kept around it
+        let (saved, pc) = ((*c).x, (*c).pc);
+        let words: Vec<u32> = args.iter().map(|&a| a as u32).collect();
+        let r = nxrt::a32::run::call_current(addr as u32, &words);
+        (*c).x = saved;
+        (*c).pc = pc;
+        let (r0, r1) = r?;
+        (*c).x[0] = r0 as u64;
+        (*c).x[1] = r1 as u64;
+        return Some(r0 as u64);
+    }
     let saved: [u64; 32] = (*c).x;
     let sp = (*c).sp;
     for (i, &a) in args.iter().take(8).enumerate() {
