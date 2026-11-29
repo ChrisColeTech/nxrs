@@ -80,6 +80,11 @@ enum Kind {
     Fp,
     /// FP with a random FPSCR rounding mode
     FpMode,
+    /// NEON (A32-W4): d0-d31 a mix of floats (denormals too), ints and random bits; FPSCR's RMode, FZ, DN and QC
+    /// random (NEON must ignore all but QC)
+    Neon,
+    /// NEON loads and stores: r0-r12 inside the data window
+    NeonMem,
 }
 
 struct Class {
@@ -276,6 +281,133 @@ fn d16_memory(rng: &mut Rng) -> Vec<u32> {
     }
 }
 
+/// NEON's D, N and M reg fields (bit 22/15:12, 7/19:16, 5/3:0), even regs for a Q form 7 times in 8 (an odd one is
+/// Undefined, which both sides must agree on)
+fn neon_regs(rng: &mut Rng, q: u32) -> u32 {
+    let mut field = || {
+        let r = rng.below(32);
+        if q == 1 && rng.below(8) != 0 { r & !1 } else { r }
+    };
+    let (d, n, m) = (field(), field(), field());
+    (d >> 4) << 22 | (d & 15) << 12 | (n >> 4) << 7 | (n & 15) << 16 | (m >> 4) << 5 | (m & 15)
+}
+/// the NEON encodings the pinned dynarmic doesn't implement (commented out in its asimd.inc, or SHA-1 taken as
+/// UNALLOCATED): an unimplemented one falls through to its ARM decoder, which asserts "Terminal has already been set"
+/// when single-stepping. These are checked by tests/neon.rs's hand-worked cases instead: VQRSHL, VADDHN/VRADDHN/
+/// VSUBHN/VRSUBHN, VQDMLAL/VQDMLSL/VQDMULL (and by scalar), SHA1C/P/M/SU0, SHA1H, SHA1SU1
+fn dynarmic_lacks(w: u32) -> bool {
+    if w & 0xFE00_0000 != 0xF200_0000 {
+        return false;
+    }
+    let (u, a, opc, c) = ((w >> 24) & 1, (w >> 19) & 0x1F, (w >> 8) & 0xF, (w >> 4) & 0xF);
+    let size = (w >> 20) & 3;
+    // also VQADD/VQSUB .S64/.U64 (Undefined there, defined in ARMv8) and VMULL.P64 (Undefined there: no PMULL)
+    if a & 0x10 == 0 {
+        return (opc == 5 && c & 1 == 1) || (opc == 12 && c & 1 == 0 && u == 0) || (matches!(opc, 0 | 2) && c & 1 == 1 && size == 3);
+    }
+    if c & 1 == 1 {
+        return false;
+    }
+    if a & 0x16 != 0x16 {
+        return match c & 0x5 {
+            0 => matches!(opc, 4 | 6 | 9 | 11 | 13) || (opc == 14 && size == 2),
+            4 => matches!(opc, 3 | 7),
+            _ => false,
+        };
+    }
+    let (size, opc1, misc, bit6) = ((w >> 18) & 3, (w >> 16) & 3, (w >> 7) & 0xF, (w >> 6) & 1);
+    u == 1 && opc < 8 && ((opc1 == 1 && misc == 5) || (opc1 == 2 && misc == 7 && bit6 == 0 && size == 2))
+}
+
+/// three regs of the same length, every opc/size/U/B (the crypto ones too, Q forms: dynarmic's SHA asserts
+/// "Terminal has already been set" on a D form, which is Undefined)
+fn neon_three_same(rng: &mut Rng) -> Vec<u32> {
+    loop {
+        let q = rng.bit();
+        let word = 0xF200_0000 | rng.bit() << 24 | rng.below(4) << 20 | rng.below(16) << 8 | q << 6 | rng.bit() << 4 | neon_regs(rng, q);
+        if !(word & 0xF10 == 0xC00 && q == 0) {
+            return vec![word];
+        }
+    }
+}
+/// one reg and a modified immediate
+fn neon_immediate(rng: &mut Rng) -> Vec<u32> {
+    let q = rng.bit();
+    let regs = neon_regs(rng, q) & 0x0040_F000;
+    vec![0xF280_0010 | rng.bit() << 24 | rng.below(8) << 16 | rng.below(16) << 8 | q << 6 | rng.bit() << 5 | rng.below(16) | regs]
+}
+/// two regs and a shift amount, every opc and size
+fn neon_shift(rng: &mut Rng) -> Vec<u32> {
+    let q = rng.bit();
+    let long = rng.bit();
+    let imm6 = if long == 1 { rng.below(64) } else { 8 + rng.below(56) };
+    let regs = neon_regs(rng, q) & 0x0040_F02F;
+    vec![0xF280_0010 | rng.bit() << 24 | imm6 << 16 | rng.below(16) << 8 | long << 7 | q << 6 | regs]
+}
+/// three regs of different lengths
+fn neon_three_different(rng: &mut Rng) -> Vec<u32> {
+    vec![0xF280_0000 | rng.bit() << 24 | rng.below(3) << 20 | rng.below(16) << 8 | neon_regs(rng, 1)]
+}
+/// two regs and a scalar
+fn neon_scalar(rng: &mut Rng) -> Vec<u32> {
+    vec![0xF280_0040 | rng.bit() << 24 | (1 + rng.below(2)) << 20 | rng.below(16) << 8 | neon_regs(rng, 1)]
+}
+/// the two-reg misc ops (AES, SHA1H, SHA1SU1, SHA256SU0 among them)
+fn neon_two_misc(rng: &mut Rng) -> Vec<u32> {
+    let q = rng.bit();
+    let regs = neon_regs(rng, q) & 0x0040_F02F;
+    vec![0xF3B0_0000 | rng.below(4) << 18 | rng.below(4) << 16 | rng.below(16) << 7 | q << 6 | regs]
+}
+/// VEXT, VTBL/VTBX, VDUP of a scalar
+fn neon_permute(rng: &mut Rng) -> Vec<u32> {
+    let q = rng.bit();
+    let regs = neon_regs(rng, q);
+    vec![match rng.below(3) {
+        0 => 0xF2B0_0000 | rng.below(16) << 8 | q << 6 | regs,
+        1 => 0xF3B0_0800 | rng.below(4) << 8 | rng.bit() << 6 | (regs & !(1 << 6)),
+        _ => 0xF3B0_0C00 | rng.below(16) << 16 | q << 6 | (regs & 0x0040_F02F),
+    }]
+}
+/// the crypto extension: AESE/AESD/AESMC/AESIMC, SHA1C/P/M/SU0, SHA256H/H2/SU1, SHA1H, SHA1SU1, SHA256SU0,
+/// VMULL.P64, w/ even (Q) regs
+fn neon_crypto(rng: &mut Rng) -> Vec<u32> {
+    // Vd, Vn and Vm even (bits 12, 16 and 0)
+    let regs = neon_regs(rng, 1) & !(1 << 12 | 1 << 16 | 1);
+    vec![match rng.below(6) {
+        0 => 0xF3B0_0300 | rng.below(4) << 6 | (regs & 0x0040_F02F),
+        1 => 0xF200_0C40 | rng.below(4) << 20 | regs,
+        2 => 0xF300_0C40 | rng.below(3) << 20 | regs,
+        3 => 0xF3B9_02C0 | (regs & 0x0040_F02F),
+        4 => 0xF3BA_0380 | rng.bit() << 6 | (regs & 0x0040_F02F),
+        _ => 0xF2A0_0E00 | (regs & !(1 << 6)),
+    }]
+}
+/// VLD1-4/VST1-4: multiple, one lane, all lanes; Rm 15 (none), 13 (by the size) or a reg
+fn neon_memory(rng: &mut Rng) -> Vec<u32> {
+    let (d, rn) = (rng.below(32), rng.reg());
+    let rm = match rng.below(3) {
+        0 => 15,
+        1 => 13,
+        _ => rng.reg(),
+    };
+    let base = (d >> 4) << 22 | rn << 16 | (d & 15) << 12 | rm;
+    vec![match rng.below(3) {
+        0 => 0xF400_0000 | rng.bit() << 21 | rng.below(16) << 8 | rng.below(4) << 6 | rng.below(4) << 4 | base,
+        1 => 0xF480_0000 | rng.bit() << 21 | rng.below(3) << 10 | rng.below(4) << 8 | rng.below(16) << 4 | base,
+        _ => 0xF4A0_0C00 | rng.below(4) << 8 | rng.below(4) << 6 | rng.bit() << 5 | rng.bit() << 4 | base,
+    }]
+}
+/// coprocessor 11's lane moves (8/16/32-bit, both ways) and VDUP from a core reg
+fn neon_lanes(rng: &mut Rng) -> Vec<u32> {
+    let (v, rt) = (rng.below(32), rng.reg());
+    let reg = (v & 15) << 16 | (v >> 4) << 7 | rt << 12;
+    vec![if rng.below(3) == 0 {
+        0xEE80_0B10 | rng.bit() << 22 | rng.bit() << 21 | rng.bit() << 5 | reg
+    } else {
+        0xEE00_0B10 | rng.bit() << 23 | rng.below(4) << 21 | rng.bit() << 20 | rng.below(4) << 5 | reg
+    }]
+}
+
 const CLASSES: &[Class] = &[
     Class { name: "movw/movt", kind: Kind::Int, draw: movw },
     Class { name: "bitfield", kind: Kind::Int, draw: bitfield },
@@ -297,6 +429,16 @@ const CLASSES: &[Class] = &[
     Class { name: "vfma", kind: Kind::Fp, draw: vfma },
     Class { name: "d16-d31", kind: Kind::Fp, draw: d16 },
     Class { name: "d16-d31 memory", kind: Kind::Mem, draw: d16_memory },
+    Class { name: "neon 3same", kind: Kind::Neon, draw: neon_three_same },
+    Class { name: "neon imm", kind: Kind::Neon, draw: neon_immediate },
+    Class { name: "neon shift", kind: Kind::Neon, draw: neon_shift },
+    Class { name: "neon 3diff", kind: Kind::Neon, draw: neon_three_different },
+    Class { name: "neon scalar", kind: Kind::Neon, draw: neon_scalar },
+    Class { name: "neon 2misc", kind: Kind::Neon, draw: neon_two_misc },
+    Class { name: "neon permute", kind: Kind::Neon, draw: neon_permute },
+    Class { name: "neon crypto", kind: Kind::Neon, draw: neon_crypto },
+    Class { name: "neon memory", kind: Kind::NeonMem, draw: neon_memory },
+    Class { name: "neon lanes", kind: Kind::Neon, draw: neon_lanes },
 ];
 
 fn single(rng: &mut Rng) -> u32 {
@@ -333,12 +475,29 @@ fn double(rng: &mut Rng) -> u64 {
     v.to_bits()
 }
 
+/// a NEON reg word: a float (normal, special, denormal, near the edges), a small or edge int, or random bits
+fn neon_word(rng: &mut Rng) -> u32 {
+    match rng.below(10) {
+        0..=2 => single(rng),
+        3 => (rng.next() as u32 & 0x807F_FFFF) | rng.below(2) << 23,
+        4 => (rng.next() as u32 & 0x807F_FFFF) | (250 + rng.below(5)) << 23,
+        5 => [0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF][rng.below(11) as usize],
+        6 => rng.below(64).wrapping_sub(32),
+        7 => [0x8080_8080, 0x7F7F_7F7F, 0x8000_7FFF, 0x0101_0101, 0x0F1F_1F0F][rng.below(5) as usize],
+        _ => rng.next() as u32,
+    }
+}
+
 fn state(kind: Kind, rng: &mut Rng) -> State {
     let mut s = State {
         r: [0; 16],
         ext: [0; 64],
         cpsr: (rng.next() as u32 & 0xF800_0000) | (rng.below(16) << 16) | 0x10,
-        fpscr: if kind == Kind::FpMode { rng.below(4) << 22 } else { 0 },
+        fpscr: match kind {
+            Kind::FpMode => rng.below(4) << 22,
+            Kind::Neon | Kind::NeonMem => rng.below(4) << 22 | rng.bit() << 24 | rng.bit() << 25 | rng.bit() << 27,
+            _ => 0,
+        },
         tpidrurw: rng.next() as u32,
         tpidruro: rng.next() as u32,
         svc: 0,
@@ -349,13 +508,19 @@ fn state(kind: Kind, rng: &mut Rng) -> State {
     const EDGES: [u32; 10] = [0, 1, 2, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF, 31, 32, 0xFFFF, 0x1_0000];
     for r in &mut s.r[..13] {
         *r = match kind {
-            Kind::Mem => DATA + 0x100 + 8 * rng.below(0x1D00),
+            Kind::Mem | Kind::NeonMem => DATA + 0x100 + 8 * rng.below(0x1D00),
             _ if rng.below(3) == 0 => EDGES[rng.below(10) as usize],
             _ => rng.next() as u32,
         };
     }
     s.r[13] = DATA + 0x8000;
     s.r[14] = LINK;
+    if matches!(kind, Kind::Neon | Kind::NeonMem) {
+        for w in &mut s.ext {
+            *w = neon_word(rng);
+        }
+        return s;
+    }
     for pair in s.ext.chunks_mut(2) {
         if rng.bit() == 0 {
             let d = double(rng);
@@ -509,7 +674,8 @@ fn build(o: &Opts, dir: &Path, cases: &[Vec<u32>]) -> Result<Vec<u8>, String> {
 }
 
 /// the fields that differ between the generated C's result and dynarmic's
-fn compare(ours: &State, theirs: &State) -> Vec<(String, String, String)> {
+/// exact: d0-d31 bit for bit (NEON's default NaN makes even NaN results exact; its int ops make any word one)
+fn compare(ours: &State, theirs: &State, exact: bool) -> Vec<(String, String, String)> {
     let mut diffs = vec![];
     let mut differ = |field: String, a: String, b: String| diffs.push((field, a, b));
     for i in 0..15 {
@@ -521,8 +687,8 @@ fn compare(ours: &State, theirs: &State) -> Vec<(String, String, String)> {
     if flags(ours) != flags(theirs) {
         differ("nzcvq/ge".into(), format!("{:08x}", flags(ours)), format!("{:08x}", flags(theirs)));
     }
-    let nan32 = |w: u32| w & 0x7F80_0000 == 0x7F80_0000 && w & 0x007F_FFFF != 0;
-    let nan64 = |lo: u32, hi: u32| hi & 0x7FF0_0000 == 0x7FF0_0000 && (hi & 0x000F_FFFF != 0 || lo != 0);
+    let nan32 = |w: u32| !exact && w & 0x7F80_0000 == 0x7F80_0000 && w & 0x007F_FFFF != 0;
+    let nan64 = |lo: u32, hi: u32| !exact && hi & 0x7FF0_0000 == 0x7FF0_0000 && (hi & 0x000F_FFFF != 0 || lo != 0);
     for d in 0..32 {
         let (a, b) = ((ours.ext[2 * d], ours.ext[2 * d + 1]), (theirs.ext[2 * d], theirs.ext[2 * d + 1]));
         let words_same = |i: usize| ours.ext[i] == theirs.ext[i] || (nan32(ours.ext[i]) && nan32(theirs.ext[i]));
@@ -530,8 +696,9 @@ fn compare(ours: &State, theirs: &State) -> Vec<(String, String, String)> {
             differ(format!("d{d}"), format!("{:08x}{:08x}", a.1, a.0), format!("{:08x}{:08x}", b.1, b.0));
         }
     }
-    if ours.fpscr >> 28 != theirs.fpscr >> 28 {
-        differ("fpscr nzcv".into(), format!("{:x}", ours.fpscr >> 28), format!("{:x}", theirs.fpscr >> 28));
+    // NZCV and QC (bit 27, which NEON's saturating ops set; A32-W4)
+    if ours.fpscr >> 27 != theirs.fpscr >> 27 {
+        differ("fpscr nzcv qc".into(), format!("{:x}", ours.fpscr >> 27), format!("{:x}", theirs.fpscr >> 27));
     }
     if ours.tpidrurw != theirs.tpidrurw {
         differ("tpidrurw".into(), format!("{:08x}", ours.tpidrurw), format!("{:08x}", theirs.tpidrurw));
@@ -553,7 +720,16 @@ fn run_class(o: &Opts, class: &Class, tsv: &mut String) -> (usize, usize, usize,
     let _ = std::fs::create_dir_all(&dir);
     let mut rng = Rng(o.seed ^ (class.name.len() as u64) << 40 ^ class.name.bytes().map(u64::from).sum::<u64>() << 8 | 1);
     let count = o.cases.div_ceil(o.states).clamp(1, CODE_SIZE / STRIDE as usize);
-    let cases: Vec<Vec<u32>> = (0..count).map(|_| (class.draw)(&mut rng)).collect();
+    // NEON: only the words the lowering takes as defined; dynarmic asserts (and aborts the process) on many of the
+    // Undefined ones, so those stay with the goldens (A32-W4)
+    let neon = matches!(class.kind, Kind::Neon | Kind::NeonMem);
+    let draw = |rng: &mut Rng| loop {
+        let case = (class.draw)(rng);
+        if !neon || case.iter().all(|&w| codegen::neon::defined(w) && !dynarmic_lacks(w)) {
+            break case;
+        }
+    };
+    let cases: Vec<Vec<u32>> = (0..count).map(|_| draw(&mut rng)).collect();
     let code = match build(o, &dir, &cases) {
         Ok(code) => code,
         Err(e) => {
@@ -596,7 +772,7 @@ fn run_class(o: &Opts, class: &Class, tsv: &mut String) -> (usize, usize, usize,
             let found = unsafe { run(entry, &mut ours, data.as_mut_ptr()) };
             assert_eq!(found, 0, "no function at {entry:#x}");
             compared += 1;
-            let mut diffs = compare(&ours, &theirs);
+            let mut diffs = compare(&ours, &theirs, matches!(class.kind, Kind::Neon | Kind::NeonMem));
             if let Some(at) = data.iter().zip(&theirs_data).position(|(a, b)| a != b) {
                 let show = |m: &[u8]| m[at..(at + 8).min(m.len())].iter().map(|b| format!("{b:02x}")).collect::<String>();
                 diffs.push((format!("mem@{:#x}", DATA as usize + at), show(&data), show(&theirs_data)));
