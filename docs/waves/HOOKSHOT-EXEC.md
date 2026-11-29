@@ -411,3 +411,195 @@ The next OoT runs (OOT-TAAU) are read for it. If it repeats under a quiet machin
 **Reading.** The stage moved (upload per new image 0.25 -> 0.20 ms) and no refusal or picture fault came with it.
 Upload-led hitches remain in about 40 % of the frames over 25 ms. Most registrations are dropped: the queue fills at
 loads with textures never drawn. Prioritising registrations made during the race is the next lever if M1 needs it.
+
+### 6. OOT-TAAU (O10): where the one-pixel checker comes from (diagnosis)
+
+**Run** `20261128-210724-hx-taau-dump`: `oot-saved`, GPU 1, with these switches:
+- `NXGFX_DUMP_AT_S=150,150`: pass dumps of two consecutive frames, 6644 and 6645, with Link standing in his house;
+- `NXGFX_DUMP_RAW=1`: raw texels.
+
+The dumps took ~13 s, so the harness stopped the run as hung at 176 s. This run is diagnostic only; its FPS is not used.
+The 3 GB of dumps went to the title's build folder (`captures/`, the default `NXGFX_DUMP_DIR`). They were moved out to
+the scratchpad (`taau1/`), and the build folder is as it was.
+
+**Measured** (scratch `checker_raw.py`): on every 2560x1440 target of the two frames, paired from the end of each frame,
+the 2x2 checker term `(a - b - c + d) / 4` of luminance, relative to the local mean, over:
+- Link's hair (0.475-0.52, 0.49-0.56 of the frame);
+- the lit grass (0.31-0.44, 0.67-0.77);
+- a lamp (0.60-0.66, 0.10-0.20).
+
+For each target, also the correlation of the checker term between the two frames:
+- static pattern: +1;
+- flipping: -1.
+
+| stage (frame 6644's pass) | hair | lit grass | frame-to-frame correlation (hair / grass) |
+|---|---|---|---|
+| lighting passes 99-113 | 0.040-0.044 | 0.016 -> **0.085** at 105 | +0.82 / +0.97 |
+| 141 (the scene composite, `ser236439`, before the chain below) | 0.045 | 0.046 | +0.80 / +0.96 |
+| **142** (after the four compute dispatches below, written to `ser6128`) | **0.111** | **0.103** | +0.81 / +0.95 |
+| 145 (the final RGBA8 picture) | 0.084 | 0.061 | +0.83 / +0.95 |
+
+**What sits between 141 and 142.** Four compute dispatches, the game's **NDSR** chain:
+- `f8965bffbdf51d78` and `d17eefaff4f0bc23` (`agl_ndsr_vr.pck`), then `6ff8c24d9f590be2`, then `8df148d58b7cbe8e`
+  (`agl_ndsr_vr_light.pck`). The manifest names them.
+- They read the scene (`ser236439`) and a 640x360 reduction of it. They write an RGBA8 map, a 2560x1440 intermediate,
+  and the scene target `ser6128`.
+- Their SPIR-V needs subgroup capabilities. This is the tensor-core network that our translator expands per lane with
+  shuffles (`InstEmitAmpereTensor`). Our own Orin comparison lists `HMMA.16816.F16` as approximate and the F32
+  accumulator as different (`src/graphics/tests/ampere_orin.rs`).
+
+**Reading.**
+- The checker is already in the scene before the network: it is the content of hair and grass at the pixel pitch.
+- The NDSR chain makes it **2.2-2.5 times stronger**.
+- It is **static from frame to frame**, before the network and after (correlation +0.8 to +0.97). No previous-frame
+  texture is among the chain's inputs, so this network is spatial, not temporal.
+- On the console the scene is jittered from frame to frame (Hookshot notes the tree-shadow pass's lit/shadowed flips
+  "the console's TAAU averages away", docs/38 H-04). A static checker in our lighting passes says either:
+  - no per-frame jitter reaches our scene (the camera constants printed in the dump log agree to three decimals
+    between the frames, too coarse to show a sub-pixel jitter); or
+  - the console's own picture has it too.
+- Not settled here:
+  - whether the network's amplification is the console's design (a sharpening super-resolution at 1x) or our
+    per-lane HMMA's numbers;
+  - whether the console jitters this scene.
+
+**Next steps (not built).**
+1. Read the projection constants exactly (`NXGFX_DUMP_RAW` keeps a constant bank once per address: dump two frames
+   with fresh addresses, or compare the bytes of the camera's bank across frames) to settle the jitter.
+2. Run the GPU-side Orin comparison of `HMMA.16816.F16` (the opt-in `ampere_orin` test against the recorded rows) on
+   the NDSR programs' exact forms.
+3. If both are right, O10 is the title's look and closes as such.
+
+No source change was made for O10.
+
+**Step 1, the jitter (lead, 2026-11-28): present or lost? Not lost: the game does not jitter.**
+- The camera's constant bank of each frame was kept by the dump (`NXGFX_DUMP_RAW` keeps each address once; the game's
+  ring gave the two frames different addresses: `cbuf-25ebce500-3500.bin` and `cbuf-25ebcb000-3500.bin`). They were
+  compared byte for byte (scratch `cbdiff.py`).
+- **The projection matrix** at +0x1c0 is `[1.206285 0 0 0; 0 2.144507 0 0; 0 0 -1.000008 -0.200001; 0 0 -1 0]` in
+  both frames. P[0][2] and P[1][2], where a sub-pixel jitter goes, are exactly 0.
+- **Bit-identical across the frames:** everything from +0x000 to +0x13f (the view-projection the draws use) and
+  +0x150 to +0x22f (view, projection, inverse view).
+- **What differs (103 of 3,392 floats):**
+  - +0x140-0x14c: time counters (+1/600, +1/3600, +1/120 a frame);
+  - a few far-plane-sized derived values at +0x230-0x27c (changes of 1e-5 relative), not the projection;
+  - scratch data past +0x31b0.
+- **Hookshot agrees** (code read, not copied): `nx2/oot_jitter.py` says "the game's cameras do not move so". Hookshot
+  injects a Halton jitter into P[0][2] / P[1][2] at the game's projection loads (main+0x6bc520) only when its own
+  DLSS / FSR runs (`host/rx_backend.c` `hos_dlss_jitter_clip`); "It is none (the game as shipped) unless DLSS or an
+  FSR runs".
+- So no frame counter, coalesced bank or dropped projection offset of ours removes a jitter. The shipped game does not
+  jitter this scene, and the NDSR chain here takes no previous frame (§6 above): it is a spatial pass.
+- The static one-pixel checker is the scene's content, made stronger by the game's spatial NDSR.
+
+**Step 2 parked as an O10 note.** Whether NDSR's 2.2-2.5x amplification is the console's or our per-lane HMMA
+(approximate for F16, the F32 accumulator different: `ampere_orin.rs`) needs the GPU-side Orin comparison on the
+NDSR programs' exact forms. No fix is indicated until that comparison shows a difference.
+
+**The GPU-time question** (the lead's flag, §4.4). This run's standing window [80, 148] s, before the dumps:
+- mean frame 18.17 ms, GPU 7.93 ms; the frames over 20 ms average **GPU 8.0 ms**;
+- the 15.7 ms GPU frames of `203527-hx-wbc2-saved` did not come back. Those frames' cost here was replay 10.3 and
+  prep 9.9 ms, with another session's rustc at up to 4 cores from 120 s.
+
+So the GPU spikes were that run's, not WB-CHUNKS'. The pool-log and other diagnostics in this run make its CPU
+numbers not comparable either; a quiet-machine standing run is the lead's own check.
+
+### 7. OOT-MEM2 (O9): census (H-08), mapped pipeline-cache save (H-09), eviction (H-05) not taken
+
+**Built** (`496f1b1`, `c2576f3`, `8ddd802`):
+
+- `vk/census.rs` (new), `NXGFX_MEM_CENSUS=<s>` (diagnostic, off by default). It runs on its own thread. Every
+  committed region (`VirtualQuery`) gets an owner:
+  - the guest regions (nested ones counted once);
+  - this layer's host-visible Vulkan blocks (`note_block` / `drop_block` in `Gpu::buffer` / `free_buffer`);
+  - the process heap and the other heaps (`HeapWalk`: segments and large blocks);
+  - thread stacks (guard pages);
+  - writable image / copy-on-write data;
+  - "other private", with the largest allocations and a size histogram.
+
+  The line reconciles the regions found with `PrivateUsage`. A one-time probe allocates and frees 256 MB of
+  device-local, not host-visible memory and reads both around it.
+- `pcache.rs` `write_mapped`. The driver writes `vkGetPipelineCacheData` into a mapped view of the pre-sized
+  temporary file. The file is cut to the written length, flushed and atomically renamed. A cache that grew between
+  the calls is tried again. `NXGFX_PCACHE_MAPPED=0` saves through the heap buffer as before; the buffer path is also
+  the fallback if the mapped save fails.
+- `runtime` kernel: `try_get` already existed and is used as is.
+
+**Tests:**
+
+- `census::tests::each_owner_is_found_and_the_census_adds_up`: a guest range, a noted block, a 36 MB heap block and
+  a plain VirtualAlloc are each found where they are. The regions are the charge within 5 %.
+- `census::tests::nested_guest_regions_count_each_byte_once`.
+- `pcache::tests::the_mapped_save_writes_the_cache_and_follows_its_growth`: the cache grows after the first size
+  query and the write is short; also an empty cache.
+
+**Runs** (GPU 1, census on; machine shared, so FPS is not read from these):
+
+| run | what | result |
+|---|---|---|
+| `20261128-213348-hx-mem2-oot` (`c2576f3`) | full `oot` route, census every 30 s | completed 907 s, route 6/6. Peak 29,378 MB at 57.9 s; plateau 26.6 GB from 80 s; end 27,490 MB |
+| `20261128-215200-hx-mem2-saved` (`8ddd802`) | `oot-saved`, census every 20 s, probe, histogram | completed 70/70, peak 28,684 MB |
+
+The `oot` run's title went straight into Link's house: its `02-story` shot at 104 s is the house, not the opening
+the reference shows. The game's save copy seems to have held a file, so A at the title continued it. The six house
+checks are on route. As a result, the scene burst ("a shader indexing the texture pool made 4,410 waiting ones")
+came at 49 s, not at ~200 s as in `of-final2` and `oot-regr`. That run's memory timeline is the house's from 50 s,
+not the fresh route's.
+
+**The census (house plateau, `hx-mem2-oot` at 141 s; MB):**
+
+- private regions 26,926 of 26,985 charged: 58 MB is charged with no region;
+- guest: heap 2,831, alias 2,675, modules + stack 120;
+- this layer's host-visible blocks: 1,024;
+- process heap (Rust and C): 1,762;
+- thread stacks: 9; writable image data: 34;
+- **other private: 18,467**.
+
+The probe and histogram (`hx-mem2-saved`) show what "other" is:
+
+- **Device-local memory is charged to our private bytes on this driver.** 256 MB of a device-local, non-host-visible
+  type raised private bytes by 271 MB and private regions by 258 MB, so it appears as committed private regions.
+- Freeing it gave back only 34 MB right away (measured at 24 s, during loading, so this is noisy). The driver
+  appears to keep freed device memory charged.
+- "Other" by size: 387 allocations of 32-64 MB = 12,858 MB; 113 of 8-16 MB = 1,137; 376 of 4-8 MB = 1,504; three of
+  ~1 GB = 3,058; one of 261 MB; others small.
+- The Vulkan allocator's blocks total 11,757 MB, 10,797 MB of them device-local. Those, plus the pools' device-local
+  granules, are the 32-64 MB class.
+- The three ~1 GB allocations and the 4-16 MB classes (~5.7 GB) have no owner yet. They are not ours by any path the
+  census knows, so they are probably the driver's own.
+
+So textures (4.9-5.3 GB device-local) are in the private bytes, and so are all device-local render targets, pools
+and scratch. Hookshot's note ("every VRAM block is charged to the process's commit") holds here too.
+
+**H-09 verified.** The full route made five saves through the mapped file: 4.5, 28.1, 61.7, 837.8 and 906.2 s, each
+382 MB in 537-559 ms.
+
+- At 837.8 s private went 26,733 -> 26,738 MB, and at 906.2 s 27,489 -> 27,490 MB. Neither save shows a spike.
+- OOT-MEM saw the buffer save spike at ~680 s.
+- The 28.1 s and 61.7 s saves fall inside the load's own growth.
+
+**H-05 not taken: not safe in nxrs.** The census supports it (textures are in our private bytes), but OoT's shaders
+index the texture pool itself.
+
+- The log says "a shader indexing the texture pool made 4,410 waiting ones" (`image.rs` `materialize_all`). Every
+  registered texture can be read by any frame, so the CPU side cannot know that a texture went unused for N frames.
+- Evicting one leaves its pool slot naming a stand-in that the next pool-indexed read samples. That is OOT-MEM's
+  retire attempt (`NXGFX_RETIRE_OVERLAP`, reverted), whose scene went black.
+- Hookshot can evict because its replay sees each texture's use. Doing it here needs GPU-side use feedback
+  (instrumented sampling or residency queries): its own design item, not this group.
+
+**Where O9's peak is now.** The peak is the scene burst, not a save: 29.4 GB at 57.9 s against a 26.6 GB plateau.
+All of the house's ~6,200 textures are made in one frame (`NXGFX_LAZY_ALL_FRAME=0`), while their uploads' staging
+and the driver's charge for new device memory are both live, followed by a 9.6 s stall.
+
+Candidates for the next memory row, not done here:
+
+- a frame budget for that burst. The switch exists, but a cap measured slower on Jamboree's opening;
+- the three ~1 GB driver allocations;
+- the driver's charge for freed device memory.
+
+**Census cost:** 311-478 ms per line, of which 119-228 ms is the heap walk under each heap's lock. It is a
+diagnostic and stays off by default. In `hx-mem2-saved` the dips in frames per second line up roughly with the
+census times, and that run went at 30 per second while the machine idled at 48 % CPU without a game.
+
+**O10 step 1** (jitter): see §6. The game does not jitter; step 2 is parked.

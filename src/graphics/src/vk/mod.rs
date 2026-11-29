@@ -14,6 +14,7 @@
 //! | `present` | the host window's swap chain and the pacing log |
 
 pub mod capture;
+pub mod census;
 pub mod counters;
 pub mod defer;
 pub mod device;
@@ -229,6 +230,7 @@ impl Gpu {
             .unwrap_or(core::ptr::null_mut());
         if !ptr.is_null() {
             HOST_LIVE.fetch_add(a.size(), std::sync::atomic::Ordering::Relaxed);
+            census::note_block(ptr, a.offset());
         }
         let addr = if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
             unsafe {
@@ -253,8 +255,9 @@ impl Gpu {
         lost::ring::note_free(1, b.addr, b.size, vk::Handle::as_raw(b.buf), self.q.last_fence());
         unsafe { self.dev().destroy_buffer(b.buf, None) };
         if let Some(a) = b.alloc {
-            if a.mapped_ptr().is_some() {
+            if let Some(p) = a.mapped_ptr() {
                 HOST_LIVE.fetch_sub(a.size(), std::sync::atomic::Ordering::Relaxed);
+                census::drop_block(p.as_ptr().cast(), a.offset());
             }
             let _ = self.alloc.lock().unwrap().free(a);
         }

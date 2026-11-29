@@ -191,19 +191,128 @@ pub fn command(host: &Host, process: &Process3ds, tls: u32, request: &Request) -
     }
 }
 
-/// drains the client's GX command queue (header byte 0 = index of the next command, byte 1 =
-/// pending count; commands are 0x20 bytes from +0x20, word 0's low byte the command id)
-pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
+/// one GX command as the title queued it (8 words; word 0's low byte the command id)
+pub type GxCommand = [u32; 8];
+
+/// what the GX thread runs: the client's shared block (its interrupt queue) and the commands,
+/// each process-command-list with its list's bytes as they were at the trigger
+pub type GxBatch = (u32, Vec<(GxCommand, Option<Vec<u8>>)>);
+
+/// the most of a command list taken at the trigger (larger lists are read when they run)
+const LIST_TAKE_MAX: u32 = 0x0040_0000;
+
+/// the bytes of a process-command-list command's list, read at the trigger (3DS-W5f): the GX
+/// thread may run it later, after the title has started reusing a buffer it no longer waits on
+pub fn take_list(process: &Process3ds, command: &GxCommand) -> Option<Vec<u8>> {
+    if command[0] & 0xFF != 1 || command[2] == 0 || command[2] > LIST_TAKE_MAX {
+        return None;
+    }
+    let mut bytes = vec![0u8; command[2] as usize];
+    gpu3ds::Guest::read(&Phys(&process.memory), virt_to_phys(command[1]), &mut bytes);
+    Some(bytes)
+}
+
+/// guest memory, with one range served from bytes taken earlier (a command list's)
+pub struct Taken<'a> {
+    pub phys: Phys<'a>,
+    pub start: u32,
+    pub bytes: &'a [u8],
+}
+
+impl gpu3ds::Guest for Taken<'_> {
+    fn read(&self, address: u32, out: &mut [u8]) {
+        self.phys.read(address, out);
+        let end = self.start.saturating_add(self.bytes.len() as u32);
+        let (lo, hi) = (address.max(self.start), address.saturating_add(out.len() as u32).min(end));
+        if lo < hi {
+            out[(lo - address) as usize..(hi - address) as usize]
+                .copy_from_slice(&self.bytes[(lo - self.start) as usize..(hi - self.start) as usize]);
+        }
+    }
+    fn write(&self, address: u32, bytes: &[u8]) {
+        self.phys.write(address, bytes);
+    }
+}
+
+/// takes the client's queued GX commands out of the shared block and empties the queue (header
+/// byte 0 = index of the next command, byte 1 = pending count; commands are 0x20 bytes from
+/// +0x20). The caller holds the core (the title fills the queue with LDREX/STREX).
+pub fn take_queue(process: &Process3ds, shared: u32) -> Vec<GxCommand> {
     let memory = &process.memory;
     let queue = shared + COMMAND_QUEUE;
     let mut index = memory.read8(queue) as u32 % QUEUE_COMMANDS;
     let total = memory.read8(queue + 1) as u32;
-    let interrupts = shared + CLIENT_ID * 0x40;
-    let gpu = host.gpu.get();
-    let phys = Phys(memory);
+    let mut commands = Vec::with_capacity(total as usize);
     for _ in 0..total {
         let at = queue + 0x20 + index * 0x20;
-        let word = |i: u32| memory.read32(at + 4 * i);
+        commands.push(std::array::from_fn(|i| memory.read32(at + 4 * i as u32)));
+        index = (index + 1) % QUEUE_COMMANDS;
+    }
+    memory.write8(queue, index as u8);
+    memory.write8(queue + 1, 0);
+    commands
+}
+
+/// TriggerCmdReqQueue: the queued GX commands run. 3DS-W5f (D4): with the GX thread
+/// (`Host::start_gx`) they run there, in order, beside the guest threads, as the GPU runs beside
+/// the CPU on the hardware; each command's interrupt (P3D, PPF, PSC0/1, DMA) is pushed and the
+/// GSP event signaled when that command is done (`run_async`). Before, they ran here on the
+/// calling guest thread while it held the core, so no guest thread ran while the GPU work was
+/// assembled, submitted and waited for. Without the thread (tests, `GSP3DS_GX_SYNC=1`) they run
+/// here as before.
+pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
+    let commands = take_queue(process, shared);
+    if commands.is_empty() {
+        return;
+    }
+    let items = commands.into_iter().map(|command| (command, take_list(process, &command))).collect();
+    let items = match host.gx_send((shared, items)) {
+        Ok(()) => return,
+        Err((_, items)) => items,
+    };
+    let interrupts = shared + CLIENT_ID * 0x40;
+    for (command, list) in &items {
+        for irq in execute(host, process, command, list.as_deref()) {
+            push_interrupt(process, interrupts, irq);
+        }
+    }
+    let event = host.gsp_event.load(std::sync::atomic::Ordering::Acquire);
+    if event != 0 {
+        process.signal_event(event);
+    }
+}
+
+/// the GX thread's work: each command, then its interrupts pushed (the core taken for the
+/// queue's few writes, as the frame clock does) and the GSP event signaled
+pub fn run_async(host: &Host, process: &Process3ds, batch: &GxBatch) {
+    let (shared, commands) = batch;
+    let interrupts = shared + CLIENT_ID * 0x40;
+    for (command, list) in commands {
+        let irqs = execute(host, process, command, list.as_deref());
+        if irqs.is_empty() {
+            continue;
+        }
+        process.core.acquire(crate::hle::FRAME_CLOCK_PRIORITY);
+        for irq in irqs {
+            push_interrupt(process, interrupts, irq);
+        }
+        process.core.release();
+        let event = host.gsp_event.load(std::sync::atomic::Ordering::Acquire);
+        if event != 0 {
+            process.signal_event(event);
+        }
+    }
+}
+
+/// runs one GX command (a command list from `list`, its bytes taken at the trigger, when
+/// given); returns the interrupt ids it raises, in order
+pub fn execute(host: &Host, process: &Process3ds, command: &GxCommand, list: Option<&[u8]>) -> Vec<u8> {
+    let memory = &process.memory;
+    let gpu = host.gpu.get();
+    let phys = Phys(memory);
+    let mut raised = Vec::new();
+    {
+        let word = |i: u32| command[i as usize];
         let began = std::time::Instant::now();
         match (word(0) & 0xFF, gpu) {
             // DMA request: source, destination, size
@@ -224,14 +333,19 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                 // 3DS-W5c: how much of the copy is data (textures in VRAM sampled as all zero)
                 let nonzero = bytes.iter().filter(|&&b| b != 0).count();
                 host.say(format!("gsp: GX DMA {source:#x} -> {destination:#x} ({size:#x} bytes, {nonzero} non-zero)"));
-                push_interrupt(process, interrupts, IRQ_DMA);
+                raised.push(IRQ_DMA);
             }
             // process command list: address, size (3dbrew GX command 1)
             (1, Some(gpu)) => {
-                let irqs = gpu.process_command_list(&phys, virt_to_phys(word(1)), word(2));
-                for irq in irqs {
-                    push_interrupt(process, interrupts, irq.gsp_id());
-                }
+                let start = virt_to_phys(word(1));
+                let irqs = match list {
+                    Some(bytes) => {
+                        let taken = Taken { phys: Phys(memory), start, bytes };
+                        gpu.process_command_list(&taken, start, word(2))
+                    }
+                    None => gpu.process_command_list(&phys, start, word(2)),
+                };
+                raised.extend(irqs.iter().map(|irq| irq.gsp_id()));
             }
             // memory fill: two buffers (start, value, end) and their control halfwords
             (2, _) => {
@@ -251,7 +365,7 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                         gpu.note_fill(&phys, virt_to_phys(start), virt_to_phys(end), value);
                     }
                     host.say(format!("gsp: GX memory fill {buffer}: {start:#x}..{end:#x} = {value:#x}"));
-                    push_interrupt(process, interrupts, if buffer == 0 { IRQ_PSC0 } else { IRQ_PSC1 });
+                    raised.push(if buffer == 0 { IRQ_PSC0 } else { IRQ_PSC1 });
                 }
             }
             // display transfer: input, output, input dims, output dims, flags
@@ -263,13 +377,11 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                     output_dims: word(4),
                     flags: word(5),
                 };
-                let irq = gpu.display_transfer(&phys, &t);
-                push_interrupt(process, interrupts, irq.gsp_id());
+                raised.push(gpu.display_transfer(&phys, &t).gsp_id());
             }
             // texture copy: input, output, size, input width/gap, output width/gap, flags
             (4, Some(gpu)) => {
-                let irq = gpu.texture_copy(&phys, virt_to_phys(word(1)), virt_to_phys(word(2)), word(3), word(4), word(5));
-                push_interrupt(process, interrupts, irq.gsp_id());
+                raised.push(gpu.texture_copy(&phys, virt_to_phys(word(1)), virt_to_phys(word(2)), word(3), word(4), word(5)).gsp_id());
             }
             // flush cache regions: coherent host, nothing to do
             (5, _) => {}
@@ -283,7 +395,7 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                 host.gap(format!("gsp: GX {name} ({id}) not executed (no GPU in this run)"));
             }
         }
-        // 3DS-W5b: a GX command that holds the calling guest thread for long is named (bounded)
+        // 3DS-W5b: a GX command that takes long is named (bounded)
         let took = began.elapsed();
         if took.as_millis() >= 4 {
             static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -291,14 +403,8 @@ pub fn run_queue(host: &Host, process: &Process3ds, shared: u32) {
                 host.say(format!("gsp: GX command {} took {} ms", word(0) & 0xFF, took.as_millis()));
             }
         }
-        index = (index + 1) % QUEUE_COMMANDS;
     }
-    memory.write8(queue, index as u8);
-    memory.write8(queue + 1, 0);
-    let event = host.gsp_event.load(std::sync::atomic::Ordering::Acquire);
-    if total > 0 && event != 0 {
-        process.signal_event(event);
-    }
+    raised
 }
 
 /// on VBlank the GSP applies each screen's framebuffer info whose update flag the title set

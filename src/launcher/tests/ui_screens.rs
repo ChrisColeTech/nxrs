@@ -40,7 +40,7 @@ fn a_3ds_title_has_a_screens_row_written_on_apply() {
     app.dispatch(Action::Properties(2));
     let mut h = harness(app);
     h.run();
-    assert!(h.query_all_by_label("Screens").count() > 0, "the row");
+    assert!(h.query_all_by_label("Screen layout").count() > 0, "the row");
     let draft = match h.state().app.surfaces.last() {
         Some(Surface::Properties(d)) => d.clone(),
         _ => panic!("Properties is open"),
@@ -66,5 +66,5 @@ fn a_switch_title_has_no_screens_row() {
     let mut h = harness(app);
     h.run();
     assert!(h.query_all_by_label("Controller layout").count() > 0);
-    assert_eq!(h.query_all_by_label("Screens").count(), 0);
+    assert_eq!(h.query_all_by_label("Screen layout").count(), 0);
 }

@@ -88,6 +88,13 @@ pub fn npdm_name(npdm: &[u8]) -> Option<String> {
     (!s.is_empty() && s != "Application").then_some(s)
 }
 
+/// A 32-bit (AArch32) program: META +0xC bit 0 (64-bit instructions) clear. Such a program's modules are A32/T32
+/// code with 32-bit ELF dynamic sections, which the AArch64 translator cannot read (NSMBU Deluxe every version, MK8D
+/// 1.0). None when there is no NPDM (homebrew, NRO).
+pub fn npdm_is_32bit(npdm: &[u8]) -> Option<bool> {
+    (npdm.len() >= 0x10 && &npdm[..4] == b"META").then(|| npdm[0xC] & 1 == 0)
+}
+
 /// A folder keeps its whole name ("Game v1.0" keeps ".0"), a file loses its extension.
 fn source_name(input: &Path) -> String {
     let base = if input.is_file() {
@@ -1158,6 +1165,24 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
             a.input.display()
         );
     }
+    if game
+        .exefs
+        .files
+        .get("main.npdm")
+        .and_then(|n| npdm_is_32bit(n))
+        == Some(true)
+    {
+        // translating it anyway gives a module of traps that dies at boot (`_init_libc0`, WEB-W10d)
+        let hint = if game.applied == Applied::LeftOut {
+            " (the update this package holds may be 64-bit: build with it)"
+        } else {
+            ""
+        };
+        bail!(
+            "Cannot load the game: {} is a 32-bit (AArch32) program; nxrs translates 64-bit (AArch64) programs only{hint}",
+            a.input.display()
+        );
+    }
     // a title on Nintendo's SDK runs on the whole engine; homebrew brings its own and gets the runtime alone
     let engine = match &clang {
         // the web build links no engine library yet: its runtime joins the module in docs/35 W1
@@ -1767,6 +1792,19 @@ mod tests {
         n[0x20..0x30].fill(0);
         n[0x20..0x24].copy_from_slice(b"Game");
         assert_eq!(npdm_name(&n).as_deref(), Some("Game"));
+    }
+
+    /// META +0xC: NSMBU Deluxe and MK8D 1.0 have 0x4 (32-bit address space, A32 code), MK8D's update 0x7
+    #[test]
+    fn npdm_says_a_32bit_program() {
+        let mut n = vec![0u8; 0x80];
+        n[..4].copy_from_slice(b"META");
+        n[0xC] = 0x4;
+        assert_eq!(npdm_is_32bit(&n), Some(true));
+        n[0xC] = 0x7;
+        assert_eq!(npdm_is_32bit(&n), Some(false));
+        assert_eq!(npdm_is_32bit(b"META"), None);
+        assert_eq!(npdm_is_32bit(&[0u8; 0x80]), None);
     }
 
     /// the 3DS family is detected by magic before the Switch package reader sees the bytes, and

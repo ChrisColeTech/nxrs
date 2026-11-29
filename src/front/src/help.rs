@@ -1,6 +1,6 @@
 //! F1: the help and controls page, over the game: four options changed with the arrows, Enter or a
 //! click (right stick from the mouse or I J K L, mouse direction, mouse sensitivity 10%..500%, smooth audio slowdown;
-//! a 3DS title has a fifth, Screens, and F9 in the hotkey table),
+//! a 3DS title has a fifth, Screen layout, and F9 "Next screen layout" in the hotkey table),
 //! saved into the ini, and the keyboard and hotkey tables. Esc, F1 or Backspace goes back; the game reads no pads
 //! meanwhile and a fullscreen game is windowed while it is open.
 
@@ -39,7 +39,7 @@ fn page_h() -> i32 {
     }
 }
 
-/// The options: the four of every game, and "Screens" for a 3DS title.
+/// The options: the four of every game, and "Screen layout" for a 3DS title.
 fn nopt() -> usize {
     if crate::ds::screens::enabled() {
         5
@@ -53,7 +53,7 @@ const NAMES: [&str; 5] = [
     "Mouse direction",
     "Mouse sensitivity",
     "Smooth audio slowdown",
-    "Screens",
+    "Screen layout",
 ];
 const INVERSION: [&str; 4] = [
     "Normal",
@@ -82,7 +82,7 @@ const FKEYS: [(&str, &str); 9] = [
     ("Esc", "Quit the game"),
 ];
 /// A 3DS title's extra hotkey row (before F11)
-const F9: (&str, &str) = ("F9", "Screens (Shift+F9: back)");
+const F9: (&str, &str) = ("F9", "Next screen layout");
 
 /// The hotkey table: F9 only for a 3DS title.
 fn fkeys() -> Vec<(&'static str, &'static str)> {
