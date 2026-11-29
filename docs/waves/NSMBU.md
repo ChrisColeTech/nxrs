@@ -69,6 +69,16 @@ Deadline ~3 h.
    package's own update was left out, a hint that the update may be 64-bit: MK8D `--no-update`), instead of
    translating A32 code into a module of traps that dies at boot.
 
+### Verified (worktree dist, `scripts/build/build.ps1 -KeepCache`)
+
+- `dist\nxrs\nxrs.exe --select-title "New Super Mario Bros U Deluxe" --install-update <1.0.2 nsp>`: `Updates:
+  Added: 1.0.2 (v131072). The next build will be update 1.0.2 (v131072).` The entry now lists the update (choice
+  "newest"). The main dist's engine refused this same package (`a BKTR table is cut short`).
+- `... --build` (waited on its PID): exit 1 in the open stage, build log in the entry's build folder:
+  `Cannot load the game: ...[v0].nsp is a 32-bit (AArch32) program; nxrs translates 64-bit (AArch64) programs
+  only`. No translation, no module; the launcher marks the entry `buildIncomplete` (it was never built).
+- No `nsmbu` scenario: the title cannot run, so there is no route to check.
+
 ### Not built: an AArch32 path (plan, for the lead)
 
 Reaching gameplay needs a 32-bit program path end to end, a project of its own (weeks, not a wave):
