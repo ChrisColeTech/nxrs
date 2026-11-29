@@ -8,7 +8,7 @@
 const H_MAGIC = 0, H_HEAD = 1, H_TAIL = 2, H_STATE = 3, H_CANVAS_W = 4, H_CANVAS_H = 5, H_ERRORS = 6,
   H_PRESENTS = 7, H_GEN = 8, H_DATA_SIZE = 9, H_FEATURES = 10, H_MAX_STORAGE_PER_STAGE = 11,
   H_MAX_UNIFORM_PER_STAGE = 12, H_MAX_TEXTURES_PER_STAGE = 13, H_MAX_BIND_GROUPS = 14, H_MAX_STORAGE_MB = 15,
-  H_MAX_TEX_2D = 16, H_DONE = 17, H_EXEC_US = 18, H_FRAME_US = 19, H_SLEEPING = 20;
+  H_MAX_TEX_2D = 16, H_DONE = 17, H_EXEC_US = 18, H_FRAME_US = 19, H_SLEEPING = 20, H_TRACE = 21;
 const F_BC = 1, F_FLOAT32_FILTER = 2, F_D32S8 = 4, F_DUAL_SRC = 8, F_SWIZZLE = 16, F_RG11B10_RENDER = 32, F_TIER1 = 64;
 const OP = {
   BUFFER: 1, DESTROY: 2, TEXTURE: 3, VIEW: 4, SAMPLER: 5, SHADER: 6, BGL: 7, PLAYOUT: 8, RPIPE: 9, CPIPE: 10,
@@ -42,6 +42,23 @@ setInterval(() => {
 const logged = new Map();
 
 const say = (text, red) => postMessage({ log: text, red });
+
+// WEB-W10f: while the engine's frame-chain trace runs (NXGFX_CHAIN_TRACE; ring word H_TRACE nonzero) the worker notes
+// its own events on emscripten_get_now's clock (timeOrigin + now), and writes them as `wchain` lines once it ends
+const tOrigin = performance.timeOrigin;
+const wEvs = [];
+function wnote(what, v) {
+  if (H && H[H_TRACE]) wEvs.push(what, tOrigin + performance.now(), v);
+  else if (wEvs.length) wdump();
+}
+function wdump() {
+  const ev = wEvs.splice(0);
+  for (let i = 0; i < ev.length; i += 3 * 64) {
+    let line = 'wchain';
+    for (let j = i; j < Math.min(ev.length, i + 3 * 64); j += 3) line += ` ${ev[j]}@${ev[j + 1].toFixed(3)}:${ev[j + 2]}`;
+    say(line);
+  }
+}
 
 // ?subtrace=1 (WEB-WPAGE, development): one line per submission (its draws, the largest, the pipelines and their
 // draw counts) sent to the dev server's log every 250 ms from this worker, so a GPU hang's submission is named even
@@ -215,8 +232,10 @@ async function loop() {
       Atomics.store(H, H_SLEEPING, 1);
       head = Atomics.load(H, H_HEAD);
       if (head === tail) {
+        wnote('sl', 0);
         const w = Atomics.waitAsync(H, H_HEAD, head, 1000);
         if (w.async) await w.value;
+        wnote('wk', 0);
       }
       Atomics.store(H, H_SLEEPING, 0);
       t0 = performance.now();
@@ -229,7 +248,11 @@ async function loop() {
       if (op === 0) { tail = 0; continue; }
       let presented = false;
       try {
-        if (pipesPending.length && (op === OP.SUBMIT_BEGIN || op === OP.DESTROY)) await settlePipelines();
+        if (pipesPending.length && (op === OP.SUBMIT_BEGIN || op === OP.DESTROY)) {
+          wnote('p0', pipesPending.length);
+          await settlePipelines();
+          wnote('p1', 0);
+        }
         presented = run(op, tail + 8, len);
       } catch (err) {
         once('op' + op + String(err).slice(0, 40), `op ${op}: ${err && err.stack || err}`);
@@ -238,7 +261,9 @@ async function loop() {
       Atomics.store(H, H_TAIL, tail);
       Atomics.notify(H, H_TAIL);
       if (presented || performance.now() - t0 > 4) {
+        wnote('y0', presented ? 1 : 0);
         await yieldTask();
+        wnote('y1', 0);
         t0 = performance.now();
         head = Atomics.load(H, H_HEAD);
       }
@@ -522,6 +547,7 @@ const DEPTH_FORMATS = { depth16unorm: [1, 0], depth32float: [1, 0], depth24plus:
 
 function submit(p0, len) {
   const t0 = performance.now();
+  wnote('sb', len);
   const end = p0 + len;
   let enc = device.createCommandEncoder();
   let used = false;
@@ -873,6 +899,8 @@ function submit(p0, len) {
     Atomics.notify(H, H_GEN);
   }
   const done = device.queue.onSubmittedWorkDone();
+  const sigV = signals.reduce((m, s) => Math.max(m, s[1]), 0);
+  wnote('se', sigV);
   const tSub = performance.now(), np = madePipes, ns = madeShaders, ahead = inFlight;
   madePipes = 0;
   madeShaders = 0;
@@ -880,6 +908,7 @@ function submit(p0, len) {
   const rec = { t: tSub, np, warned: false };
   pendingSubs.push(rec);
   done.then(() => {
+    wnote('sd', sigV);
     inFlight--;
     pendingSubs.splice(pendingSubs.indexOf(rec), 1);
     const ms = performance.now() - tSub;
@@ -907,6 +936,7 @@ function submit(p0, len) {
     Atomics.add(H, H_DONE, 1);
     Atomics.add(H, H_GEN, 1);
     Atomics.notify(H, H_GEN);
+    wnote('sg', sigV);
   });
   return false;
 }
@@ -1296,6 +1326,7 @@ function present(texId) {
   frameTimes.push(now - lastPresent);
   lastPresent = now;
   const n = Atomics.add(H, H_PRESENTS, 1) + 1;
+  wnote('pr', n);
   if (n === 1) postMessage({ first: 1 });
   if (shotEvery && n % shotEvery === 0) shot(t, ti, n);
   if (frameTimes.length >= 300) {

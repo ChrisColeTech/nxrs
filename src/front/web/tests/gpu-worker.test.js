@@ -98,6 +98,21 @@ const tests = {
     await js(w, 'settlePipelines()');
     assert.strictEqual(js(w, 'posted.length'), 0);
   },
+  async 'the worker notes its events only while the chain trace runs and writes them when it ends (WEB-W10f)'() {
+    const w = worker();
+    js(w, 'H = new Int32Array(64)');
+    js(w, `wnote('sb', 1)`);
+    assert.strictEqual(js(w, 'wEvs.length'), 0, 'nothing noted while H_TRACE is 0');
+    js(w, `H[H_TRACE] = 1; wnote('sb', 100); wnote('se', 7)`);
+    assert.strictEqual(js(w, 'posted.length'), 0, 'nothing written while the trace runs');
+    js(w, `H[H_TRACE] = 0; wnote('sd', 7)`);
+    const logs = js(w, 'posted').map((m) => m.log);
+    assert.strictEqual(logs.length, 1);
+    assert.match(logs[0], /^wchain sb@[\d.]+:100 se@[\d.]+:7$/, 'the noted events, the one after the end left out');
+    const t = +logs[0].match(/sb@([\d.]+)/)[1];
+    assert.ok(Math.abs(t - (performance.timeOrigin + performance.now())) < 5000, 'on timeOrigin + now');
+    assert.strictEqual(js(w, 'wEvs.length'), 0);
+  },
 };
 
 (async () => {
