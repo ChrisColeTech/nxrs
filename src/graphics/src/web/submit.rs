@@ -358,6 +358,12 @@ struct Rs<'a> {
     hits: [bool; 2],
     /// WEB-W10f: byte positions in `s` of uniform-block offsets (`par::Part::uni_at`)
     uni_at: Vec<usize>,
+    /// WEB-W10f: the groups and render pipelines this resolution already looked up in the shared cache (by their cache
+    /// keys): a command buffer's draws ask for the same few again and again, and each look took the shared lock that
+    /// the parallel parts queued on (`par`). An id dropped from the cache meanwhile is still valid until this
+    /// submission is in the ring (`retired`).
+    seen_groups: HashMap<u64, (u32, u32)>,
+    seen_rpipes: HashMap<u64, u32>,
 }
 
 fn h64(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
@@ -376,6 +382,8 @@ impl<'a> Rs<'a> {
             retired: Vec::new(),
             hits: [false; 2],
             uni_at: Vec::new(),
+            seen_groups: HashMap::new(),
+            seen_rpipes: HashMap::new(),
             uniforms: Vec::new(),
             pass: None,
             compute: false,
@@ -1078,8 +1086,17 @@ impl<'a> Rs<'a> {
         // WEB-W8: the caches are keyed by the entries' plain values; JSON is written only for a layout or group not
         // seen before (building and printing JSON for every draw's groups was most of the web replay's "sets" time)
         let lkey = h64(|h| layout.hash(h));
+        // WEB-W10f: looked up before by this resolution, no lock; else both found in the shared cache (nearly always),
+        // read only; else made, the JSON written before the write lock is taken
+        let mkey = h64(|h| {
+            lkey.hash(h);
+            entries.hash(h);
+        });
+        if let Some(&ids) = self.seen_groups.get(&mkey) {
+            stat(ST_GROUPS, 1);
+            return Some(ids);
+        }
         {
-            // WEB-W10f: both found (nearly always): read only
             let c = cache_r();
             if let Some(&bgl) = c.bgl.get(&lkey) {
                 let k = h64(|h| {
@@ -1088,16 +1105,18 @@ impl<'a> Rs<'a> {
                 });
                 if let Some(&bg) = c.bg.get(&k) {
                     stat(ST_GROUPS, 1);
+                    self.seen_groups.insert(mkey, (bgl, bg));
                     return Some((bgl, bg));
                 }
             }
         }
+        let lj = serde_json::Value::Array(layout.iter().map(LayEnt::json).collect()).to_string();
+        let ekey = serde_json::Value::Array(entries.iter().map(GrpEnt::json).collect()).to_string();
         let mut c = cache();
         let bgl = match c.bgl.get(&lkey) {
             Some(&id) => id,
             None => {
                 let id = obj::new_id();
-                let lj = serde_json::Value::Array(layout.iter().map(LayEnt::json).collect()).to_string();
                 ring::push(op::BGL, format!("{{\"id\":{id},\"entries\":{lj}}}").as_bytes());
                 c.bgl.insert(lkey, id);
                 id
@@ -1116,12 +1135,13 @@ impl<'a> Rs<'a> {
                     self.retired.extend(c.bg.drain().map(|(_, id)| id));
                 }
                 let id = obj::new_id();
-                let ekey = serde_json::Value::Array(entries.iter().map(GrpEnt::json).collect()).to_string();
                 ring::push(op::BINDGROUP, format!("{{\"id\":{id},\"layout\":{bgl},\"entries\":{ekey}}}").as_bytes());
                 c.bg.insert(k, id);
                 id
             }
         };
+        drop(c);
+        self.seen_groups.insert(mkey, (bgl, bg));
         Some((bgl, bg))
     }
 
@@ -1454,7 +1474,16 @@ impl<'a> Rs<'a> {
                 }
             }
         });
-        let cached = cache_r().rpipe.get(&key).copied();
+        let cached = match self.seen_rpipes.get(&key) {
+            Some(&id) => Some(id),
+            None => {
+                let id = cache_r().rpipe.get(&key).copied();
+                if let Some(id) = id {
+                    self.seen_rpipes.insert(key, id);
+                }
+                id
+            }
+        };
         let id = match cached {
             Some(id) => id,
             None => {

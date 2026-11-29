@@ -87,3 +87,21 @@ script (engine `chain` lines + worker `wchain` lines on one clock). Every frame,
 
 Fix order from this: (1) the translation: the 14 command buffers are independent (Vulkan: each starts with no
 state), so they are translated in parallel; (2) then whatever the next timeline names.
+
+### Step 1: the submission's command buffers resolved in parallel
+
+- `web/par.rs` (new, host-tested): a pool of `NXGFX_WEB_XLATE_THREADS` (default 5) threads; `map` runs one part per
+  command buffer on them and the calling thread, `join` puts the parts together in order and moves each part's
+  uniform-block offsets (the only position-dependent values: the three offsets of group 3's `SET_BIND_GROUP`, noted
+  as `uni_at`) by the blocks before it. `submit_one` holds the ICD's object lock and lends the helpers read access;
+  `NXGFX_WEB_XLATE_THREADS=0` is the old single `Rs` over every command buffer.
+- `t3` (parallel, one mutex cache): translation 12-15 ms, no gain. `t4` (per-part times in the trace): the six big
+  parts ran at once but each took 9-10 ms, ~6x a part's own work: contention.
+- `submit.rs` cache a read-write lock with read-first lookups (`cache_r`): `t5` translation 8.4-10 ms (frames
+  33 vs 20-24 FPS in t3/t4 on the same shared machine), parts still 7-9.6 ms.
+- `p1` (CPU profile with names, 150-154 s): the xlate threads' waits inside a part are the cache lock again
+  (`RwLock::read_contended` in `group` / `groups` / `playout` / `cache_r`, ~3.6 ms a frame a thread): readers queue
+  behind the writers that make the ~60 new bind groups a submission and build their JSON under the write lock.
+- So: each resolution keeps the groups and render pipelines it already looked up (`seen_groups`, `seen_rpipes`:
+  a command buffer asks for the same few again and again; an id the cache drops meanwhile stays valid until the
+  submission is in the ring, as before), and a new group's JSON is written before the write lock is taken.
