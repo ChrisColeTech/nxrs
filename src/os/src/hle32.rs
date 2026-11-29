@@ -804,10 +804,174 @@ pub fn native(name: &str, kind: Native) -> HostCall {
     })
 }
 
+/// The run-time ABI's integer division helpers (compiler-rt / RTABI), done on the host: (name, kind). The SDK's
+/// own `__udivsi3` jumps into its unrolled body by computed offset (a jump the translator's discovery does not
+/// follow), and these are pure functions of their registers.
+pub const DIVISIONS: &[(&str, Div)] = &[
+    ("__aeabi_uidiv", Div::U32),
+    ("__udivsi3", Div::U32),
+    ("__aeabi_uidivmod", Div::U32Mod),
+    ("__umodsi3", Div::U32Rem),
+    ("__aeabi_idiv", Div::S32),
+    ("__divsi3", Div::S32),
+    ("__aeabi_idivmod", Div::S32Mod),
+    ("__modsi3", Div::S32Rem),
+    ("__aeabi_uldivmod", Div::U64Mod),
+    ("__aeabi_ldivmod", Div::S64Mod),
+    ("__udivdi3", Div::U64),
+    ("__divdi3", Div::S64),
+    ("__umoddi3", Div::U64Rem),
+    ("__moddi3", Div::S64Rem),
+    ("__udivmoddi4", Div::U64Out),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Div {
+    /// r0 = r0 / r1
+    U32,
+    S32,
+    /// r0 = quotient, r1 = remainder
+    U32Mod,
+    S32Mod,
+    /// r0 = r0 % r1
+    U32Rem,
+    S32Rem,
+    /// r0:r1 = (r0:r1) / (r2:r3)
+    U64,
+    S64,
+    /// r0:r1 = (r0:r1) % (r2:r3)
+    U64Rem,
+    S64Rem,
+    /// r0:r1 = quotient, r2:r3 = remainder (`__aeabi_[u]ldivmod`)
+    U64Mod,
+    S64Mod,
+    /// r0:r1 = quotient; the remainder through the u64* in the first stack word, when not null
+    U64Out,
+}
+
+/// A division on r0-r3; a zero divisor gives a zero quotient and the dividend as remainder (the SDK's
+/// `__aeabi_idiv0` returns). Returns the remainder `U64Out` writes.
+pub fn divide(kind: Div, r: &mut [u32; 4]) -> Option<u64> {
+    let (a32, b32) = (r[0], r[1]);
+    let (a64, b64) = (r[0] as u64 | (r[1] as u64) << 32, r[2] as u64 | (r[3] as u64) << 32);
+    let set64 = |r: &mut [u32; 4], i: usize, v: u64| {
+        r[i] = v as u32;
+        r[i + 1] = (v >> 32) as u32;
+    };
+    let (uq32, ur32) = if b32 == 0 { (0, a32) } else { (a32 / b32, a32 % b32) };
+    let (sq32, sr32) = if b32 == 0 {
+        (0, a32 as i32)
+    } else {
+        ((a32 as i32).wrapping_div(b32 as i32), (a32 as i32).wrapping_rem(b32 as i32))
+    };
+    let (uq64, ur64) = if b64 == 0 { (0, a64) } else { (a64 / b64, a64 % b64) };
+    let (sq64, sr64) = if b64 == 0 {
+        (0, a64 as i64)
+    } else {
+        ((a64 as i64).wrapping_div(b64 as i64), (a64 as i64).wrapping_rem(b64 as i64))
+    };
+    match kind {
+        Div::U32 => r[0] = uq32,
+        Div::S32 => r[0] = sq32 as u32,
+        Div::U32Mod => (r[0], r[1]) = (uq32, ur32),
+        Div::S32Mod => (r[0], r[1]) = (sq32 as u32, sr32 as u32),
+        Div::U32Rem => r[0] = ur32,
+        Div::S32Rem => r[0] = sr32 as u32,
+        Div::U64 => set64(r, 0, uq64),
+        Div::S64 => set64(r, 0, sq64 as u64),
+        Div::U64Rem => set64(r, 0, ur64),
+        Div::S64Rem => set64(r, 0, sr64 as u64),
+        Div::U64Mod => {
+            set64(r, 0, uq64);
+            set64(r, 2, ur64);
+        }
+        Div::S64Mod => {
+            set64(r, 0, sq64 as u64);
+            set64(r, 2, sr64 as u64);
+        }
+        Div::U64Out => {
+            set64(r, 0, uq64);
+            return Some(ur64);
+        }
+    }
+    None
+}
+
+/// The host call for a division helper.
+pub fn division(name: &str, kind: Div) -> HostCall {
+    let name = name.to_string();
+    Box::new(move |fr: &mut Frame32| {
+        // SAFETY: the frame's own thread; the remainder pointer is the guest's, checked against its pages
+        unsafe {
+            let r = fr.r();
+            let mut regs = [r[0], r[1], r[2], r[3]];
+            let rem = divide(kind, &mut regs);
+            let sp = r[13];
+            r[..4].copy_from_slice(&regs);
+            if let Some(rem) = rem {
+                let out = if nxrt::a32::run::mapped(sp, 4, false) { Identity.r32(sp) } else { 0 };
+                if out != 0 {
+                    if !nxrt::a32::run::mapped(out, 8, true) {
+                        fr.stop(format!("guest fault: {name}: remainder pointer {out:#x} outside the guest's pages"));
+                        return;
+                    }
+                    Identity.write(out, &rem.to_le_bytes());
+                }
+            }
+        }
+    })
+}
+
+/// A run-time helper done on the host: the memcpy family or a division.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Helper {
+    Mem(Native),
+    Div(Div),
+}
+
+/// Every run-time helper the host does, by name.
+pub fn helpers() -> Vec<(&'static str, Helper)> {
+    NATIVES
+        .iter()
+        .map(|(n, k)| (*n, Helper::Mem(*k)))
+        .chain(DIVISIONS.iter().map(|(n, k)| (*n, Helper::Div(*k))))
+        .collect()
+}
+
+/// The host call for a helper.
+pub fn helper_call(name: &str, h: Helper) -> HostCall {
+    match h {
+        Helper::Mem(k) => native(name, k),
+        Helper::Div(k) => division(name, k),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn divisions() {
+        let run = |k: Div, r: [u32; 4]| {
+            let mut r = r;
+            let rem = divide(k, &mut r);
+            (r, rem)
+        };
+        assert_eq!(run(Div::U32, [100, 7, 0, 0]).0[0], 14);
+        assert_eq!(run(Div::U32Mod, [100, 7, 0, 0]).0[..2], [14, 2]);
+        assert_eq!(run(Div::S32Mod, [-100i32 as u32, 7, 0, 0]).0[..2], [-14i32 as u32, -2i32 as u32]);
+        assert_eq!(run(Div::S32, [i32::MIN as u32, -1i32 as u32, 0, 0]).0[0], i32::MIN as u32, "wraps");
+        assert_eq!(run(Div::U32, [5, 0, 0, 0]).0[0], 0, "divide by zero gives 0");
+        let n = 0x1_0000_0005u64;
+        let (r, _) = run(Div::U64Mod, [n as u32, (n >> 32) as u32, 2, 0]);
+        assert_eq!(r, [0x8000_0002, 0, 1, 0]);
+        let (r, rem) = run(Div::U64Out, [n as u32, (n >> 32) as u32, 3, 0]);
+        assert_eq!((r[0] as u64 | (r[1] as u64) << 32, rem), (n / 3, Some(n % 3)));
+        let m = (-10i64) as u64;
+        let (r, _) = run(Div::S64Rem, [m as u32, (m >> 32) as u32, 3, 0]);
+        assert_eq!(r[0] as u64 | (r[1] as u64) << 32, (-1i64) as u64);
+    }
 
     #[test]
     fn native_argument_orders() {
