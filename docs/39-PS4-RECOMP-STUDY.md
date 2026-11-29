@@ -814,6 +814,25 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
   | Dumps | harder to make (a PS5 on exploitable firmware) | easier |
 
   The owner's dumps decide it in practice: which console's decrypted titles does the owner have?
+
+  **Why PS4 is easier, and how much of PS5 it covers** [I, from the references' scope]:
+  - **Easier, for the GPU mainly.** The PS4's GCN gfx7 runs 64-wide waves only. It has no 32-wide mode, no
+    primitive or mesh shaders, no ray tracing, and fewer formats and less compression. Its games fit 8 GB instead
+    of 16 and are lighter. Its CPU (Jaguar) has fewer extensions to check. It has two working references
+    (PS4Recomp, shadPS4) with many playable titles.
+  - **Carries to PS5**:
+    - the CPU and runtime approach (the same: native x86-64, the TLS trampolines, the red zone, import stubs);
+    - the loader and PRX linking (rps5e's loader takes both SELF formats);
+    - most of libkernel and libc, because the PS5 OS grew out of the PS4's and shares the NID scheme;
+    - the PM4 command-processor framework (both are AMD PM4);
+    - the Vulkan backend and present;
+    - the pad, audio and save plumbing.
+  - **Does not carry**: libSceAgc in place of GNM; the RDNA2 shader decoder (wave32, new encodings, NGG and mesh
+    shaders, ray tracing); the gfx10 register maps; DCC compression; PS5-only libraries (AMPR I/O, Kraken
+    decompression; `R/crates/ps5hle/src/ampr`); `param.json`; PS5 packages.
+  - **Scale**: in rps5e the GPU and shader crates are 293k of its 523k lines (56%; wc). That is the half a PS4 start
+    covers least. It would carry a lot more if psxrs's shader IR, passes, SPIR-V backend and Vulkan layer take
+    per-generation front ends (decoder and register tables) from day one.
 - **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
 
 ## 10. What was verified and what was inferred
