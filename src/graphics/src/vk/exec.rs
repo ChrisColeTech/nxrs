@@ -3941,6 +3941,8 @@ fn set_image_gen(g: &Gpu) -> u64 {
 }
 
 fn tex_view(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) -> vk::ImageView {
+    // (MEM6) a bound use: the pool release keeps this ID's image
+    super::poolreads::touch(id);
     let by_id = view_by_id();
     let version = |g: &Gpu| if by_id { g.tables.view_version(id) } else { g.tables.generation() };
     let gen = version(g);
@@ -4236,6 +4238,20 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
     let (ty, ifmt) = (ty & 0xffff, (ty >> 16) as u16);
     let want = target_of(ty);
     let probe = storage && storage_probe_due(id);
+    // (MEM6) a slot whose image the pool release let go, bound by a draw: made again now (a parallel segment off the
+    // gate's frontier gives up and is translated again in order, as for an image not made yet below)
+    if super::poolreads::release_on()
+        && g.tables.placeholder_at(id)
+        && (super::poolreads::released(id)
+            || g.tables.tex_at(id).is_some_and(|(s, _)| super::gate::lock(&g.images, 2).by_serial.contains_key(&s)))
+    {
+        if super::gate::parallel() && !super::gate::pass(true) {
+            return dummy_view(g, sub, want, storage);
+        }
+        if !super::poolreads::bound_use(g, id) {
+            super::poolreads::rebind_live(g, id);
+        }
+    }
     if g.tables.placeholder_at(id) {
         // the slot's image went (`image.rs` `scrub_slots`): counted and logged as the stand-in it binds (MKW-TEXLIFE)
         super::image::texlife::PLACEHOLDER_STAND_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
