@@ -23,11 +23,12 @@ set aside. They are kept as the record, and this table says what holds now:
 | CPU path | Native x86-64 with build-time rewriting, **relinked into a Windows PE as AnyPS5 does** (§2.11), with rps5e's run-time pieces | §5.1's "image.bin mapped at run time" mechanics |
 | Consoles | **Both from day one**; PS4 first for the GPU, PS5 alongside where it costs little (§6.2, Q9) | "PS5 as a second target" |
 | Shaders | Our own GCN/RDNA → SPIR-V with a per-generation decoder into one IR, AnyPS5's design (§2.11) | §5.2's link-or-port of shadPS4's recompiler (kept as sizing data) |
-| First slices | P1-P4 package slices (§2.10), then X2-X10 (§6.2) | — |
+| First slices | P1-P4 package slices (§2.10; P4, the PS4 fake package, follows shadPS4Plus's chain in §2.12), then X2-X10 (§6.2) | — |
 | Owner's inputs | Senran Kagura `.pkg` (PS4 fake package [I]); GTA VI folder and `.pkg` (PS5) (§9) | — |
 
 Open: Q4 (data in place or copied), Q5 (gameplay title), Q6 (running reference tools), Q7 (Web disabled), Q8
-(naming), Q10 (why psxrs over AnyPS5, and the relink model), and the gaps in §11.
+(naming), Q10 (why psxrs over AnyPS5, and the relink model), Q11 (embedding the PS4 fake-package keysets), and the
+gaps in §11.
 
 ## 1. Summary
 
@@ -480,7 +481,8 @@ A console-neutral `crates/package` (the slice-1 `probe` lives here) with one mod
 - `kraken`: memcpy and Huffman first, then **tANS, RLE and recursive**, which its tests leave out and real
   packages may use.
 
-**PS4 only**: `pkg4`, the fake-key PFS decryption (from rps5e's design and public format documentation).
+**PS4 only**: `pkg4`, the fake-key PFS decryption. The step list is in §2.12, from shadPS4Plus: DK3 → IV key
+→ image key → EKPFS → HMAC keys → AES-XTS → zlib PFSC.
 
 **Read in place, not extracted**: the runtime's VFS serves `/app0` straight from the package (rps5e does this,
 `R/README.md:36`). Extraction (`psxrs-build extract`) is optional, for tools and for the folder layout.
@@ -496,6 +498,75 @@ A console-neutral `crates/package` (the slice-1 `probe` lives here) with one mod
 
 P2 needs only the owner's two GTA VI inputs and no game run. Its oracle is exact, because the folder is very
 probably this tool's output from the same package [I]. If the hashes differ, check that first.
+
+### 2.12 shadPS4Plus: shadPS4's old PS4 package extractor, kept alive as a standalone tool [V unless marked]
+
+Cloned into `D:\Projects\shadPS4Plus` (full history, 3,547 commits; owner, 2026-11-29). Read only; nothing built or
+run. Cites `Q/...` are into that clone.
+
+- **What it is**: "a standalone PKG extractor based on code that used to be in ShadPS4" (`Q/README.md:1`). A
+  GitHub fork of shadPS4 (`gh repo view`: `isFork`, parent `shadps4-emu/shadPS4`) taken at upstream `d339b3f7`
+  (2025-03-27). Upstream has since removed its package extractor, which is why this fork exists [I from its
+  description].
+- **It is not an improved emulator.** The fork's own 50 commits (author `ShadPs4Plus`, 2025-04-22 to 2026-11-18)
+  touch build scripts, `externals`, Qt translations and settings, and the new `extractor/`. The only core files
+  touched are two small fixes in `src/core/file_format/pkg.cpp` (`848e8eba` buffer sizes, `bd9aa7ec` bounds in
+  the inode and dirent loops) and one in `src/common/io_file.cpp` (`771a8d58`) (`git log --author=ShadPs4Plus
+  --name-only`). Every other layer (CPU, libraries, GNM, shader recompiler, audio, pad, saves) is **shadPS4 as of
+  March 2025, older than upstream today**. It covers nothing more there, and it is not a reference for those
+  layers over current shadPS4.
+- **The tool**: `extractor/main.cpp` (103 lines) builds `pkg_extractor` from seven shadPS4 sources
+  (`extractor/CMakeLists.txt`). It needs Crypto++ and zlib. It opens a PKG, reads `param.sfo`, and classifies it:
+  - **game update**: its flags contain PATCH, written to `<TITLE_ID>-patch`, exit 102;
+  - **DLC**: `CATEGORY` `ac`, written to `<TITLE_ID>/<entitlement label from CONTENT_ID>`, exit 103;
+  - **base game**: exit 101.
+
+  `--check-type` only reports the class (`extractor/main.cpp:24-65`). It then extracts every file.
+  `install_pkg` and `batch_install` scripts place the output in shadPS4's game and add-on folders
+  (`Q/README.md:14-21`).
+- **Licence and activity**: GPL-2.0 (`gh repo view`; every file carries shadPS4's GPL-2.0-or-later SPDX header,
+  e.g. `Q/src/core/file_format/pkg.cpp:1-2`). 1,186 stars, 46 forks, last push 2026-11-18. The open issues are its
+  own extractor bugs:
+  - #40: an access violation in the PFS inode loop (the bound fixed in `bd9aa7ec`);
+  - #36: Np entry decryption reads past its buffer;
+  - #28 and #30: special characters and spaces in names (`gh issue list`).
+
+**What it gives psxrs: the PS4 fake-package chain (P4 in §2.10), complete** [V, read]:
+
+| Step | What | Where |
+|---|---|---|
+| PKG header | `\x7FCNT` big-endian. Entry table at `pkg_table_entry_offset`; content ID; content flags (FIRST_PATCH 0x100000, DELTA_PATCH 0x41000000, CUMULATIVE_PATCH 0x60000000, …); PFS image offset and size at 0x400+ | `Q/src/core/file_format/pkg.h:13-90` |
+| Entries | 0x20 bytes {id, name offset, flags1, flags2, offset, size}; names from id 0x200, else by type (`pkg_type.cpp`) | `pkg.h:92-101`, `pkg.cpp:138-175` |
+| DK3 | entry 0x10 (ENTRY_KEYS): a 32-byte seed digest, 7 digests, 7 keys of 256 bytes. Key 3 is RSA-2048 (PKCS#1 v1.5) decrypted with the **PkgDerivedKey3** keyset | `pkg.cpp:178-192`; `crypto.cpp:8-26, 72-93` |
+| IV key, image key | entry 0x20 (IMAGE_KEY): SHA-256 over the 0x20-byte entry record + DK3 → IV key; AES-128-CBC decrypts the 256-byte image key | `pkg.cpp:193-203`; `crypto.cpp:95-121` |
+| EKPFS | the decrypted image key is RSA-2048 decrypted with the **FakeKeyset** → EKPFS (32 bytes) | `pkg.cpp:204-205`; `crypto.cpp:28-46` |
+| PFS keys | seed = 16 bytes at `pfs_image_offset + 0x370`. HMAC-SHA256(key = EKPFS, data = LE u32 1 ‖ seed): bytes 0-15 → tweak key, 16-31 → data key | `pkg.cpp:257-266`; `crypto.cpp:164-186` |
+| PFS image | AES-128-XTS over 0x1000-byte sectors: tweak = sector number (LE u64) encrypted with the tweak key, data with the data key | `crypto.cpp:188-215` |
+| PFSC | `PFSC` magic (0x43534650) searched from 0x20000 in 0x10000 steps; header {block size, block-offset table, data start/length}; blocks **zlib**-compressed (not Kraken, as on PS5) | `pkg.cpp:10-41, 281-316`; `pfs.h` `PFSCHdr` |
+| Inner PFS | inodes 0xA8 bytes, dirents with `entsize`; `flat_path_table` marks the user root; files read sector by sector, decrypted and decompressed | `pkg.cpp:300-416, 416-479`; `pfs.h:7-123` |
+| Np entries | 0x400-0x403 (license.dat, license.info, nptitle.dat, …) decrypted with the IV key from that entry + DK3 (0x401 noted as failing) | `pkg.cpp:216-255` |
+
+The three RSA keysets (FakeKeyset, DebugRifKeyset, PkgDerivedKey3Keyset) are constants in `Q/src/core/crypto/keys.h:7-304`.
+
+- **Compared with rps5e** (`R/crates/ps5pkg/src/crypto.rs`), which reads PS4 fake packages in Rust [I: not read]:
+  shadPS4Plus is the readable C++ reference for every step.
+- **Compared with pkg-to-anyps5**: the PS5 package has a plain or `PPRPLAIN-NOAUTH!` outer PFS, NAPS and Kraken,
+  and no keys. The PS4 package has an XTS-encrypted PFS keyed through the fake RSA keysets, and zlib PFSC. The
+  PFS superblock, inodes and dirents are shared (`pfs.h` and `K/src/pfs.rs` agree on mode bits 0x1/0x2/0x4 and
+  dirent kinds 2/3) [V, both read].
+
+**What changes for psxrs**:
+- **§11's gap "PS4 fake-package PFS decryption has no format study" is closed**: P4 now has a full step list.
+- **§11's updates and DLC gap is narrowed**: the classification (PATCH flags → update, `CATEGORY ac` → DLC by
+  entitlement label) and the output layout are known. Delta patches and how an update overlays the base at run
+  time are still open.
+- **The keys are a decision for the owner (Q11)**. They are public constants of fake packages, not console or
+  retail keys, and rps5e and shadPS4 embed them. psxrs needs them to read the Senran Kagura package at all (P4).
+- **No §0 decision moves.** The emulator half is an older shadPS4, so it changes no choice of reference for the
+  CPU, libraries, GNM or shaders (AnyPS5, rps5e and current shadPS4 stay).
+- **Bugs to avoid, from its issues**: unbounded inode and dirent loops over a 64 KiB block (#40), Np decryption
+  past its buffer (#36), and names with spaces or special characters (#28, #30). pkg-to-anyps5's safety rules
+  (§2.10) already cover these.
 
 ## 3. Our stack: what a PS4 target reuses and what it must add
 
@@ -1068,6 +1139,10 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
 - **Q10.** AnyPS5 (§2.11) already relinks PS5 titles, and increasingly PS4 ones, into native Windows programs.
   psxrs is a clean reimplementation: is the reason our own stack (Rust, the nxrs front end, the launcher, our
   licence), and should psxrs follow AnyPS5's relink-to-PE model (recommended) rather than a loader at run time?
+- **Q11.** Reading PS4 fake packages needs three public RSA keysets: FakeKeyset, PkgDerivedKey3 and DebugRif
+  (§2.12; `Q/src/core/crypto/keys.h`). They are fake-package constants, not console or retail keys, and rps5e and
+  shadPS4 embed them. Does psxrs embed them, or read them from a user-supplied file as nxrs does with
+  `prod.keys`?
 - **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
 
 ## 10. What was verified and what was inferred
@@ -1111,10 +1186,12 @@ code rarely issues raw syscalls beyond #67's census. No build of ours and no bui
   section). The PS4 and PS5 address layouts on Windows are unprobed.
 
 **Formats and data**
-- **The PS4 fake-package PFS decryption** (P4) has no format study yet. rps5e's `ps5pkg/crypto.rs` is the
-  reference and was not read.
-- **PS4 and PS5 updates (patches) and DLC** are not covered. pkg-to-anyps5 says delta updates and DLC are
-  unsupported. The launcher's Updates and DLC windows would show their empty state.
+- ~~The PS4 fake-package PFS decryption (P4) has no format study yet.~~ **Closed by §2.12** (shadPS4Plus: the
+  whole key and decryption chain). Still open: whether psxrs embeds the fake-package keysets (Q11).
+- **PS4 and PS5 updates (patches) and DLC.** Narrowed by §2.12: PS4 classification (PATCH flags → update,
+  `CATEGORY ac` → DLC by entitlement label) and the output layout are known. Still open: delta patches, how an
+  update overlays the base at run time, and PS5 updates and DLC (pkg-to-anyps5 supports neither). The launcher's
+  Updates and DLC windows show their empty state until then.
 - **Game-file compression on PS5** (Kraken inside the game's own files, AMPR/APR I/O command buffers) is separate
   from package Kraken. AnyPS5's `libkernel/Apr` is the reference.
 - **Saves, trophies, user and online**: save-data layout per console, trophies (PS5 `trophy2/` is in the owner's
