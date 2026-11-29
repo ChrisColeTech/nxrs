@@ -1747,6 +1747,125 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
 mod tests {
     use super::*;
 
+    /// The `.c`/`.h` files of a gen folder as a multiset of content hashes (hash -> count): file names follow
+    /// function content (3DS-MOON2), so two generates are compared as sets, not file by file.
+    fn content_hashes(dir: &Path) -> std::collections::BTreeMap<String, usize> {
+        let mut set = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file() && (name.ends_with(".c") || name.ends_with(".h")) {
+                let hash = format!("{:x}", Sha256::digest(std::fs::read(entry.path()).unwrap()));
+                *set.entry(hash).or_insert(0) += 1;
+            }
+        }
+        set
+    }
+
+    fn set_digest(set: &std::collections::BTreeMap<String, usize>) -> String {
+        let mut h = Sha256::new();
+        for (hash, n) in set {
+            h.update(format!("{hash} {n}\n"));
+        }
+        format!("{:x}", h.finalize())
+    }
+
+    /// A32-W1 (opt-in, heavy): the 3DS titles' generated C is unchanged. For each library title named in
+    /// `NXRS_3DS_GEN_TITLES` (`|`-separated; default Sonic Generations and Pokemon Moon), regenerate it from its
+    /// `builtSource` with the hints its data folder holds, into `NXRS_3DS_GEN_CHECK\<outputName>\gen`, and compare
+    /// the whole set of files with the library build folder's `gen` (read only) and, with `NXRS_3DS_GEN_REFERENCE`,
+    /// with an earlier run's folder. `cargo test --release -p nxrs-cli real_3ds -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_3ds_generated_c_matches_the_library() {
+        let Some(out) = std::env::var_os("NXRS_3DS_GEN_CHECK").map(PathBuf::from) else {
+            eprintln!("skipped: set NXRS_3DS_GEN_CHECK to a scratch folder");
+            return;
+        };
+        let data_dir = std::env::var_os("NXRS_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("nxrs"));
+        let library: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("library.json")).unwrap(),
+        )
+        .unwrap();
+        let reference = std::env::var_os("NXRS_3DS_GEN_REFERENCE").map(PathBuf::from);
+        let titles = std::env::var("NXRS_3DS_GEN_TITLES")
+            .unwrap_or_else(|_| "Sonic Generations (USA) Decrypted|Pokémon Moon".into());
+        let keys = builtin_3ds_keys().unwrap();
+        let seeddb = three_ds_seeddb().unwrap();
+        let mut failed = vec![];
+        for wanted in titles.split('|') {
+            let game = library["games"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["title"].as_str() == Some(wanted))
+                .unwrap_or_else(|| panic!("{wanted}: not in the library"));
+            let text = |key: &str| game[key].as_str().unwrap_or_default().to_owned();
+            let (build_dir, name) = (PathBuf::from(text("buildDir")), text("outputName"));
+            let source = Some(text("builtSource"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| text("source"));
+            let library_gen = build_dir.join(format!("{name}_build")).join("gen");
+            let hints = translator3ds::hints::read_hints(
+                &std::fs::read_to_string(build_dir.join(format!("{name}_data")).join(HINTS_FILE))
+                    .unwrap_or_default(),
+            );
+            let opened =
+                translator3ds::title::open_with_seeddb(Path::new(&source), &keys, seeddb.as_ref())
+                    .unwrap();
+            let gen = out.join(&name).join("gen");
+            std::fs::create_dir_all(&gen).unwrap();
+            let t = Instant::now();
+            translator3ds::gen::generate(
+                &opened.title,
+                translator3ds::Mods::default(),
+                translator3ds::gen::GenOptions3ds {
+                    dir: &gen,
+                    overrides: None,
+                    hints,
+                },
+                &|_| {},
+            )
+            .unwrap();
+            let ours = content_hashes(&gen);
+            let count = |s: &std::collections::BTreeMap<String, usize>| s.values().sum::<usize>();
+            println!(
+                "{wanted}: generated {} files in {:.0}s, set {}",
+                count(&ours),
+                t.elapsed().as_secs_f64(),
+                set_digest(&ours)
+            );
+            let mut against = vec![("library", library_gen)];
+            if let Some(r) = &reference {
+                against.push(("reference", r.join(&name).join("gen")));
+            }
+            for (what, dir) in against {
+                let theirs = content_hashes(&dir);
+                let only = |a: &std::collections::BTreeMap<String, usize>,
+                            b: &std::collections::BTreeMap<String, usize>| {
+                    a.iter()
+                        .map(|(h, n)| n.saturating_sub(*b.get(h).unwrap_or(&0)))
+                        .sum::<usize>()
+                };
+                let same = ours == theirs;
+                println!(
+                    "  vs {what} {} ({} files, set {}): {} (only ours {}, only theirs {})",
+                    dir.display(),
+                    count(&theirs),
+                    set_digest(&theirs),
+                    if same { "IDENTICAL" } else { "DIFFERENT" },
+                    only(&ours, &theirs),
+                    only(&theirs, &ours)
+                );
+                if !same {
+                    failed.push(format!("{wanted} vs {what}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "generated C differs: {failed:?}");
+    }
+
     /// C-18: a 3DS code file's object key follows the headers it includes, not every generated header
     #[test]
     fn a_3ds_code_file_reaches_only_its_own_headers() {
