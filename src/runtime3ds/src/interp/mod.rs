@@ -367,6 +367,33 @@ mod tests {
         assert_eq!(ctx.r[0], 0x0020_000C);
     }
 
+    /// BLX (register) calls: Moon's SeqEditor `blx r3` (E12FFF33) at 0x6b2454 ran as nothing in
+    /// the interpreter (3DS-MOON4): no link, no jump. BX (E12FFF1E) and a not-taken BLX stay right
+    #[test]
+    fn blx_register_links_and_jumps() {
+        let mem = crate::mem::Memory::new().unwrap();
+        mem.map(0x0010_0000, 0x1000, crate::mem::Perm::R, crate::mem::State::Code, crate::mem::Kind::Exe)
+            .unwrap();
+        let mut log = NoLog;
+        let mut sink = |_: &mut Context, _: u32| {};
+        let mut run = |opcode: u32, r3: u32, z: u8| {
+            mem.load_bytes(0x0010_0454, &opcode.to_le_bytes());
+            let mut ctx = boxed_context();
+            ctx.r[3] = r3;
+            ctx.r[14] = 0x0010_0438;
+            ctx.z = z;
+            let stepped = step(&mut ctx, &mem, 0x0010_0454, &mut log, &mut sink);
+            (stepped, ctx.r[15], ctx.r[14], ctx.thumb)
+        };
+        // blx r3 to ARM code and to Thumb code
+        assert_eq!(run(0xE12F_FF33, 0x006C_F3EC, 0), (Step::Taken, 0x006C_F3EC, 0x0010_0458, 0));
+        assert_eq!(run(0xE12F_FF33, 0x0030_0001, 0), (Step::Taken, 0x0030_0000, 0x0010_0458, 1));
+        // bx lr does not link
+        assert_eq!(run(0xE12F_FF1E, 0, 0), (Step::Taken, 0x0010_0438, 0x0010_0438, 0));
+        // blxne r3 with Z set: the next instruction, lr untouched
+        assert_eq!(run(0x112F_FF33, 0x006C_F3EC, 1), (Step::Next, 0x0010_0458, 0x0010_0438, 0));
+    }
+
     pub(crate) fn boxed_context() -> Box<Context> {
         Box::new(Context {
             r: [0; 16],

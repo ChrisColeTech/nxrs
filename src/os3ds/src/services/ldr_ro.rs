@@ -84,6 +84,21 @@ pub fn place_module(library: &mut Library, name: &str, base: u32) -> bool {
     match library.module_index(name) {
         Some(index) => {
             library.place(index, base);
+            // 3DS-MOON4 diagnostics: RUNTIME3DS_INTERP_CRO=<name,name> runs the named modules'
+            // functions in the interpreter (their recompiled code goes stale), a differential of
+            // the module's translated code against the interpreter, and with RUNTIME3DS_TRACE an
+            // instruction trace of it; `name:lo-hi` (module offsets, hex) takes only the functions
+            // starting there, to bisect a module function by function
+            for item in std::env::var("RUNTIME3DS_INTERP_CRO").unwrap_or_default().split(',') {
+                let (module, range) = item.trim().split_once(':').unwrap_or((item.trim(), "0-1000000"));
+                let hex = |text: &str| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok();
+                let Some((lo, hi)) = range.split_once('-').and_then(|(lo, hi)| Some((hex(lo)?, hex(hi)?))) else {
+                    continue;
+                };
+                if module == name {
+                    library.force_stale(index + 1, base, base.wrapping_add(lo), base.wrapping_add(hi));
+                }
+            }
             true
         }
         None => false,

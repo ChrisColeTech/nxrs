@@ -107,8 +107,10 @@ fn special_or_data(ctx: &mut Context, mem: &Memory, address: u32, opcode: u32, l
         ctx.r[15] = address + 4;
         return Step::Next;
     }
-    // BX / BLX(2): cond 0001 0010 1111 1111 1111 00x1 rm
-    if opcode >> 20 & 0xFF == 0x12 && opcode >> 12 & 0xF == 0xF && opcode >> 4 & 0x3 == 0x1 {
+    // BX / BLX(2): cond 0001 0010 1111 1111 1111 00x1 rm. 3DS-MOON4: the test took bits[5:4]
+    // only, which are 11 for BLX, so `blx rm` fell through and ran as nothing at all (Moon's
+    // SeqEditor never called its listener when interpreted)
+    if opcode >> 20 & 0xFF == 0x12 && opcode >> 8 & 0xFFF == 0xFFF && matches!(opcode >> 4 & 0xF, 0x1 | 0x3) {
         let target = reg_read(ctx, (opcode & 0xF) as usize, address, false);
         if opcode >> 4 & 0x3 == 0x3 {
             ctx.r[14] = address + 4;
