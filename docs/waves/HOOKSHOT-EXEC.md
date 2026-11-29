@@ -503,3 +503,103 @@ NDSR programs' exact forms. No fix is indicated until that comparison shows a di
 
 So the GPU spikes were that run's, not WB-CHUNKS'. The pool-log and other diagnostics in this run make its CPU
 numbers not comparable either; a quiet-machine standing run is the lead's own check.
+
+### 7. OOT-MEM2 (O9): census (H-08), mapped pipeline-cache save (H-09), eviction (H-05) not taken
+
+**Built** (`496f1b1`, `c2576f3`, `8ddd802`):
+
+- `vk/census.rs` (new), `NXGFX_MEM_CENSUS=<s>` (diagnostic, off by default). It runs on its own thread. Every
+  committed region (`VirtualQuery`) gets an owner:
+  - the guest regions (nested ones counted once);
+  - this layer's host-visible Vulkan blocks (`note_block` / `drop_block` in `Gpu::buffer` / `free_buffer`);
+  - the process heap and the other heaps (`HeapWalk`: segments and large blocks);
+  - thread stacks (guard pages);
+  - writable image / copy-on-write data;
+  - "other private", with the largest allocations and a size histogram.
+
+  The line reconciles the regions found with `PrivateUsage`. A one-time probe allocates and frees 256 MB of
+  device-local, not host-visible memory and reads both around it.
+- `pcache.rs` `write_mapped`. The driver writes `vkGetPipelineCacheData` into a mapped view of the pre-sized
+  temporary file. The file is cut to the written length, flushed and atomically renamed. A cache that grew between
+  the calls is tried again. `NXGFX_PCACHE_MAPPED=0` saves through the heap buffer as before; the buffer path is also
+  the fallback if the mapped save fails.
+- `runtime` kernel: `try_get` already existed and is used as is.
+
+**Tests:**
+
+- `census::tests::each_owner_is_found_and_the_census_adds_up`: a guest range, a noted block, a 36 MB heap block and
+  a plain VirtualAlloc are each found where they are. The regions are the charge within 5 %.
+- `census::tests::nested_guest_regions_count_each_byte_once`.
+- `pcache::tests::the_mapped_save_writes_the_cache_and_follows_its_growth`: the cache grows after the first size
+  query and the write is short; also an empty cache.
+
+**Runs** (GPU 1, census on; machine shared, so FPS is not read from these):
+
+| run | what | result |
+|---|---|---|
+| `20261128-213348-hx-mem2-oot` (`c2576f3`) | full `oot` route, census every 30 s | completed 907 s, route 6/6. Peak 29,378 MB at 57.9 s; plateau 26.6 GB from 80 s; end 27,490 MB |
+| `20261128-215200-hx-mem2-saved` (`8ddd802`) | `oot-saved`, census every 20 s, probe, histogram | completed 70/70, peak 28,684 MB |
+
+The `oot` run's title went straight into Link's house: its `02-story` shot at 104 s is the house, not the opening
+the reference shows. The game's save copy seems to have held a file, so A at the title continued it. The six house
+checks are on route. As a result, the scene burst ("a shader indexing the texture pool made 4,410 waiting ones")
+came at 49 s, not at ~200 s as in `of-final2` and `oot-regr`. That run's memory timeline is the house's from 50 s,
+not the fresh route's.
+
+**The census (house plateau, `hx-mem2-oot` at 141 s; MB):**
+
+- private regions 26,926 of 26,985 charged: 58 MB is charged with no region;
+- guest: heap 2,831, alias 2,675, modules + stack 120;
+- this layer's host-visible blocks: 1,024;
+- process heap (Rust and C): 1,762;
+- thread stacks: 9; writable image data: 34;
+- **other private: 18,467**.
+
+The probe and histogram (`hx-mem2-saved`) show what "other" is:
+
+- **Device-local memory is charged to our private bytes on this driver.** 256 MB of a device-local, non-host-visible
+  type raised private bytes by 271 MB and private regions by 258 MB, so it appears as committed private regions.
+- Freeing it gave back only 34 MB right away (measured at 24 s, during loading, so this is noisy). The driver
+  appears to keep freed device memory charged.
+- "Other" by size: 387 allocations of 32-64 MB = 12,858 MB; 113 of 8-16 MB = 1,137; 376 of 4-8 MB = 1,504; three of
+  ~1 GB = 3,058; one of 261 MB; others small.
+- The Vulkan allocator's blocks total 11,757 MB, 10,797 MB of them device-local. Those, plus the pools' device-local
+  granules, are the 32-64 MB class.
+- The three ~1 GB allocations and the 4-16 MB classes (~5.7 GB) have no owner yet. They are not ours by any path the
+  census knows, so they are probably the driver's own.
+
+So textures (4.9-5.3 GB device-local) are in the private bytes, and so are all device-local render targets, pools
+and scratch. Hookshot's note ("every VRAM block is charged to the process's commit") holds here too.
+
+**H-09 verified.** The full route made five saves through the mapped file: 4.5, 28.1, 61.7, 837.8 and 906.2 s, each
+382 MB in 537-559 ms.
+
+- At 837.8 s private went 26,733 -> 26,738 MB, and at 906.2 s 27,489 -> 27,490 MB. Neither save shows a spike.
+- OOT-MEM saw the buffer save spike at ~680 s.
+- The 28.1 s and 61.7 s saves fall inside the load's own growth.
+
+**H-05 not taken: not safe in nxrs.** The census supports it (textures are in our private bytes), but OoT's shaders
+index the texture pool itself.
+
+- The log says "a shader indexing the texture pool made 4,410 waiting ones" (`image.rs` `materialize_all`). Every
+  registered texture can be read by any frame, so the CPU side cannot know that a texture went unused for N frames.
+- Evicting one leaves its pool slot naming a stand-in that the next pool-indexed read samples. That is OOT-MEM's
+  retire attempt (`NXGFX_RETIRE_OVERLAP`, reverted), whose scene went black.
+- Hookshot can evict because its replay sees each texture's use. Doing it here needs GPU-side use feedback
+  (instrumented sampling or residency queries): its own design item, not this group.
+
+**Where O9's peak is now.** The peak is the scene burst, not a save: 29.4 GB at 57.9 s against a 26.6 GB plateau.
+All of the house's ~6,200 textures are made in one frame (`NXGFX_LAZY_ALL_FRAME=0`), while their uploads' staging
+and the driver's charge for new device memory are both live, followed by a 9.6 s stall.
+
+Candidates for the next memory row, not done here:
+
+- a frame budget for that burst. The switch exists, but a cap measured slower on Jamboree's opening;
+- the three ~1 GB driver allocations;
+- the driver's charge for freed device memory.
+
+**Census cost:** 311-478 ms per line, of which 119-228 ms is the heap walk under each heap's lock. It is a
+diagnostic and stays off by default. In `hx-mem2-saved` the dips in frames per second line up roughly with the
+census times, and that run went at 30 per second while the machine idled at 48 % CPU without a game.
+
+**O10 step 1** (jitter): see §6. The game does not jitter; step 2 is parked.
