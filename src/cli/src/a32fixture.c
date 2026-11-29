@@ -72,6 +72,57 @@ static void check(const char *name, int ok, u32 value) {
     say(line);
 }
 
+/* SDK functions the os layer takes over by name (A32-W7: the AAPCS32 adapters in front of its 64-bit host
+   functions). Each one's own body here answers wrong, so a takeover that does not happen fails its check. */
+struct language_code { char s[8]; };
+struct calendar_time { short year; char month, day, hour, minute, second, pad; };
+u32 query_rom_cache(u32 *out) __asm__("_ZN2nn2fs22QueryMountRomCacheSizeEPj");
+struct language_code make_language(s32 language) __asm__("_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE");
+u32 open_default_display(void **out) __asm__("_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE");
+__attribute__((pcs("aapcs-vfp"))) float out_volume(const void *out) __asm__("_ZN2nn5audio17GetAudioOutVolumeEPKNS0_8AudioOutE");
+struct calendar_time calendar_utc(const s64 *posix) __asm__("_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE");
+
+__attribute__((noinline)) u32 query_rom_cache(u32 *out) { *out = 0xBAD; return 0xBAD; }
+__attribute__((noinline)) struct language_code make_language(s32 language) {
+    struct language_code c = {{'b', 'a', 'd', (char)language}};
+    return c;
+}
+__attribute__((noinline)) u32 open_default_display(void **out) { *out = 0; return 0xBAD; }
+__attribute__((noinline, pcs("aapcs-vfp"))) float out_volume(const void *out) { (void)out; return 0.25f; }
+__attribute__((noinline)) struct calendar_time calendar_utc(const s64 *posix) {
+    struct calendar_time t = {(short)*posix};
+    return t;
+}
+
+static void host_functions(void) {
+    /* size_t* out: the 64-bit function writes 8 bytes, the adapter 4 (the next word keeps its value) */
+    u32 (*volatile qrc)(u32 *) = query_rom_cache;
+    volatile u32 size[2] = {0, 0xAAAAAAAAu};
+    u32 rc = qrc((u32 *)size);
+    check("host-size_t-out", rc == 0 && size[0] == 0x1000 && size[1] == 0xAAAAAAAAu, size[0]);
+    /* an 8-byte aggregate result: a hidden r0 here, x0 there; the argument in r1 */
+    struct language_code (*volatile mk)(s32) = make_language;
+    struct language_code en = mk(1);
+    check("host-hidden-result", en.s[0] == 'e' && en.s[1] == 'n' && en.s[2] == '-' && en.s[4] == 'S' && en.s[5] == 0,
+          (u32)en.s[0] << 24 | (u32)en.s[1] << 16 | (u32)en.s[2] << 8 | (u32)en.s[3]);
+    /* Display**: 4 bytes written, a kernel-region object */
+    u32 (*volatile odd)(void **) = open_default_display;
+    void *volatile disp[2] = {0, (void *)0xAAAAAAAAu};
+    rc = odd((void **)disp);
+    check("host-pointer-out", rc == 0 && (u32)disp[0] >= 0x7C000000u && (u32)disp[0] < 0x7E000000u &&
+          (u32)disp[1] == 0xAAAAAAAAu, (u32)disp[0]);
+    /* a float result in s0 (AAPCS-VFP): an unknown AudioOut's volume is 1.0 */
+    __attribute__((pcs("aapcs-vfp"))) float (*volatile vol)(const void *) = out_volume;
+    union { float f; u32 u; } v = {vol((const void *)0x1234)};
+    check("host-float-result", v.u == 0x3F800000u, v.u);
+    /* a const reference in, a hidden-r0 aggregate out: 951782400 is 2000-02-29 00:00:00 UTC */
+    struct calendar_time (*volatile cal)(const s64 *) = calendar_utc;
+    s64 posix = 951782400;
+    struct calendar_time t = cal(&posix);
+    check("host-calendar", t.year == 2000 && t.month == 2 && t.day == 29 && t.hour == 0 && t.minute == 0,
+          (u32)t.year << 16 | (u32)t.month << 8 | (u32)t.day);
+}
+
 static u64 get_info(u32 type, u32 handle, u32 sub, u32 *result) {
     struct regs g = {{sub, type, handle, 0}};
     SVC(0x29, &g);
@@ -315,6 +366,7 @@ u32 _ZN2nn4init5StartEjjPFvvES2_(u32 main_handle, u32 zero, void (*a)(void), voi
     check("arbitrate-lock-unlock", arbitrate_locks >= 1 && arbitrate_unlocks >= 1 && arbitrate_result == 0,
           arbitrate_locks << 16 | arbitrate_unlocks);
     check("atomic-counter", atomic_counter == 2 * ROUNDS, atomic_counter);
+    host_functions();
 
     /* the boot's last steps, reached through pointers as an SDK reaches them from another module */
     void (*volatile startup)(void) = nninitStartup;

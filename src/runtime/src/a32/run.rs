@@ -27,6 +27,105 @@ pub const CALLBACK_A: u32 = SENTINEL + 0x10;
 pub const CALLBACK_B: u32 = SENTINEL + 0x20;
 /// The main thread's entry: the boot (`Boot`), run by the host.
 pub const BOOT: u32 = SENTINEL + 0x30;
+/// Host calls the guest reaches by address (imports no module defines): `host_slot(i)`, 16 bytes apart.
+pub const HOST_SLOTS: u32 = SENTINEL + 0x1000;
+/// Where 32-bit tokens for host values start (above the slots; never mapped, never code).
+pub const TOKENS: u32 = 0x7F00_0000;
+
+/// The address of host slot `i`.
+pub fn host_slot(i: usize) -> u32 {
+    let a = HOST_SLOTS as u64 + 16 * i as u64;
+    if a >= TOKENS as u64 {
+        crate::rt::fatal("a32: the host slots are full");
+    }
+    a as u32
+}
+
+/// A host call's view of the calling thread: its registers and VFP bank (AAPCS32 arguments in, results out) and its
+/// kernel state (the 64-bit host function's `Cpu`). Raw, because the host function may call guest code on the same
+/// thread (`call_current`), which runs on these registers meanwhile.
+pub struct Frame32 {
+    t: *mut Thread32,
+}
+
+impl Frame32 {
+    /// r0-r15.
+    ///
+    /// # Safety
+    /// Not held across a guest call.
+    pub unsafe fn r(&mut self) -> &mut [u32; 16] {
+        &mut (*self.t).s.ctx.r
+    }
+    /// The VFP bank: s0-s31 (d0-d15 as pairs), then d16-d31.
+    ///
+    /// # Safety
+    /// Not held across a guest call.
+    pub unsafe fn vfp(&mut self) -> &mut [u32; 64] {
+        &mut (*self.t).vfp
+    }
+    /// The thread's kernel state, for the 64-bit host function.
+    pub fn cpu(&mut self) -> *mut Cpu {
+        // SAFETY: the frame's thread is alive for the call
+        unsafe { (*self.t).cpu }
+    }
+    /// Whether a guest call the host function made stopped or ended the thread (the host function must return).
+    pub fn ended(&self) -> bool {
+        // SAFETY: as above
+        unsafe { (*self.t).stop.is_some() || (*self.t).exited }
+    }
+    /// Stops the thread (a host call that met a guest fault), at its return to the loop.
+    pub fn stop(&mut self, why: String) {
+        // SAFETY: as above
+        unsafe { (*self.t).stop_with(why) }
+    }
+}
+
+/// Whether guest code may read (`write` false) or write [a, a+n) (the identity pages).
+pub fn mapped(a: u32, n: u32, write: bool) -> bool {
+    let Some(p) = PROCESS.get() else { return false };
+    let pages = if write { &p.write_pages } else { &p.read_pages };
+    if n == 0 {
+        return true;
+    }
+    let Some(last) = a.checked_add(n - 1) else { return false };
+    (a >> 12..=last >> 12).all(|pg| pages[pg as usize] != 0)
+}
+
+/// A host function the guest reaches: a taken-over function's start or a host slot.
+pub type HostCall = Box<dyn Fn(&mut Frame32) + Send + Sync>;
+
+/// A host call by name at a guest address.
+pub struct HostEntry {
+    pub name: String,
+    pub address: u32,
+    pub call: HostCall,
+}
+
+thread_local! {
+    /// The 32-bit thread running on this host thread, for host code that calls guest code (`call_current`).
+    static CURRENT: core::cell::Cell<*mut Thread32> = const { core::cell::Cell::new(core::ptr::null_mut()) };
+}
+
+/// Whether this host thread runs a 32-bit guest thread.
+pub fn on_a32_thread() -> bool {
+    !CURRENT.get().is_null()
+}
+
+/// Calls guest code at `addr` on the calling 32-bit thread from a host function (r0-r3 = args, the rest on the
+/// stack). Returns (r0, r1), or None when the call stopped or ended the thread (the host function must then
+/// return at once) or this is not a 32-bit thread.
+pub fn call_current(addr: u32, args: &[u32]) -> Option<(u32, u32)> {
+    let t = CURRENT.get();
+    if t.is_null() {
+        return None;
+    }
+    // SAFETY: the thread's own state; the host function that calls holds no reference into it (Frame32)
+    let t = unsafe { &mut *t };
+    match t.call(addr, args) {
+        Ended::Returned => Some((t.s.ctx.r[0], t.s.ctx.r[1])),
+        _ => None,
+    }
+}
 
 /// Instructions a slice of guest code may run before it comes back to the loop (it then goes on at once).
 const BUDGET_SLICE: i32 = 1 << 30;
@@ -45,6 +144,8 @@ pub struct Boot {
     pub returns: Vec<(String, u32)>,
     /// the modules' global symbols, for naming addresses in the trace
     pub symbols: Vec<(u32, String)>,
+    /// host calls whose first call is a milestone (RomFS mount, save mount, hid, vi, nvnBootstrapLoader)
+    pub milestones: Vec<String>,
 }
 
 impl Boot {
@@ -71,6 +172,9 @@ pub struct Process32 {
     boot: Boot,
     watch: HashMap<u32, String>,
     returns: HashMap<u32, String>,
+    hosts: HashMap<u32, HostEntry>,
+    /// calls per host entry address (the first is traced)
+    host_calls: Mutex<HashMap<u32, u64>>,
 }
 
 static PROCESS: OnceLock<Process32> = OnceLock::new();
@@ -94,9 +198,16 @@ pub fn page_tables(readable: &[(u64, u64)], writable: &[(u64, u64)]) -> (Box<[us
     (r, w)
 }
 
-/// Installs the process and the kernel's guest runner (once, before the main thread is created). Returns the
-/// takeovers no generated function starts at (they cannot apply).
-pub fn install(code: CodeMap, readable: &[(u64, u64)], writable: &[(u64, u64)], boot: Boot) -> Vec<String> {
+/// Installs the process and the kernel's guest runner (once, before the main thread is created). `hosts` are the
+/// host calls: one at a host slot is reached by address, one at a module's function takes that function over.
+/// Returns the takeovers no generated function starts at (they cannot apply).
+pub fn install(
+    code: CodeMap,
+    readable: &[(u64, u64)],
+    writable: &[(u64, u64)],
+    boot: Boot,
+    hosts: Vec<HostEntry>,
+) -> Vec<String> {
     let (read_pages, write_pages) = page_tables(readable, writable);
     let watch = boot.watch.iter().map(|(n, a)| (*a, n.clone())).collect();
     let mut missed = vec![];
@@ -108,7 +219,26 @@ pub fn install(code: CodeMap, readable: &[(u64, u64)], writable: &[(u64, u64)], 
             missed.push(name.clone());
         }
     }
-    if PROCESS.set(Process32 { code, read_pages, write_pages, boot, watch, returns }).is_err() {
+    let mut by_address = HashMap::new();
+    for h in hosts {
+        let in_window = (HOSTFN_BASE..HOSTFN_END).contains(&(h.address as u64));
+        if in_window || code.take_over(h.address) {
+            by_address.insert(h.address, h);
+        } else {
+            missed.push(h.name);
+        }
+    }
+    let process = Process32 {
+        code,
+        read_pages,
+        write_pages,
+        boot,
+        watch,
+        returns,
+        hosts: by_address,
+        host_calls: Mutex::new(HashMap::new()),
+    };
+    if PROCESS.set(process).is_err() {
         crate::rt::fatal("a32: the process is installed twice");
     }
     crate::kernel::set_guest_runner(run_thread);
@@ -321,6 +451,10 @@ impl Thread32 {
                 return_to_lr(ctx);
                 continue;
             }
+            if let Some(h) = p.hosts.get(&pc) {
+                self.host_call(p, h);
+                continue;
+            }
             let Some(code) = lookup(p, pc) else {
                 let lr = ctx.r[14];
                 self.stop_with(format!("no code at {} (lr {})", named(pc), named(lr)));
@@ -337,6 +471,50 @@ impl Thread32 {
             // a stop for the budget or the stack check, or after the host's own work: on from r15
         }
     }
+}
+
+impl Thread32 {
+    /// Runs a host call where the guest entered it (lr = its caller), as `nxrt_host_invoke` runs a 64-bit host
+    /// function (panic guard, the scheduler's host section), then returns to lr unless a guest call it made ended
+    /// the thread.
+    fn host_call(&mut self, p: &Process32, h: &HostEntry) {
+        let pc = h.address;
+        let lr = self.s.ctx.r[14];
+        let first = {
+            let mut calls = p.host_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let n = calls.entry(pc).or_insert(0);
+            *n += 1;
+            *n == 1
+        };
+        if first {
+            note(&format!("[t{:x}] host {} ({pc:#010x}) first call, lr {}", self.handle, h.name, named(lr)));
+            if p.boot.milestones.contains(&h.name) {
+                milestone(format!("host {} (first call, lr {})", h.name, named(lr)));
+            }
+        }
+        let mut frame = Frame32 { t: self };
+        let sc = crate::kernel::sched();
+        crate::boundary::guard(&h.name, || {
+            sc.host_enter();
+            (h.call)(&mut frame);
+            sc.host_leave();
+        });
+        if self.stop.is_some() || self.exited {
+            return;
+        }
+        self.s.ctx.r[14] = lr;
+        return_to_lr(&mut self.s.ctx);
+    }
+}
+
+/// The host calls the guest made: (name, calls), by name.
+pub fn host_calls() -> Vec<(String, u64)> {
+    let Some(p) = PROCESS.get() else { return vec![] };
+    let calls = p.host_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut v: Vec<(String, u64)> =
+        calls.iter().filter_map(|(a, n)| p.hosts.get(a).map(|h| (h.name.clone(), *n))).collect();
+    v.sort();
+    v
 }
 
 /// The function at `pc`: a host stub in the host window, else the code's; the watched addresses are noted.
@@ -408,6 +586,7 @@ pub fn run_thread(cpu: &mut Cpu, entry: u64, main: bool) {
     t.handle = crate::kernel::current_handle().unwrap_or(0);
     t.s.ctx.r[13] = cpu.sp as u32;
     t.s.ctx.tls = cpu.tpidrro as u32;
+    CURRENT.set(&mut *t);
     let ended = if main && entry == BOOT as u64 {
         let handle = cpu.x[1] as u32;
         milestone(format!("main thread {handle:#x}: nn::init::Start({handle:#x}, 0, A, B) at {:#010x}", p.boot.start));
@@ -423,6 +602,7 @@ pub fn run_thread(cpu: &mut Cpu, entry: u64, main: bool) {
         Ended::Stopped(why) => format!("stopped: {why}"),
     };
     note(&format!("[t{:x}] thread ends: {why}", t.handle));
+    CURRENT.set(core::ptr::null_mut());
     if main {
         finish(why);
     }

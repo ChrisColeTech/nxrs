@@ -37,6 +37,11 @@ pub fn try_process() -> Option<&'static Process> {
     PROCESS.get()
 }
 
+/// Sets the process for a boot that is not `nxos_main` (the 32-bit headless boot, `nxos-boot32`); once.
+pub fn set_process(p: Process) {
+    let _ = PROCESS.set(p);
+}
+
 /// Something the executable registers before the boot (the graphics layer's NVN procs: `nvn::register`).
 pub type InitHook = unsafe extern "C" fn();
 

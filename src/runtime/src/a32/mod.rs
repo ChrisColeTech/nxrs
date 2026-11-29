@@ -50,6 +50,27 @@ impl Module32 {
     }
 }
 
+/// Every module's defined global names and imports (name, weak), read without loading (for binding host calls
+/// before `load_with`).
+pub fn names(files: &[(String, u32, Vec<u8>)]) -> Result<(Vec<String>, Vec<(String, bool)>), String> {
+    let (mut defined, mut imports) = (vec![], vec![]);
+    for (name, _, raw) in files {
+        let image = crate::loader::parse(raw).map_err(|e| format!("{name}: {e}"))?;
+        let d = elf32::read(&image.bytes, dynamic_offset(&image.bytes).map_err(|e| format!("{name}: {e}"))?)
+            .map_err(|e| format!("{name}: {e}"))?;
+        for s in d.syms.iter().filter(|s| !s.name.is_empty()) {
+            if s.defined() {
+                if s.bind() != 0 {
+                    defined.push(s.name.clone());
+                }
+            } else {
+                imports.push((s.name.clone(), s.bind() == 2));
+            }
+        }
+    }
+    Ok((defined, imports))
+}
+
 /// What loading the modules gave: the modules, every global symbol by name, the imports nothing defines.
 pub struct Loaded32 {
     pub modules: Vec<Module32>,
@@ -96,6 +117,15 @@ pub fn global_symbols(mods: &[(String, u32, &elf32::Dynamic32)]) -> HashMap<Stri
 /// module's global symbols (then its own local ones), and protected by segment (text and rodata read-only, data and
 /// bss read-write), recorded for QueryMemory.
 pub fn load(space: &Space, files: &[(String, u32, Vec<u8>)]) -> Result<Loaded32, String> {
+    load_with(space, files, &|_| None)
+}
+
+/// `load`, with `host` answering the imports no module defines (a host slot's address; None leaves it unresolved).
+pub fn load_with(
+    space: &Space,
+    files: &[(String, u32, Vec<u8>)],
+    host: &dyn Fn(&elf32::Sym32) -> Option<u32>,
+) -> Result<Loaded32, String> {
     let mut parsed = vec![];
     for (name, base, raw) in files {
         let image = crate::loader::parse(raw).map_err(|e| format!("{name}: {e}"))?;
@@ -107,7 +137,11 @@ pub fn load(space: &Space, files: &[(String, u32, Vec<u8>)]) -> Result<Loaded32,
     let (mut modules, mut unresolved, mut relocations) = (vec![], vec![], 0);
     for (name, base, mut image, dynamic) in parsed {
         let resolve = |s: &elf32::Sym32| {
-            symbols.get(&s.name).copied().or_else(|| s.defined().then(|| base.wrapping_add(s.value)))
+            symbols
+                .get(&s.name)
+                .copied()
+                .or_else(|| s.defined().then(|| base.wrapping_add(s.value)))
+                .or_else(|| host(s))
         };
         unresolved.extend(elf32::relocate(&mut image.bytes, base, &dynamic, &resolve).map_err(|e| format!("{name}: {e}"))?);
         relocations += dynamic.rels.len();

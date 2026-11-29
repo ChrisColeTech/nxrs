@@ -53,6 +53,10 @@ impl Registry {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|e| e.0.as_str())
     }
+    /// Every entry: (name, host function, kind), in registration order.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, HostFn, Kind)> {
+        self.entries.iter().map(|e| (e.0.as_str(), e.1, e.2))
+    }
 }
 
 /// What the modules define and import, read from their images before loading.
@@ -237,9 +241,26 @@ pub fn set_symbols(loaded: &[nxrt::loader::Loaded]) {
     let _ = SYMS.set(m);
 }
 
-/// The address of a symbol a loaded module defines.
+/// Records the loaded modules' defined symbols from a table (a 32-bit process: `nxrt::a32::Loaded32::symbols`).
+pub fn set_symbol_map(m: HashMap<String, u64>) {
+    let _ = SYMS.set(m);
+}
+
+/// The address of a symbol a loaded module defines. In a 32-bit process a 64-bit spelling also finds the 32-bit
+/// one (`size_t` and `int64_t` codes folded: `mangle::canonical`).
 pub fn sym(name: &str) -> Option<u64> {
-    SYMS.get()?.get(name).copied()
+    let m = SYMS.get()?;
+    if let Some(a) = m.get(name) {
+        return Some(*a);
+    }
+    if !nxrt::a32::run::on_a32_thread() {
+        return None;
+    }
+    static CANON: OnceLock<HashMap<String, u64>> = OnceLock::new();
+    let canon = CANON.get_or_init(|| {
+        m.iter().filter_map(|(n, a)| crate::mangle::canonical(n).map(|c| (c, *a))).collect()
+    });
+    canon.get(&crate::mangle::canonical(name)?).copied()
 }
 
 /// A host function's guest address (stable per name and function), for vtables and proc tables the host hands out.
