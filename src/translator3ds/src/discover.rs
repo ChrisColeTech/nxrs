@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::arm::{self, Flow, Instruction};
 use crate::image::Segment;
 use crate::thumb;
+use crate::Target;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
@@ -147,7 +148,14 @@ struct Trial {
     entries: Vec<u32>,
 }
 
+/// how far back from `add pc, rA, rB` a clang PIC jump table's `add rT, pc, #k`, index shift and `cmp` may sit
+const PIC_TABLE_WINDOW: u32 = 12;
+
+/// a jump table bigger than this is a misread
+const PIC_TABLE_MAX: u32 = 4096;
+
 struct Discovery<'a> {
+    target: Target,
     text: &'a Segment,
     slots: Option<&'a BTreeSet<u32>>,
     analysis: Analysis,
@@ -174,7 +182,14 @@ struct Discovery<'a> {
 }
 
 pub fn analyze(program: &Program) -> Analysis {
+    analyze_for(program, Target::Ctr)
+}
+
+/// `analyze` for a target; under `Target::Switch32` it also follows clang's PIC jump tables and takes
+/// `mov lr, pc` before a branch as a call (A32-W1); `Target::Ctr` is `analyze` exactly
+pub fn analyze_for(program: &Program, target: Target) -> Analysis {
     let mut discovery = Discovery {
+        target,
         text: &program.text,
         slots: program.slots.as_ref(),
         analysis: Analysis {
@@ -529,7 +544,33 @@ impl Discovery<'_> {
                     // execution comes back here after a call or svc
                     labels.insert(address + size);
                 }
+                let switch32 = self.target == Target::Switch32 && mode == Mode::Arm;
+                // Switch32: `mov lr, pc` right before makes a branch a call (lr = the next instruction)
+                let linked = switch32 && self.after_mov_lr_pc(address, &code);
+                let pic = (switch32 && instruction.flow == Flow::IndirectJump).then(|| self.pic_table(address)).flatten();
                 match instruction.flow {
+                    Flow::Branch { target, link: false } if linked => {
+                        labels.insert(address + size);
+                        self.call(target, mode);
+                    }
+                    Flow::BranchRegister { link: false, .. } | Flow::IndirectJump if linked => {
+                        self.analysis.indirect_sites += 1;
+                        labels.insert(address + size);
+                    }
+                    Flow::IndirectJump if pic.is_some() => {
+                        let (table, entries) = pic.unwrap();
+                        self.analysis.jump_tables += 1;
+                        self.mark(table, entries * 4, Byte::Literal);
+                        for i in 0..entries {
+                            let target = self.text.read32(table + i * 4).map(|offset| table.wrapping_add(offset));
+                            if let Some(target) = target.filter(|&t| t % 4 == 0 && self.text.contains(t)) {
+                                blocks.push(target);
+                            }
+                        }
+                        if !conditional {
+                            break;
+                        }
+                    }
                     Flow::Branch { target, link: true } => self.call(target, mode),
                     Flow::CallOtherMode { target } => self.call(target, mode.other()),
                     Flow::Branch { target, link: false } => {
@@ -607,6 +648,45 @@ impl Discovery<'_> {
         }
         labels.retain(|label| code.contains(label));
         (code.into_iter().collect(), labels)
+    }
+
+    /// Switch32: the instruction before address is `mov lr, pc` under the same condition, decoded in this func
+    fn after_mov_lr_pc(&self, address: u32, code: &BTreeSet<u32>) -> bool {
+        let Some(previous) = address.checked_sub(4).filter(|previous| code.contains(previous)) else { return false };
+        match (self.text.read32(previous), self.text.read32(address)) {
+            (Some(mov), Some(word)) => mov & 0x0FFF_FFFF == 0x01A0_E00F && mov >> 28 == word >> 28,
+            _ => false,
+        }
+    }
+
+    /// Switch32: clang's PIC jump table ends in `add pc, rA, rB` (no shift), one of rA/rB set by
+    /// `add rT, pc, #k` (the table, entries are offsets from it), the other loaded w/ the index shifted by 2
+    /// (`lsl rJ, rI, #2` or `ldr rX, [rT, rI, lsl #2]`), and rI bounded by `cmp rI, #n` b4 it
+    /// gives the table and its n + 1 entries, None when the pattern isn't all there
+    fn pic_table(&self, address: u32) -> Option<(u32, u32)> {
+        let word = self.text.read32(address)?;
+        if word & 0x0FE0_FFF0 != 0x0080_F000 {
+            return None;
+        }
+        let operands = [(word >> 16) & 0xF, word & 0xF];
+        let (mut table, mut index) = (None, None);
+        for back in 1..=PIC_TABLE_WINDOW {
+            let at = address.checked_sub(back * 4)?;
+            let w = self.text.read32(at)?;
+            if table.is_none() && w & 0x0FFF_0000 == 0x028F_0000 && operands.contains(&((w >> 12) & 0xF)) {
+                table = Some(at.wrapping_add(8).wrapping_add((w & 0xFF).rotate_right((w >> 8 & 0xF) * 2)));
+            } else if index.is_none() && (w & 0x0FFF_0FF0 == 0x01A0_0100 || w & 0x0FF0_0FF0 == 0x0790_0100) {
+                index = Some(w & 0xF);
+            } else if let (Some(table), Some(index), Some((register, limit))) = (table, index, arm::compare_immediate(w)) {
+                if register != index {
+                    continue;
+                }
+                let entries = limit.checked_add(1).filter(|&n| n <= PIC_TABLE_MAX)?;
+                let last = table.checked_add(entries * 4 - 1)?;
+                return (self.text.contains(table) && self.text.contains(last)).then_some((table, entries));
+            }
+        }
+        None
     }
 
     /// add pc, pc, rm lsl 2 jumps into a run of branches, default case first right after it
@@ -890,6 +970,67 @@ mod tests {
         let analysis = analyze(&program);
         assert_eq!(analysis.functions.len(), links as usize);
         assert!(analysis.functions.values().all(|f| f.instructions.len() == length as usize + 1));
+    }
+
+    /// Switch32 follows clang's PIC jump table to every case and marks the table as data; Ctr doesn't know it
+    #[test]
+    fn switch32_follows_a_pic_jump_table() {
+        let program = program(&[
+            0xE350_0002, // cmp r0, #2
+            0x8A00_0007, // bhi 0x100028
+            0xE1A0_1100, // lsl r1, r0, #2
+            0xE28F_2008, // add r2, pc, #8 (table at 0x10001c)
+            0xE791_1002, // ldr r1, [r1, r2]
+            0xE081_F002, // add pc, r1, r2
+            0x0000_0000, // padding
+            0x0000_0010, // case 0: 0x10002c
+            0x0000_0014, // case 1: 0x100030
+            0x0000_0018, // case 2: 0x100034
+            0xE12F_FF1E, // default: bx lr
+            0xE3A0_0001, // mov r0, #1
+            0xE3A0_0002, // mov r0, #2
+            0xE12F_FF1E, // bx lr
+        ]);
+        let switch = analyze_for(&program, Target::Switch32);
+        assert_eq!(switch.jump_tables, 1);
+        assert_eq!(switch.indirect_sites, 0);
+        let labels: Vec<_> = switch.functions[&BASE].labels.iter().map(|l| l - BASE).collect();
+        assert_eq!(labels, [0, 0x28, 0x2C, 0x30, 0x34]);
+        assert_eq!(switch.count(Byte::Literal), 12);
+        assert_eq!(switch.functions.len(), 1);
+        let ctr = analyze_for(&program, Target::Ctr);
+        assert_eq!((ctr.jump_tables, ctr.indirect_sites), (0, 1));
+        // `ldr rX, [rT, rI, lsl #2]` indexes the same way
+        let mut words = program.text.bytes.clone();
+        words[8..12].copy_from_slice(&0xE1A0_0000u32.to_le_bytes()); // nop
+        words[16..20].copy_from_slice(&0xE792_1100u32.to_le_bytes()); // ldr r1, [r2, r0, lsl #2]
+        let program = Program { text: Segment { base: BASE, bytes: words }, ..program };
+        assert_eq!(analyze_for(&program, Target::Switch32).jump_tables, 1);
+    }
+
+    /// Switch32 takes `mov lr, pc` then b / bx as a call: the code after it is the same func, the target its own
+    #[test]
+    fn switch32_takes_mov_lr_pc_as_a_call() {
+        let program = program(&[
+            0xE92D_4010, // push {r4, lr}
+            0xE1A0_E00F, // mov lr, pc
+            0xEA00_0003, // b 0x10001c
+            0xE3A0_0005, // mov r0, #5
+            0xE1A0_E00F, // mov lr, pc
+            0xE12F_FF13, // bx r3
+            0xE8BD_8010, // pop {r4, pc}
+            0xE3A0_1001, // mov r1, #1, the called func
+            0xE12F_FF1E, // bx lr
+        ]);
+        let switch = analyze_for(&program, Target::Switch32);
+        assert_eq!(switch.functions.keys().copied().collect::<Vec<_>>(), [BASE, BASE + 0x1C]);
+        assert_eq!(switch.functions[&(BASE + 0x1C)].source, Source::Call);
+        let entry = &switch.functions[&BASE];
+        assert_eq!(entry.instructions, (0..7).map(|i| BASE + 4 * i).collect::<Vec<_>>());
+        assert_eq!(entry.labels, BTreeSet::from([BASE, BASE + 0xC, BASE + 0x18]));
+        assert_eq!(switch.indirect_sites, 1);
+        let ctr = analyze_for(&program, Target::Ctr);
+        assert_eq!(ctr.functions[&BASE].instructions, [BASE, BASE + 4, BASE + 8, BASE + 0x1C, BASE + 0x20]);
     }
 
     /// a huge guessed func splits into pieces w/o losing code, same as one the entry leads to

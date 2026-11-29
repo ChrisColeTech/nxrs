@@ -29,6 +29,8 @@ pub enum NsoError {
     Mod0,
     #[error("out of bounds read at {0:#x}")]
     Bounds(usize),
+    #[error("{0}")]
+    Elf32(String),
 }
 
 /// A dynamic symbol.
@@ -71,6 +73,9 @@ pub struct Nso {
     pub needed: Vec<String>,
     pub syms: Vec<Sym>,
     pub relocs: Vec<Reloc>,
+    /// A 32-bit (AArch32) module's Elf32 dynamic information (A32-W1); `syms`, `relocs` and `dyn_` then hold
+    /// the same in their 64-bit shapes (relocation types `R_ARM_*`, the addend the word in place). None for Elf64.
+    pub dyn32: Option<super::elf32::Dynamic32>,
 }
 
 fn rd32(b: &[u8], o: usize) -> Result<u32, NsoError> {
@@ -233,6 +238,7 @@ impl Nso {
             needed: vec![],
             syms: vec![],
             relocs: vec![],
+            dyn32: None,
         };
         n.parse_mod0()?;
         Ok(n)
@@ -265,6 +271,9 @@ impl Nso {
         self.eh_start = rel(self, 3);
         self.eh_end = rel(self, 4);
         self.module_obj = rel(self, 5);
+        if !self.elf64_dynamic() && super::elf32::looks_elf32(&self.image, self.dynamic) {
+            return self.parse_elf32();
+        }
         let mut dyn_ = HashMap::new();
         let mut needed = vec![];
         let mut off = self.dynamic;
@@ -359,6 +368,61 @@ impl Nso {
         Ok(())
     }
 
+    /// Whether the dynamic table reads as Elf64: 16-byte pairs whose tags all have a zero high word, up to a
+    /// `DT_NULL` inside the image. An Elf32 table read so has a value in a tag's high word.
+    fn elf64_dynamic(&self) -> bool {
+        let mut off = self.dynamic;
+        while off + 16 <= self.image.len() {
+            let tag = self.u64(off);
+            if tag == DT_NULL {
+                return true;
+            }
+            if tag >> 32 != 0 {
+                return false;
+            }
+            off += 16;
+        }
+        false
+    }
+
+    /// A 32-bit module: the Elf32 reader's tables, also copied into the 64-bit fields.
+    fn parse_elf32(&mut self) -> Result<(), NsoError> {
+        let d = super::elf32::read(&self.image, self.dynamic).map_err(NsoError::Elf32)?;
+        for &(tag, val) in &d.tags {
+            self.dyn_.entry(tag as u64).or_insert(val as u64);
+        }
+        self.strtab = d.get(super::elf32::DT_STRTAB).unwrap_or(0) as u64;
+        self.needed = d.needed.clone();
+        self.syms = d
+            .syms
+            .iter()
+            .map(|s| Sym {
+                name: s.name.clone(),
+                info: s.info,
+                shndx: s.shndx,
+                value: s.value as u64,
+                size: s.size as u64,
+            })
+            .collect();
+        self.relocs = d
+            .rels
+            .iter()
+            .map(|r| Reloc {
+                off: r.off as u64,
+                typ: r.typ,
+                sym: r.sym,
+                addend: r.addend as i64,
+            })
+            .collect();
+        self.dyn32 = Some(d);
+        Ok(())
+    }
+
+    /// A 32-bit (AArch32) module.
+    pub fn is_a32(&self) -> bool {
+        self.dyn32.is_some()
+    }
+
     /// Number of .dynsym entries: DT_HASH nchain, else one past the last symbol a DT_GNU_HASH chain reaches.
     pub fn symbol_count(&self) -> usize {
         if let Some(&h) = self.dyn_.get(&DT_HASH) {
@@ -397,5 +461,75 @@ impl Nso {
             .position(|&b| b == 0)
             .map_or(self.image.len(), |p| off + p);
         String::from_utf8_lossy(&self.image[off..end]).into_owned()
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::loader::elf32;
+
+    /// An uncompressed NSO0 file over `image`: text, rodata and data at the image's thirds of 0x400, 0x400 and
+    /// the rest (no bss).
+    pub fn nso_file(image: &[u8]) -> Vec<u8> {
+        let segs = [(0usize, 0x400usize), (0x400, 0x400), (0x800, image.len() - 0x800)];
+        let mut f = vec![0u8; 0x100];
+        f[..4].copy_from_slice(b"NSO0");
+        for (i, &(mem, size)) in segs.iter().enumerate() {
+            let put = |f: &mut Vec<u8>, at: usize, v: u32| f[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            put(&mut f, 0x10 + i * 0x10, (0x100 + mem) as u32);
+            put(&mut f, 0x14 + i * 0x10, mem as u32);
+            put(&mut f, 0x18 + i * 0x10, size as u32);
+            put(&mut f, 0x60 + i * 4, size as u32);
+        }
+        f[0x40] = 0xAB;
+        f.extend_from_slice(image);
+        f
+    }
+
+    #[test]
+    fn an_elf32_module_is_read_as_one() {
+        let (img, _) = elf32::tests::module();
+        let n = Nso::parse(&nso_file(&img)).unwrap();
+        assert!(n.is_a32());
+        assert_eq!((n.dynamic, n.build_id.as_str()), (0x400, "ab"));
+        assert_eq!(n.needed, ["sdk"]);
+        assert_eq!(n.syms.len(), 4);
+        assert_eq!((n.syms[2].name.as_str(), n.syms[2].value), ("func", 0x20));
+        assert_eq!(n.relocs.len(), 6);
+        assert_eq!(n.relocs[3].typ, elf32::R_ARM_ABS32);
+        assert_eq!(n.dyn_.get(&(elf32::DT_REL as u64)), Some(&0xA00));
+    }
+
+    /// The same tables as Elf64 pairs, 24-byte symbols and RELA: the 64-bit path, as before
+    #[test]
+    fn an_elf64_module_is_not_taken_for_elf32() {
+        let mut img = vec![0u8; 0x1000];
+        img[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+        img[0x10..0x14].copy_from_slice(b"MOD0");
+        img[0x14..0x18].copy_from_slice(&(0x400u32 - 0x10).to_le_bytes());
+        img[0x601..0x605].copy_from_slice(b"fn\0\0");
+        img[0x700..0x708].copy_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]); // nbucket 1, nchain 2
+        let s = 0x800 + 24;
+        img[s..s + 4].copy_from_slice(&1u32.to_le_bytes());
+        img[s + 4] = 0x12;
+        img[s + 6] = 1;
+        img[s + 8..s + 16].copy_from_slice(&0x20u64.to_le_bytes());
+        img[0xA00..0xA08].copy_from_slice(&0x900u64.to_le_bytes());
+        img[0xA08..0xA10].copy_from_slice(&(R_AARCH64_RELATIVE as u64).to_le_bytes());
+        img[0xA10..0xA18].copy_from_slice(&0x20u64.to_le_bytes());
+        for (i, (t, v)) in [(DT_HASH, 0x700u64), (DT_STRTAB, 0x600), (DT_SYMTAB, 0x800), (DT_RELA, 0xA00), (DT_RELASZ, 24)]
+            .iter()
+            .enumerate()
+        {
+            let o = 0x400 + 16 * i;
+            img[o..o + 8].copy_from_slice(&t.to_le_bytes());
+            img[o + 8..o + 16].copy_from_slice(&v.to_le_bytes());
+        }
+        let n = Nso::parse(&nso_file(&img)).unwrap();
+        assert!(!n.is_a32());
+        assert_eq!((n.syms.len(), n.syms[1].name.as_str(), n.syms[1].value), (2, "fn", 0x20));
+        assert_eq!(n.relocs.len(), 1);
+        assert_eq!((n.relocs[0].typ, n.relocs[0].addend), (R_AARCH64_RELATIVE, 0x20));
     }
 }

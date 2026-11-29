@@ -235,6 +235,38 @@ fn open(input: &Path, pkg: &Pkg) -> Result<package::Game> {
     Ok(game)
 }
 
+/// A 32-bit (AArch32) module's line: its Elf32 symbols and relocations by type (A32-W1). The functions found need
+/// the A32 discovery (translator3ds, which depends on this crate): `nxrs-build a32-info` prints them.
+fn a32_line(name: &str, data: &[u8]) -> Option<String> {
+    use translator::loader::elf32::*;
+    let nso = translator::loader::Nso::parse(data).ok()?;
+    let d = nso.dyn32.as_ref()?;
+    let count = |t: u32| d.rels.iter().filter(|r| r.typ == t).count();
+    let defined = d.syms.iter().filter(|s| s.defined()).count();
+    let funcs = d
+        .syms
+        .iter()
+        .filter(|s| s.defined() && s.kind() == STT_FUNC)
+        .count();
+    Some(format!(
+        "  a32 {name}: {} symbols ({defined} defined, {funcs} STT_FUNC), {} relocations (RELATIVE {}, ABS32 {}, \
+         GLOB_DAT {}, JUMP_SLOT {}, other {}), {} init/fini entries, needs {:?}; functions: nxrs-build a32-info",
+        d.syms.len(),
+        d.rels.len(),
+        count(R_ARM_RELATIVE),
+        count(R_ARM_ABS32),
+        count(R_ARM_GLOB_DAT),
+        count(R_ARM_JUMP_SLOT),
+        d.rels.len()
+            - [R_ARM_RELATIVE, R_ARM_ABS32, R_ARM_GLOB_DAT, R_ARM_JUMP_SLOT]
+                .map(count)
+                .iter()
+                .sum::<usize>(),
+        d.init_fini(&nso.image).len(),
+        d.needed
+    ))
+}
+
 fn romfs_of(src: &RomfsSource) -> Result<RomFs> {
     let is_data = ["romfs.nsp", "romfs.nup", "romfs.dir"]
         .iter()
@@ -266,6 +298,11 @@ fn main() -> Result<()> {
                 println!("{line}");
             }
             let g = open(&input, &pkg)?;
+            for (name, data) in &g.exefs.files {
+                if let Some(line) = a32_line(name, data) {
+                    println!("{line}");
+                }
+            }
             println!(
                 "  romfs: {} files ({})",
                 g.romfs.walk().len(),
