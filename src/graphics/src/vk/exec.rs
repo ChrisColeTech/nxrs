@@ -4307,6 +4307,8 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
         // view lookup takes (MKW-SPIKE); `prepare_image` records it
         // the image's generation before it is prepared (docs/38 H-02: a move after this leaves an older stamp)
         let sgen = super::viewfast::serial_gen(serial);
+        // an ASTC texture's upload decoded ahead at its registration (`texahead`), when its storage is unchanged
+        g.take_ahead(&mut imgs, serial);
         if super::image::upload_unlocked_on() {
             imgs = g.decode_unlocked(imgs, serial);
         }

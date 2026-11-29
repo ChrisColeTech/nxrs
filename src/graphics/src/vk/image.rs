@@ -764,6 +764,68 @@ mod decode_in_tests {
         }
     }
 
+    /// (`texahead`) An ASTC texture decoded ahead from its storage is taken by its image only while it fits: the same
+    /// memory, shape and BC7 choice, and storage that still hashes as it did before the decode read it (a CPU write
+    /// since changes the page hashes, and the upload then reads the storage itself).
+    #[test]
+    fn a_texture_decoded_ahead_fits_its_image_only_while_unchanged() {
+        let d = TexDesc { target: 1, format: 0x79, width: 256, height: 256, depth: 1, levels: 1, ..Default::default() };
+        // SAFETY: tex_t is plain data; all zero is a valid value
+        let mut t: tex_t = unsafe { std::mem::zeroed() };
+        t.d = d;
+        t.l = tex_layout(&d);
+        let mut storage: Vec<u8> = (0..t.l.size as usize).map(|i| (i * 13) as u8).collect();
+        t.mem = storage.as_mut_ptr();
+        let a = ahead_decode(&t, false).expect("an ASTC texture of 64 KiB is decoded ahead");
+        assert_eq!(a.parts.len(), 1);
+        assert_eq!(a.parts[0].data.len() as u64, t.l.size, "16-byte blocks, laid out");
+        let im = Image {
+            tex: t,
+            image: vk::Image::null(),
+            creation: None,
+            alloc: None,
+            format: vk::Format::R8G8B8A8_UNORM,
+            tf: format::tex_format(0x79).unwrap(),
+            ty: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D { width: 256, height: 256, depth: 1 },
+            levels: 1,
+            layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage: vk::ImageUsageFlags::SAMPLED,
+            views: HashMap::new(),
+            view_metadata: HashMap::new(),
+            gpu_owned: false,
+            needs_init: true,
+            needs_upload: true,
+            bc7: false,
+            decoded: None,
+            sparse: None,
+            page_hash: Vec::new(),
+            rewrites: 0,
+            hashed_early: false,
+            scale: 1.0,
+            alias_of: None,
+            gpu_seq: 0,
+        };
+        assert!(ahead_fits(&a, &im));
+        assert_eq!(page_hashes(a.lo, a.lo + a.size), a.hashes, "the storage as it was read");
+        let mut other = Image { bc7: true, ..im };
+        assert!(!ahead_fits(&a, &other), "another BC7 choice");
+        other.bc7 = false;
+        other.tex.d.width = 128;
+        assert!(!ahead_fits(&a, &other), "another shape");
+        other.tex.d.width = 256;
+        other.needs_upload = false;
+        assert!(!ahead_fits(&a, &other), "nothing to upload");
+        // a CPU write into the storage since: its page hashes no longer match
+        storage[100] ^= 0xff;
+        assert_ne!(page_hashes(a.lo, a.lo + a.size), a.hashes);
+        // not ASTC: not decoded ahead
+        let mut plain = t;
+        plain.d.format = 0x25;
+        assert!(ahead_decode(&plain, false).is_none());
+    }
+
     /// The cache lookup made ahead applies only where `record` would use the cache: BC7 output, a level of at least
     /// `MIN_BYTES`, the full encoder ready and the pack open; ASTC blocks outside 4..=12 never.
     #[test]
@@ -1180,6 +1242,70 @@ fn decode_parts_of(im: &DecodeIn, storage: &[u8]) -> Vec<Part> {
 /// Uploads from storage smaller than this are decoded under the images' lock (`Gpu::decode_unlocked`): releasing and
 /// taking the lock again costs more than they do.
 const UNLOCKED_MIN: u64 = 64 << 10;
+
+/// (HOOKSHOT-EXEC, `texahead`) An ASTC texture's upload, its CPU part made ahead: the storage's page hashes (taken
+/// before it was read), its levels laid out linearly with their pack lookups, and the shape they were cut to.
+pub struct AheadDone {
+    lo: u64,
+    size: u64,
+    desc: (i32, u32, u32, u32, u32, i32, i32, u32),
+    layers: u32,
+    levels: u32,
+    expand3: u32,
+    bc7: bool,
+    hashes: Vec<u64>,
+    parts: Vec<Part>,
+    pub bytes: u64,
+}
+
+fn desc_key(t: &tex_t) -> (i32, u32, u32, u32, u32, i32, i32, u32) {
+    let d = &t.d;
+    (d.format, d.width, d.height, d.depth, d.levels, d.target, d.flags, d.stride)
+}
+
+/// Whether a result decoded ahead is of image `im` as it is now (the shape and memory the upload would read); the
+/// storage's bytes are checked apart, by their page hashes.
+fn ahead_fits(a: &AheadDone, im: &Image) -> bool {
+    im.needs_upload
+        && !im.gpu_owned
+        && im.decoded.is_none()
+        && im.tf.astc.is_some()
+        && im.tex.mem as u64 == a.lo
+        && im.tex.l.size == a.size
+        && desc_key(&im.tex) == a.desc
+        && (im.layers, im.levels, im.tf.expand3, im.bc7) == (a.layers, a.levels, a.expand3, a.bc7)
+}
+
+/// The CPU part of ASTC texture `t`'s upload, on a `texahead` worker (no lock of graphics' held): page hashes first,
+/// then the storage read and laid out, then each level's pack lookup. None for what an ahead decode does not cover.
+pub(super) fn ahead_decode(t: &tex_t, bc7: bool) -> Option<AheadDone> {
+    let tf = format::tex_format(t.d.format)?;
+    let (abw, abh, srgb) = tf.astc?;
+    let (lo, size) = (t.mem as u64, t.l.size);
+    if t.mem.is_null() || size < UNLOCKED_MIN || crate::nvn::vpool::is_sparse(lo) {
+        return None;
+    }
+    let inp = DecodeIn { tex: *t, layers: shape(t).2, levels: t.d.levels.max(1), astc: true, expand3: tf.expand3 };
+    let hashes = page_hashes(lo, lo + size);
+    super::lazy::touch(lo, size);
+    let mut parts = decode_parts_of(&inp, &super::mem::guest_bytes(lo, size));
+    for p in &mut parts {
+        p.pre = crate::tex::astc::cache_probe(&p.data, p.lw, p.lh, p.slices, abw, abh, srgb, bc7);
+    }
+    let bytes = parts.iter().map(|p| p.data.len() as u64).sum::<u64>() + size;
+    Some(AheadDone {
+        lo,
+        size,
+        desc: desc_key(t),
+        layers: inp.layers,
+        levels: inp.levels,
+        expand3: inp.expand3,
+        bc7,
+        hashes,
+        parts,
+        bytes,
+    })
+}
 
 /// `NXGFX_UPLOAD_UNLOCKED=1`: a lane's upload from storage is decoded with the images' lock released (MKW-SPIKE).
 /// Opt-in: the one MKW run that reset the GPU (TDR, exit 72) had it on, cause not found (lead, 2026-11-27).
@@ -2039,6 +2165,25 @@ pub fn aspect(tf: &TexFormat) -> vk::ImageAspectFlags {
 }
 
 impl Gpu {
+    /// (`texahead`) Whether ASTC texture `t`'s image will hold BC7, by `create_image`'s rule; None for a texture not
+    /// decoded ahead (not ASTC, scaled, or ahead decoding off).
+    fn ahead_bc7(&self, t: &tex_t) -> Option<bool> {
+        if !super::texahead::on() || t.mem.is_null() || t.l.size < UNLOCKED_MIN {
+            return None;
+        }
+        format::tex_format(t.d.format)?.astc?;
+        if super::scale::for_new(t) != 1.0 {
+            return None;
+        }
+        let e = shape(t).1;
+        Some(
+            e.width >= 256
+                && e.height >= 256
+                && std::env::var("NXGFX_ASTC").as_deref() != Ok("rgba8")
+                && !self.d.format_features(vk::Format::BC7_UNORM_BLOCK).is_empty(),
+        )
+    }
+
     fn create_image(&self, t: &tex_t) -> Option<Image> {
         {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3260,6 +3405,10 @@ impl Gpu {
                 self.tables.write_image(&self.d, id, view, sview, false);
             }
             lazy::put(id, *t, v);
+            // (`texahead`) an ASTC texture's upload, its CPU part decoded on a worker now, before its first use
+            if let Some(bc7) = self.ahead_bc7(t) {
+                super::texahead::queue(t.serial, *t, bc7);
+            }
             textrace::ev(t.serial, || format!("registered lazily at ID {id} (mem {:#x})", t.mem as u64));
             return;
         }
@@ -4985,6 +5134,24 @@ impl Gpu {
     /// prepares a texture at its first use; with that work under the lock every other lane's lookup waited for it
     /// (MKW: the lanes' set time doubled in the ~6 % of race frames with an upload). Nothing is kept when the image
     /// changed meanwhile, or when the CPU wrote texture storage (`TEX_DUE`): `prepare_image` then reads it as before.
+    /// (`texahead`) At an ASTC texture's first upload, under the images' lock: the CPU part decoded ahead at its
+    /// registration is handed to the upload (`decoded`) when the image is the shape decoded and its storage still
+    /// hashes as it did before the decode read it; otherwise the upload reads the storage itself, as before.
+    pub fn take_ahead(&self, imgs: &mut Images, serial: u64) {
+        let Some(im) = imgs.by_serial.get_mut(&serial) else { return };
+        if !im.needs_upload || im.decoded.is_some() || im.tf.astc.is_none() || !super::texahead::on() {
+            return;
+        }
+        let Some(a) = super::texahead::take(serial) else { return };
+        // the shape decoded, and the storage's bytes as they were hashed before the decode read them
+        if ahead_fits(&a, im) && page_hashes(a.lo, a.lo + a.size) == a.hashes {
+            im.decoded = Some(a.parts);
+            super::texahead::USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            super::texahead::REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub fn decode_unlocked<'a>(
         &'a self,
         imgs: std::sync::MutexGuard<'a, Images>,
@@ -5980,7 +6147,7 @@ pub mod upload_stats {
             un[1],
             super::REMADE.swap(0, Relaxed),
             top.join("; ")
-        ))
+        ) + "; " + &super::super::texahead::summary())
     }
 }
 
