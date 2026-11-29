@@ -156,6 +156,9 @@ struct FeedState {
     faults: u64,
     /// the interpreter count the hints file was last written at
     hinted: u64,
+    /// the file was merged once this run (D27: so an earlier file's garbage starts go even when
+    /// this run interprets nothing)
+    hints_merged: bool,
 }
 
 /// `<data>\discovered.tsv`: this run's interpreter starts and the file's earlier lines, one set
@@ -216,8 +219,9 @@ fn feed_once(running: &Running, state: &mut FeedState) {
     // the code the interpreter had to run starts functions in the next build (nxrs-build reads
     // `<data>\discovered.tsv`), as the developer harness wrote it; earlier runs' hints are kept
     let interpreted = running.process.interp_total();
-    if interpreted != state.hinted {
+    if interpreted != state.hinted || !state.hints_merged {
         state.hinted = interpreted;
+        state.hints_merged = true;
         match write_hints(running, &nxfront::game().data) {
             Ok(n) => flog!("3ds: {n} interpreted code starts kept in discovered.tsv for the next build"),
             Err(e) => flog!("[RED] 3ds: discovered.tsv: {e}"),
