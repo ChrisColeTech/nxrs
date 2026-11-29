@@ -73,7 +73,7 @@ nxnative `3dd1f7a6` + `9143b6ff`).
 | `20261129-150956-m4-v1-saved` | `ea19e2a` | **21,446 -> 21,484 MB** | **24,894** | pool granule **773** + pool **727** MB | 58.9 / 54.0 | 23.52 / 33.30 ms | 16.98 / 20.44 ms |
 | `20261129-151429-m4-v1-mkwstill` | `ea19e2a` | 17,123 -> 17,126 MB | 17,187 | (MKW: every pool addressed; none left out) | 57.5 / 54.4 | - | - |
 
-The first base run, `20261129-145925-m4-base-saved`, had the census on (55.4 / 28.6 from its 400 ms lines): not
+The first base run, `20261129-145941-m4-base-saved`, had the census on (55.4 / 28.6 from its 400 ms lines): not
 comparable; taken again without it. OoT leaves 227 pools (1,290 MB of pool space) out of the table; device memory
 for pools fell 726 MB and private bytes ~0.9-1.1 GB in the window, 340 MB at the peak (the house load). The walk
 ([160, 236] s) took another path in each run (Link at the door vs. at the shelves), so its frame times are not
