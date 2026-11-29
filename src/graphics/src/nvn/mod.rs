@@ -8,6 +8,7 @@
 //! - GPU address = CPU address: a pool's storage address is its GPU address, as on the console's unified memory; the
 //!   back end gives every address its placement on the discrete GPU (`vk::mem`).
 
+pub mod abi32;
 pub mod cmd;
 pub mod cmd2;
 pub mod devbuf;
@@ -29,7 +30,9 @@ pub mod types;
 pub mod vpool;
 pub mod window;
 
-pub use entry::{find, procs, resolve, set_proc_resolver, Entry, HostFn};
+pub use entry::{
+    find, find32, procs, procs32, resolve, set_proc_resolver, Entry, Entry32, HostFn, HostFn32,
+};
 
 /// What the OS layer wants to know of, and do around, the NVN calls (all optional).
 #[derive(Clone, Copy)]
