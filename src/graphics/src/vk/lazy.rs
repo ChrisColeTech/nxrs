@@ -149,6 +149,22 @@ pub fn holds_any(a: u64, n: u64) -> bool {
     }
 }
 
+/// The pages of [lo, hi) held on the device or being brought back (their protection is this module's), ascending.
+pub fn held_in(lo: u64, hi: u64) -> Vec<u64> {
+    let g = ST.lock().unwrap();
+    let Some(st) = g.as_ref() else { return vec![] };
+    let mut v: Vec<u64> = st
+        .lazy
+        .keys()
+        .chain(st.returning.iter())
+        .copied()
+        .filter(|&p| p >= lo && p < hi)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Pages now held on the device only.
 pub fn pages() -> usize {
     ST.lock()

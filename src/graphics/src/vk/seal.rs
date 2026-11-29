@@ -418,7 +418,16 @@ pub fn remove(lo: u64, hi: u64) -> Vec<u64> {
     let mut out = Vec::new();
     for l in keys {
         if let Some(e) = r.0.by_lo.remove(&l) {
-            open_all(l, e.end);
+            // (WB-CHUNKS) pages lazy write-back holds stay inaccessible: lazy brings them back (`lazy::touch` at the
+            // pool's release), never shown here with the guest's stale bytes
+            let held = super::lazy::held_in(l, e.end);
+            let mut at = l;
+            for &pg in held.iter().chain(std::iter::once(&e.end)) {
+                if pg > at {
+                    open_all(at, pg.min(e.end));
+                }
+                at = pg + 4096;
+            }
             out.push(e.pool);
             UNSEALS.fetch_add(1, Ordering::Relaxed);
         }
@@ -982,7 +991,14 @@ mod tests {
         assert_eq!(prot(pg), PAGE_READWRITE);
         let (closed, _) = close_quiet(lo, f0 + 200, 5);
         assert_eq!(closed, vec![(lo, lo + CHUNK)]);
-        let _ = hi;
+        // the pool unsealed whole (released, replaced) while it holds a page: the rest opens, the held page stays lazy's
+        open_for_landing(lo, 2 * 4096);
+        assert_eq!(super::super::lazy::make_lazy(&[pg], ash::vk::Buffer::null(), lo, 0, lo), vec![pg]);
+        remove(lo, hi);
+        assert_eq!(prot(pg), PAGE_NOACCESS, "lazy brings it back at the release");
+        assert_eq!(prot(lo), PAGE_READWRITE);
+        assert_eq!(prot(lo + CHUNK), PAGE_READWRITE);
+        assert_eq!(super::super::lazy::unhold(&[pg]), vec![pg]);
     }
 
     /// Chunk tracking: stores open only their chunks (listed by `open_runs`, adjacent ones as one run); a chunk found
