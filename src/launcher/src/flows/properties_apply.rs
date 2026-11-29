@@ -1,5 +1,5 @@
 //! Properties' Apply: what changed copied into the entry, a built game's screen mode and layout written
-//! into its INI now, removed DLC synced (`showProperties`).
+//! into its INI now (a 3DS title's screen layout too), removed DLC synced (`showProperties`).
 
 use super::properties::PropertiesDraft;
 use super::surface::Surface;
@@ -62,7 +62,12 @@ impl App {
             return true;
         }
         let id = draft.game.id.clone();
-        let errors = self.copy_edits(&id, &edited);
+        let mut errors = self.copy_edits(&id, &edited);
+        // a 3DS title's screen layout lives in its INI only (the engine reads it at start and live)
+        let ini = edited.ini_path();
+        if !draft.ds_layout.is_empty() && draft.ds_layout != ini_file::read_ds_layout(&ini) {
+            errors.extend(ini_file::write_ds_layout(&ini, &draft.ds_layout).err());
+        }
         let heading = crate::constants::words_play::NO_SETTINGS;
         errors
             .iter()

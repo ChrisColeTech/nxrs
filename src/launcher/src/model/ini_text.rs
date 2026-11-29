@@ -48,4 +48,7 @@ pub const PAUSE: (&str, &str) = ("Controls", "pause_on_focus_loss");
 pub const MUTE: (&str, &str) = ("Controls", "mute_on_focus_loss");
 pub const ASK_USER: (&str, &str) = ("Controls", "ask_user");
 pub const DOCKED: (&str, &str) = ("Display", "docked");
+/// A 3DS title's screen layout (the engine's F9 cycle; `stacked` when the INI has none).
+pub const DS_LAYOUT: (&str, &str) = ("Display", "ds_layout");
+pub const DS_LAYOUTS: [&str; 5] = ["stacked", "side", "top", "bottom", "split"];
 pub const SETTINGS_VERSION: (&str, &str) = ("Other", "settings_version");
