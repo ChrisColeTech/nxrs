@@ -39,7 +39,7 @@ pub const SCREEN_DEFAULT_TV: &str = "Use default — Docked";
 pub const SCREEN_DEFAULT_HANDHELD: &str = "Use default — Handheld";
 pub const SCREEN_TIP: &str = "Docked renders at the game's docked resolution (Switch 1920x1080, Switch 2 up to 2560x1440 and more): sharper. Handheld renders at its handheld resolution (1280x720 / 1920x1080): lighter on the GPU. The default is in Settings > Play.";
 
-pub const SCREENS_ROW: &str = "Screens";
+pub const SCREENS_ROW: &str = "Screen layout";
 pub const SCREENS_TIP: &str = "The 3DS screens: stacked (the console's shape), side by side, one screen, or the bottom screen in a window of its own that you can move to another monitor. F9 changes it while playing; closing the bottom screen's window puts the screens back together.";
 /// The choices in the order of `ini_text::DS_LAYOUTS`.
 pub const SCREENS: [&str; 5] = [
