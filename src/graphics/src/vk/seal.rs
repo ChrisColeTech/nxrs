@@ -297,8 +297,8 @@ fn open_chunk(e: &mut Entry, c: u64) {
 /// woken (its scans ask its open chunks, so a CPU store into them is still found). A chunk already open is left as it
 /// is: it may hold pages lazy write-back made inaccessible, whose protection is lazy's (`lazy`), and a closed chunk
 /// holds none (`close_quiet` never closes one that does). The landing's own stores are no CPU write: the caller lands
-/// them under the watch lock and resets them, as before. Not a CPU write either for the chunk's quiet count: it closes
-/// again when the scans find it unwritten.
+/// them under the watch lock and resets them, as before. A landing keeps its chunks open for the quiet frames as a store
+/// does, so a chunk the GPU lands into every frame is not closed and opened again each time.
 pub fn open_for_landing(a: u64, n: u64) {
     if !on() || n == 0 || !installed() || HOLDING.with(|h| h.get()) {
         return;
@@ -316,15 +316,20 @@ pub fn open_for_landing(a: u64, n: u64) {
         }
         let mut at = a.max(lo);
         let end = a.saturating_add(n).min(e.end);
+        let f = super::present::frames();
         while at < end {
             let (c, ce) = chunk_of(lo, e.end, at);
-            if let Err(i) = e.open.binary_search(&c) {
-                protect_some(c, ce, true);
-                // counted open from long ago: a landing is no CPU write, the next quiet check may close it
-                e.open.insert(i, c);
-                e.last.insert(i, 0);
-                LANDING_OPENS.fetch_add(1, Ordering::Relaxed);
-                RUNS_GEN.fetch_add(1, Ordering::AcqRel);
+            match e.open.binary_search(&c) {
+                Err(i) => {
+                    protect_some(c, ce, true);
+                    e.open.insert(i, c);
+                    e.last.insert(i, f);
+                    LANDING_OPENS.fetch_add(1, Ordering::Relaxed);
+                    RUNS_GEN.fetch_add(1, Ordering::AcqRel);
+                }
+                // a chunk the GPU lands into frame after frame stays open (closing and opening it at every landing
+                // was ~160 protection changes each way a frame in OoT's walk)
+                Ok(i) => e.last[i] = f,
             }
             at = ce;
         }
