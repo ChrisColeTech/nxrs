@@ -54,11 +54,12 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("NXGFX_POOL_READS").as_deref() == Ok("1") || release_on())
 }
 
-/// (MEM6) `NXGFX_POOL_RELEASE=1`: images no shader read through the pool for `NXGFX_POOL_RELEASE_S` seconds (60) go
-/// (`release_period`); a read of one makes it again (`frame`).
+/// (MEM6) The release: images no shader read through the pool for `NXGFX_POOL_RELEASE_S` seconds (60) go
+/// (`release_period`); a read of one makes it again (`frame`). On by default since MEM7 (their memory goes back to the
+/// driver: `arena`); `NXGFX_POOL_RELEASE=0` off.
 pub fn release_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NXGFX_POOL_RELEASE").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("NXGFX_POOL_RELEASE").as_deref() != Ok("0"))
 }
 
 fn idle_frames() -> u64 {
@@ -345,39 +346,8 @@ struct Rel {
     n_bound_before: u64,
     bound_ns: u64,
     bound_worst_ns: u64,
-    /// (MEM7) released IDs to make again ahead, at the next presents (`cohort`), and how many were
-    ahead: std::collections::VecDeque<i32>,
-    n_ahead: u64,
 }
 
-/// (MEM7) A bound comeback's cohort: the released IDs a draw last bound within this many frames of the comeback's
-/// own last bind before its release (the same view of the scene), and the IDs next to it.
-const COHORT_FRAMES: u64 = 300;
-const COHORT_IDS: i32 = 8;
-/// At most this many cohort IDs are made again at a present.
-const AHEAD_PER_PRESENT: usize = 32;
-
-/// The released IDs of `id`'s cohort (not `id` itself, not ones queued already), lowest first: those a draw last bound
-/// within `COHORT_FRAMES` of `before` (when a draw had bound `id`), and those within `COHORT_IDS` of it.
-fn cohort(
-    id: i32,
-    before: Option<u64>,
-    released: &std::collections::HashMap<i32, (crate::nvn::obj::tex_t, Option<crate::nvn::obj::view_t>, u64)>,
-    was_bound: &std::collections::HashMap<i32, u64>,
-    queued: &std::collections::VecDeque<i32>,
-) -> Vec<i32> {
-    let mut v: Vec<i32> = released
-        .keys()
-        .copied()
-        .filter(|&k| k != id && !queued.contains(&k))
-        .filter(|k| {
-            (k - id).abs() <= COHORT_IDS
-                || before.is_some_and(|b| was_bound.get(k).is_some_and(|&f| f.abs_diff(b) <= COHORT_FRAMES))
-        })
-        .collect();
-    v.sort_unstable();
-    v
-}
 static REL: Mutex<Option<Rel>> = Mutex::new(None);
 
 /// A shader indexing the pool made `n` waiting images at once (`image::materialize_all`): a scene's load. Every
@@ -400,7 +370,6 @@ pub fn frame(g: &super::Gpu) {
     if !release_on() {
         return;
     }
-    ahead(g);
     let todo: Vec<(i32, crate::nvn::obj::tex_t, Option<crate::nvn::obj::view_t>, u64)> = {
         let mut r = REL.lock().unwrap();
         let Some(r) = r.as_mut() else { return };
@@ -447,32 +416,6 @@ pub fn frame(g: &super::Gpu) {
     }
 }
 
-/// (MEM7) At a present: up to `AHEAD_PER_PRESENT` queued cohort IDs (`bound_use`) still released are made again, so
-/// the draws of the next frames that bind them find their images. Each counts as a read (another full interval).
-fn ahead(g: &super::Gpu) {
-    let f = super::present::frames();
-    let todo: Vec<(i32, crate::nvn::obj::tex_t, Option<crate::nvn::obj::view_t>, u64)> = {
-        let mut r = REL.lock().unwrap();
-        let Some(r) = r.as_mut() else { return };
-        let mut v = Vec::new();
-        while v.len() < AHEAD_PER_PRESENT {
-            let Some(id) = r.ahead.pop_front() else { break };
-            if let Some((t, view, s)) = r.released.remove(&id) {
-                r.was_bound.remove(&id);
-                r.last_read.insert(id, f);
-                v.push((id, t, view, s));
-            }
-        }
-        r.n_ahead += v.len() as u64;
-        v
-    };
-    for (id, t, v, serial) in todo {
-        if g.tables.tex_at(id).map(|e| e.0) == Some(serial) && g.tables.placeholder_at(id) {
-            g.remake_unread(id, &t, v);
-        }
-    }
-}
-
 /// The frame each ID was last bound by a draw (a stage binding: `exec::tex_view`), by ID modulo its size.
 static BOUND: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>> = std::sync::OnceLock::new();
 const BOUND_N: usize = 1 << 18;
@@ -514,9 +457,6 @@ pub fn bound_use(g: &super::Gpu, id: i32) -> bool {
             r.n_bound += 1;
             r.n_bound_before += before.is_some() as u64;
             r.last_read.insert(id, super::present::frames());
-            // (MEM7) what came back with it is made ahead, at the next presents, not inside the frames that bind it
-            let more = cohort(id, before, &r.released, &r.was_bound, &r.ahead);
-            r.ahead.extend(more);
         }
         (e, before)
     };
@@ -621,7 +561,7 @@ fn release_period(g: &super::Gpu, read: &[u64]) -> String {
     r.n_released += n;
     r.bytes_released += bytes;
     format!(
-        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now ({} of them bound by a draw before); read again through the pool {} (a frame's stand-in each), made again for a bound use {} ({} bound by a draw before their release; remade in {:.1} ms in all, worst {:.2} ms), made again ahead with a comeback's cohort {}, restored at a load {}{}",
+        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now ({} of them bound by a draw before); read again through the pool {} (a frame's stand-in each), made again for a bound use {} ({} bound by a draw before their release; remade in {:.1} ms in all, worst {:.2} ms), restored at a load {}{}",
         bytes >> 20,
         r.n_released,
         r.bytes_released >> 20,
@@ -632,7 +572,6 @@ fn release_period(g: &super::Gpu, read: &[u64]) -> String {
         r.n_bound_before,
         r.bound_ns as f64 / 1e6,
         r.bound_worst_ns as f64 / 1e6,
-        r.n_ahead,
         r.n_restored,
         super::arena::line()
     )
@@ -840,23 +779,6 @@ mod tests {
         assert!(!super::idle(3_700, 100, Some(500), 3_600), "read at 500");
         assert!(super::idle(4_100, 100, Some(500), 3_600));
         assert!(!super::idle(4_100, 1_000, Some(500), 3_600), "seen again (another texture) at 1,000");
-    }
-
-    /// MEM7: a bound comeback's cohort is the released IDs a draw last bound near its own last bind (any ID distance)
-    /// and the released IDs next to it (bound or not); not itself, not ones queued already, not live ones.
-    #[test]
-    fn a_comeback_brings_back_what_was_bound_with_it_and_its_neighbours() {
-        let t: crate::nvn::obj::tex_t = unsafe { core::mem::zeroed() };
-        let released: std::collections::HashMap<_, _> =
-            [100, 104, 120, 500, 900, 2000].into_iter().map(|id| (id, (t, None, id as u64))).collect();
-        let was_bound: std::collections::HashMap<i32, u64> =
-            [(100, 5_000), (500, 5_200), (900, 9_000), (3000, 5_000)].into_iter().collect();
-        let queued: std::collections::VecDeque<i32> = [2000].into_iter().collect();
-        // 104 next to 100; 500 bound 200 frames after it; 120 too far by ID and never bound; 900 bound much later;
-        // 2000 queued already; 3000 bound with it but not released
-        assert_eq!(super::cohort(100, Some(5_000), &released, &was_bound, &queued), vec![104, 500]);
-        // never bound: its neighbours only
-        assert_eq!(super::cohort(110, None, &released, &was_bound, &queued), vec![104]);
     }
 
     #[test]
