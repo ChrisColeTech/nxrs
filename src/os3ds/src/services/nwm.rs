@@ -11,8 +11,16 @@ pub const INITIALIZE_DEPRECATED: u32 = 0x0001;
 pub const SHUTDOWN: u32 = 0x0003;
 pub const GET_CONNECTION_STATUS: u32 = 0x000B;
 pub const RECV_BEACON_BROADCAST_DATA: u32 = 0x000F;
+pub const DESTROY_NETWORK: u32 = 0x0008;
 pub const GET_CHANNEL: u32 = 0x001A;
 pub const INITIALIZE_WITH_VERSION: u32 = 0x001B;
+/// SetProbeResponseParam: a parameter for answering other consoles' probes; kept (there are no
+/// peers to probe). Moon sets it at each initialization in the field (FieldMenu, ~293 s)
+pub const SET_PROBE_RESPONSE_PARAM: u32 = 0x0021;
+
+/// DestroyNetwork while not hosting: WrongStatus (490), UDS (68), InvalidState, Status (Azahar
+/// `DestroyNetworkHLE`)
+pub const R_WRONG_STATUS: u32 = 0xC8A1_11EA;
 
 /// Azahar `NetworkStatus::NotConnected`
 pub const STATUS_NOT_CONNECTED: u32 = 3;
@@ -52,6 +60,9 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             Reply::new(words, 0)
         }
         GET_CHANNEL => Reply::new(vec![R_OK, 0], 0),
+        SET_PROBE_RESPONSE_PARAM => Reply::ok(),
+        // never hosting: no network to destroy
+        DESTROY_NETWORK => Reply::err(R_WRONG_STATUS),
         RECV_BEACON_BROADCAST_DATA => {
             // words: output size, scan fields; translated: the event (copy handle) then the
             // output buffer (mapped write); the reply hands the buffer back
@@ -109,6 +120,10 @@ mod tests {
         let reply = command(&host, &process, 0, &scan);
         assert_eq!(reply.words, vec![R_OK, (0x200 << 4) | 0xC, 0x0800_0000]);
         assert_eq!([memory.read32(0x0800_0000), memory.read32(0x0800_0004), memory.read32(0x0800_0008)], [0x200, 12, 0]);
+        // Moon's field sequence (~293 s): initialize, the probe parameter, destroy any old network
+        assert_eq!(command(&host, &process, 0, &request(SET_PROBE_RESPONSE_PARAM, vec![1], vec![])).words, vec![R_OK]);
+        assert_eq!(command(&host, &process, 0, &request(DESTROY_NETWORK, vec![], vec![])).words, vec![R_WRONG_STATUS]);
+        assert_eq!(R_WRONG_STATUS, 490 | (68 << 10) | (5 << 21) | (25 << 27));
         assert_eq!(command(&host, &process, 0, &request(0x001D, vec![], vec![])).words, vec![R_INVALID_CMD]);
         assert!(host.gaps().iter().any(|(line, _)| line.contains("nwm::UDS: command 0x001d refused")));
         assert_eq!(command(&host, &process, 0, &request(SHUTDOWN, vec![], vec![])).words, vec![R_OK]);
