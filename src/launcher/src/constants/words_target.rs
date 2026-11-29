@@ -8,8 +8,8 @@ pub const BUILD_HEADING: &str = "Build {} natively or for the web?";
 pub const PLAY_TEXT: &str = "Native runs the Windows program the launcher built. Web runs the web \
                              build in {}, served from this PC by the launcher.";
 pub const BUILD_TEXT: &str = "Native builds the Windows program into the game's build folder. Web \
-                              builds the version that runs in Chrome into its web folder. Building \
-                              one leaves the other as it is.";
+                              builds the browser version into its web folder. Building one leaves \
+                              the other as it is.";
 /// The two equal options, side by side in this order.
 pub const NATIVE: &str = "Native";
 pub const WEB: &str = "Web";
@@ -17,7 +17,8 @@ pub const WEB: &str = "Web";
 /// Why a version cannot play or build now (its disabled button's tooltip).
 pub const NO_NATIVE_BUILD: &str = "No native build yet: build it first.";
 pub const NO_WEB_BUILD: &str = "No web build yet: build it for the web first.";
-pub const NO_BROWSER: &str = "No Chromium browser found: install Chrome.";
+/// The launcher opens a Chromium-based browser (`services::browser`): the default when it is one.
+pub const NO_BROWSER: &str = "No Chromium-based browser found (Chrome, Edge, Brave and others).";
 pub const RUNNING: &str = "The game is running.";
 pub const BUILDING: &str = "The game is building.";
 pub const UP_TO_DATE: &str = "The native build is up to date.";
