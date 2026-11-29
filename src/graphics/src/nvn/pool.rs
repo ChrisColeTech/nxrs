@@ -196,7 +196,15 @@ nvn_fns! {
         let o = &*(p as *const pool_t);
         if !o.mem.is_null() { vk::mem::cpu_invalidate(o.mem as u64 + off as u64, n as u64); }
     }
-    fn nvnMemoryPoolGetBufferAddress(p: *const NVNmemoryPool) -> u64 { (*(p as *const pool_t)).mem as u64 }
+    fn nvnMemoryPoolGetBufferAddress(p: *const NVNmemoryPool) -> u64 {
+        let o = &*(p as *const pool_t);
+        // (MEM4) a GPU address given out: raw global memory may reach the pool. Not for a shader-code pool's own
+        // address, asked for to place programs: the GPU never reads that code (the shaders run translated)
+        if o.flags & (mem_flags::VIRTUAL | mem_flags::SHADER_CODE) != mem_flags::SHADER_CODE {
+            vk::gmem::addressed(o.mem as u64, o.size);
+        }
+        o.mem as u64
+    }
     fn nvnMemoryPoolGetSize(p: *const NVNmemoryPool) -> usize { (*(p as *const pool_t)).size as usize }
     fn nvnMemoryPoolGetFlags(p: *const NVNmemoryPool) -> u32 { (*(p as *const pool_t)).flags }
     fn nvnMemoryPoolMapVirtual(p: *mut NVNmemoryPool, n: i32, rq: *const u8) -> NVNboolean {
@@ -231,6 +239,8 @@ nvn_fns! {
             return 0;
         }
         *(buf as *mut buf_t) = buf_t { magic: MAGIC_BUF, pool: bb.pool, reserved: [0; 8], off: bb.off, size: bb.size };
+        // (MEM4) a buffer has a GPU address: raw global memory may reach its pool (nxnative marks the whole pool)
+        vk::gmem::addressed((*bb.pool).mem as u64, (*bb.pool).size);
         1
     }
     fn nvnBufferFinalize(buf: *mut NVNbuffer) { (*(buf as *mut buf_t)).magic = 0; }
