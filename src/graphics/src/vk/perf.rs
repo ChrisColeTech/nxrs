@@ -647,6 +647,7 @@ pub fn frame(frame: u64) {
             crate::vklog!("{l}");
         }
         crate::vklog!("{}", memory_line());
+        super::census::start();
         if let Some(g) = super::Gpu::try_get() {
             crate::vklog!("{}", g.image_census());
         }

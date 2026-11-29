@@ -197,6 +197,10 @@ The ranking weighs the expected effect on O1 first (the owner's goal, open), the
 
 ### H-05 (enhancement): evict textures uploaded from memory that go unused (O9)
 
+**Not safe in nxrs without GPU-side use feedback** (HOOKSHOT-EXEC §7). OoT's shaders index the texture pool, so no
+texture is known to be unused. The census did confirm that device-local memory, textures included, is charged to our
+private bytes.
+
 - **Hookshot (verified + doc):**
   - The texture cache has a budget by the card (`gpu/vk/texture_budget.h:13-35`).
   - Textures over it are evicted once unused for 60 frames and made again from guest memory on their next use
