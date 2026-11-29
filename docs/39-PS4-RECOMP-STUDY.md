@@ -25,6 +25,8 @@ set aside. They are kept as the record, and this table says what holds now:
 | Shaders | Our own GCN/RDNA → SPIR-V with a per-generation decoder into one IR, AnyPS5's design (§2.11) | §5.2's link-or-port of shadPS4's recompiler (kept as sizing data) |
 | First slices | P1-P4 package slices (§2.10; P4, the PS4 fake package, follows shadPS4Plus's chain in §2.12), then X2-X10 (§6.2) | — |
 | Owner's inputs | Senran Kagura `.pkg` (PS4 fake package [I]); GTA VI folder and `.pkg` (PS5) (§9) | — |
+| Project rules and files | nxrs's architecture and style rules on every psxrs crate from the first commit; layout and P1/P2 file lists (§12) | — |
+| Licence, tables, `show`, window | MIT; large tables as data files, keys split per file; `show` a developer verb only; a **new** window module (§12.5) | §12.3's first "ported front" plan |
 
 Open: Q4 (data in place or copied), Q5 (gameplay title), Q6 (running reference tools), Q7 (Web disabled), Q8
 (naming), Q10 (why psxrs over AnyPS5, and the relink model), and the gaps in §11. Q11 is answered: the two PS4
@@ -1319,12 +1321,14 @@ D:\Projects\psxrs\
 | `tests/cnt_tests.rs`, `tests/sfo_tests.rs`, `tests/param_json_tests.rs`, `tests/folder_tests.rs`, `tests/probe_tests.rs` | synthetic byte fixtures built in code; refusals (retail byte, bad magic, truncated table, unsafe name) | <250 each |
 | `tests/real_dumps.rs` | opt-in: `PSXRS_DUMP_PS4`/`PSXRS_DUMP_PS5` paths → expected title ids `CUSA03235`, `PPSA38500` | <100 |
 
-**crates/front** (ported from nxrs `src/front`, split to 200 lines, nxos/nxgfx/nxrt hooks replaced):
-- **What is ported for P1**: the Win32 window and message loop, DPI handling, title and icon, F11/Alt+Enter
-  fullscreen and Escape/close, and the log file. That is from nxrs `src/front/src/window.rs` (819 lines, 35
-  references to `nxos`) and `lib.rs` (667 lines, 39 `nxos`/`nxgfx`/`nxrt` references) (wc and grep).
-- **What is not ported in P1**: input (comes with X8), the control pipe, metrics, capture, help, rec, lsfg.
-- **The nxos coupling is cut** by a `FrontHost` trait the front calls (focus, keys, quit).
+**crates/front** (**written new for psxrs**; owner, 2026-11-29):
+- **Why new**: nxrs's `src/front/src/window.rs` (819 lines, 35 `nxos` calls) and `lib.rs` (667 lines, 39
+  `nxos`/`nxgfx`/`nxrt` calls) are tied to the Switch OS layer. The 3DS shares them only because it links that
+  layer inside nxrs (`src/front3ds/Cargo.toml`, `src/front3ds/src/lib.rs:59-65`), which psxrs does not have.
+- **How**: nxrs's window is the reference for behaviour, not code to carve down. Kept: the Win32 window and
+  message loop, DPI handling, title and icon, F11/Alt+Enter fullscreen, Escape/close, the log file.
+- **Not in P1**: input (X8), the control pipe, metrics, capture, help.
+- **The boundary**: the front calls only a `FrontHost` trait (focus, keys, quit), so it never names a console.
 
 | File | Holds | Lines |
 |---|---|---|
@@ -1357,7 +1361,8 @@ D:\Projects\psxrs\
 
 **Docs written in P1**:
 - `AGENTS.md`, `docs/01`, `docs/02` (from this study), `docs/04`, `docs/05`, `docs/waves/P1.md`.
-- `PROVENANCE.tsv` with the front rows.
+- `PROVENANCE.tsv`, empty in P1: front and config are written new. It gains rows when nxrs files are ported
+  (the pad layer at X8, the toolchain code at X4).
 
 **P1 done when**:
 - `psxrs-build info` prints the right console, id, title and version for the owner's three inputs (§2.10).
@@ -1382,12 +1387,22 @@ Added to `crates/package`. Each is a pure format module plus its test file, with
 P3 (the rest of Kraken, parallel decode, read in place) and P4 (`src/formats/pkg4/{keys,dk3,ekpfs,xts,pfsc}.rs`,
 keys as constants, §2.12) get their file lists in their wave docs.
 
-### 12.5 What this section still does not settle
+### 12.5 Decisions settled here (owner, 2026-11-29: "go with your suggestions")
 
-- psxrs's licence (needed for `LICENSE`).
-- The exemption mechanism for data tables over 200 lines.
-- Whether `show` stays a `psxrs-build` verb or becomes the per-game exe's job at X4-X6.
-- Whether the front's window code ports cleanly once split. Its 819-line `window.rs` and its 35 `nxos`
-  references are the work of P1.
+- **Licence: MIT**, as nxrs.
+  - Bundled libraries' notices go in `LICENSES/`.
+  - The two fake-package keys (§2.12) are written as our own Rust constants. A legal check before the first
+    public release is suggested, because they were published inside GPL code.
+- **Long data tables**:
+  - Opcode and other large tables are **data files** (`.tsv` or `.bin`), read with `include_bytes!` or parsed
+    in `build.rs`. They are not Rust source, so the 200-line rule does not apply, and they stay easy to check
+    against AMD's documents.
+  - Small constant sets, such as **the keys, are split one per file**, each under 200 lines.
+  - No exemption list is needed.
+- **`show`** stays a **developer verb** of `psxrs-build`, for checking a source and its icon. It is not part of
+  the launcher contract. Once games build into their own exe (X4-X6), Play runs that exe, as in nxrs.
+- **Front**: a **new window module** for psxrs, with nxrs's as the behavioural reference (12.3).
+
+The repository is still not created by this study.
 
 The repository is not created by this study.
