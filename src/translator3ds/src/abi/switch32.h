@@ -203,20 +203,21 @@ static inline uint32_t s32_crc32(uint32_t crc, uint32_t value, int bytes, uint32
 }
 
 /* the FP-ARMv8 and VFPv3 roundings: mode 0 to nearest, ties even; 1 toward +inf; 2 toward -inf; 3 toward zero;
-   4 to nearest, ties away (VCVTA, VRINTA) */
+   4 to nearest, ties away (VCVTA, VRINTA); the result keeps the value's sign (-0.3 rounds to -0) */
 static inline double s32_round(double value, int mode) {
+    double rounded;
     switch (mode) {
     case 0: {
         double low = floor(value), fraction = value - low;
-        if (fraction > 0.5) return low + 1.0;
-        if (fraction < 0.5) return low;
-        return fmod(low, 2.0) == 0.0 ? low : low + 1.0;
+        rounded = fraction > 0.5 ? low + 1.0 : fraction < 0.5 ? low : fmod(low, 2.0) == 0.0 ? low : low + 1.0;
+        break;
     }
-    case 1: return ceil(value);
-    case 2: return floor(value);
-    case 3: return trunc(value);
-    default: return round(value);
+    case 1: rounded = ceil(value); break;
+    case 2: rounded = floor(value); break;
+    case 3: rounded = trunc(value); break;
+    default: rounded = round(value);
     }
+    return copysign(rounded, value);
 }
 
 /* fpscr's RMode as a mode above */

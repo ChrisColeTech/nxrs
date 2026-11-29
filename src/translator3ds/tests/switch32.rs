@@ -287,9 +287,12 @@ const PROGRAMS: &[u32] = &[
     0xE1500001, 0xFE300A81, 0xFE410BA2, 0xFEC21A22, 0xFE833AC4, 0xFEC13BA2, 0xEEE54A25, 0xEED14BA2, BX_LR,
     // 0x168 vadd.i32 d0, d1, d2; bx lr
     0xF2210802, BX_LR,
+    // 0x170 vrintn.f32 s0, s1; vrinta.f32 s2, s3; vrintr.f64 d16, d17; vcvtr.s32.f32 s4, s1; bx lr
+    // (rounding to zero keeps the sign: the oracle found -0.3 coming back +0)
+    0xFEB90A60, 0xFEB81A61, 0xEEF60B61, 0xEEBD2A60, BX_LR,
 ];
 
-const ENTRIES: &[u32] = &[0x00, 0x10, 0x2C, 0x44, 0x68, 0x9C, 0xBC, 0xCC, 0xD4, 0x108, 0x144, 0x168];
+const ENTRIES: &[u32] = &[0x00, 0x10, 0x2C, 0x44, 0x68, 0x9C, 0xBC, 0xCC, 0xD4, 0x108, 0x144, 0x168, 0x170];
 
 /// the host and the checks: guest memory 0x10000-0x1FFFF on directly reachable pages, the Switch32 hooks
 /// recording what they're asked, every case set up, run and checked against what ARMv8 computes
@@ -475,6 +478,14 @@ int main(void) {
     run(f_00100168, 0x00100168u);
     check("neon to the interpreter", interprets, 1);
     check("neon opcode", last_interpret, 0xF2210802u);
+
+    reset();
+    vfp[1] = bits(-0.3f); vfp[3] = bits(-0.3f); set_d(17, 0xBFD3333333333333ull); /* -0.3 */
+    run(f_00100170, 0x00100170u);
+    check("vrintn -0.3", vfp[0], 0x80000000u);
+    check("vrinta -0.3", vfp[2], 0x80000000u);
+    check("vrintr.f64 -0.3", d_of(16), 0x8000000000000000ull);
+    check("vcvtr -0.3", vfp[4], 0);
 
     printf(failures ? "FAILURES %d\n" : "ALL OK\n", failures);
     return failures != 0;
