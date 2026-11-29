@@ -41,11 +41,11 @@ fn main() {
 fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
     let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
     let table = String::from_utf8_lossy(&read(dir.join("a32.tsv"))?).into_owned();
-    let npdm = read(dir.join("exefs").join("main.npdm"))?;
-    if let Some(id) = nxrt::process::npdm_program_id(&npdm) {
-        nxrt::process::set_program(nxrt::process::Program { program_id: id });
-    }
-    let prof = nxos::profile::set(nxos::profile::Profile::load(Some(&npdm), None));
+    // main.npdm (a game's; the fixture has none: program 0, the default main thread)
+    let npdm = read(dir.join("exefs").join("main.npdm")).ok();
+    let id = npdm.as_deref().and_then(nxrt::process::npdm_program_id).unwrap_or(0);
+    nxrt::process::set_program(nxrt::process::Program { program_id: id });
+    let prof = nxos::profile::set(nxos::profile::Profile::load(npdm.as_deref(), None));
     nxos::svc::install();
     eprintln!(
         "[a32] {} ({:016X}): pool {:#x}, counter {} Hz, core mask {:#x}",
@@ -66,16 +66,37 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
     nxos::mem::install_fault_handler();
 
     // the modules and their code
-    let mut files = vec![];
+    let (mut files, mut raws) = (vec![], vec![]);
     let mut code = CodeMap::default();
     for line in table.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = line.split('\t').collect();
-        let [name, base, lib] = f[..] else { return Err(format!("a32.tsv: {line}")) };
+        let (name, base, lib, raw) = match f[..] {
+            [name, base, lib] => (name, base, lib, false),
+            [name, base, lib, "raw"] => (name, base, lib, true),
+            _ => return Err(format!("a32.tsv: {line}")),
+        };
         let base = u32::from_str_radix(base.trim_start_matches("0x"), 16).map_err(|e| format!("a32.tsv: {e}"))?;
-        files.push((name.to_string(), base, read(dir.join("exefs").join(name))?));
+        let bytes = read(dir.join("exefs").join(name))?;
+        if raw {
+            raws.push((name.to_string(), base, bytes));
+        } else {
+            files.push((name.to_string(), base, bytes));
+        }
         code.load(name, &dir.join(lib))?;
     }
-    let loaded = a32::load(space, &files)?;
+    let mut loaded = a32::load(space, &files)?;
+    // a raw image (the fixture): loaded as it is, its symbols from <name>.sym (address, name)
+    for (name, base, bytes) in &raws {
+        loaded.modules.push(a32::load_raw(space, name, *base, bytes)?);
+        let syms = String::from_utf8_lossy(&read(dir.join(format!("{name}.sym")))?).into_owned();
+        for l in syms.lines() {
+            if let Some((a, n)) = l.split_once('\t') {
+                if let Ok(a) = u32::from_str_radix(a.trim_start_matches("0x"), 16) {
+                    loaded.symbols.insert(n.to_string(), a);
+                }
+            }
+        }
+    }
     for (name, n) in &code.libraries {
         eprintln!("[a32] {name}: {n} code entries");
     }
@@ -99,7 +120,16 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
     let returns: Vec<(String, u32)> = reg.names().filter_map(|n| sym(n).ok().map(|a| (n.to_string(), a))).collect();
     let boot = run::Boot {
         start: sym("_ZN2nn4init5StartEjjPFvvES2_")?,
-        inits: loaded.modules.iter().filter_map(|m| m.init().map(|a| (m.name.clone(), a))).collect(),
+        // DT_INIT of each module; a raw image (the fixture) names its own as `_init`
+        inits: loaded
+            .modules
+            .iter()
+            .filter_map(|m| {
+                let raw = raws.iter().any(|r| r.0 == m.name);
+                let init = if raw { loaded.symbols.get("_init").copied() } else { m.init() };
+                init.map(|a| (m.name.clone(), a))
+            })
+            .collect(),
         watch,
         returns: returns.clone(),
         symbols: {
@@ -129,7 +159,7 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
     // the kernel, the counter's rate, the main thread at the boot
     let k = nxrt::kernel::init(space);
     nxos::svc::set_tick_hz(prof.tick_hz);
-    let (prio, core, stack_size) = nxrt::loader::npdm_main_thread(Some(&npdm));
+    let (prio, core, stack_size) = nxrt::loader::npdm_main_thread(npdm.as_deref());
     let stack = space.alloc_stack(stack_size)?;
     let top = stack + nxrt::mem::align_up(stack_size, nxrt::mem::PAGE);
     eprintln!("[a32] main thread: priority {prio}, core {core}, stack {stack:#x}+{stack_size:#x}");

@@ -501,7 +501,11 @@ enum Cmd {
     /// (development) A 32-bit program's modules as Switch32 C, compiled into one code DLL per module, with the
     /// ExeFS staged: what the headless runner nxos-boot32 runs (A32-W5).
     A32Build {
-        input: PathBuf,
+        /// the game (not with --fixture)
+        input: Option<PathBuf>,
+        /// build the host's end-to-end fixture (a32fixture.c) instead of a game
+        #[arg(long)]
+        fixture: bool,
         #[command(flatten)]
         pkg: PkgArgs,
         #[arg(long)]
@@ -709,9 +713,14 @@ fn run_v2(args: Vec<String>) -> i32 {
                 Err(e) => fail(&e),
             }
         }
-        Cmd::A32Build { input, pkg, out, cc, jobs } => {
+        Cmd::A32Build { input, fixture, pkg, out, cc, jobs } => {
             let update = update_choice(&pkg.update, pkg.no_update);
-            match pipeline::a32_build(&input, &update, pkg.keys, &out, cc.as_deref(), jobs) {
+            let r = match (input, fixture) {
+                (None, true) => pipeline::a32_fixture(&out, cc.as_deref(), jobs),
+                (Some(input), false) => pipeline::a32_build(&input, &update, pkg.keys, &out, cc.as_deref(), jobs),
+                _ => Err(anyhow::anyhow!("a32-build takes a game or --fixture")),
+            };
+            match r {
                 Ok(()) => 0,
                 Err(e) => fail(&e),
             }

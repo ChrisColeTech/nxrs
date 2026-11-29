@@ -128,6 +128,32 @@ pub fn load(space: &Space, files: &[(String, u32, Vec<u8>)]) -> Result<Loaded32,
     Ok(Loaded32 { modules, symbols, unresolved, relocations })
 }
 
+/// A raw image (a test program linked at its address, no NSO, no relocations: the host's fixture) committed at
+/// `base`, read-write throughout.
+pub fn load_raw(space: &Space, name: &str, base: u32, bytes: &[u8]) -> Result<Module32, String> {
+    let size = crate::mem::align_up(bytes.len() as u64, crate::mem::PAGE);
+    space.map_module(base as u64, size)?;
+    // SAFETY: the committed module window at base, size bytes, nothing runs there yet.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base as u64 as *mut u8, bytes.len()) };
+    space.protect_segment(base as u64, size, ST_CODEDATA, PERM_RW)?;
+    let mut image_bytes = bytes.to_vec();
+    image_bytes.resize(size as usize, 0);
+    Ok(Module32 {
+        name: name.to_string(),
+        base,
+        size: size as u32,
+        image: crate::loader::Image {
+            text: (0, 0),
+            rodata: (0, 0),
+            data: (0, size),
+            bss: 0,
+            bytes: image_bytes,
+            build_id: [0; 0x20],
+        },
+        dynamic: elf32::Dynamic32::default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
