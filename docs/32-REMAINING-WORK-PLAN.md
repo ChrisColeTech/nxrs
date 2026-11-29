@@ -73,10 +73,10 @@ hold the detail.
 | W10 | Storage aliasing in graphics stages unhandled (compute only) | suspected | parked | WEB-W10d |
 | W11 | NSMBU Deluxe web build dies at 0.7 s (`the modules do not define _init_libc0`): only main/sdk modules, 631 functions, 0 relocations | seen (W10d) | handed to the Switch list 2026-11-28: the build is wrong before anything web-specific (package reader or dump); never built natively. Not a web-track item | Switch session |
 | W12 | Anime Girls web FPS ~52 of 60 (game main thread ~3x slower as wasm) | seen (W8b–W8e) | open: re-measure after W10e's mimalloc | queued |
-| W13 | Native/Web dialog says "runs in Chrome" | owner ("in chrome isn't important") | open | queued (small web fixes) |
-| W14 | The browser's data cache empties on every rebuild (data.json version churn) | seen | open | queued (small web fixes) |
-| W17 | Graphics test `vk::counters::tests::idle_time_between_a_frames_submissions_is_left_out` failed once in a full run (expects idle in a 1 ms window after a 7 ms spin), passed 3/3 alone | seen (once, busy machine) | open: flaky timing test | - |
-| W15 | Launcher test `input::touch_tests::touch_press_latch_and_release` failed once, passed 5/5 on rerun | seen (once) | open: flaky | queued (small web fixes) |
+| W13 | Native/Web dialog says "runs in Chrome" | owner ("in chrome isn't important") | fixed, not verified by owner: "Web builds the browser version into its web folder"; the no-browser reason names Chromium-based browsers (the launcher opens only those); a UI test checks no label says Chrome | WEB-FIXES merged |
+| W14 | The browser's data cache empties on every rebuild (data.json version churn) | seen | fixed, not shown on a real rebuild: the version hashed file mtimes (rewritten each build); now file contents. Test: same data gives the same version, a 1-byte change a new one. Each game's next web rebuild changes it once | WEB-FIXES merged |
+| W17 | Graphics test `vk::counters::tests::idle_time_between_a_frames_submissions_is_left_out` failed once in a full run (expects idle in a 1 ms window after a 7 ms spin), passed 3/3 alone | seen (once, busy machine) | fixed: fake clock through `TEST_CLOCK`, exact assertions; 20/20 and a 320-copy load run clean | WEB-FIXES merged |
+| W15 | Touch test `input::touch_tests::touch_press_latch_and_release` (os crate) failed once, passed 5/5 on rerun | seen (once) | fixed: the 60 ms latch read the real clock; time is now passed in; 20/20 and the load run clean | WEB-FIXES merged |
 | W16 | Pad bridge: Bluetooth DualSense not supported (USB Sony only) | seen | open | not started |
 
 ### 3DS (docs/36, docs/37)
