@@ -139,6 +139,12 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
         },
     };
     eprintln!(
+        "[a32] start {:#010x}; DT_INIT {}; watched {}",
+        boot.start,
+        boot.inits.iter().map(|(n, a)| format!("{n} {a:#010x}")).collect::<Vec<_>>().join(", "),
+        boot.watch.iter().map(|(n, a)| format!("{n} {a:#010x}")).collect::<Vec<_>>().join(", ")
+    );
+    eprintln!(
         "[a32] init takeovers (return at once): {}",
         returns.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(" ")
     );
