@@ -453,14 +453,18 @@ fps = 60
 # ~178 s as before, Sonic standing at the act's start
 steps = ["wait 8", "shot logos", "wait 3", "shot title", "shot window title screen", "press Plus ; 5", "shot start",
          "wait 6", "shot menu", "wait 2", "shot menu later", "threads", "gfx", "press A ; 5", "shot play game",
-         "wait 40", "shot loading", "wait 107", "shot green hill", "gaps",
+         # 3DS-W5f: the replay starts right after the load, not at 178 s: the enemies' places at the replay go
+         # with the game time spent standing, which at ~55 FPS (1 game s per wall s) was 4:44 against 1:28-2:06
+         # at 27-30 FPS, and the Motobug met Sonic at the dash (20261128-222104)
+         "wait 10", "shot loading", "wait 2", "shot green hill", "gaps",
          # Green Hill under scripted input (scripts/inputs/sonic3ds_run.txt). 3DS-W5e: every move an attack,
          # and the run ends where it began, so the route does not depend on the frame rate (D21): spin charge
          # 0.5-2.3 s, spin dash, run right with a jump every 0.8 s 4.5-10 s, back left with jumps 10-24 s (a
          # boost 13-16 s) to the act's start, then standing there. 3DS-W5f: at ~54 FPS the dash alone reached
          # the Crabmeats, so the run right is the dash and a coast; Sonic turns back left at 3.5 s
          "replay sonic3ds_run.txt ; 1.5", "shot spin charge ; 1.5", "shot spin dash ; 3", "shot run ; 2",
-         "shot jump ; 6.5", "shot boost ; 10", "shot after run ; 12", "shot standing ; 18", "shot end"]
+         "shot jump ; 6.5", "shot boost ; 10", "shot after run ; 12", "shot standing ; 18", "wait 120",
+         "shot end"]
 [sonic3ds.checks]
 # references: build/play/20261128-133121-sonic3ds (sheets read: logos, title, menu, Green Hill HUD)
 title = "the title screen: SONIC GENERATIONS logo over Press START"
