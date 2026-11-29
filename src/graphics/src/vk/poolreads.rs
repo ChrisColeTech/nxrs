@@ -21,6 +21,15 @@ const OP_TYPE_POINTER: u32 = 32;
 const OP_CONSTANT: u32 = 43;
 const OP_FUNCTION: u32 = 54;
 const OP_STORE: u32 = 62;
+const OP_LOAD: u32 = 61;
+const OP_TYPE_BOOL: u32 = 20;
+const OP_IEQUAL: u32 = 170;
+const OP_PHI: u32 = 245;
+const OP_LOOP_MERGE: u32 = 246;
+const OP_SELECTION_MERGE: u32 = 247;
+const OP_LABEL: u32 = 248;
+const OP_BRANCH: u32 = 249;
+const OP_BRANCH_CONDITIONAL: u32 = 250;
 const OP_ACCESS_CHAIN: u32 = 65;
 const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
 const OP_DECORATE: u32 = 71;
@@ -71,9 +80,12 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
     // one pass: what the module declares
     let (mut sets, mut binds) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     let (mut caps, mut has_ext) = (Vec::new(), false);
-    let (mut uint, mut ulong, mut ptr) = (None, None, None);
+    let (mut uint, mut ulong, mut ptr, mut boolt) = (None, None, None, None);
     let mut first_fn = None;
     let mut chains = Vec::new();
+    // (MEM6) the block each access is in, and the blocks that are loop headers (their OpLoopMerge must stay in the
+    // block a back edge targets, so the mark is not split out there: it stays a plain store)
+    let (mut label, mut loop_heads) = (0u32, std::collections::HashSet::new());
     let mut i = 5;
     while i < words.len() {
         let n = (words[i] >> 16) as usize;
@@ -93,8 +105,13 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
             }
             OP_TYPE_INT if o[1] == 32 && o[2] == 0 => uint = uint.or(Some(o[0])),
             OP_TYPE_INT if o[1] == 64 && o[2] == 0 => ulong = ulong.or(Some(o[0])),
+            OP_TYPE_BOOL => boolt = boolt.or(Some(o[0])),
             OP_FUNCTION => first_fn = first_fn.or(Some(i)),
-            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if o.len() >= 4 => chains.push((i, n, o[2], o[3])),
+            OP_LABEL => label = o[0],
+            OP_LOOP_MERGE => {
+                loop_heads.insert(label);
+            }
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if o.len() >= 4 => chains.push((i, label, o[2], o[3])),
             _ => {}
         }
         i += n;
@@ -135,11 +152,19 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
         decls.extend(ins(OP_TYPE_POINTER, &[id, SC_PSB, uint]));
         id
     });
-    let (cbase, cmask, ctwo, cone) = (new_id(), new_id(), new_id(), new_id());
+    let boolt = boolt.unwrap_or_else(|| {
+        let id = new_id();
+        decls.extend(ins(OP_TYPE_BOOL, &[id]));
+        id
+    });
+    let (cbase, cmask, ctwo, cone, czero) = (new_id(), new_id(), new_id(), new_id(), new_id());
     decls.extend(ins(OP_CONSTANT, &[ulong, cbase, addr as u32, (addr >> 32) as u32]));
     decls.extend(ins(OP_CONSTANT, &[ulong, cmask, (ids - 1) as u32, ((ids - 1) >> 32) as u32]));
     decls.extend(ins(OP_CONSTANT, &[ulong, ctwo, 2, 0]));
     decls.extend(ins(OP_CONSTANT, &[uint, cone, 1]));
+    decls.extend(ins(OP_CONSTANT, &[uint, czero, 0]));
+    // a block split by a mark: its original label -> the label of its last part (its successors' OpPhi name it)
+    let mut renamed: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
 
     let mut out = Vec::with_capacity(words.len() + decls.len() + chains.len() * 30 + 16);
     out.extend_from_slice(&words[..5]);
@@ -179,12 +204,44 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
             out.extend(ins(OP_SHIFT_LEFT_LOGICAL, &[ulong, off, masked, ctwo]));
             out.extend(ins(OP_IADD, &[ulong, at, cbase, off]));
             out.extend(ins(OP_CONVERT_U_TO_PTR, &[ptr, p, at]));
-            out.extend(ins(OP_STORE, &[p, cone, MEM_ALIGNED, 4]));
+            if loop_heads.contains(&c.1) {
+                out.extend(ins(OP_STORE, &[p, cone, MEM_ALIGNED, 4]));
+            } else {
+                // (MEM6) read the word first and store only when it is 0: nearly every read then costs a load, not a
+                // store from every pixel (the plain store cost Ocarina's house 1 ms of GPU a frame; MEM5)
+                let (old, zero, then, merge) = (new_id(), new_id(), new_id(), new_id());
+                out.extend(ins(OP_LOAD, &[uint, old, p, MEM_ALIGNED, 4]));
+                out.extend(ins(OP_IEQUAL, &[boolt, zero, old, czero]));
+                out.extend(ins(OP_SELECTION_MERGE, &[merge, 0]));
+                out.extend(ins(OP_BRANCH_CONDITIONAL, &[zero, then, merge]));
+                out.extend(ins(OP_LABEL, &[then]));
+                out.extend(ins(OP_STORE, &[p, cone, MEM_ALIGNED, 4]));
+                out.extend(ins(OP_BRANCH, &[merge]));
+                out.extend(ins(OP_LABEL, &[merge]));
+                renamed.insert(c.1, merge);
+            }
             added += 1;
         }
         i += n;
     }
     out[3] = bound;
+    // the successors of a split block name its last part in their OpPhi
+    if !renamed.is_empty() {
+        let mut k = 5;
+        while k < out.len() {
+            let n = (out[k] >> 16) as usize;
+            if out[k] & 0xffff == OP_PHI {
+                let mut j = k + 4;
+                while j < k + n {
+                    if let Some(&m) = renamed.get(&out[j]) {
+                        out[j] = m;
+                    }
+                    j += 2;
+                }
+            }
+            k += n;
+        }
+    }
     Some((out, added))
 }
 
@@ -356,6 +413,56 @@ mod tests {
             }
         }
         assert!(out[3] > max_id, "bound {} covers id {max_id}", out[3]);
+    }
+
+    /// MEM6: the mark loads the word and stores only under a branch, in a block split there (selection merge, branch,
+    /// the store's block, the rest's block); a successor's OpPhi then names the rest's block; a loop header's access
+    /// keeps the plain store (its OpLoopMerge must stay in the block the back edge targets).
+    #[test]
+    fn the_mark_stores_only_when_unset_and_a_split_block_keeps_its_phis_right() {
+        let mut w = vec![0x0723_0203, 0x0001_0500, 0, 40, 0];
+        w.extend(super::ins(super::OP_MEMORY_MODEL, &[0, 1]));
+        w.extend(super::ins(super::OP_DECORATE, &[10, super::DEC_DESCRIPTOR_SET, 6]));
+        w.extend(super::ins(super::OP_DECORATE, &[10, super::DEC_BINDING, 0]));
+        w.extend(super::ins(super::OP_TYPE_INT, &[2, 32, 1]));
+        w.extend(super::ins(super::OP_FUNCTION, &[3, 4, 0, 5]));
+        // block %20: the access, then a branch to %21, whose phi names %20
+        w.extend(super::ins(super::OP_LABEL, &[20]));
+        w.extend(super::ins(super::OP_ACCESS_CHAIN, &[6, 12, 10, 7]));
+        w.extend(super::ins(super::OP_BRANCH, &[21]));
+        w.extend(super::ins(super::OP_LABEL, &[21]));
+        w.extend(super::ins(super::OP_PHI, &[2, 30, 7, 20]));
+        // block %22: a loop header with an access
+        w.extend(super::ins(super::OP_LOOP_MERGE, &[23, 24, 0]));
+        w.extend(super::ins(super::OP_BRANCH, &[22]));
+        w.extend(super::ins(super::OP_LABEL, &[22]));
+        w.extend(super::ins(super::OP_LOOP_MERGE, &[23, 24, 0]));
+        w.extend(super::ins(super::OP_ACCESS_CHAIN, &[6, 13, 10, 7]));
+        w.extend(super::ins(super::OP_BRANCH, &[23]));
+        let (out, n) = super::instrument(&w, 0x1000, 1 << 18, 6, &[0]).unwrap();
+        assert_eq!(n, 2);
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < out.len() {
+            let len = (out[i] >> 16) as usize;
+            ops.push((out[i] & 0xffff, out[i + 1..i + len].to_vec()));
+            i += len;
+        }
+        let first_chain = ops.iter().position(|o| o.0 == super::OP_ACCESS_CHAIN).unwrap();
+        let seq: Vec<u32> = ops[first_chain + 1..first_chain + 15].iter().map(|o| o.0).collect();
+        let at = |op: u32| seq.iter().position(|&x| x == op).unwrap();
+        assert!(at(super::OP_LOAD) < at(super::OP_SELECTION_MERGE));
+        assert!(at(super::OP_SELECTION_MERGE) + 1 == at(super::OP_BRANCH_CONDITIONAL));
+        assert!(at(super::OP_BRANCH_CONDITIONAL) < at(super::OP_STORE));
+        // the rest of block %20 is in the selection's merge block, and the phi names it
+        let merge = ops[first_chain + 1 + at(super::OP_SELECTION_MERGE)].1[0];
+        let phi = ops.iter().find(|o| o.0 == super::OP_PHI).unwrap();
+        assert_eq!(phi.1[3], merge, "the phi's parent is the split block's last part");
+        // the loop header's access: a plain store right after its chain's address, no branch
+        let second_chain = ops.iter().rposition(|o| o.0 == super::OP_ACCESS_CHAIN).unwrap();
+        let after: Vec<u32> = ops[second_chain + 1..second_chain + 7].iter().map(|o| o.0).collect();
+        assert_eq!(after[5], super::OP_STORE);
+        assert!(!after.contains(&super::OP_BRANCH_CONDITIONAL));
     }
 
     #[test]
