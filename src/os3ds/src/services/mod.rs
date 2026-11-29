@@ -9,6 +9,7 @@ pub mod gsp;
 pub mod hid;
 pub mod ldr_ro;
 pub mod misc;
+pub mod nwm;
 pub mod ptm;
 pub mod soc;
 pub mod srv;

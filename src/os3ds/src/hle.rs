@@ -79,15 +79,23 @@ pub fn push_interrupt(process: &Process3ds, queue: u32, id: u8) {
     memory.write8(queue + 1, (count + 1) as u8);
 }
 
-/// a HID section header: latest tick at 0x0, previous tick at 0x8, latest index at 0x10
+/// a HID section header: the latest index at 0x10, and the ring's reset ticks: at 0x0 the tick
+/// when entry 0 was last written, at 0x8 the reset before it (Azahar `hid.h` SharedMem
+/// `index_reset_ticks` / `index_reset_ticks_previous`). They change only when the ring wraps to
+/// entry 0. 3DS-MOON5 (C-40): a tick written on every sample made the SDK's reader take each
+/// read for a fresh ring and read the samples again, so one tap on Moon's keyboard typed its
+/// letter three times.
 fn write_section_header(process: &Process3ds, section: u32, tick: u64, index: u32) {
     let memory = &process.memory;
+    memory.write32(section + 0x10, index);
+    if index != 0 {
+        return;
+    }
     let previous = (memory.read32(section) as u64) | ((memory.read32(section + 4) as u64) << 32);
     memory.write32(section + 0x8, previous as u32);
     memory.write32(section + 0xC, (previous >> 32) as u32);
     memory.write32(section, tick as u32);
     memory.write32(section + 0x4, (tick >> 32) as u32);
-    memory.write32(section + 0x10, index);
 }
 
 /// the service behind a session handle
@@ -109,6 +117,8 @@ pub enum Service {
     LdrRo,
     Y2r,
     Soc,
+    /// nwm::UDS, local wireless (a console with no peers)
+    Uds,
     /// a handshake-only service (mic/cam/boss/news/ndm/ir), named for the log
     Misc(&'static str),
 }
@@ -135,6 +145,7 @@ pub fn service_named(name: &str) -> Option<Service> {
         "news:s" | "news:u" => Service::Misc("news"),
         "ndm:u" => Service::Misc("ndm:u"),
         "ir:rst" | "ir:USER" | "ir:u" => Service::Misc("ir"),
+        "nwm::UDS" => Service::Uds,
         _ => return None,
     })
 }
@@ -314,6 +325,8 @@ pub struct State {
     pub ro: crate::services::ldr_ro::RoState,
     /// fs:USER SetPriority's value, read back by GetPriority
     pub fs_priority: u32,
+    /// nwm::UDS: the connection-status event and whether the session is initialized
+    pub uds: crate::services::nwm::UdsState,
 }
 
 impl State {
@@ -337,6 +350,7 @@ impl State {
             srv_semaphore: None,
             ro: Default::default(),
             fs_priority: 0,
+            uds: Default::default(),
         }
     }
 
@@ -983,6 +997,7 @@ fn dispatch(
         Service::Y2r => services::y2r::command(host, process, tls, request),
         Service::Soc => services::soc::command(host, process, tls, request),
         Service::Misc(name) => services::misc::command(host, process, tls, name, request),
+        Service::Uds => services::nwm::command(host, process, tls, request),
     }
 }
 
@@ -1012,6 +1027,46 @@ mod tests {
         assert_eq!(script.applied.len(), 2);
         assert!(script.advance(250));
         assert_eq!(script.now.buttons, 1 << 3);
+    }
+
+    /// C-40: the PAD and touch headers' ticks are the ring's reset ticks (entry 0 written), not the
+    /// latest sample's; each sample is the next entry with its pressed flag
+    #[test]
+    fn the_hid_ring_ticks_change_only_when_entry_0_is_written() {
+        use runtime3ds::context;
+        use runtime3ds::dispatch::Library;
+        use runtime3ds::mem::{Kind, Perm, State};
+        let memory = Arc::new(runtime3ds::mem::Memory::new().unwrap());
+        memory.map(0x0800_0000, 0x1000, Perm::Rw, State::Private, Kind::Heap).unwrap();
+        // SAFETY: an empty library (no recompiled code), as the service tests use
+        let library = unsafe {
+            Library::linked(context::ABI, [].as_ptr(), 0, std::ptr::null(), 0, std::ptr::null(), 0)
+        };
+        let process = Process3ds::new(library, memory.clone(), Default::default());
+        let host = Host::new(std::env::temp_dir(), Vec::new());
+        host.hid_address.store(0x0800_0000, Ordering::Release);
+        let tick = |section: u32| memory.read32(section) as u64 | (memory.read32(section + 4) as u64) << 32;
+        let (pad, touch) = (0x0800_0000u32, 0x0800_00A8u32);
+        assert!(host.write_pad(&process), "entry 0");
+        let reset = (tick(pad), tick(touch));
+        assert_eq!(memory.read32(touch + 0x10), 0);
+        host.input.lock().unwrap().now.touch = Some((68, 145));
+        for sample in 1..8u32 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            assert!(host.write_pad(&process));
+            assert_eq!(memory.read32(pad + 0x10), sample, "pad index");
+            assert_eq!(memory.read32(touch + 0x10), sample, "touch index");
+            assert_eq!((tick(pad), tick(touch)), reset, "no reset tick before the ring wraps");
+            assert_eq!(memory.read32(touch + 0x20 + sample * 8), 68 | (145 << 16));
+            assert_eq!(memory.read32(touch + 0x24 + sample * 8), 1, "valid");
+        }
+        assert_eq!(memory.read32(touch + 0x24), 0, "entry 0 was written untouched");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert!(host.write_pad(&process), "the ring wraps to entry 0");
+        assert_eq!(memory.read32(touch + 0x10), 0);
+        assert!(tick(touch) > reset.1, "a new reset tick");
+        assert_eq!(memory.read32(touch + 0x8) as u64 | (memory.read32(touch + 0xC) as u64) << 32, reset.1);
+        assert_eq!(memory.read32(pad + 0x8) as u64 | (memory.read32(pad + 0xC) as u64) << 32, reset.0);
     }
 
     #[test]

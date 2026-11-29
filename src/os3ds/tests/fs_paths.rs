@@ -244,6 +244,29 @@ fn the_self_ncch_romfs_reads_the_image_range_and_refuses_writes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 3DS-MOON5 (C-39): another title's NCCH (Moon's bad-word list, system data 000400DB00010302)
+/// is a title this console lacks: NotFound (0xC8804478) as the hardware says for a missing
+/// title, with a gap line naming it, not an invalid archive
+#[test]
+fn a_missing_system_title_is_not_found() {
+    let (dir, host) = save_host("fs-ncch");
+    let process = process();
+    let mut lowpath = 0x0004_00DB_0001_0302u64.to_le_bytes().to_vec();
+    lowpath.extend_from_slice(&[0u8; 8]);
+    process.memory.write_bytes(HEAP, &lowpath);
+    process.memory.write_bytes(HEAP + 0x40, &[0u8; 0x14]);
+    let open = request(
+        fs::OPEN_FILE_DIRECTLY,
+        vec![0, fs::ARCHIVE_NCCH, 2, 0x10, 2, 0x14, 1, 0],
+        vec![(0x10 << 14) | 0x2, HEAP, (0x14 << 14) | 0x402, HEAP + 0x40],
+    );
+    assert_eq!(fs::command(&host, &process, TLS, &open).words, vec![R_PATH_NOT_FOUND]);
+    assert_eq!(R_PATH_NOT_FOUND, 0xC880_4478);
+    let gaps = host.gaps();
+    assert!(gaps.iter().any(|(line, _)| line.contains("000400DB00010302") && line.contains("NotFound")), "{gaps:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 3DS-MOON3: OpenDirectory carries the archive handle in words 1-2 (no transaction word);
 /// reading it from word 2 refused every call as an invalid archive and Pokémon Moon showed "The
 /// SD Card couldn't be recognized". A missing directory is not found; Read fills a mapped buffer
