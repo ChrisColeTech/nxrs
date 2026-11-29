@@ -472,6 +472,30 @@ For each target, also the correlation of the checker term between the two frames
 
 No source change was made for O10.
 
+**Step 1, the jitter (lead, 2026-11-28): present or lost? Not lost: the game does not jitter.**
+- The camera's constant bank of each frame was kept by the dump (`NXGFX_DUMP_RAW` keeps each address once; the game's
+  ring gave the two frames different addresses: `cbuf-25ebce500-3500.bin` and `cbuf-25ebcb000-3500.bin`). They were
+  compared byte for byte (scratch `cbdiff.py`).
+- **The projection matrix** at +0x1c0 is `[1.206285 0 0 0; 0 2.144507 0 0; 0 0 -1.000008 -0.200001; 0 0 -1 0]` in
+  both frames. P[0][2] and P[1][2], where a sub-pixel jitter goes, are exactly 0.
+- **Bit-identical across the frames:** everything from +0x000 to +0x13f (the view-projection the draws use) and
+  +0x150 to +0x22f (view, projection, inverse view).
+- **What differs (103 of 3,392 floats):**
+  - +0x140-0x14c: time counters (+1/600, +1/3600, +1/120 a frame);
+  - a few far-plane-sized derived values at +0x230-0x27c (changes of 1e-5 relative), not the projection;
+  - scratch data past +0x31b0.
+- **Hookshot agrees** (code read, not copied): `nx2/oot_jitter.py` says "the game's cameras do not move so". Hookshot
+  injects a Halton jitter into P[0][2] / P[1][2] at the game's projection loads (main+0x6bc520) only when its own
+  DLSS / FSR runs (`host/rx_backend.c` `hos_dlss_jitter_clip`); "It is none (the game as shipped) unless DLSS or an
+  FSR runs".
+- So no frame counter, coalesced bank or dropped projection offset of ours removes a jitter. The shipped game does not
+  jitter this scene, and the NDSR chain here takes no previous frame (§6 above): it is a spatial pass.
+- The static one-pixel checker is the scene's content, made stronger by the game's spatial NDSR.
+
+**Step 2 parked as an O10 note.** Whether NDSR's 2.2-2.5x amplification is the console's or our per-lane HMMA
+(approximate for F16, the F32 accumulator different: `ampere_orin.rs`) needs the GPU-side Orin comparison on the
+NDSR programs' exact forms. No fix is indicated until that comparison shows a difference.
+
 **The GPU-time question** (the lead's flag, §4.4). This run's standing window [80, 148] s, before the dumps:
 - mean frame 18.17 ms, GPU 7.93 ms; the frames over 20 ms average **GPU 8.0 ms**;
 - the 15.7 ms GPU frames of `203527-hx-wbc2-saved` did not come back. Those frames' cost here was replay 10.3 and
