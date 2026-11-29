@@ -464,18 +464,25 @@ green_hill = "Green Hill ACT 1 in play: checkered terrain, palms and flowers, th
 
 [moon3ds]
 title = "Pokémon Moon"
-about = "3DS (.cia): boot, logos, title, Start/A into the new game (language, Kukui's opening), A through the text toward character creation"
-# 3DS-MOON. Moon loads its code as CROs (ldr:ro). A fresh save goes title -> new game -> language choice
-# -> the professor's opening -> character creation; A advances the text. Plus is the 3DS Start. GPU 1.
+about = "3DS (.cia): boot, the first-boot language choice (English, Begin game, settings saved), the opening (AppDemo), A through the text toward character creation"
+# 3DS-MOON. Moon loads its code as CROs (ldr:ro). 3DS-MOON3: a fresh save boots straight into the
+# language choice (LangSelect.cro, before any logo); A takes English, A again "Begin game", the
+# settings are saved and the opening's CROs load (AppDemo, SeqEditor, SequencePlayer, Object) at
+# ~68 s; A advances the text after that. Plus is the 3DS Start. GPU 1.
 seconds = 420
 window = [60, 400]
 fps = 30
-steps = ["wait 10", "shot boot", "wait 15", "shot logos", "wait 20", "shot title", "shot window title screen",
-         "threads", "gfx", "gaps", "press Plus ; 6", "shot after start", "press A ; 6", "shot menu",
-         "press A ; 6", "shot new game", "press A ; 4 * 10", "shot opening 1", "gaps",
+steps = ["wait 10", "shot boot", "wait 15", "shot language", "wait 20", "shot language later", "shot window whole window",
+         "threads", "gfx", "gaps", "press Plus ; 6", "shot after start", "press A ; 6", "shot confirm",
+         "press A ; 6", "shot saved", "press A ; 4 * 10", "shot opening 1", "gaps",
          "press A ; 4 * 10", "shot opening 2", "press A ; 4 * 10", "shot opening 3",
          "press A ; 4 * 10", "shot opening 4", "threads", "gfx", "press A ; 4 * 10", "shot opening 5",
          "press A ; 4 * 10", "shot opening 6", "gaps", "wait 10", "shot end"]
+
+[moon3ds.checks]
+# 3DS-MOON3 references (sheets read): the first-boot language choice and its confirmation
+language = "the language choice: Pikachu on a float at the beach, 'Play the game in' English / Español / Français / Deutsch, the help text on the bottom screen"
+confirm = "'Selected language: English' with Begin game / Select language, 'Would you like to start the game with this language?' below"
 
 [smoke]
 title = "Super Mario Bros Wonders"
