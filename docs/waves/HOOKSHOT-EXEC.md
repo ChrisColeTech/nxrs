@@ -149,6 +149,13 @@ all of them. So the walk's FPS moved with the machine (other sessions' compilers
   `tex_view` per draw: 0.97-1.00 us with it, 1.07-1.24 us without. A ~0.2-0.3 ms a frame cut, under this machine's
   noise.
 
+The two diagnostic runs, each with one switch off, ran only to rule this wave's own changes out of the regression.
+The protocol forbids switch-off "control" runs; the lead accepted these two as attribution and said not to repeat
+them. Reported as a slip.
+
+**Order after group 1 (lead, 2026-11-28):** MKW-HITCH, then SOFT-MARKS (H-07) with the pool sync's per-pool pass,
+then OOT-TAAU, then OOT-MEM2.
+
 Standing `oot-saved` is at target: 59.0 / 54.0 (OOT-FPS3's v3: 59.3 / 54.0). Walking is still bound by the pool sync
 (5.7-8 ms) and the lane joins (2-4 ms), which group 1 does not touch: that is H-07's ground (`watch::take` ~1.2 ms of it),
 and the joins are translation's.
