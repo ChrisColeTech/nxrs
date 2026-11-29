@@ -154,7 +154,7 @@ const GOLDEN: &[(u32, &str, &str, &str)] = &[
     ),
     (0xFE20_0A81, "vselge.f32 s0, s1, s2", "fp-armv8", "vfp0_ = (flag_n_ == flag_v_) ? vfp1_ : vfp2_;"),
     (0xFE10_0A81, "vselvs.f32 s0, s1, s2", "fp-armv8", "vfp0_ = (flag_v_) ? vfp1_ : vfp2_;"),
-    (0xFE80_0A81, "vmaxnm.f32 s0, s1, s2", "fp-armv8", "vfp0_ = vfp_to_s(ctx, (float)(s32_maxnm((double)vfp_from_s(vfp1_), (double)vfp_from_s(vfp2_), 0)));"),
+    (0xFE80_0A81, "vmaxnm.f32 s0, s1, s2", "fp-armv8", "vfp0_ = s32_maxnm_s(vfp1_, vfp2_, 0);"),
     (0xFEC1_0BE2, "vminnm.f64 d16, d17, d18", "fp-armv8", "s32_vfp_set_d(ctx, 16, fpscr_, s32_maxnm(s32_vfp_d(ctx, 17), s32_vfp_d(ctx, 18), 1));"),
     (0xFEB8_0A60, "vrinta.f32 s0, s1", "fp-armv8", "(float)(s32_round((double)vfp_from_s(vfp1_), 4))"),
     (0xFEF9_0B61, "vrintn.f64 d16, d17", "fp-armv8", "s32_vfp_set_d(ctx, 16, fpscr_, s32_round(s32_vfp_d(ctx, 17), 0));"),
@@ -290,9 +290,12 @@ const PROGRAMS: &[u32] = &[
     // 0x170 vrintn.f32 s0, s1; vrinta.f32 s2, s3; vrintr.f64 d16, d17; vcvtr.s32.f32 s4, s1; bx lr
     // (rounding to zero keeps the sign: the oracle found -0.3 coming back +0)
     0xFEB90A60, 0xFEB81A61, 0xEEF60B61, 0xEEBD2A60, BX_LR,
+    // 0x184 vmaxnm.f32 s0, s1, s2; vmaxnm.f64 d16, d17, d18; bx lr
+    // (a signalling NaN wins, quieted: the oracle found the number coming back)
+    0xFE800A81, 0xFEC10BA2, BX_LR,
 ];
 
-const ENTRIES: &[u32] = &[0x00, 0x10, 0x2C, 0x44, 0x68, 0x9C, 0xBC, 0xCC, 0xD4, 0x108, 0x144, 0x168, 0x170];
+const ENTRIES: &[u32] = &[0x00, 0x10, 0x2C, 0x44, 0x68, 0x9C, 0xBC, 0xCC, 0xD4, 0x108, 0x144, 0x168, 0x170, 0x184];
 
 /// the host and the checks: guest memory 0x10000-0x1FFFF on directly reachable pages, the Switch32 hooks
 /// recording what they're asked, every case set up, run and checked against what ARMv8 computes
@@ -486,6 +489,12 @@ int main(void) {
     check("vrinta -0.3", vfp[2], 0x80000000u);
     check("vrintr.f64 -0.3", d_of(16), 0x8000000000000000ull);
     check("vcvtr -0.3", vfp[4], 0);
+
+    reset();
+    vfp[1] = bits(1.0f); vfp[2] = 0x7FA00000u; set_d(17, 0x3FF0000000000000ull); set_d(18, 0x7FF4000000000000ull);
+    run(f_00100184, 0x00100184u);
+    check("vmaxnm.f32 with a signalling NaN", vfp[0], 0x7FE00000u);
+    check("vmaxnm.f64 with a signalling NaN", d_of(16), 0x7FFC000000000000ull);
 
     printf(failures ? "FAILURES %d\n" : "ALL OK\n", failures);
     return failures != 0;

@@ -153,8 +153,13 @@ pub(super) fn armv8(out: &mut String, scope: &Scope, _a: u32, op: u32) -> Option
     if op & 0xFFB0_0E10 == 0xFE80_0A00 {
         // vmaxnm and vminnm (bit 6)
         let min = (op >> 6) & 1;
-        let value = format!("s32_maxnm({}, {}, {min})", wide_value(scope, double, rn), wide_value(scope, double, rm));
-        emit!(out, "    {}", set_from_double(scope, double, rd, &value));
+        if double {
+            let value = format!("s32_maxnm({}, {}, {min})", get(scope, true, rn), get(scope, true, rm));
+            emit!(out, "    {}", set(scope, true, rd, &value));
+        } else {
+            // on the bits: widening a signalling NaN to a double would quiet it (the result is one of the inputs)
+            emit!(out, "    {} = s32_maxnm_s({}, {}, {min});", word(scope, rd), word(scope, rn), word(scope, rm));
+        }
         return Some(true);
     }
     if op & 0xFFBC_0ED0 == 0xFEB8_0A40 {

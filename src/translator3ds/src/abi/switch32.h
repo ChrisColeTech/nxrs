@@ -255,12 +255,37 @@ static inline double s32_from_fixed(uint32_t bits, int frac, int size, int is_un
     return ldexp(value, -frac);
 }
 
-/* vmaxnm and vminnm: a quiet NaN loses to a number, +0 is bigger than -0 */
+/* vmaxnm and vminnm: a quiet NaN loses to a number, a signalling one wins (quieted, the first of two), two NaNs give
+   the first quieted, +0 is bigger than -0 */
 static inline double s32_maxnm(double a, double b, int min) {
-    if (a != a) return b != b ? a + b : b;
-    if (b != b) return a;
+    uint64_t x, y;
+    memcpy(&x, &a, 8);
+    memcpy(&y, &b, 8);
+    int xnan = a != a, ynan = b != b;
+    int xs = xnan && !(x & 0x0008000000000000ull), ys = ynan && !(y & 0x0008000000000000ull);
+    if (xs || ys || (xnan && ynan)) {
+        uint64_t q = ((xs || (!ys && xnan)) ? x : y) | 0x0008000000000000ull;
+        double r;
+        memcpy(&r, &q, 8);
+        return r;
+    }
+    if (xnan) return b;
+    if (ynan) return a;
     if (a == b) return (signbit(a) != 0) == (min != 0) ? a : b;
     return (a < b) == (min != 0) ? a : b;
+}
+
+/* the same for singles, on their bits: widening a signalling NaN to a double would quiet it */
+static inline uint32_t s32_maxnm_s(uint32_t a, uint32_t b, int min) {
+    int xnan = (a & 0x7F800000u) == 0x7F800000u && (a & 0x007FFFFFu), ynan = (b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu);
+    int xs = xnan && !(a & 0x00400000u), ys = ynan && !(b & 0x00400000u);
+    if (xs || ys || (xnan && ynan)) return ((xs || (!ys && xnan)) ? a : b) | 0x00400000u;
+    if (xnan) return b;
+    if (ynan) return a;
+    float r = (float)s32_maxnm((double)vfp_from_s(a), (double)vfp_from_s(b), min);
+    uint32_t bits;
+    memcpy(&bits, &r, 4);
+    return bits;
 }
 
 #endif
