@@ -124,8 +124,17 @@ are the allocator's device-local blocks; the 4-16 MB and ~1 GB ones are host-vis
 3. **The allocator's device-local block is 64 MB** (`vk/mod.rs`, `NXGFX_VK_BLOCK_MB`, was the allocator's default
    256 MB): a block goes back only when every allocation in it is freed; the house's slack between blocks and
    allocations went 2,122 MB -> 581 MB.
-4. Diagnostics: `vmstacks.rs` (`NXGFX_MEM_STACKS=1`), the census's new-high memory lines, and the spares' counts in the
-   memory line (kept / made new).
+4. Diagnostics: `vmstacks.rs` (`NXGFX_MEM_STACKS=1`), the census's new-high memory lines, the process heap by commit
+   stack, and the spares' counts in the memory line (kept / made new).
+5. **Texture-pool snapshot buffers kept for reuse: 96, was 256** (`tables.rs` `recycle_keep`, `NXGFX_SNAP_KEEP`).
+   The census's 8-16 MB class (these 10 MB buffers) is fixed at the house load's burst and stays for the run: 69-72 in
+   four runs, **204 (2.0 GB)** in `064332-m3-final-oot`, whose steady memory was 24.8 GB against `v2`'s 23.0; the walk
+   never raised it past ~72. 96 keeps what the house and walk use at once and frees the rest of a burst.
+6. **The census walks only the process heap** (`census.rs` `heap_bases`): `064334-m3-final-mkwstill` died at 28 s
+   with an access violation; its dump (`%LOCALAPPDATA%\CrashDumps\Mario Kart World.exe.20120.dmp`) has the census
+   thread in `ntdll!RtlLockHeap` <- `HeapLock` on a heap another thread had destroyed after `GetProcessHeaps` listed
+   it. A diagnostic's bug (OOT-MEM2's census, on only with `NXGFX_MEM_CENSUS`), most likely also `v1-mkwstill`'s
+   access violation at 106 s (no dump of that one). The other heaps' memory now counts as "other private".
 
 Tried and taken out (code removed, not committed):
 
@@ -138,6 +147,25 @@ Tried and taken out (code removed, not committed):
   1,892 -> 950 MB, but private bytes did not move (25.4 vs 25.7 GB at the end, 22.8 vs 23.4 GB standing): the census's
   8-16 MB class grew by ~230 allocations (+2.5 GB) as the 32-64 MB class shrank by as much, and each small device
   allocation carries the driver's own overhead (the probe: a 4 MB allocation charges 5.9 MB). Nothing visible moved.
+
+### M6: where MKW's 17.7 -> 18.5 GB came from
+
+The two builds of MKW-SHRUB2 are gone from the library (the census did not exist then), so the answer comes from
+their memory lines (`D:\Projects\RecompLauncherEngine\build\play\20261128-101022-s2-base-pop` and
+`-102338-s2-fix1-pop`, `mkw-pop`, the same scenario both times), near the end of each run:
+
+| | private | allocator blocks | allocated | blocks - allocated |
+|---|---|---|---|---|
+| base `c534656` (318 s) | 17,582 MB | 8,320 | 7,849 | 471 |
+| SHRUB2 `5c6ee8f` (306 s) | 18,124 MB | 8,768 | 7,724 | 1,044 |
+
+SHRUB2's run allocated 125 MB *less* (its sparse tails share slots now: "sparse tail 7 = 48 MB" is gone, textures
+3,322 vs 3,377 MB), but held **+448 MB of allocator blocks**: the empty space inside the allocator's 256 MB blocks
+went 471 -> 1,044 MB. The +542 MB of private bytes is that, plus ~95 MB elsewhere. So M6 is the allocator's slack,
+moved by the changed order of allocations, not new memory. With this wave's 64 MB blocks and shared spares
+(`060916-m3-v4-mkwstill`, `055118-m3-v3-mkwstill-alone`): blocks - allocated 1,177-1,458 MB, private 16.5-16.9 GB
+in the window, peak 16.8-17.3 GB against the base's 18.8 GB: MKW is lower than both SHRUB2 builds. (The remaining
+slack includes the sparse tiles' 16 MB allocations, 107 of them, 1,712 MB.)
 
 ### 5. Runs after the changes
 

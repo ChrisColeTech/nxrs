@@ -253,7 +253,7 @@ mod win {
     use std::collections::{HashMap, HashSet};
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Memory::{
-        GetProcessHeap, GetProcessHeaps, HeapLock, HeapUnlock, HeapWalk, VirtualQuery,
+        GetProcessHeap, HeapLock, HeapUnlock, HeapWalk, VirtualQuery,
         MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_EXECUTE_READWRITE,
         PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
         PROCESS_HEAP_ENTRY,
@@ -275,11 +275,13 @@ mod win {
     }
 
     /// The heaps' allocations (by allocation base), the process heap's apart: (process heap's, others').
+    /// (MEM3) Only the process heap is walked: another heap can be destroyed between `GetProcessHeaps` and `HeapLock`
+    /// (Mario Kart World's census thread died in `RtlLockHeap` on a freed heap, `20261129-064334-m3-final-mkwstill`,
+    /// access violation at 28 s); the process heap lives as long as the process. Other heaps' memory counts as "other
+    /// private".
     fn heap_bases() -> (HashSet<u64>, HashSet<u64>) {
-        let mut hs: Vec<HANDLE> = vec![core::ptr::null_mut(); 256];
-        let n = unsafe { GetProcessHeaps(hs.len() as u32, hs.as_mut_ptr()) } as usize;
-        hs.truncate(n.min(256));
         let main = unsafe { GetProcessHeap() };
+        let hs: Vec<HANDLE> = vec![main];
         let (mut mine, mut others) = (HashSet::new(), HashSet::new());
         for h in hs {
             let set = if h == main { &mut mine } else { &mut others };

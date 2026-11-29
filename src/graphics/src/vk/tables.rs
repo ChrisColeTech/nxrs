@@ -58,13 +58,16 @@ static RECYCLED: Mutex<Vec<(u64, DescBuf)>> = Mutex::new(Vec::new());
 /// Time's house walk makes 40-60 snapshots a frame, each held until its submissions complete (1-2 frames later), so
 /// 32 ran out and every further snapshot allocated 10 MB of host-visible memory and copied the whole shadow under the
 /// tables' lock (OOT-REPLAY: up to 400 ms of snapshots in one frame). Kept buffers are only what was once in flight.
+/// (MEM3) Default 96: every kept buffer is 10 MB of host-visible device memory charged to the process, and the house
+/// load's burst left as many as it had in flight for the rest of the run: 69-71 in some runs, 204 (2 GB) in another
+/// (`20261129-064332-m3-final-oot`), while the house and its walk never hold more than ~72 at once afterwards.
 fn recycle_keep() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("NXGFX_SNAP_KEEP")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(256)
+            .unwrap_or(96)
     })
 }
 /// Descriptor writes remembered for bringing recycled snapshots up to date (`Inner::edits`).
