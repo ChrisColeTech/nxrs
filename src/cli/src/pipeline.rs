@@ -1199,6 +1199,224 @@ pub fn a32_fixture(out_dir: &Path, cc_hint: Option<&str>, jobs: usize) -> Result
     Ok(())
 }
 
+/// `nxrs-build build` of a 32-bit (AArch32) Switch program (A32-W8), as `build_3ds` and the 64-bit build lay a title
+/// out: each module's Switch32 C (translator3ds) under `<name>_build\gen32\<module>`, compiled at the flag set that C
+/// is written for (objects kept under their content key in `obj32\<module>`) into a code library per module in the
+/// data folder (`code32\<module>.dll`, listed in `a32.tsv`); the data folder written as for a 64-bit title (ExeFS,
+/// RomFS, control data) and its shaders translated beside the compile; `<name>_code.dll` = an entry file + the whole
+/// engine (`nxfront.lib`, entering `nxfront32_main`), and the usual loader `<name>.exe`.
+fn build_a32(
+    a: &BuildArgs,
+    out: &Out,
+    game: &package::Game,
+    clang: Option<&Clang>,
+    t_all: Instant,
+) -> Result<Built> {
+    let mut timings = vec![];
+    let files = &game.exefs.files;
+    let mut nsos = BTreeMap::new();
+    for (name, raw) in files {
+        if let Ok(n) = translator::loader::Nso::parse(raw) {
+            nsos.insert(name.clone(), n);
+        }
+    }
+    let layout = translator::loader::layout::layout_a32(&|n: &str| {
+        nsos.get(n).filter(|m| m.is_a32()).map(|m| m.size)
+    })
+    .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+    if layout.is_empty() {
+        bail!("Cannot load the game: {}: its NPDM says 32-bit, but no module is", a.input.display());
+    }
+    out.say("A 32-bit (AArch32) program: translated by the A32 lane (Switch32 C), run by the A32 host");
+    for m in &layout {
+        out.say(&format!(
+            "  {:<8} {:08X}  {:.1} MB",
+            m.name,
+            m.base,
+            m.size as f64 / 1048576.0
+        ));
+    }
+    let title = a
+        .name
+        .clone()
+        .or_else(|| files.get("main.npdm").and_then(|n| npdm_name(n)))
+        .unwrap_or_else(|| source_name(&a.input));
+    let name = output_name(&title);
+    let outdir = std::path::absolute(a.outdir.clone().unwrap_or_else(|| default_outdir(&a.input, &name)))?;
+    std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
+    let base = outdir.join(&name);
+    let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
+    let (exe, dll, data) = (with(".exe"), with(&format!("_code.{}", dll_ext())), with("_data"));
+    if !a.no_build {
+        check_writable(&[&exe, &dll])?;
+    }
+    let build_dir = match &game.applied {
+        Applied::Separate(_) => with(&format!("_build_v{}", game.exefs.version.unwrap_or(0))),
+        Applied::LeftOut => with("_build_base"),
+        _ => with("_build"),
+    };
+    let (gen_root, obj_root) = (build_dir.join("gen32"), build_dir.join("obj32"));
+
+    // ---- translate: each module's Switch32 C, kept while its bytes, base and the generator's C layout are the same
+    let t = Instant::now();
+    out.say("Analyzing the code...");
+    out.progress("analyze", 0, 0);
+    out.say("Translating ARM32 to C...");
+    for (i, m) in layout.iter().enumerate() {
+        let nso = &nsos[&m.name];
+        let gen = gen_root.join(&m.name);
+        std::fs::create_dir_all(&gen)?;
+        let mut key = Sha256::new();
+        key.update(&files[&m.name]);
+        key.update(format!("|base:{:#x}|layout:{}", m.base, translator3ds::codegen::LAYOUT));
+        let key = format!("{:x}", key.finalize());
+        let stamp = gen.join("nxrs.gen.key");
+        if std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str()) {
+            out.say(&format!("  {}: C unchanged since the last build", m.name));
+        } else {
+            let _ = std::fs::remove_file(&stamp);
+            let t_gen = Instant::now();
+            let program = translator3ds::switch32::program(nso, m.base as u32).map_err(|e| anyhow!("{}: {e}", m.name))?;
+            let analysis = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+            let units = [translator3ds::codegen::Unit { module: None, program: &program, analysis: &analysis }];
+            let generated = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+            let mut bytes = 0usize;
+            for (file, text) in &generated {
+                bytes += text.len();
+                crate::write_if_changed(&gen.join(file), text.as_bytes())?;
+            }
+            out.say(&format!(
+                "  {}: {} functions, {} files, {:.1} MB of C ({:.0}s)",
+                m.name,
+                analysis.functions.len(),
+                generated.len(),
+                bytes as f64 / 1e6,
+                t_gen.elapsed().as_secs_f64()
+            ));
+            std::fs::write(&stamp, &key)?;
+        }
+        out.progress("translate", i + 1, layout.len());
+    }
+    timings.push(("translate", t.elapsed().as_secs_f64()));
+
+    // ---- data folder
+    let t = Instant::now();
+    out.progress("data", 0, 0);
+    let said_at = std::cell::Cell::new(Instant::now());
+    let progress = |done: u64, total: u64| {
+        let mb = |b: u64| (b >> 20) as usize;
+        out.progress("data", mb(done), mb(total));
+        if said_at.get().elapsed().as_secs() >= 5 && done < total {
+            out.say(&format!("RomFS: {} of {} MB written", mb(done), mb(total)));
+            said_at.set(Instant::now());
+        }
+    };
+    game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
+    let table: String = layout
+        .iter()
+        .map(|m| format!("{}\t{:#x}\tcode32\\{}.{}\n", m.name, m.base, m.name, dll_ext()))
+        .collect();
+    crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
+    let ini = with(".ini");
+    if !ini.exists() {
+        std::fs::write(&ini, ini_text(&name))?;
+    }
+    timings.push(("data", t.elapsed().as_secs_f64()));
+    out.progress("data", 1, 1);
+    if a.no_build {
+        return Ok(Built { exe, data, timings });
+    }
+    let clang = clang.ok_or_else(|| anyhow!("no compiler"))?;
+    let engine = cc::find_engine(true, clang.gnu)?;
+
+    // ---- shaders (beside the compile), compile and link
+    let compile_link = |timings: &mut Vec<(&'static str, f64)>| -> Result<()> {
+        let t = Instant::now();
+        out.say(&format!(
+            "Compiling with {} {} ({}, {} at a time)...",
+            clang.path.file_name().unwrap().to_string_lossy(),
+            clang.version.trim_start_matches("clang version "),
+            cc::GEN3DS_FLAGS[..3].join(" "),
+            a.jobs.max(1)
+        ));
+        let code = data.join("code32");
+        std::fs::create_dir_all(&code)?;
+        let (mut compiled, mut total) = (0, 0);
+        for m in &layout {
+            let (gen, obj) = (gen_root.join(&m.name), obj_root.join(&m.name));
+            std::fs::create_dir_all(&obj)?;
+            let units: Vec<cc::Unit> = units3ds(clang, &gen, &obj)?
+                .into_iter()
+                .filter(|u| u.src.file_name().is_some_and(|n| n != "nxrs_main3ds.c"))
+                .collect();
+            let n = units.len();
+            let rep = cc::compile(clang, &units, &build_dir, a.jobs.max(1), &|line: &str| {
+                out.say(&format!("  {}: {}", m.name, line.trim()));
+                if let Some((d, _)) = line
+                    .trim()
+                    .strip_prefix("compiled ")
+                    .and_then(|r| r.split_once(' '))
+                    .and_then(|(dn, _)| dn.split_once('/'))
+                {
+                    out.progress("compile", total + d.parse().unwrap_or(0), total + n);
+                }
+            })?;
+            cc::remove_stale_objects(&obj, &units);
+            compiled += rep.compiled;
+            total += rep.units;
+            let lib = code.join(format!("{}.{}", m.name, dll_ext()));
+            let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
+            cc::link_code_dll(clang, &objs, &obj, &lib)?;
+            out.say(&format!("  {}: {} of {} units compiled, the rest reused; {}", m.name, rep.compiled, rep.units, lib.display()));
+        }
+        out.say(&format!("  compile: {compiled} of {total} units compiled, the rest reused ({:.1}s)", t.elapsed().as_secs_f64()));
+        timings.push(("compile", t.elapsed().as_secs_f64()));
+        let t = Instant::now();
+        out.say(&format!("Linking {} ...", dll.file_name().unwrap().to_string_lossy()));
+        out.progress("link", 0, 0);
+        out.say(&format!("  with {} (nxfront32_main)", engine.lib.file_name().unwrap().to_string_lossy()));
+        let obj = obj_root.join("_entry");
+        std::fs::create_dir_all(&obj)?;
+        let src = obj.join("nxrs_main32.c");
+        crate::write_if_changed(&src, cc::main32_c(cfg!(windows)).as_bytes())?;
+        let unit = cc::Unit {
+            obj: obj.join("nxrs_main32.o"),
+            src,
+            flags: clang.gen3ds_flags(),
+            headers: cc::headers_key(clang, &[])?,
+        };
+        cc::compile(clang, std::slice::from_ref(&unit), &build_dir, 1, &|_| {})?;
+        cc::link_dll(clang, std::slice::from_ref(&unit.obj), &engine, &obj, &dll)?;
+        cc::link_exe(clang, &obj, &exe)?;
+        out.progress("link", 1, 1);
+        timings.push(("link", t.elapsed().as_secs_f64()));
+        Ok(())
+    };
+    let (built, shader_secs) = std::thread::scope(|s| {
+        let data = &data;
+        let sh = std::thread::Builder::new()
+            .name("shader prebuild".into())
+            .spawn_scoped(s, move || {
+                let t = Instant::now();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaders_step(out, data, None, false, a))).is_err() {
+                    out.say("shaders: not translated at build time (the prebuild stopped); the game translates them while it runs");
+                }
+                t.elapsed().as_secs_f64()
+            })
+            .expect("shader prebuild thread");
+        let r = compile_link(&mut timings);
+        if r.is_ok() && !sh.is_finished() {
+            out.say("The game is built; its shaders are still being translated...");
+        }
+        (r, sh.join().unwrap_or(0.0))
+    });
+    built?;
+    timings.push(("shaders", shader_secs));
+    timings.push(("total", t_all.elapsed().as_secs_f64()));
+    out.say(&format!("Built {}", exe.display()));
+    Ok(Built { exe, data, timings })
+}
+
 /// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
 /// `prod.keys`, and a 3DS title is always decrypted with the keys compiled into the engine.
 fn builtin_3ds_keys() -> Result<translator3ds::cia3ds::KeyBag> {
@@ -1549,16 +1767,16 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         .and_then(|n| npdm_is_32bit(n))
         == Some(true)
     {
-        // translating it anyway gives a module of traps that dies at boot (`_init_libc0`, WEB-W10d)
-        let hint = if game.applied == Applied::LeftOut {
-            " (the update this package holds may be 64-bit: build with it)"
-        } else {
-            ""
-        };
-        bail!(
-            "Cannot load the game: {} is a 32-bit (AArch32) program; nxrs translates 64-bit (AArch64) programs only{hint}",
-            a.input.display()
-        );
+        // the web build and the interpreter diagnostic have no 32-bit form yet (the A32 host is native, and there is
+        // no A32 interpreter)
+        if a.web || a.interp_only {
+            bail!(
+                "Cannot build {} for {}: it is a 32-bit (AArch32) program, which nxrs builds natively only",
+                a.input.display(),
+                if a.web { "the web" } else { "--interp-only" }
+            );
+        }
+        return build_a32(a, out, &game, clang.as_ref(), t_all);
     }
     // a title on Nintendo's SDK runs on the whole engine; homebrew brings its own and gets the runtime alone
     let engine = match &clang {

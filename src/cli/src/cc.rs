@@ -105,6 +105,19 @@ pub fn main3ds_c(windows: bool) -> String {
     )
 }
 
+/// A 32-bit Switch title's code library entry file (A32-W8): `nxrs_game_main` (what the loader calls) enters the
+/// front end's 32-bit entry; the modules' code is in libraries of their own, loaded by the boot.
+pub fn main32_c(windows: bool) -> String {
+    let export = if windows {
+        "__declspec(dllexport)"
+    } else {
+        "__attribute__((visibility(\"default\")))"
+    };
+    format!(
+        "int nxfront32_main(int argc, char **argv);\n{export} int nxrs_game_main(int argc, char **argv) {{ return nxfront32_main(argc, argv); }}\n"
+    )
+}
+
 /// The 3DS engine library a 3DS title's code DLL links (docs/36 §7): `NXRS_ENGINE3DS_LIB`, else `nxfront3ds.lib`
 /// beside nxrs-build (`gnu\libnxfront3ds.a` for llvm-mingw, `libnxfront3ds.a` on Linux), the whole engine with
 /// the front end (so the system libraries are the Switch engine's).

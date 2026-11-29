@@ -523,6 +523,15 @@ opening_8 = "the player asleep face down on the yellow checked bed in their room
 walk_1 = "the player standing in the room beside the bed (up on the stick), Meowth on the blue rug; the bottom screen gray striped"
 room_3 = "the player facing the TV (green screen, Pikachu doll on the drawers), 'They are showing a movie on TV.'"
 
+[nsmbu]
+title = "New Super Mario Bros U Deluxe"
+about = "a 32-bit (AArch32) title (A32-W8): boot, the logos, the title screen; no input until the title"
+seconds = 120
+window = [60, 110]
+fps = 60
+steps = ["wait 15", "shot boot", "wait 15", "shot logos", "wait 20", "shot intro", "wait 20", "shot title",
+         "wait 20", "shot title later", "press A ; 10", "shot after A", "wait 10", "shot end"]
+
 [smoke]
 title = "Super Mario Bros Wonders"
 about = "any title (use --exe): boot, two pictures"

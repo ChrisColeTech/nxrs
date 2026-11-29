@@ -298,11 +298,13 @@ pub fn apply_present_interval(p: &crate::profile::Profile) {
     }
 }
 
-fn bind_graphics() {
+/// `resolver`: a name's guest address (64-bit: `proc_address`, the host functions; 32-bit: the host slots the boot
+/// gave the 32-bit wrappers, `boot32`).
+fn bind_graphics(resolver: fn(&str) -> u64) {
     for e in nxgfx::nvn::procs() {
         register(e.name, e.f);
     }
-    nxgfx::nvn::set_proc_resolver(proc_address);
+    nxgfx::nvn::set_proc_resolver(resolver);
     nxgfx::nvn::set_guest_caller(crate::guest::call_current);
     nxgfx::vk::counters::set_guest_clock(crate::svc::guest_ns);
     apply_present_interval(crate::profile::get());
@@ -411,7 +413,7 @@ pub static FRONT_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 /// Called by the boot after the services registered: binds the NVN entry and the nv:: driver glue.
 pub fn finish_registration(reg: &mut crate::hle::Registry) {
-    bind_graphics();
+    bind_graphics(proc_address);
     // NVN2 native images (decoded video pictures as textures): sdk symbols, the graphics layer's over the decoders' pictures
     nxgfx::nvn::native::set_source(crate::services::codec_video::native_image);
     for (name, f) in nxgfx::nvn::native::takeovers() {
@@ -429,4 +431,28 @@ pub fn finish_registration(reg: &mut crate::hle::Registry) {
     nv::register_nv(reg);
     let n = GRAPHICS.lock().unwrap().len();
     crate::log!("NVN: {n} procs from the graphics layer, the rest logging stubs");
+}
+
+/// The 32-bit boot's form (A32-W8): the graphics layer bound the same way, its procs answered by `resolver` (the
+/// host slots of their 32-bit wrappers); `nvnBootstrapLoader` and the nv:: glue are bound by the boot itself (hle32).
+pub fn finish_registration32(reg: &mut crate::hle::Registry, resolver: fn(&str) -> u64) {
+    bind_graphics(resolver);
+    nv::register_nv(reg);
+    crate::log!(
+        "NVN: {} procs from the graphics layer on AAPCS32, the rest logging stubs",
+        nxgfx::nvn::procs32().len()
+    );
+}
+
+/// Counts a call of the proc `name` (the 32-bit wrappers' host calls), and records the first call of a name
+/// graphics lacks as an `UNIMPL Nvn` gap, as the 64-bit stub does.
+pub fn count32(name: &str, known: bool, r: &[u32; 4]) {
+    count(name);
+    if !known && !recorded(name) {
+        crate::log::gap(
+            crate::log::Gap::Nvn,
+            name,
+            &format!("r0={:#x} r1={:#x} r2={:#x}, answered 0", r[0], r[1], r[2]),
+        );
+    }
 }
