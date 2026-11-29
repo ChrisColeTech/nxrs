@@ -159,3 +159,37 @@ then OOT-TAAU, then OOT-MEM2.
 Standing `oot-saved` is at target: 59.0 / 54.0 (OOT-FPS3's v3: 59.3 / 54.0). Walking is still bound by the pool sync
 (5.7-8 ms) and the lane joins (2-4 ms), which group 1 does not touch: that is H-07's ground (`watch::take` ~1.2 ms of it),
 and the joins are translation's.
+
+### 2.0 MKW-HITCH baseline and diagnosis (group 1's build, `deec16d` merged; MKW relinked with a PDB; GPU 0)
+
+| run | what | [250, 325] FPS / 5 % low | notes |
+|---|---|---|---|
+| `20261128-191923-hx-mkw-base` | baseline, `NXGFX_POOL_LOG=1` | 52.7 / 35.9 | 3/3 on route, sheets read (race, items, HUD right); load: kyty 1-4 cores, rustc/nxrs-build of other sessions from 260 s |
+| `20261128-192633-hx-mkw-prof` | + host profile of `vk replay` [245, 330] | 54.1 / 38.0 | 3/3 on route |
+| `20261128-193253-hx-mkw-lanes` | + host profile of the five `vk translate` lanes | | 3/3 on route |
+
+**What a hitch is.** Frames CSV of the baseline over the window: 3,958 frames, mean 18.95 ms (1,861 draws, GPU 4.42,
+replay 11.45, prep 3.30). 185 frames over 25 ms:
+
+- 90 of them made new images (30-72 in a frame against 0.85 on average) and 93 uploaded textures (3-35 ms of
+  `tex_upload_ms`, 1,438 ms in one frame). The new images are **streamed textures** uploaded from storage: `images_reused`
+  stays ~0, and the uploads line names 1024x1024 ASTC textures. They are not render targets made by a dynamic
+  resolution (docs/38 H-06's hypothesis: **disproved**).
+- The rest are frames of 30-45 ms with an ordinary replay (8-10 ms). They are the frame step's late frames: 1,703 of
+  1,800 frames counted late, debt paid back, the hold at 1 vsync. The game's interval toggles 1 <-> 2 (532 times in the
+  window) are its step following the paid-back debt (MATCH_FRAME_STEP). Pacing stays at the frame step's hold (the
+  forced interval), so the toggles do not show on screen.
+
+**Where an upload hitch goes** (lane profile, `prepare_image_in` inside `tex_view` on a lane, under the images' lock):
+`astc::dispatch` 54 %, of it the ASTC -> BC7 pack's `get` 41 %. That is a synchronous file read **holding the pack's one
+lock**, which the cache writer thread also held for every append. The rest is guest reads (`guest_bytes`) 16 %, the
+driver's allocations ~15 % and page hashes 7.5 %. The replay thread itself is idle 28 % of the window and the lanes
+79 %: on average MKW is not bound by the replay thread. The 19 ms mean frame lies elsewhere: the game's threads or
+their waits, to be read with `NXRS_WAIT_ACCT`.
+
+### 2.1 Change: the ASTC pack read and written outside its lock (`23d8512`)
+
+`tex/astc_cache.rs`: the pack's file is shared. A lookup takes the lock only for the index entry. The read is
+positional (`seek_read`) without the lock. The writer reserves its offset under the lock, writes the blocks and the
+index record without it, and makes the entry visible only after its blocks are written. New test
+`readers_and_the_writer_share_the_pack`. New `ASTC pack up to frame N: levels read, ms reading` line.
