@@ -1978,6 +1978,7 @@ fn stats_line() {
 
 fn submit_one(cbs: &[vk::CommandBuffer], signals: &[(u64, u64, u64)]) {
     let t0 = std::time::Instant::now();
+    crate::vk::queue::chain_trace::note("web_xl0", cbs.len() as u64, signals.iter().map(|s| s.1).max().unwrap_or(0));
     let o = objs();
     let mut rs = Rs::new(&o);
     for &c in cbs {

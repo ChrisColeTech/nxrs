@@ -43,6 +43,9 @@ pub const H_EXEC_US: usize = 18;
 pub const H_FRAME_US: usize = 19;
 /// the worker is waiting for packets (producers notify only then)
 pub const H_SLEEPING: usize = 20;
+/// WEB-W10f: nonzero while the frame-chain trace (`vk/chain_trace.rs`) takes notes; the worker notes its own events
+/// meanwhile and writes them to the log when it goes back to 0
+pub const H_TRACE: usize = 21;
 
 pub const F_BC: u32 = 1;
 pub const F_FLOAT32_FILTER: u32 = 2;

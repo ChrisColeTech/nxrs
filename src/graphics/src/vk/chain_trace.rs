@@ -47,6 +47,11 @@ pub fn on() -> bool {
         dump();
         return false;
     }
+    #[cfg(target_os = "emscripten")]
+    if t >= s && !DUMPED.load(Ordering::Relaxed) {
+        // WEB-W10f: the GPU worker notes its own events over the same stretch
+        crate::web::ring::hdr(crate::web::ring::H_TRACE).store(1, Ordering::Relaxed);
+    }
     t >= s
 }
 
@@ -68,6 +73,18 @@ fn dump() {
     let names = NAMES.lock().unwrap().clone();
     crate::vklog!("chain trace: {} notes, threads {names:?}", evs.len());
     let t0 = evs.first().map(|e| e.t).unwrap_or(0.0);
+    #[cfg(target_os = "emscripten")]
+    {
+        // WEB-W10f: the worker's notes (`[gpu] wchain` lines) are in emscripten_get_now's milliseconds: the offset
+        // that puts them on this dump's clock
+        extern "C" {
+            fn emscripten_get_now() -> f64;
+        }
+        // SAFETY: a plain clock read
+        let now = unsafe { emscripten_get_now() };
+        crate::vklog!("chain clock: {:.3} ms of emscripten_get_now is chain 0", now - (crate::log::elapsed() - t0) * 1e3);
+        crate::web::ring::hdr(crate::web::ring::H_TRACE).store(0, Ordering::Relaxed);
+    }
     for e in evs {
         crate::vklog!(
             "chain {:9.3} th{} {} {:#x} {:#x}",
