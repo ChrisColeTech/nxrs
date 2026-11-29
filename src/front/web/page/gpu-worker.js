@@ -8,7 +8,7 @@
 const H_MAGIC = 0, H_HEAD = 1, H_TAIL = 2, H_STATE = 3, H_CANVAS_W = 4, H_CANVAS_H = 5, H_ERRORS = 6,
   H_PRESENTS = 7, H_GEN = 8, H_DATA_SIZE = 9, H_FEATURES = 10, H_MAX_STORAGE_PER_STAGE = 11,
   H_MAX_UNIFORM_PER_STAGE = 12, H_MAX_TEXTURES_PER_STAGE = 13, H_MAX_BIND_GROUPS = 14, H_MAX_STORAGE_MB = 15,
-  H_MAX_TEX_2D = 16, H_DONE = 17, H_EXEC_US = 18, H_FRAME_US = 19, H_SLEEPING = 20;
+  H_MAX_TEX_2D = 16, H_DONE = 17, H_EXEC_US = 18, H_FRAME_US = 19, H_SLEEPING = 20, H_TRACE = 21;
 const F_BC = 1, F_FLOAT32_FILTER = 2, F_D32S8 = 4, F_DUAL_SRC = 8, F_SWIZZLE = 16, F_RG11B10_RENDER = 32, F_TIER1 = 64;
 const OP = {
   BUFFER: 1, DESTROY: 2, TEXTURE: 3, VIEW: 4, SAMPLER: 5, SHADER: 6, BGL: 7, PLAYOUT: 8, RPIPE: 9, CPIPE: 10,
@@ -42,6 +42,23 @@ setInterval(() => {
 const logged = new Map();
 
 const say = (text, red) => postMessage({ log: text, red });
+
+// WEB-W10f: while the engine's frame-chain trace runs (NXGFX_CHAIN_TRACE; ring word H_TRACE nonzero) the worker notes
+// its own events on emscripten_get_now's clock (timeOrigin + now), and writes them as `wchain` lines once it ends
+const tOrigin = performance.timeOrigin;
+const wEvs = [];
+function wnote(what, v) {
+  if (H && H[H_TRACE]) wEvs.push(what, tOrigin + performance.now(), v);
+  else if (wEvs.length) wdump();
+}
+function wdump() {
+  const ev = wEvs.splice(0);
+  for (let i = 0; i < ev.length; i += 3 * 64) {
+    let line = 'wchain';
+    for (let j = i; j < Math.min(ev.length, i + 3 * 64); j += 3) line += ` ${ev[j]}@${ev[j + 1].toFixed(3)}:${ev[j + 2]}`;
+    say(line);
+  }
+}
 
 // ?subtrace=1 (WEB-WPAGE, development): one line per submission (its draws, the largest, the pipelines and their
 // draw counts) sent to the dev server's log every 250 ms from this worker, so a GPU hang's submission is named even
@@ -215,8 +232,10 @@ async function loop() {
       Atomics.store(H, H_SLEEPING, 1);
       head = Atomics.load(H, H_HEAD);
       if (head === tail) {
+        wnote('sl', 0);
         const w = Atomics.waitAsync(H, H_HEAD, head, 1000);
         if (w.async) await w.value;
+        wnote('wk', 0);
       }
       Atomics.store(H, H_SLEEPING, 0);
       t0 = performance.now();
@@ -229,7 +248,11 @@ async function loop() {
       if (op === 0) { tail = 0; continue; }
       let presented = false;
       try {
-        if (pipesPending.length && (op === OP.SUBMIT_BEGIN || op === OP.DESTROY)) await settlePipelines();
+        if (pipesPending.length && (op === OP.SUBMIT_BEGIN || op === OP.DESTROY)) {
+          wnote('p0', pipesPending.length);
+          await settlePipelines();
+          wnote('p1', 0);
+        }
         presented = run(op, tail + 8, len);
       } catch (err) {
         once('op' + op + String(err).slice(0, 40), `op ${op}: ${err && err.stack || err}`);
@@ -238,7 +261,9 @@ async function loop() {
       Atomics.store(H, H_TAIL, tail);
       Atomics.notify(H, H_TAIL);
       if (presented || performance.now() - t0 > 4) {
+        wnote('y0', presented ? 1 : 0);
         await yieldTask();
+        wnote('y1', 0);
         t0 = performance.now();
         head = Atomics.load(H, H_HEAD);
       }
@@ -307,16 +332,9 @@ function run(op, p, len) {
     case OP.VIEW: return createView(JSON.parse(text(p, len)));
     case OP.SAMPLER: {
       const j = JSON.parse(text(p, len));
-      let d = j;
-      if (j.twinOf !== undefined) {
-        d = Object.assign({}, info.get(j.twinOf), { magFilter: 'nearest', minFilter: 'nearest', mipmapFilter: 'nearest', maxAnisotropy: 1 });
-      }
-      const id = d.id === undefined ? j.id : j.id;
-      const desc = Object.assign({}, d);
-      delete desc.id;
-      delete desc.twinOf;
-      objs.set(id, device.createSampler(desc));
-      info.set(id, desc);
+      const desc = samplerDesc(j, info.get(j.twinOf));
+      objs.set(j.id, device.createSampler(desc));
+      info.set(j.id, desc);
       return false;
     }
     case OP.SHADER: {
@@ -386,6 +404,25 @@ function run(op, p, len) {
   }
 }
 
+// A sampler's descriptor: `j` as sent, or for a twin (`twinOf`, `base` the original's descriptor) the original with
+// nearest filtering (`nearest`, the default) and `compare` set (a string) or removed (null) where `j` has it
+// (WEB-W10e: a binding typed comparison takes a comparing sampler, the others a non-comparing one).
+function samplerDesc(j, base) {
+  let d;
+  if (j.twinOf === undefined) {
+    d = Object.assign({}, j);
+  } else {
+    d = Object.assign({}, base);
+    if (j.nearest !== false) Object.assign(d, { magFilter: 'nearest', minFilter: 'nearest', mipmapFilter: 'nearest', maxAnisotropy: 1 });
+    if (j.compare === null) delete d.compare;
+    else if (j.compare !== undefined) d.compare = j.compare;
+  }
+  delete d.id;
+  delete d.twinOf;
+  delete d.nearest;
+  return d;
+}
+
 function createTexture(j) {
   const d = {
     size: [j.w, j.h, j.d], format: j.format, dimension: j.dim, mipLevelCount: j.mips, sampleCount: j.samples,
@@ -450,6 +487,24 @@ function createView(j) {
   return false;
 }
 
+// WEB-W10d: the GPU subresource a colour attachment's view renders into (a format shadow is a texture of its own)
+function attKey(v) {
+  return `${v.real ? 'shadow ' + v.format : ''}|${v.tex}|${v.baseMip}|${v.baseLayer}`;
+}
+// a scratch colour target of a view's format, mip size and samples (kept for later passes of that shape)
+const scratch = new Map();
+function scratchView(v) {
+  const ti = info.get(v.tex) || {};
+  const w = Math.max(1, (ti.w || 1) >> v.baseMip), h = Math.max(1, (ti.h || 1) >> v.baseMip);
+  const k = `${v.format}|${w}|${h}|${ti.samples || 1}`;
+  let s = scratch.get(k);
+  if (!s) {
+    s = device.createTexture({ size: [w, h, 1], format: v.format, sampleCount: ti.samples || 1, usage: GPUTextureUsage.RENDER_ATTACHMENT }).createView();
+    scratch.set(k, s);
+  }
+  return s;
+}
+
 // a single-mip, single-layer 2D view of a view or texture, for render attachments
 const attViews = new Map();
 function attView(viewId) {
@@ -461,7 +516,10 @@ function attView(viewId) {
     const t = v.real || objs.get(v.tex);
     const ti = info.get(v.tex);
     const d = { format: v.format, dimension: '2d', baseMipLevel: v.baseMip, mipLevelCount: 1, aspect: v.aspect };
-    if (ti.dim !== '3d') {
+    // WEB-W10d: a slice of a 3D texture is attached through a 3D view of one mip (the slice is the attachment's
+    // depthSlice, PASS_BEGIN); a 2D view of a 3D texture is not allowed
+    if (ti.dim === '3d') d.dimension = '3d';
+    else {
       d.baseArrayLayer = v.baseLayer;
       d.arrayLayerCount = 1;
     }
@@ -489,6 +547,7 @@ const DEPTH_FORMATS = { depth16unorm: [1, 0], depth32float: [1, 0], depth24plus:
 
 function submit(p0, len) {
   const t0 = performance.now();
+  wnote('sb', len);
   const end = p0 + len;
   let enc = device.createCommandEncoder();
   let used = false;
@@ -552,6 +611,7 @@ function submit(p0, len) {
           const nc = u32(a);
           let q = a + 4;
           const colors = [];
+          const seen = new Map();
           passInfo = { formats: [], depth: null, samples: 1, written: [] };
           for (let i = 0; i < nc; i++) {
             const view = u32(q), resolve = u32(q + 4), clear = u32(q + 8), store = u32(q + 12), int = u32(q + 16);
@@ -560,6 +620,13 @@ function submit(p0, len) {
             if (!view) { colors.push(null); passInfo.formats.push(null); continue; }
             const vi = info.get(view);
             const c = { view: attView(view), loadOp: clear ? 'clear' : 'load', storeOp: store ? 'store' : 'discard' };
+            // WEB-W10d: one subresource attached twice (Vulkan leaves it to the draws' write masks; WebGPU refuses the
+            // pass): the later slot draws into a scratch texture of its format and size, the earlier one keeps it
+            const dup = vi && attKey(vi);
+            if (dup && seen.has(dup)) {
+              c.view = scratchView(vi);
+              once('dupatt' + vi.format, `texture ${vi.tex} (${vi.format}) attached as colour ${seen.get(dup)} and ${i} of one pass: colour ${i} draws into a scratch texture`);
+            } else if (dup) seen.set(dup, i);
             if (store) passInfo.written.push(view);
             if (resolve) passInfo.written.push(resolve);
             if (vi && info.get(vi.tex)?.dim === '3d') c.depthSlice = vi.baseLayer;
@@ -832,6 +899,8 @@ function submit(p0, len) {
     Atomics.notify(H, H_GEN);
   }
   const done = device.queue.onSubmittedWorkDone();
+  const sigV = signals.reduce((m, s) => Math.max(m, s[1]), 0);
+  wnote('se', sigV);
   const tSub = performance.now(), np = madePipes, ns = madeShaders, ahead = inFlight;
   madePipes = 0;
   madeShaders = 0;
@@ -839,6 +908,7 @@ function submit(p0, len) {
   const rec = { t: tSub, np, warned: false };
   pendingSubs.push(rec);
   done.then(() => {
+    wnote('sd', sigV);
     inFlight--;
     pendingSubs.splice(pendingSubs.indexOf(rec), 1);
     const ms = performance.now() - tSub;
@@ -866,6 +936,7 @@ function submit(p0, len) {
     Atomics.add(H, H_DONE, 1);
     Atomics.add(H, H_GEN, 1);
     Atomics.notify(H, H_GEN);
+    wnote('sg', sigV);
   });
   return false;
 }
@@ -915,6 +986,11 @@ const BITS = {
   rgb10a2unorm: ['f32', 'dot(vec4u(round(clamp(v, vec4f(0.0), vec4f(1.0)) * vec4f(1023.0, 1023.0, 1023.0, 3.0))), vec4u(1u, 1024u, 1048576u, 1073741824u))',
     'vec4f(vec4u(b & 1023u, (b >> 10u) & 1023u, (b >> 20u) & 1023u, b >> 30u)) / vec4f(1023.0, 1023.0, 1023.0, 3.0)'],
   r32float: ['f32', 'bitcast<u32>(v.x)', 'vec4f(bitcast<f32>(b), 0.0, 0.0, 1.0)'],
+  // WEB-W10d (MK8D views an rgb10a2unorm target as rg11b10ufloat): the unsigned 11/11/10-bit floats are a half
+  // float's exponent and top mantissa bits, so they pass through pack2x16float / unpack2x16float exactly
+  rg11b10ufloat: ['f32',
+    '(((pack2x16float(vec2f(max(v.x, 0.0), 0.0)) & 32767u) >> 4u) | (((pack2x16float(vec2f(max(v.y, 0.0), 0.0)) & 32767u) >> 4u) << 11u) | (((pack2x16float(vec2f(max(v.z, 0.0), 0.0)) & 32767u) >> 5u) << 22u))',
+    'vec4f(unpack2x16float(((b & 2047u) << 4u) | (((b >> 11u) & 2047u) << 20u)), unpack2x16float(((b >> 22u) & 1023u) << 5u).x, 1.0)'],
   rg16float: ['f32', 'pack2x16float(v.xy)', 'vec4f(unpack2x16float(b), 0.0, 1.0)'],
   r32uint: ['u32', 'v.x', 'vec4u(b, 0u, 0u, 1u)'],
   r32sint: ['i32', 'bitcast<u32>(v.x)', 'vec4i(bitcast<i32>(b), 0, 0, 1)'],
@@ -1164,12 +1240,19 @@ struct U { c: vec4f, ci: vec4i, cu: vec4u, d: f32 }
 @fragment fn fu() -> @location(0) vec4u { return u.cu; }
 @fragment fn fd() {}
 `;
-let clearModule = null;
+const clearModules = new Map(); // output location -> module
 const clearPipes = new Map();
 function clearRect(pass, pi, a) {
   const att = u32(a), x = i32(a + 4), y = i32(a + 8), w = u32(a + 12), h = u32(a + 16);
-  if (!clearModule) clearModule = device.createShaderModule({ code: CLEAR_WGSL });
   const depthClear = att === 0xff;
+  // WEB-W10d: the fragment's output goes to the cleared attachment's location (a target with a non-zero write mask
+  // needs an output there; colour 1+ was cleared through location 0, an invalid pipeline and command buffer)
+  const loc = depthClear ? 0 : att;
+  let clearModule = clearModules.get(loc);
+  if (!clearModule) {
+    clearModule = device.createShaderModule({ code: CLEAR_WGSL.replaceAll('@location(0)', `@location(${loc})`) });
+    clearModules.set(loc, clearModule);
+  }
   const fmt = depthClear ? pi.depth : pi.formats[att];
   if (!fmt) return;
   const key = JSON.stringify([pi.formats, pi.depth, pi.samples, att, depthClear ? u32(a + 20) : 0]);
@@ -1243,6 +1326,7 @@ function present(texId) {
   frameTimes.push(now - lastPresent);
   lastPresent = now;
   const n = Atomics.add(H, H_PRESENTS, 1) + 1;
+  wnote('pr', n);
   if (n === 1) postMessage({ first: 1 });
   if (shotEvery && n % shotEvery === 0) shot(t, ti, n);
   if (frameTimes.length >= 300) {

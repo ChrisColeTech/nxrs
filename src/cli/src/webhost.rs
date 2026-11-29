@@ -41,6 +41,8 @@ pub const HOST_FILES: &[(&str, &str)] = &[
     ("hid-rumble.js", include_str!("../../front/web/page/hid-rumble.js")),
     // WEB-PADBRIDGE: rumble and lights through the launcher's pad bridge
     ("pad-bridge.js", include_str!("../../front/web/page/pad-bridge.js")),
+    // WEB-W10d: the movie decoders' H.264 through WebCodecs
+    ("media-worker.js", include_str!("../../front/web/page/media-worker.js")),
 ];
 
 /// The engine's version for `build.json`: a release's `engine.json` beside nxrs-build (its commit), else
@@ -176,7 +178,8 @@ mod tests {
                 "menu.js",
                 "menu.css",
                 "hid-rumble.js",
-                "pad-bridge.js"
+                "pad-bridge.js",
+                "media-worker.js"
             ]
         );
         // what index.html loads and what boot.js and gpu.js start are all here
@@ -193,7 +196,7 @@ mod tests {
             assert!(file("index.html").contains(&format!("src=\"{n}\"")), "{n}");
         }
         assert!(file("index.html").contains("href=\"menu.css\""));
-        for n in ["io-worker.js", "audio-worklet.js"] {
+        for n in ["io-worker.js", "audio-worklet.js", "media-worker.js"] {
             assert!(file("boot.js").contains(&format!("'{n}'")), "{n}");
         }
         assert!(file("gpu.js").contains("'gpu-worker.js'"));
@@ -210,7 +213,7 @@ mod tests {
         std::fs::write(d.join("game.wasm"), b"wasm!").unwrap();
         std::fs::write(d.join("data.json"), b"{}").unwrap();
         let line = write(&d, &data, "X Y", Some(0x0100_4060_145c_0000)).unwrap();
-        assert!(line.contains("12 files (12 updated)"), "{line}");
+        assert!(line.contains("13 files (13 updated)"), "{line}");
         for (n, t) in HOST_FILES {
             assert_eq!(std::fs::read_to_string(d.join(n)).unwrap(), *t);
         }
@@ -228,10 +231,10 @@ mod tests {
             .as_str()
             .is_some_and(|v| !v.is_empty()));
         let files = j["files"].as_array().unwrap();
-        // twelve host files, the loader, the module, the manifest, the font's license; no bootset.json, cold module,
+        // thirteen host files, the loader, the module, the manifest, the font's license; no bootset.json, cold module,
         // symbols or compressed copies here, so none listed
-        assert_eq!(files.len(), 16);
-        assert_eq!(files[15]["role"], "license");
+        assert_eq!(files.len(), 17);
+        assert_eq!(files[16]["role"], "license");
         assert_eq!(
             std::fs::read_to_string(d.join(HIND_LICENSE.0)).unwrap(),
             HIND_LICENSE.1
@@ -241,15 +244,16 @@ mod tests {
         assert_eq!(files[9]["path"], "menu.css");
         assert_eq!(files[10]["path"], "hid-rumble.js");
         assert_eq!(files[11]["path"], "pad-bridge.js");
+        assert_eq!(files[12]["path"], "media-worker.js");
         assert_eq!(
-            files[12],
+            files[13],
             serde_json::json!({"path": "game.js", "size": 2, "role": "loader"})
         );
         assert_eq!(
-            files[13],
+            files[14],
             serde_json::json!({"path": "game.wasm", "size": 5, "role": "module"})
         );
-        assert_eq!(files[14]["role"], "manifest");
+        assert_eq!(files[15]["role"], "manifest");
         let html = &files[0];
         assert_eq!(html["role"], "host");
         assert_eq!(html["size"], HOST_FILES[0].1.len() as u64);

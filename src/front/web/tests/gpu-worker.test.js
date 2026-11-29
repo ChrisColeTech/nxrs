@@ -75,10 +75,43 @@ const tests = {
     assert.strictEqual(js(w, 'scopes.length'), 0, 'the error scope is popped');
     assert.ok(js(w, 'posted').some((m) => /render pipeline 4: bad blend/.test(m.log)), 'the validation message is logged');
   },
+  async 'a sampler twin takes or drops the comparison its binding needs (WEB-W10e)'() {
+    const w = worker();
+    js(w, `var made = []; device.createSampler = (d) => { made.push(d); return { d }; }`);
+    js(w, `op(OP.SAMPLER, { id: 20, magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 4 })`);
+    // (deepEqual: the objects come from the vm's realm)
+    assert.deepEqual(js(w, 'made[0]'), { magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 4 });
+    // a comparison binding: the twin compares 'always', keeps the filters
+    js(w, `op(OP.SAMPLER, { id: 21, twinOf: 20, nearest: false, compare: 'always' })`);
+    assert.deepEqual(js(w, 'made[1]'), { magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 4, compare: 'always' });
+    // a plain binding given a comparing sampler: compare removed
+    js(w, `op(OP.SAMPLER, { id: 22, twinOf: 21, nearest: false, compare: null })`);
+    assert.strictEqual(js(w, `'compare' in made[2]`), false);
+    assert.strictEqual(js(w, 'made[2].magFilter'), 'linear');
+    // the nearest twin as before (no `nearest` field: nearest)
+    js(w, `op(OP.SAMPLER, { id: 23, twinOf: 21, compare: null })`);
+    assert.deepEqual(js(w, 'made[3]'), { magFilter: 'nearest', minFilter: 'nearest', mipmapFilter: 'nearest', maxAnisotropy: 1 });
+    assert.strictEqual(js(w, 'objs.get(23).d.magFilter'), 'nearest');
+  },
   async 'settling with nothing pending returns at once'() {
     const w = worker();
     await js(w, 'settlePipelines()');
     assert.strictEqual(js(w, 'posted.length'), 0);
+  },
+  async 'the worker notes its events only while the chain trace runs and writes them when it ends (WEB-W10f)'() {
+    const w = worker();
+    js(w, 'H = new Int32Array(64)');
+    js(w, `wnote('sb', 1)`);
+    assert.strictEqual(js(w, 'wEvs.length'), 0, 'nothing noted while H_TRACE is 0');
+    js(w, `H[H_TRACE] = 1; wnote('sb', 100); wnote('se', 7)`);
+    assert.strictEqual(js(w, 'posted.length'), 0, 'nothing written while the trace runs');
+    js(w, `H[H_TRACE] = 0; wnote('sd', 7)`);
+    const logs = js(w, 'posted').map((m) => m.log);
+    assert.strictEqual(logs.length, 1);
+    assert.match(logs[0], /^wchain sb@[\d.]+:100 se@[\d.]+:7$/, 'the noted events, the one after the end left out');
+    const t = +logs[0].match(/sb@([\d.]+)/)[1];
+    assert.ok(Math.abs(t - (performance.timeOrigin + performance.now())) < 5000, 'on timeOrigin + now');
+    assert.strictEqual(js(w, 'wEvs.length'), 0);
   },
 };
 

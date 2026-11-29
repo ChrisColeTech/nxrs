@@ -88,6 +88,13 @@ pub fn npdm_name(npdm: &[u8]) -> Option<String> {
     (!s.is_empty() && s != "Application").then_some(s)
 }
 
+/// A 32-bit (AArch32) program: META +0xC bit 0 (64-bit instructions) clear. Such a program's modules are A32/T32
+/// code with 32-bit ELF dynamic sections, which the AArch64 translator cannot read (NSMBU Deluxe every version, MK8D
+/// 1.0). None when there is no NPDM (homebrew, NRO).
+pub fn npdm_is_32bit(npdm: &[u8]) -> Option<bool> {
+    (npdm.len() >= 0x10 && &npdm[..4] == b"META").then(|| npdm[0xC] & 1 == 0)
+}
+
 /// A folder keeps its whole name ("Game v1.0" keeps ".0"), a file loses its extension.
 fn source_name(input: &Path) -> String {
     let base = if input.is_file() {
@@ -796,11 +803,947 @@ pub fn default_jobs() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
+/// A 3DS dump's magic: NCSD at 0x100 (a .3ds cart image), NCCH at 0x100 (a .cxi, or a bare .app
+/// content file), or a CIA header size of 0x2020 at 0. The Switch package reader must not see
+/// these bytes, so this runs before `package::open_game`.
+fn is_3ds(input: &Path) -> Result<bool> {
+    let head = head_of(input, 0x200)?;
+    Ok(translator3ds::title::kind_of(&head).is_ok())
+}
+
+/// the first `len` bytes of a file (short when the file is), nothing more is ever read
+fn head_of(input: &Path, len: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(input).map_err(|e| anyhow!("{}: {e}", input.display()))?;
+    let mut head = Vec::new();
+    f.take(len as u64)
+        .read_to_end(&mut head)
+        .map_err(|e| anyhow!("{}: {e}", input.display()))?;
+    Ok(head)
+}
+
+/// `nxrs-build a32-info`: each module of a 32-bit program at its place in the a32 layout, its Elf32 symbols and
+/// relocations, then translator3ds' Switch32 discovery: functions, text reached, tables, and where the named
+/// symbols (`find`, default the boot entry points) are and whether a function starts there (A32-W1).
+/// Then the lowering census (A32-W2): every instruction lowered under the 3DS lowering (Ctr, what the code had before
+/// the Switch32 lowering) and under Switch32, INTERPRET and UNDEFINED32 sites by class, NEON apart; with `gen`, each
+/// module's Switch32 C is written under `gen\<module>` and its INTERPRET/UNDEFINED32 lines counted.
+pub fn a32_info(
+    input: &Path,
+    update: &UpdateChoice,
+    keys: Option<PathBuf>,
+    find: &[String],
+    gen: Option<&Path>,
+) -> Result<()> {
+    use translator::loader::elf32::*;
+    let game = package::open_game(
+        input,
+        &OpenOptions {
+            keys,
+            update: update.clone(),
+        },
+    )?;
+    let files = &game.exefs.files;
+    if let Some(npdm) = files.get("main.npdm") {
+        println!(
+            "main.npdm flags {:#04x}: {}",
+            npdm.get(0xC).copied().unwrap_or(0),
+            match npdm_is_32bit(npdm) {
+                Some(true) => "32-bit",
+                Some(false) => "64-bit",
+                None => "unreadable",
+            }
+        );
+    }
+    let mut nsos = BTreeMap::new();
+    for (name, raw) in files {
+        if let Ok(n) = translator::loader::Nso::parse(raw) {
+            nsos.insert(name.clone(), n);
+        }
+    }
+    let layout = translator::loader::layout::layout_a32(&|n: &str| {
+        nsos.get(n).filter(|m| m.is_a32()).map(|m| m.size)
+    })
+    .map_err(|e| anyhow!(e))?;
+    let wanted: Vec<String> = if find.is_empty() {
+        vec!["_ZN2nn4init5StartEjjPFvvES2_".into(), "nninitStartup".into()]
+    } else {
+        find.to_vec()
+    };
+    let mut found = vec![];
+    for m in &layout {
+        let nso = &nsos[&m.name];
+        let d = nso.dyn32.as_ref().expect("a32 layout holds a32 modules");
+        let base = m.base as u32;
+        let count = |t: u32| d.rels.iter().filter(|r| r.typ == t).count();
+        let program = translator3ds::switch32::program(nso, base).map_err(|e| anyhow!("{}: {e}", m.name))?;
+        let t = Instant::now();
+        let a = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+        let text = program.text.bytes.len();
+        let (code, literal) = (
+            a.count(translator3ds::discover::Byte::Code),
+            a.count(translator3ds::discover::Byte::Literal),
+        );
+        let pct = |n: usize| 100.0 * n as f64 / text.max(1) as f64;
+        println!(
+            "{} at {base:#010x}: text {text} bytes; {} symbols ({} defined STT_FUNC); {} relocations (RELATIVE {}, \
+             ABS32 {}, GLOB_DAT {}, JUMP_SLOT {})",
+            m.name,
+            d.syms.len(),
+            d.syms.iter().filter(|s| s.defined() && s.kind() == STT_FUNC).count(),
+            d.rels.len(),
+            count(R_ARM_RELATIVE),
+            count(R_ARM_ABS32),
+            count(R_ARM_GLOB_DAT),
+            count(R_ARM_JUMP_SLOT),
+        );
+        println!(
+            "  {} seeds; {} functions; code {code} bytes ({:.1}%), literals {literal} ({:.1}%), together {:.1}%; \
+             {} jump tables, {} indirect sites, {} svc sites, {} dead ends ({:.1}s)",
+            program.seeds.len(),
+            a.functions.len(),
+            pct(code),
+            pct(literal),
+            pct(code + literal),
+            a.jump_tables,
+            a.indirect_sites,
+            a.svc_sites,
+            a.dead_ends,
+            t.elapsed().as_secs_f64()
+        );
+        let mut by_source = BTreeMap::new();
+        for f in a.functions.values() {
+            *by_source.entry(format!("{:?}", f.source)).or_insert(0usize) += 1;
+        }
+        println!("  functions by how they were found: {by_source:?}");
+        a32_census(&m.name, &program, &a, gen)?;
+        for (name, addr) in translator3ds::switch32::symbol_addresses(nso, base) {
+            if wanted.contains(&name) {
+                let starts = a.functions.contains_key(&(addr & !1));
+                println!("  {name} at {addr:#010x}: {}", if starts { "a function starts there" } else { "NO function there" });
+                found.push((name, starts));
+            }
+        }
+    }
+    for w in &wanted {
+        if !found.iter().any(|(n, starts)| n == w && *starts) {
+            bail!("{w}: not found as a function");
+        }
+    }
+    Ok(())
+}
+
+/// `a32-info`'s lowering census of one module under the Ctr and the Switch32 lowering, and its Switch32 C in
+/// `gen\<module>` when asked (A32-W2)
+fn a32_census(
+    module: &str,
+    program: &translator3ds::discover::Program,
+    analysis: &translator3ds::discover::Analysis,
+    gen: Option<&Path>,
+) -> Result<()> {
+    use translator3ds::codegen::census;
+    let mut neon_words = BTreeMap::new();
+    for (label, target) in [
+        ("before (3DS lowering)", translator3ds::Target::Ctr),
+        ("after (Switch32 lowering)", translator3ds::Target::Switch32),
+    ] {
+        let t = Instant::now();
+        let c = census::census(program, analysis, target);
+        println!(
+            "  census {label}: {} instructions; INTERPRET outside NEON {}, NEON {}; UNDEFINED32 {} ({:.1}s)",
+            c.sites(),
+            c.interpreted_outside_neon(),
+            c.interpreted_neon(),
+            c.undefined(),
+            t.elapsed().as_secs_f64()
+        );
+        for (class, n) in &c.classes {
+            if *class == "base" && n.interpreted == 0 && n.undefined == 0 {
+                continue;
+            }
+            let examples: Vec<String> = c
+                .examples
+                .get(class)
+                .into_iter()
+                .flatten()
+                .map(|(at, op)| format!("{at:08x}:{op:08x}"))
+                .collect();
+            println!(
+                "    {class}: {} sites, {} INTERPRET, {} UNDEFINED32{}",
+                n.sites,
+                n.interpreted,
+                n.undefined,
+                if examples.is_empty() { String::new() } else { format!(" (e.g. {})", examples.join(" ")) }
+            );
+        }
+        if target == translator3ds::Target::Switch32 {
+            neon_words = c.neon_words;
+        }
+    }
+    let Some(gen) = gen else { return Ok(()) };
+    let dir = gen.join(module);
+    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("{}: {e}", dir.display()))?;
+    // the NEON words the Switch32 lowering still interprets, w/ their sites (A32-W4's histogram)
+    let list: String = neon_words.iter().map(|(op, n)| format!("{op:08x}\t{n}\n")).collect();
+    let tsv = dir.join("neon-interpreted.tsv");
+    std::fs::write(&tsv, list).map_err(|e| anyhow!("{}: {e}", tsv.display()))?;
+    let t = Instant::now();
+    let units = [translator3ds::codegen::Unit { module: None, program, analysis }];
+    let files = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+    let (mut interpret, mut undefined, mut bytes) = (0usize, 0usize, 0usize);
+    for (name, text) in &files {
+        if name.starts_with("code_") {
+            interpret += text.matches("INTERPRET(").count();
+            undefined += text.matches("UNDEFINED32(").count();
+        }
+        bytes += text.len();
+        std::fs::write(dir.join(name), text).map_err(|e| anyhow!("{name}: {e}"))?;
+    }
+    println!(
+        "  gen {}: {} files, {} MB; INTERPRET lines {interpret}, UNDEFINED32 lines {undefined} ({:.1}s)",
+        dir.display(),
+        files.len(),
+        bytes >> 20,
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// `nxrs-build a32-build <input> --out <dir>` (development, A32-W5): a 32-bit program's modules at their a32 layout
+/// places, each module's Switch32 C under `<dir>\gen\<module>`, compiled with the normal toolchain at the flag set
+/// the translator3ds C is written for (`cc::GEN3DS_FLAGS`, objects kept under their content key in
+/// `<dir>\obj\<module>`) and linked as `<dir>\<module>.dll`; the ExeFS staged in `<dir>\exefs` and the module list in
+/// `<dir>\a32.tsv` (name, base, library) for the headless runner `nxos-boot32 <dir>`.
+pub fn a32_build(input: &Path, update: &UpdateChoice, keys: Option<PathBuf>, out_dir: &Path, cc_hint: Option<&str>, jobs: usize) -> Result<()> {
+    let clang = cc::find_clang(cc_hint)?;
+    // the link runs in the object folder: every path absolute
+    let out_dir = &std::path::absolute(out_dir)?;
+    let game = package::open_game(input, &OpenOptions { keys, update: update.clone() })?;
+    let files = &game.exefs.files;
+    let mut nsos = BTreeMap::new();
+    for (name, raw) in files {
+        if let Ok(n) = translator::loader::Nso::parse(raw) {
+            nsos.insert(name.clone(), n);
+        }
+    }
+    let layout = translator::loader::layout::layout_a32(&|n: &str| nsos.get(n).filter(|m| m.is_a32()).map(|m| m.size))
+        .map_err(|e| anyhow!(e))?;
+    if layout.is_empty() {
+        bail!("{}: no 32-bit modules", input.display());
+    }
+    let exefs = out_dir.join("exefs");
+    std::fs::create_dir_all(&exefs)?;
+    for m in layout.iter().map(|m| m.name.as_str()).chain(["main.npdm"]) {
+        if let Some(raw) = files.get(m) {
+            crate::write_if_changed(&exefs.join(m), raw)?;
+        }
+    }
+    // the data folder nxos-boot32 gives the os layer (A32-W7): the RomFS marker (the package's RomFS, read in place,
+    // not extracted) and control.nacp
+    let data = out_dir.join("data");
+    std::fs::create_dir_all(&data)?;
+    if game.marker.0 != package::marker::NONE {
+        crate::write_if_changed(&data.join(game.marker.0), game.marker.1.as_bytes())?;
+    }
+    if let Some(nacp) = game.control.get("control.nacp") {
+        crate::write_if_changed(&data.join("control.nacp"), nacp)?;
+    }
+    let mut table = String::new();
+    for m in &layout {
+        let nso = &nsos[&m.name];
+        let base = m.base as u32;
+        let t = Instant::now();
+        let program = translator3ds::switch32::program(nso, base).map_err(|e| anyhow!("{}: {e}", m.name))?;
+        let analysis = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+        let units = [translator3ds::codegen::Unit { module: None, program: &program, analysis: &analysis }];
+        let generated = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+        let gen = out_dir.join("gen").join(&m.name);
+        std::fs::create_dir_all(&gen)?;
+        let mut bytes = 0usize;
+        for (name, text) in &generated {
+            bytes += text.len();
+            crate::write_if_changed(&gen.join(name), text.as_bytes())?;
+        }
+        println!(
+            "{} at {base:#010x}: {} functions, {} files, {} MB of C ({:.1}s)",
+            m.name,
+            analysis.functions.len(),
+            generated.len(),
+            bytes >> 20,
+            t.elapsed().as_secs_f64()
+        );
+        let obj = out_dir.join("obj").join(&m.name);
+        std::fs::create_dir_all(&obj)?;
+        let t = Instant::now();
+        let units: Vec<cc::Unit> = units3ds(&clang, &gen, &obj)?
+            .into_iter()
+            .filter(|u| u.src.file_name().is_some_and(|n| n != "nxrs_main3ds.c"))
+            .collect();
+        let rep = cc::compile(&clang, &units, &out_dir.join("_build"), jobs.max(1), &|line: &str| {
+            if line.trim().starts_with("compiled ") && !line.contains("/0") {
+                println!("  {}", line.trim());
+            }
+        })?;
+        cc::remove_stale_objects(&obj, &units);
+        let dll = out_dir.join(format!("{}.dll", m.name));
+        let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
+        cc::link_code_dll(&clang, &objs, &obj, &dll)?;
+        println!(
+            "  {}: {} of {} units compiled, the rest reused; linked ({:.1}s)",
+            dll.display(),
+            rep.compiled,
+            rep.units,
+            t.elapsed().as_secs_f64()
+        );
+        table.push_str(&format!("{}\t{:#x}\t{}.dll\n", m.name, m.base, m.name));
+    }
+    crate::write_if_changed(&out_dir.join("a32.tsv"), table.as_bytes())?;
+    println!("a32.tsv: {} modules; run nxos-boot32 {}", layout.len(), out_dir.display());
+    Ok(())
+}
+
+/// `nxrs-build a32-build --fixture --out <dir>` (development, A32-W5): the host's end-to-end fixture
+/// (`a32fixture.c`, a freestanding ARMv8-A A32 program) compiled for ARM with the same clang, linked at the code
+/// region's base (ld.lld, one segment), its image and symbols taken out (llvm-objcopy, llvm-nm), then translated
+/// with translator3ds (Switch32, seeds = its functions) and compiled into `<dir>\fixture.dll` as a game module is.
+/// `<dir>\a32.tsv` names it as a raw image: no NSO, no relocations.
+pub fn a32_fixture(out_dir: &Path, cc_hint: Option<&str>, jobs: usize) -> Result<()> {
+    let clang = cc::find_clang(cc_hint)?;
+    let out_dir = &std::path::absolute(out_dir)?;
+    let base: u32 = translator::loader::layout::a32::CODE_BASE as u32;
+    let tool = |name: &str| clang.path.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let run = |cmd: &mut std::process::Command| -> Result<Vec<u8>> {
+        let o = cmd.output().with_context(|| format!("{:?}", cmd.get_program()))?;
+        if !o.status.success() {
+            bail!("{:?} failed:\n{}{}", cmd.get_program(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+        Ok(o.stdout)
+    };
+    let arm = out_dir.join("arm");
+    std::fs::create_dir_all(&arm)?;
+    let src = arm.join("fixture.c");
+    crate::write_if_changed(&src, include_str!("a32fixture.c").as_bytes())?;
+    let (obj, elf, bin) = (arm.join("fixture.o"), arm.join("fixture.elf"), arm.join("fixture.bin"));
+    run(std::process::Command::new(&clang.path)
+        // softfp: the core-register calling convention, with VFP for the one AAPCS-VFP (`pcs`) call the host-function
+        // checks make; no vectorizing (no NEON)
+        .args(["--target=armv8a-none-eabi", "-marm", "-mfloat-abi=softfp", "-O1", "-ffreestanding", "-fno-builtin", "-fno-pic"])
+        .args(["-fno-vectorize", "-fno-slp-vectorize"])
+        .args(["-fno-exceptions", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj))?;
+    run(std::process::Command::new(tool("ld.lld"))
+        .args(["-N", "-static", "--no-pie", "-e", "_ZN2nn4init5StartEjjPFvvES2_"])
+        .arg(format!("-Ttext={base:#x}"))
+        .arg(&obj)
+        .arg("-o")
+        .arg(&elf))?;
+    run(std::process::Command::new(tool("llvm-objcopy")).args(["-O", "binary"]).arg(&elf).arg(&bin))?;
+    let nm = String::from_utf8_lossy(&run(std::process::Command::new(tool("llvm-nm")).arg(&elf))?).into_owned();
+    let mut functions = vec![];
+    let mut symbols = String::new();
+    let mut end = 0u32;
+    for l in nm.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let [addr, kind, name] = f[..] else { continue };
+        let Ok(a) = u32::from_str_radix(addr, 16) else { continue };
+        if name == "_end" {
+            end = a;
+        }
+        if kind.eq_ignore_ascii_case("t") {
+            functions.push(a);
+        }
+        symbols.push_str(&format!("{a:#x}\t{name}\n"));
+    }
+    let mut image = std::fs::read(&bin)?;
+    if end < base + image.len() as u32 {
+        bail!("{}: no _end symbol past the image", elf.display());
+    }
+    image.resize(((end - base) as usize).next_multiple_of(0x1000), 0);
+    let exefs = out_dir.join("exefs");
+    std::fs::create_dir_all(&exefs)?;
+    crate::write_if_changed(&exefs.join("fixture"), &image)?;
+    crate::write_if_changed(&out_dir.join("fixture.sym"), symbols.as_bytes())?;
+    let program = translator3ds::discover::Program {
+        text: translator3ds::image::Segment { base, bytes: image },
+        seeds: functions.iter().map(|&a| (a, translator3ds::discover::Source::Export)).collect(),
+        slots: None,
+    };
+    let analysis = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+    let units = [translator3ds::codegen::Unit { module: None, program: &program, analysis: &analysis }];
+    let generated = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+    let gen = out_dir.join("gen").join("fixture");
+    std::fs::create_dir_all(&gen)?;
+    for (name, text) in &generated {
+        crate::write_if_changed(&gen.join(name), text.as_bytes())?;
+    }
+    let obj_dir = out_dir.join("obj").join("fixture");
+    std::fs::create_dir_all(&obj_dir)?;
+    let units: Vec<cc::Unit> = units3ds(&clang, &gen, &obj_dir)?
+        .into_iter()
+        .filter(|u| u.src.file_name().is_some_and(|n| n != "nxrs_main3ds.c"))
+        .collect();
+    cc::compile(&clang, &units, &out_dir.join("_build"), jobs.max(1), &|_| {})?;
+    let dll = out_dir.join("fixture.dll");
+    cc::link_code_dll(&clang, &units.iter().map(|u| u.obj.clone()).collect::<Vec<_>>(), &obj_dir, &dll)?;
+    crate::write_if_changed(&out_dir.join("a32.tsv"), format!("fixture\t{base:#x}\tfixture.dll\traw\n").as_bytes())?;
+    println!(
+        "fixture: {} functions ({} found), {} bytes at {base:#x}; {}; run nxos-boot32 {}",
+        functions.len(),
+        analysis.functions.len(),
+        end - base,
+        dll.display(),
+        out_dir.display()
+    );
+    Ok(())
+}
+
+/// `nxrs-build build` of a 32-bit (AArch32) Switch program (A32-W8), as `build_3ds` and the 64-bit build lay a title
+/// out: each module's Switch32 C (translator3ds) under `<name>_build\gen32\<module>`, compiled at the flag set that C
+/// is written for (objects kept under their content key in `obj32\<module>`) into a code library per module in the
+/// data folder (`code32\<module>.dll`, listed in `a32.tsv`); the data folder written as for a 64-bit title (ExeFS,
+/// RomFS, control data) and its shaders translated beside the compile; `<name>_code.dll` = an entry file + the whole
+/// engine (`nxfront.lib`, entering `nxfront32_main`), and the usual loader `<name>.exe`.
+fn build_a32(
+    a: &BuildArgs,
+    out: &Out,
+    game: &package::Game,
+    clang: Option<&Clang>,
+    t_all: Instant,
+) -> Result<Built> {
+    let mut timings = vec![];
+    let files = &game.exefs.files;
+    let mut nsos = BTreeMap::new();
+    for (name, raw) in files {
+        if let Ok(n) = translator::loader::Nso::parse(raw) {
+            nsos.insert(name.clone(), n);
+        }
+    }
+    let layout = translator::loader::layout::layout_a32(&|n: &str| {
+        nsos.get(n).filter(|m| m.is_a32()).map(|m| m.size)
+    })
+    .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+    if layout.is_empty() {
+        bail!("Cannot load the game: {}: its NPDM says 32-bit, but no module is", a.input.display());
+    }
+    out.say("A 32-bit (AArch32) program: translated by the A32 lane (Switch32 C), run by the A32 host");
+    for m in &layout {
+        out.say(&format!(
+            "  {:<8} {:08X}  {:.1} MB",
+            m.name,
+            m.base,
+            m.size as f64 / 1048576.0
+        ));
+    }
+    let title = a
+        .name
+        .clone()
+        .or_else(|| files.get("main.npdm").and_then(|n| npdm_name(n)))
+        .unwrap_or_else(|| source_name(&a.input));
+    let name = output_name(&title);
+    let outdir = std::path::absolute(a.outdir.clone().unwrap_or_else(|| default_outdir(&a.input, &name)))?;
+    std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
+    let base = outdir.join(&name);
+    let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
+    let (exe, dll, data) = (with(".exe"), with(&format!("_code.{}", dll_ext())), with("_data"));
+    if !a.no_build {
+        check_writable(&[&exe, &dll])?;
+    }
+    let build_dir = match &game.applied {
+        Applied::Separate(_) => with(&format!("_build_v{}", game.exefs.version.unwrap_or(0))),
+        Applied::LeftOut => with("_build_base"),
+        _ => with("_build"),
+    };
+    let (gen_root, obj_root) = (build_dir.join("gen32"), build_dir.join("obj32"));
+
+    // ---- translate: each module's Switch32 C, kept while its bytes, base and the generator's C layout are the same
+    let t = Instant::now();
+    out.say("Analyzing the code...");
+    out.progress("analyze", 0, 0);
+    out.say("Translating ARM32 to C...");
+    // this translator: its discovery can change without the C layout changing (the build of nxrs-build itself)
+    let translator = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
+        .unwrap_or_default();
+    for (i, m) in layout.iter().enumerate() {
+        let nso = &nsos[&m.name];
+        let gen = gen_root.join(&m.name);
+        std::fs::create_dir_all(&gen)?;
+        let mut key = Sha256::new();
+        key.update(&files[&m.name]);
+        key.update(format!("|base:{:#x}|layout:{}|translator:{translator}", m.base, translator3ds::codegen::LAYOUT));
+        let key = format!("{:x}", key.finalize());
+        let stamp = gen.join("nxrs.gen.key");
+        if std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str()) {
+            out.say(&format!("  {}: C unchanged since the last build", m.name));
+        } else {
+            let _ = std::fs::remove_file(&stamp);
+            let t_gen = Instant::now();
+            let program = translator3ds::switch32::program(nso, m.base as u32).map_err(|e| anyhow!("{}: {e}", m.name))?;
+            let analysis = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+            let units = [translator3ds::codegen::Unit { module: None, program: &program, analysis: &analysis }];
+            let generated = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+            let mut bytes = 0usize;
+            for (file, text) in &generated {
+                bytes += text.len();
+                crate::write_if_changed(&gen.join(file), text.as_bytes())?;
+            }
+            // files are named after their functions' content: a previous translation's are not this one's
+            for e in std::fs::read_dir(&gen)?.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if (n.ends_with(".c") || n.ends_with(".h")) && !generated.iter().any(|(f, _)| *f == n) {
+                    std::fs::remove_file(e.path())?;
+                }
+            }
+            out.say(&format!(
+                "  {}: {} functions, {} files, {:.1} MB of C ({:.0}s)",
+                m.name,
+                analysis.functions.len(),
+                generated.len(),
+                bytes as f64 / 1e6,
+                t_gen.elapsed().as_secs_f64()
+            ));
+            std::fs::write(&stamp, &key)?;
+        }
+        out.progress("translate", i + 1, layout.len());
+    }
+    timings.push(("translate", t.elapsed().as_secs_f64()));
+
+    // ---- data folder
+    let t = Instant::now();
+    out.progress("data", 0, 0);
+    let said_at = std::cell::Cell::new(Instant::now());
+    let progress = |done: u64, total: u64| {
+        let mb = |b: u64| (b >> 20) as usize;
+        out.progress("data", mb(done), mb(total));
+        if said_at.get().elapsed().as_secs() >= 5 && done < total {
+            out.say(&format!("RomFS: {} of {} MB written", mb(done), mb(total)));
+            said_at.set(Instant::now());
+        }
+    };
+    game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
+    let table: String = layout
+        .iter()
+        .map(|m| format!("{}\t{:#x}\tcode32\\{}.{}\n", m.name, m.base, m.name, dll_ext()))
+        .collect();
+    crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
+    let ini = with(".ini");
+    if !ini.exists() {
+        std::fs::write(&ini, ini_text(&name))?;
+    }
+    timings.push(("data", t.elapsed().as_secs_f64()));
+    out.progress("data", 1, 1);
+    if a.no_build {
+        return Ok(Built { exe, data, timings });
+    }
+    let clang = clang.ok_or_else(|| anyhow!("no compiler"))?;
+    let engine = cc::find_engine(true, clang.gnu)?;
+
+    // ---- shaders (beside the compile), compile and link
+    let compile_link = |timings: &mut Vec<(&'static str, f64)>| -> Result<()> {
+        let t = Instant::now();
+        out.say(&format!(
+            "Compiling with {} {} ({}, {} at a time)...",
+            clang.path.file_name().unwrap().to_string_lossy(),
+            clang.version.trim_start_matches("clang version "),
+            cc::GEN3DS_FLAGS[..3].join(" "),
+            a.jobs.max(1)
+        ));
+        let code = data.join("code32");
+        std::fs::create_dir_all(&code)?;
+        let (mut compiled, mut total) = (0, 0);
+        for m in &layout {
+            let (gen, obj) = (gen_root.join(&m.name), obj_root.join(&m.name));
+            std::fs::create_dir_all(&obj)?;
+            let units: Vec<cc::Unit> = units3ds(clang, &gen, &obj)?
+                .into_iter()
+                .filter(|u| u.src.file_name().is_some_and(|n| n != "nxrs_main3ds.c"))
+                .collect();
+            let n = units.len();
+            let rep = cc::compile(clang, &units, &build_dir, a.jobs.max(1), &|line: &str| {
+                out.say(&format!("  {}: {}", m.name, line.trim()));
+                if let Some((d, _)) = line
+                    .trim()
+                    .strip_prefix("compiled ")
+                    .and_then(|r| r.split_once(' '))
+                    .and_then(|(dn, _)| dn.split_once('/'))
+                {
+                    out.progress("compile", total + d.parse().unwrap_or(0), total + n);
+                }
+            })?;
+            cc::remove_stale_objects(&obj, &units);
+            compiled += rep.compiled;
+            total += rep.units;
+            let lib = code.join(format!("{}.{}", m.name, dll_ext()));
+            let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
+            cc::link_code_dll(clang, &objs, &obj, &lib)?;
+            out.say(&format!("  {}: {} of {} units compiled, the rest reused; {}", m.name, rep.compiled, rep.units, lib.display()));
+        }
+        out.say(&format!("  compile: {compiled} of {total} units compiled, the rest reused ({:.1}s)", t.elapsed().as_secs_f64()));
+        timings.push(("compile", t.elapsed().as_secs_f64()));
+        let t = Instant::now();
+        out.say(&format!("Linking {} ...", dll.file_name().unwrap().to_string_lossy()));
+        out.progress("link", 0, 0);
+        out.say(&format!("  with {} (nxfront32_main)", engine.lib.file_name().unwrap().to_string_lossy()));
+        let obj = obj_root.join("_entry");
+        std::fs::create_dir_all(&obj)?;
+        let src = obj.join("nxrs_main32.c");
+        crate::write_if_changed(&src, cc::main32_c(cfg!(windows)).as_bytes())?;
+        let unit = cc::Unit {
+            obj: obj.join("nxrs_main32.o"),
+            src,
+            flags: clang.gen3ds_flags(),
+            headers: cc::headers_key(clang, &[])?,
+        };
+        cc::compile(clang, std::slice::from_ref(&unit), &build_dir, 1, &|_| {})?;
+        cc::link_dll(clang, std::slice::from_ref(&unit.obj), &engine, &obj, &dll)?;
+        cc::link_exe(clang, &obj, &exe)?;
+        out.progress("link", 1, 1);
+        timings.push(("link", t.elapsed().as_secs_f64()));
+        Ok(())
+    };
+    let (built, shader_secs) = std::thread::scope(|s| {
+        let data = &data;
+        let sh = std::thread::Builder::new()
+            .name("shader prebuild".into())
+            .spawn_scoped(s, move || {
+                let t = Instant::now();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaders_step(out, data, None, false, a))).is_err() {
+                    out.say("shaders: not translated at build time (the prebuild stopped); the game translates them while it runs");
+                }
+                t.elapsed().as_secs_f64()
+            })
+            .expect("shader prebuild thread");
+        let r = compile_link(&mut timings);
+        if r.is_ok() && !sh.is_finished() {
+            out.say("The game is built; its shaders are still being translated...");
+        }
+        (r, sh.join().unwrap_or(0.0))
+    });
+    built?;
+    timings.push(("shaders", shader_secs));
+    timings.push(("total", t_all.elapsed().as_secs_f64()));
+    out.say(&format!("Built {}", exe.display()));
+    Ok(Built { exe, data, timings })
+}
+
+/// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
+/// `prod.keys`, and a 3DS title is always decrypted with the keys compiled into the engine.
+fn builtin_3ds_keys() -> Result<translator3ds::cia3ds::KeyBag> {
+    translator3ds::cia3ds::KeyBag::builtin()
+        .map_err(|e| anyhow!("the built-in 3DS keys could not be read: {e}"))
+}
+
+/// `NXRS_3DS_SEEDDB`, else the launcher data folder's `keys\seeddb.bin` (honouring
+/// `NXRS_DATA_DIR`, `card3ds::seeddb`); absent is fine. A seed is per-title data, not a key, and
+/// never replaces the built-in key set.
+fn three_ds_seeddb() -> Result<Option<translator3ds::cia3ds::seeddb::SeedDb>> {
+    crate::card3ds::seeddb()
+}
+
+/// the data file the 3DS runtime's interpreter writes its interpreted addresses to (3DS-W2);
+/// this build reads them back as function starts when a previous run left them
+const HINTS_FILE: &str = "discovered.tsv";
+
+/// `nxrs-build build <game>.3ds|.cia|.cxi`: open, translate (exe + CRO programs as C), stage the
+/// data folder (programs, romfs/, control.smdh, romfs.source), then (without `--no-build`) compile
+/// the C at the 3DS flags and link `<name>_code.dll` with nxfront3ds.lib and the loader
+/// `<name>.exe` (3DS-RUN).
+fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
+    let mut timings = vec![];
+    if a.web {
+        bail!(
+            "the 3DS web lane is a later wave (3DS-W7): build this title with --no-build for now"
+        );
+    }
+    if a.interp_only {
+        bail!("--interp-only is the Switch interpreter's diagnostic; the 3DS one is a later wave (3DS-W2)");
+    }
+    if matches!(a.update, UpdateChoice::Package(_)) {
+        bail!("update CIAs are a later wave for 3DS titles: build the game alone for now");
+    }
+    if a.chunk.is_some() {
+        out.say("nxrs-build: ignored (--chunk: the 3DS translator sizes its chunks itself)");
+    }
+    out.say("nxrs - use your own copy of the game. No games included; Switch titles need your own prod.keys. Encrypted 3DS dumps are read with the built-in keys.");
+    if let Some(i) = &a.ignored {
+        out.say(i);
+    }
+    out.progress("open", 0, 0);
+    let keys = builtin_3ds_keys()?;
+    let seeddb = three_ds_seeddb()?;
+    let game = translator3ds::title::open_with_seeddb(&a.input, &keys, seeddb.as_ref())
+        .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+    if game.title.is_encrypted() {
+        out.say("3DS keys: builtin");
+    }
+    let mods = translator3ds::Mods::default();
+    // module lines: the exe and every CRO the RomFS carries, where each runs and how big it is
+    let programs = translator3ds::programs(&game.title, mods)
+        .map_err(|e| anyhow!("Cannot read the game's code: {e}"))?;
+    for (name, program) in &programs {
+        out.say(&format!(
+            "  {:<10} {:08X}  code {:.1} MB",
+            name,
+            program.text.base,
+            program.text.bytes.len() as f64 / 1048576.0
+        ));
+    }
+    let title = a.name.clone().unwrap_or_else(|| source_name(&a.input));
+    let name = output_name(&title);
+    let outdir = std::path::absolute(
+        a.outdir
+            .clone()
+            .unwrap_or_else(|| default_outdir(&a.input, &name)),
+    )?;
+    std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
+    let base = outdir.join(&name);
+    let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
+    let data = with("_data");
+    let (gen, obj) = (with("_build").join("gen"), with("_build").join("obj"));
+    std::fs::create_dir_all(&obj)?;
+    // the code a previous run's interpreter had to reach starts new functions (3DS-W2 writes the file)
+    let hints = translator3ds::hints::read_hints(
+        &std::fs::read_to_string(data.join(HINTS_FILE)).unwrap_or_default(),
+    );
+    // the gen key: the programs' bytes and the options; an unchanged title is not translated again
+    let mut key = Sha256::new();
+    for (name, program) in &programs {
+        key.update(name.as_bytes());
+        key.update(&program.text.bytes);
+    }
+    key.update(format!("|hints:{hints:?}"));
+    // and the generator's C layout, so a translator that writes other C does not reuse the last one's
+    key.update(format!("|layout:{}", translator3ds::codegen::LAYOUT));
+    let key = format!("{:x}", key.finalize());
+    let stamp = gen.join("nxrs.gen.key");
+    let reuse = std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
+        && gen.join("recomp.h").is_file();
+    let t = Instant::now();
+    out.say("Analyzing the code...");
+    out.progress("analyze", 0, 0);
+    let functions = std::sync::atomic::AtomicUsize::new(0);
+    let chunks;
+    if reuse {
+        chunks = std::fs::read_dir(&gen)?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".c"))
+            .count();
+    } else {
+        let _ = std::fs::remove_file(&stamp);
+        let t_gen = Instant::now();
+        let generated = translator3ds::gen::generate(
+            &game.title,
+            mods,
+            translator3ds::gen::GenOptions3ds {
+                dir: &gen,
+                overrides: None,
+                hints,
+            },
+            &|event| match event {
+                translator3ds::gen::Event::Generated { functions: fns, .. } => {
+                    functions.store(fns, std::sync::atomic::Ordering::Relaxed);
+                }
+                translator3ds::gen::Event::Note(line) => out.say(&format!("  {line}")),
+            },
+        )
+        .map_err(|e| anyhow!("Cannot translate the game: {e}"))?;
+        chunks = generated
+            .sources
+            .iter()
+            .filter(|name| name.ends_with(".c"))
+            .count();
+        let bytes = generated
+            .sources
+            .iter()
+            .filter_map(|name| std::fs::metadata(gen.join(name)).ok())
+            .map(|m| m.len())
+            .sum::<u64>();
+        out.say("Translating ARM11/Thumb to C...");
+        out.say(&format!(
+            "  C generated: {chunks}/{chunks} chunks ({:.0}s)",
+            t_gen.elapsed().as_secs_f64()
+        ));
+        out.progress("translate", chunks, chunks);
+        out.say(&format!(
+            "C code: {} files, {:.1} MB, {} functions",
+            generated.sources.len(),
+            bytes as f64 / 1e6,
+            functions.load(std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&stamp, &key)?;
+    }
+    if reuse {
+        out.say("Translating ARM11/Thumb to C...");
+        out.say(&format!(
+            "  C generated: {chunks}/{chunks} chunks (unchanged since the last build)"
+        ));
+        out.progress("translate", chunks, chunks);
+    }
+    timings.push(("translate", t.elapsed().as_secs_f64()));
+
+    // ---- data folder (the RomFS is written into it: @progress in MB, a RomFS: line every few seconds)
+    let t = Instant::now();
+    out.progress("data", 0, 0);
+    let said_at = std::cell::Cell::new(Instant::now());
+    let progress = |done: u64, total: u64| {
+        let mb = |b: u64| (b >> 20) as usize;
+        out.progress("data", mb(done), mb(total));
+        if said_at.get().elapsed().as_secs() >= 5 && done < total {
+            out.say(&format!("RomFS: {} of {} MB written", mb(done), mb(total)));
+            said_at.set(Instant::now());
+        }
+    };
+    game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
+    let ini = with(".ini");
+    if !ini.exists() {
+        std::fs::write(&ini, ini_text(&name))?;
+    }
+    timings.push(("data", t.elapsed().as_secs_f64()));
+    out.progress("data", 1, 1);
+    if a.no_build {
+        return Ok(Built {
+            exe: with(".exe"),
+            data,
+            timings,
+        });
+    }
+    // ---- compile and link (docs/36 §7): the generated C at the 3DS flag set, one object per file kept under its
+    // content key, then `<name>_code.dll` = the objects + the 3DS engine (nxfront3ds.lib) + nxrs_game_main, and the
+    // same loader `<name>.exe` the Switch games have
+    let clang = cc::find_clang(a.cc.as_deref())?;
+    let engine = cc::find_engine3ds(clang.gnu)?;
+    let (exe, dll) = (with(".exe"), with(&format!("_code.{}", dll_ext())));
+    let t = Instant::now();
+    let units = units3ds(&clang, &gen, &obj)?;
+    out.say(&format!(
+        "Compiling with {} {} ({}, {} at a time)...",
+        clang.path.file_name().unwrap().to_string_lossy(),
+        clang.version.trim_start_matches("clang version "),
+        cc::GEN3DS_FLAGS[..3].join(" "),
+        a.jobs.max(1)
+    ));
+    let total = units.len();
+    let rep = cc::compile(&clang, &units, &with("_build"), a.jobs.max(1), &|line: &str| {
+        out.say(line);
+        if let Some((d, n)) = line
+            .trim()
+            .strip_prefix("compiled ")
+            .and_then(|r| r.split_once(' '))
+            .and_then(|(dn, _)| dn.split_once('/'))
+        {
+            out.progress("compile", d.parse().unwrap_or(0), n.parse().unwrap_or(total));
+        }
+    })?;
+    cc::remove_stale_objects(&obj, &units);
+    out.say(&format!(
+        "  compile: {} of {} units compiled, the rest reused ({:.1}s)",
+        rep.compiled, rep.units, rep.seconds
+    ));
+    timings.push(("compile", t.elapsed().as_secs_f64()));
+    let t = Instant::now();
+    out.say(&format!("Linking {} ...", dll.file_name().unwrap().to_string_lossy()));
+    out.progress("link", 0, 0);
+    out.say(&format!(
+        "  with {} (nxfront3ds_main)",
+        engine.lib.file_name().unwrap().to_string_lossy()
+    ));
+    let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
+    cc::link_dll(&clang, &objs, &engine, &obj, &dll)?;
+    cc::link_exe(&clang, &obj, &exe)?;
+    out.progress("link", 1, 1);
+    timings.push(("link", t.elapsed().as_secs_f64()));
+    out.say(&format!("Built {}", exe.display()));
+    Ok(Built { exe, data, timings })
+}
+
+/// the code library's extension on this host
+fn dll_ext() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "so"
+    } else {
+        "dll"
+    }
+}
+
+/// The compile units of a generated 3DS tree: every `.c` translator3ds wrote under `gen` (each keyed by the
+/// headers it includes) and the entry file `nxrs_main3ds.c`, each into `obj` at the 3DS flags.
+fn units3ds(clang: &cc::Clang, gen: &Path, obj: &Path) -> Result<Vec<cc::Unit>> {
+    let mut sources: Vec<PathBuf> = vec![];
+    for e in std::fs::read_dir(gen).with_context(|| format!("{}", gen.display()))?.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) == Some("c") {
+            sources.push(p);
+        }
+    }
+    sources.sort();
+    let main = obj.join("nxrs_main3ds.c");
+    crate::write_if_changed(&main, cc::main3ds_c(cfg!(windows)).as_bytes())?;
+    sources.push(main);
+    let flags: Vec<String> = clang
+        .gen3ds_flags()
+        .into_iter()
+        .chain([format!("-I{}", gen.display())])
+        .collect();
+    // each object is keyed by the generated headers its own file reaches (3DS-MOON2, C-18): a code file
+    // includes recomp.h only, so a function a hints build adds (a new prototype in functions.h) no longer
+    // misses every object; entries.c and the overrides, which include the function headers, still see it
+    let mut keys: std::collections::HashMap<Vec<PathBuf>, String> = Default::default();
+    let mut units = vec![];
+    for src in sources {
+        let reached = included_headers(&src, gen);
+        let key = match keys.get(&reached) {
+            Some(key) => key.clone(),
+            None => {
+                let key = cc::headers_key(clang, &reached)?;
+                keys.insert(reached, key.clone());
+                key
+            }
+        };
+        units.push(cc::Unit {
+            obj: obj.join(src.file_name().unwrap()).with_extension("o"),
+            src,
+            flags: flags.clone(),
+            headers: key,
+        });
+    }
+    Ok(units)
+}
+
+/// the generated headers a C file reaches through its `#include "..."` lines (and theirs), sorted; quoted
+/// includes resolve against the file's own folder, then `gen` (the -I the units compile with)
+fn included_headers(src: &Path, gen: &Path) -> Vec<PathBuf> {
+    let mut found: std::collections::BTreeSet<PathBuf> = Default::default();
+    let mut pending = vec![src.to_path_buf()];
+    while let Some(file) = pending.pop() {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for line in text.lines().map(str::trim_start).filter(|l| l.starts_with("#include")) {
+            let Some(name) = line.split('"').nth(1) else { continue };
+            let near = file.parent().map(|d| d.join(name));
+            let Some(path) = near.filter(|p| p.is_file()).or_else(|| Some(gen.join(name)).filter(|p| p.is_file()))
+            else {
+                continue;
+            };
+            if found.insert(path.clone()) {
+                pending.push(path);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
 pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     let t_all = Instant::now();
     let mut timings = vec![];
     if !a.input.exists() {
         bail!("Cannot load the game: {} does not exist", a.input.display());
+    }
+    // the container family first: a 3DS dump (.3ds cart image, .cia or .cxi/.app) never enters the
+    // Switch flow below (its package reader would refuse it)
+    if is_3ds(&a.input)? {
+        return build_3ds(a, out);
     }
     // the compiler and the runtime are checked first, not after minutes of translation
     let clang = if a.no_build {
@@ -810,7 +1753,7 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     } else {
         Some(cc::find_clang(a.cc.as_deref())?)
     };
-    out.say("nxrs - use your own copy of the game. No games or keys included.");
+    out.say("nxrs - use your own copy of the game. No games included; Switch titles need your own prod.keys. Encrypted 3DS dumps are read with the built-in keys.");
     if let Some(i) = &a.ignored {
         out.say(i);
     }
@@ -828,6 +1771,24 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
             "Cannot load the game: {} has no ExeFS modules",
             a.input.display()
         );
+    }
+    if game
+        .exefs
+        .files
+        .get("main.npdm")
+        .and_then(|n| npdm_is_32bit(n))
+        == Some(true)
+    {
+        // the web build and the interpreter diagnostic have no 32-bit form yet (the A32 host is native, and there is
+        // no A32 interpreter)
+        if a.web || a.interp_only {
+            bail!(
+                "Cannot build {} for {}: it is a 32-bit (AArch32) program, which nxrs builds natively only",
+                a.input.display(),
+                if a.web { "the web" } else { "--interp-only" }
+            );
+        }
+        return build_a32(a, out, &game, clang.as_ref(), t_all);
     }
     // a title on Nintendo's SDK runs on the whole engine; homebrew brings its own and gets the runtime alone
     let engine = match &clang {
@@ -1393,6 +2354,177 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
 mod tests {
     use super::*;
 
+    /// The `.c`/`.h` files of a gen folder as a multiset of content hashes (hash -> count): file names follow
+    /// function content (3DS-MOON2), so two generates are compared as sets, not file by file.
+    fn content_hashes(dir: &Path) -> std::collections::BTreeMap<String, usize> {
+        let mut set = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file() && (name.ends_with(".c") || name.ends_with(".h")) {
+                let hash = format!("{:x}", Sha256::digest(std::fs::read(entry.path()).unwrap()));
+                *set.entry(hash).or_insert(0) += 1;
+            }
+        }
+        set
+    }
+
+    fn set_digest(set: &std::collections::BTreeMap<String, usize>) -> String {
+        let mut h = Sha256::new();
+        for (hash, n) in set {
+            h.update(format!("{hash} {n}\n"));
+        }
+        format!("{:x}", h.finalize())
+    }
+
+    /// A32-W5 (opt-in: it needs clang and the release `nxos-boot32` beside the test binary's target folder): the
+    /// host's fixture (`a32fixture.c`) is compiled for ARM, translated, compiled into fixture.dll and booted headless;
+    /// every check it makes passes (GetInfo, SetHeapSize, QueryMemory, TLS, the counter, CreateThread/StartThread,
+    /// ArbitrateLock/Unlock under contention, the condition variable, WaitForAddress/SignalToAddress and its
+    /// timeout, events, WaitSynchronization on a thread's end, the exclusive monitor) and nn::init::Start returns 0.
+    /// `cargo build --release -p os --bin nxos-boot32; cargo test --release -p nxrs-cli a32_fixture -- --ignored`
+    #[test]
+    #[ignore]
+    fn a32_fixture_boots_and_passes_every_check() {
+        // target\release: the boot tool is there, the fixture goes beside it
+        let release = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_path_buf();
+        let dir = release.join("a32-fixture");
+        a32_fixture(&dir, None, 4).expect("the fixture builds");
+        let exe = release.join("nxos-boot32.exe");
+        let out = std::process::Command::new(&exe).arg(&dir).args(["--seconds", "30"]).output().expect("nxos-boot32 runs");
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        let trace = std::fs::read_to_string(dir.join("trace.log")).unwrap_or_default();
+        assert!(log.contains("main thread: nn::init::Start returned r0 0x0"), "{log}");
+        assert!(trace.contains("fixture: all checks passed"), "{trace}");
+        assert!(!trace.contains("FAIL") && !trace.contains("UNKNOWN"), "{trace}");
+        // the os layer's host functions through their AAPCS32 adapters (A32-W7)
+        for c in ["host-size_t-out", "host-hidden-result", "host-pointer-out", "host-float-result", "host-calendar"] {
+            assert!(trace.contains(&format!("check {c} ok")), "{c}: {trace}");
+        }
+        for svc in ["0x1a ArbitrateLock", "0x1b ArbitrateUnlock", "0x1c WaitProcessWideKeyAtomic", "0x34 WaitForAddress"] {
+            assert!(log.contains(svc), "{svc} ran: {log}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A32-W1 (opt-in, heavy): the 3DS titles' generated C is unchanged. For each library title named in
+    /// `NXRS_3DS_GEN_TITLES` (`|`-separated; default Sonic Generations and Pokemon Moon), regenerate it from its
+    /// `builtSource` with the hints its data folder holds, into `NXRS_3DS_GEN_CHECK\<outputName>\gen`, and compare
+    /// the whole set of files with the library build folder's `gen` (read only) and, with `NXRS_3DS_GEN_REFERENCE`,
+    /// with an earlier run's folder. `cargo test --release -p nxrs-cli real_3ds -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_3ds_generated_c_matches_the_library() {
+        let Some(out) = std::env::var_os("NXRS_3DS_GEN_CHECK").map(PathBuf::from) else {
+            eprintln!("skipped: set NXRS_3DS_GEN_CHECK to a scratch folder");
+            return;
+        };
+        let data_dir = std::env::var_os("NXRS_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("nxrs"));
+        let library: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("library.json")).unwrap(),
+        )
+        .unwrap();
+        let reference = std::env::var_os("NXRS_3DS_GEN_REFERENCE").map(PathBuf::from);
+        let titles = std::env::var("NXRS_3DS_GEN_TITLES")
+            .unwrap_or_else(|_| "Sonic Generations (USA) Decrypted|Pokémon Moon".into());
+        let keys = builtin_3ds_keys().unwrap();
+        let seeddb = three_ds_seeddb().unwrap();
+        let mut failed = vec![];
+        for wanted in titles.split('|') {
+            let game = library["games"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["title"].as_str() == Some(wanted))
+                .unwrap_or_else(|| panic!("{wanted}: not in the library"));
+            let text = |key: &str| game[key].as_str().unwrap_or_default().to_owned();
+            let (build_dir, name) = (PathBuf::from(text("buildDir")), text("outputName"));
+            let source = Some(text("builtSource"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| text("source"));
+            let library_gen = build_dir.join(format!("{name}_build")).join("gen");
+            let hints = translator3ds::hints::read_hints(
+                &std::fs::read_to_string(build_dir.join(format!("{name}_data")).join(HINTS_FILE))
+                    .unwrap_or_default(),
+            );
+            let opened =
+                translator3ds::title::open_with_seeddb(Path::new(&source), &keys, seeddb.as_ref())
+                    .unwrap();
+            let gen = out.join(&name).join("gen");
+            std::fs::create_dir_all(&gen).unwrap();
+            let t = Instant::now();
+            translator3ds::gen::generate(
+                &opened.title,
+                translator3ds::Mods::default(),
+                translator3ds::gen::GenOptions3ds {
+                    dir: &gen,
+                    overrides: None,
+                    hints,
+                },
+                &|_| {},
+            )
+            .unwrap();
+            let ours = content_hashes(&gen);
+            let count = |s: &std::collections::BTreeMap<String, usize>| s.values().sum::<usize>();
+            println!(
+                "{wanted}: generated {} files in {:.0}s, set {}",
+                count(&ours),
+                t.elapsed().as_secs_f64(),
+                set_digest(&ours)
+            );
+            let mut against = vec![("library", library_gen)];
+            if let Some(r) = &reference {
+                against.push(("reference", r.join(&name).join("gen")));
+            }
+            for (what, dir) in against {
+                let theirs = content_hashes(&dir);
+                let only = |a: &std::collections::BTreeMap<String, usize>,
+                            b: &std::collections::BTreeMap<String, usize>| {
+                    a.iter()
+                        .map(|(h, n)| n.saturating_sub(*b.get(h).unwrap_or(&0)))
+                        .sum::<usize>()
+                };
+                let same = ours == theirs;
+                println!(
+                    "  vs {what} {} ({} files, set {}): {} (only ours {}, only theirs {})",
+                    dir.display(),
+                    count(&theirs),
+                    set_digest(&theirs),
+                    if same { "IDENTICAL" } else { "DIFFERENT" },
+                    only(&ours, &theirs),
+                    only(&theirs, &ours)
+                );
+                if !same {
+                    failed.push(format!("{wanted} vs {what}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "generated C differs: {failed:?}");
+    }
+
+    /// C-18: a 3DS code file's object key follows the headers it includes, not every generated header
+    #[test]
+    fn a_3ds_code_file_reaches_only_its_own_headers() {
+        let gen = std::env::temp_dir().join(format!("nxrs-3ds-includes-{}", std::process::id()));
+        std::fs::create_dir_all(&gen).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(gen.join(name), text).unwrap();
+        write("recomp.h", "/* abi */\n");
+        write("functions.h", "uint32_t f_00100000(Context *ctx);\n");
+        write("overrides.h", "#include \"recomp.h\"\n#include \"functions.h\"\n");
+        write("code_00100000.c", "#include \"recomp.h\"\n\nuint32_t f_00100000(Context *ctx);\n");
+        write("natives.c", "#include \"overrides.h\"\n");
+        let names = |src: &str| -> Vec<String> {
+            included_headers(&gen.join(src), &gen)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names("code_00100000.c"), ["recomp.h"]);
+        assert_eq!(names("natives.c"), ["functions.h", "overrides.h", "recomp.h"]);
+        std::fs::remove_dir_all(&gen).unwrap();
+    }
+
     #[test]
     fn output_names_are_ascii() {
         assert_eq!(
@@ -1416,6 +2548,60 @@ mod tests {
         n[0x20..0x30].fill(0);
         n[0x20..0x24].copy_from_slice(b"Game");
         assert_eq!(npdm_name(&n).as_deref(), Some("Game"));
+    }
+
+    /// META +0xC: NSMBU Deluxe and MK8D 1.0 have 0x4 (32-bit address space, A32 code), MK8D's update 0x7
+    #[test]
+    fn npdm_says_a_32bit_program() {
+        let mut n = vec![0u8; 0x80];
+        n[..4].copy_from_slice(b"META");
+        n[0xC] = 0x4;
+        assert_eq!(npdm_is_32bit(&n), Some(true));
+        n[0xC] = 0x7;
+        assert_eq!(npdm_is_32bit(&n), Some(false));
+        assert_eq!(npdm_is_32bit(b"META"), None);
+        assert_eq!(npdm_is_32bit(&[0u8; 0x80]), None);
+    }
+
+    /// the 3DS family is detected by magic before the Switch package reader sees the bytes, and
+    /// every Switch shape stays out of it
+    #[test]
+    fn the_3ds_family_is_detected_by_magic() {
+        let mk = |name: &str, bytes: &[u8]| {
+            let p = std::env::temp_dir().join(format!("nxrs-build-{name}-{}", std::process::id()));
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        for (name, bytes) in [
+            ("cart", {
+                let mut b = vec![0u8; 0x600];
+                b[0x100..0x104].copy_from_slice(b"NCSD");
+                b
+            }),
+            ("cxi", {
+                let mut b = vec![0u8; 0x600];
+                b[0x100..0x104].copy_from_slice(b"NCCH");
+                b
+            }),
+            ("cia", {
+                let mut b = vec![0u8; 0x2020];
+                b[..4].copy_from_slice(&0x2020u32.to_le_bytes());
+                b
+            }),
+        ] {
+            let p = mk(name, &bytes);
+            assert!(is_3ds(&p).unwrap(), "{name}");
+            std::fs::remove_file(&p).unwrap();
+        }
+        for (name, bytes) in [
+            ("nsp", b"PFS0fixture".to_vec()),
+            ("nup", b"NUP\x01fixture".to_vec()),
+            ("empty", Vec::new()),
+        ] {
+            let p = mk(name, &bytes);
+            assert!(!is_3ds(&p).unwrap(), "{name}");
+            std::fs::remove_file(&p).unwrap();
+        }
     }
 
     #[test]

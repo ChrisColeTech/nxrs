@@ -149,6 +149,22 @@ pub fn holds_any(a: u64, n: u64) -> bool {
     }
 }
 
+/// The pages of [lo, hi) held on the device or being brought back (their protection is this module's), ascending.
+pub fn held_in(lo: u64, hi: u64) -> Vec<u64> {
+    let g = ST.lock().unwrap();
+    let Some(st) = g.as_ref() else { return vec![] };
+    let mut v: Vec<u64> = st
+        .lazy
+        .keys()
+        .chain(st.returning.iter())
+        .copied()
+        .filter(|&p| p >= lo && p < hi)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Pages now held on the device only.
 pub fn pages() -> usize {
     ST.lock()
@@ -457,8 +473,12 @@ pub fn bring_back(p: u64) -> bool {
         }
         let Some(l) = st.lazy.remove(&p) else {
             // not ours: or one that came back between the fault and this lookup (accessible again: retry); a page of a
-            // sealed pool is readable but read-only, its store is the seal handler's (retried here it faulted for ever)
-            return st.hist.contains_key(&p) && accessible(p) && !super::seal::holds(p);
+            // sealed pool is readable but read-only, its store is the seal handler's (retried here it faulted for ever).
+            // The seal's registry is asked without this lock: `seal::close_quiet` asks this module under the registry's
+            // (WB-CHUNKS), so the two are only ever taken in that order
+            let known = st.hist.contains_key(&p);
+            drop(g);
+            return known && accessible(p) && !super::seal::holds(p);
         };
         st.returning.insert(p);
         let h = st.hist.entry(p).or_default();

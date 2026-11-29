@@ -1,5 +1,7 @@
 # Handoff — 2026-11-25 (lead session -> next session)
 
+> **3DS and web tracks:** see `docs/HANDOFF-3DS-WEB.md` (2026-11-28). This file covers the Switch work.
+
 Read this, then `AGENTS.md`, `docs/31-DELEGATION-PROTOCOL.md` (binding) and the **current** section of
 `docs/32-REMAINING-WORK-PLAN.md` (the to-do list). Older sections of 32/33/34 and `docs/waves/*` are history.
 
@@ -10,7 +12,7 @@ Read this, then `AGENTS.md`, `docs/31-DELEGATION-PROTOCOL.md` (binding) and the 
   launcher clippy fixes the lead session is finishing (`src/launcher/src/ui/chrome/caption.rs`,
   `src/launcher/src/model/model_tests.rs`).
 - The owner has asked for commits throughout: commit accepted work with clear messages and push to `origin main`
-  (`git push origin gameplay-harness:main`). Commit footer: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+  (`git push origin gameplay-harness:main`). **Commit trailer rules:** use the correct attribution line (the one the owner names); never copy a model or tool footer from an older document or another session. Before merging, check the commits carry that line (`git log --format=%(trailers:key=Co-Authored-By)`); if you are not sure what the correct line is, remove the incorrect trailer from the commit instead of guessing.
 - `dist/nxrs` = the HEAD engine + launcher (contract 2). Build: `pwsh -NoProfile -File scripts/build/build.ps1
   -SkipGnu -KeepCache` (~4 min). Rebuild a title after an engine change:
   `dist\nxrs\nxrs.exe --select-title "<library title>" --build` (relinks in ~30-60 s).

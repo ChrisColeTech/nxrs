@@ -23,6 +23,7 @@ pub mod piped_run;
 pub mod platform;
 pub mod run;
 pub mod shell_open;
+pub mod source_card;
 pub mod sources;
 pub mod startup_log;
 pub mod toolchain;
@@ -42,5 +43,9 @@ mod ini_tests;
 mod library_tests;
 #[cfg(test)]
 mod services_tests;
+#[cfg(test)]
+mod smdh_tests;
+#[cfg(test)]
+mod sources3ds_tests;
 #[cfg(test)]
 mod sources_tests;

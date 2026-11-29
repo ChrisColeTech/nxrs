@@ -4,6 +4,8 @@
 pub const POLL_MS: u64 = 2500;
 /// `nxrs-build contract` may take this long.
 pub const CONTRACT_MS: u64 = 10_000;
+/// `nxrs-build smdh` (a 3DS source's card at import) may take this long.
+pub const SMDH_MS: u64 = 20_000;
 /// `nxrs-build doctor` may take this long.
 pub const DOCTOR_MS: u64 = 60_000;
 /// Linux: SIGKILL follows SIGTERM after this.

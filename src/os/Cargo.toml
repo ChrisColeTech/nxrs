@@ -35,6 +35,11 @@ serde_json = "1"
 name = "nxinput"
 path = "src/bin/nxinput.rs"
 
+# the headless boot of a 32-bit program (A32-W5): a developer tool
+[[bin]]
+name = "nxos-boot32"
+path = "src/bin/boot32.rs"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

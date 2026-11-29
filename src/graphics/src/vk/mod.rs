@@ -14,6 +14,7 @@
 //! | `present` | the host window's swap chain and the pacing log |
 
 pub mod capture;
+pub mod census;
 pub mod counters;
 pub mod defer;
 pub mod device;
@@ -21,7 +22,9 @@ pub mod exec;
 pub mod framegen;
 pub mod gate;
 pub mod gmem;
+pub mod hotcopy;
 pub mod image;
+pub mod indlog;
 pub mod layout;
 pub mod lazy;
 pub mod live;
@@ -46,9 +49,13 @@ pub mod sparse;
 pub mod spvfix;
 pub mod storemu;
 pub mod tables;
+pub mod texahead;
 pub mod upscale;
 pub mod upskip;
 pub mod uptrace;
+pub mod viewfast;
+pub mod vmstacks;
+pub mod wbdiff;
 pub mod xfb;
 
 use ash::vk;
@@ -115,6 +122,8 @@ impl Gpu {
     }
 
     fn create() -> Result<Gpu, String> {
+        // (diagnostic, NXGFX_MEM_STACKS=1) before the device: the driver's own commits keep their stacks
+        vmstacks::install();
         let d = device::Device::new()?;
         let alloc = Allocator::new(&AllocatorCreateDesc {
             instance: d.instance.clone(),
@@ -122,7 +131,7 @@ impl Gpu {
             physical_device: d.pdev,
             debug_settings: Default::default(),
             buffer_device_address: d.caps.bda,
-            allocation_sizes: Default::default(),
+            allocation_sizes: gpu_allocator::AllocationSizes::new(device_block_mb() << 20, 64 << 20),
         })
         .map_err(|e| format!("allocator: {e}"))?;
         let layout = layout::Layout::new(&d)?;
@@ -224,6 +233,7 @@ impl Gpu {
             .unwrap_or(core::ptr::null_mut());
         if !ptr.is_null() {
             HOST_LIVE.fetch_add(a.size(), std::sync::atomic::Ordering::Relaxed);
+            census::note_block(ptr, a.offset());
         }
         let addr = if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
             unsafe {
@@ -248,8 +258,9 @@ impl Gpu {
         lost::ring::note_free(1, b.addr, b.size, vk::Handle::as_raw(b.buf), self.q.last_fence());
         unsafe { self.dev().destroy_buffer(b.buf, None) };
         if let Some(a) = b.alloc {
-            if a.mapped_ptr().is_some() {
+            if let Some(p) = a.mapped_ptr() {
                 HOST_LIVE.fetch_sub(a.size(), std::sync::atomic::Ordering::Relaxed);
+                census::drop_block(p.as_ptr().cast(), a.offset());
             }
             let _ = self.alloc.lock().unwrap().free(a);
         }
@@ -264,6 +275,18 @@ impl Gpu {
     pub fn timestamp_period(&self) -> f32 {
         self.d.caps.timestamp_period
     }
+}
+
+/// The allocator's device-local block size in MB: `NXGFX_VK_BLOCK_MB` (4-256, default 256, the allocator's own).
+/// MEM3 had set 64 (smaller blocks waste less when scenes free textures among each other's), but a burst of new
+/// textures then made four times the device allocations: OoT `oot-saved` 47.2 / 13.9 FPS against 59.3 / 54.5 at 256,
+/// with steady memory unchanged (22.8 vs 22.7 GB; MEM3's saving came from the shared spares), lead 2026-11-29.
+fn device_block_mb() -> u64 {
+    std::env::var("NXGFX_VK_BLOCK_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(256)
+        .clamp(4, 256)
 }
 
 /// Bytes of host-visible (system) memory this layer's buffers hold, and allocations refused over the cap.

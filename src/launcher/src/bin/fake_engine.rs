@@ -1,8 +1,7 @@
-//! Answers like nxrs-build (launcher contract v2) for the process and command-line tests, as the Qt
-//! test binary's `main()` did: `contract`, `doctor` (one failing check), `update-info` (every package
-//! but "other game" is update 1.1.1), `dlc sync` (every package but "refused" gets a manifest line),
-//! `build` (progress lines, then the build's files), `shader-xlate`, `pad-bridge`. `FAKE_LINES`,
-//! `FAKE_SLEEP_MS`, `FAKE_FAIL` and `FAKE_CHILD` shape a build for the streaming and cancel tests.
+//! Answers like nxrs-build (contract v2) for the process and CLI tests, as the Qt test binary did:
+//! `contract`, `doctor` (one check fails), `update-info` (all but "other game" are 1.1.1), `dlc
+//! sync` (all but "refused" listed), `build`, `shader-xlate`, `pad-bridge`, `smdh` (card.rs).
+//! `FAKE_LINES`, `FAKE_SLEEP_MS`, `FAKE_FAIL`, `FAKE_CHILD` shape a build (stream, cancel tests).
 
 use std::io::Write;
 use std::path::Path;
@@ -171,6 +170,8 @@ fn shader_xlate(args: &[String]) -> i32 {
     if made { 0 } else { 1 }
 }
 
+#[path = "fake_engine/card.rs"]
+mod card;
 #[path = "fake_engine/running.rs"]
 mod running;
 
@@ -186,6 +187,7 @@ fn main() {
         Some("dlc") if args.get(1).is_some_and(|a| a == "sync") => dlc_sync(&args),
         Some("build") => build(&args),
         Some("shader-xlate") => shader_xlate(&args),
+        Some("smdh") => card::smdh(&args),
         Some("pad-bridge") => running::pad_bridge(),
         Some("sleep") => running::sleep(),
         _ => 2,

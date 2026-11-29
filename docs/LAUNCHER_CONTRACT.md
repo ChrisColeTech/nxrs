@@ -122,10 +122,29 @@ The program is nxrs-build itself; working directory: its folder; stdout and stde
 | What | Arguments (`nxrsBuildArguments`, `nxrsUpdateInfoArguments`, `nxrsDlcSyncArguments`) |
 |---|---|
 | Build | `build <source> --outdir <buildDir> -o <outputName> --jobs <n> --machine [--no-update \| --update <pkg>] [--keys <prod.keys>]` |
+
+**3DS inputs** (3DS-W1, decrypt CIA-W3): `<source>` also accepts a 3DS dump — `.3ds` (NCSD at 0x100),
+`.cia` (0x2020 at 0; the game's executable is content index 0), `.cxi`/`.app` (NCCH at 0) — decrypted
+or encrypted. Translated and staged with `--no-build`: `<buildDir>\<name>_data\` gets `exefs\`
+(`code` — the decompressed `.code` — and `exheader.bin`), `romfs\` (extracted), `control.smdh` (the
+ExeFS `.icon`: SMDH icons + titles; the launcher decodes the 48x48 icon for the card) and
+`romfs.source` (line 1 the dump, `marker romfs.ds`, then the `extracted` / `stamp` rows as for Switch;
+an encrypted dump adds a `keys` row). Decrypted dumps need no keys; an encrypted dump is decrypted by the
+engine with the built-in retail 3DS key set. There is no key-file override: `--keys` remains the Switch
+`prod.keys` and is never read as a 3DS key source. A seed-crypto title reads a per-title seed from
+`NXRS_3DS_SEEDDB` (else `<data>\keys\seeddb.bin`, `<data>` being `NXRS_DATA_DIR` when set, else
+`%LOCALAPPDATA%\nxrs`; the file is the standard `seeddb.bin`: a 0x10-byte header, 0x20-byte records);
+seeds are not keys and do not replace the built-in set.
+A dump the built-in set cannot open is refused by name (`the built-in 3DS key set cannot decrypt this
+title (... SHA-256 mismatch)`). Without `--no-build` the build compiles the C and links `<name>_code.dll`
+with `nxfront3ds.lib` (the 3DS engine, beside nxrs-build or `NXRS_ENGINE3DS_LIB`) and the same loader
+`<name>.exe` (3DS-RUN), with the Switch build's `Compiling` / `compiled n/m` / `Linking` lines and
+`@progress compile` / `link` stages. Play runs `<name>.exe` exactly as for a Switch title.
 | Build > Web | the same with `--outdir <webDir>`, then `--shaders-from <buildDir>\<name>_data` (when the game has a build folder) and `--target web` last (`model::args::build_web`); below |
 | Update probe | `update-info --game <source> [--keys <prod.keys>] <pkg>...` |
 | DLC | `dlc sync --datadir <buildDir>\<name>_data [--keys <prod.keys>] [<pkg>...]` (Play, Install DLC, Remove, after a build) |
 | Version | `contract` |
+| 3DS card (Add game, 3DS-CIAFIX) | `smdh <source> --out <file>`: the dump's SMDH (ExeFS `icon`: icons + titles), read through the same open as a build (an encrypted dump decrypted with the built-in keys); prints `SMDH\t<file>`, exit 1 with the reason on stderr when the dump cannot be opened or has no icon. The launcher runs it (20 s limit) for a `.3ds/.cia/.cxi/.app` source, writes into `%TEMP%\nxrs-cards\<entry id>.smdh`, takes the English (else first) short title as the entry's title and the SMDH as its cover (copied into the artwork folder when the game is added). An engine without the verb only costs the card. After any build, an entry without a cover takes the data folder's cover (`control.smdh` for 3DS) |
 | Run-time shader (the web server) | `shader-xlate <webDir>\<name>_data\shaders`, the request on stdin, the key on stdout (Web builds, below) |
 | Pad output (the web server) | `pad-bridge`, the page's pad lines on stdin, its log on stdout and stderr (Web builds, below; added 2026-11-27, WEB-PADBRIDGE) |
 

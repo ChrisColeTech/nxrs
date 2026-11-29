@@ -11,11 +11,14 @@
 
 pub mod capture;
 pub mod ctl;
+pub mod ds;
 pub mod help;
 pub mod keys;
 pub mod lsfg;
 pub mod metrics;
 pub mod rec;
+#[cfg(windows)]
+pub mod screen_window;
 #[cfg(windows)]
 pub mod window;
 #[cfg(target_os = "linux")]
@@ -40,6 +43,10 @@ pub fn game() -> &'static Game {
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 pub static FRAME_SKIP: AtomicU32 = AtomicU32::new(0);
+/// A front end whose game draws through another GPU path (the 3DS engine: gpu3ds, its own device, a GDI
+/// present) sets this before `start`: the window then never hands itself to the Switch graphics, which would
+/// bring up that device (on `NXGFX_GPU`) only to sit idle (3DS-RUN's gap). Switch games never set it.
+pub static NO_SWITCH_GRAPHICS: AtomicBool = AtomicBool::new(false);
 
 /// `[front t] ...` on stderr (the run's log).
 pub fn line(msg: &str) {
@@ -225,6 +232,13 @@ pub fn quit(why: &str) -> ! {
                     }
                 }
                 nxos::log::report_gaps("exit");
+                // a 32-bit program: what its boot reached, its threads' stops, SVC and host-call counts
+                if !nxrt::a32::run::host_calls().is_empty() {
+                    let s = nxos::boot32::summary("32-bit program at exit", None, nxos::log::secs());
+                    for l in s.lines() {
+                        nxos::log::line(l);
+                    }
+                }
                 ctl::cleanup();
             },
             EXIT_DRAIN,
@@ -554,6 +568,64 @@ pub unsafe extern "C" fn nxfront_main(
         .collect();
     let ptrs: Vec<*const core::ffi::c_char> = cs.iter().map(|c| c.as_ptr()).collect();
     nxos::boot::nxos_main_with(ptrs.len() as i32, ptrs.as_ptr(), mods, count, None)
+}
+
+/// `int nxfront32_main(int argc, char **argv)`: a 32-bit (AArch32) game's entry (A32-W8). The low 4 GiB the
+/// program lives in are reserved first, before the window and the GPU driver take address space there; then the
+/// front end as for a 64-bit game (ini, window, input, control pipe, metrics, log), then the os layer's 32-bit boot
+/// (`nxos::boot32`) from the data folder: `a32.tsv` and the modules' code libraries, `exefs/`, the RomFS.
+#[no_mangle]
+pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
+    let space = match nxrt::a32::space() {
+        Ok(s) => s,
+        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space (the low 4 GiB): {e}")),
+    };
+    let args: Vec<String> = (0..argc as usize)
+        .map(|i| {
+            std::ffi::CStr::from_ptr(*argv.add(i))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    setup(&args);
+    start();
+    let data = game().data.clone();
+    let layout = nxos::boot32::Layout {
+        table: data.join("a32.tsv"),
+        exefs: data.join("exefs"),
+        save: std::env::var("NXOS_SAVE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| data.join("save")),
+        trace: data.join("trace32.log"),
+        data,
+        graphics: true,
+    };
+    if let Err(e) = nxos::boot32::boot(space, &layout) {
+        nxrt::rt::fatal(&format!("the 32-bit boot: {e}"));
+    }
+    // the main thread's end (nn::init::Start returned, or a stop) in the log, with what the boot reached
+    let _ = std::thread::Builder::new()
+        .name("a32 main".into())
+        .spawn(|| {
+            let t0 = std::time::Instant::now();
+            let why = loop {
+                if let Some(w) = nxrt::a32::run::wait_done(std::time::Duration::from_secs(3600)) {
+                    break w;
+                }
+            };
+            flog!("[RED] the 32-bit main thread ended: {why}");
+            let s = nxos::boot32::summary(
+                "32-bit boot",
+                Some(&why),
+                t0.elapsed().as_secs_f64(),
+            );
+            for l in s.lines() {
+                nxos::log::line(l);
+            }
+        });
+    loop {
+        std::thread::park();
+    }
 }
 
 #[cfg(test)]

@@ -21,6 +21,14 @@ pub mod web;
 #[cfg(all(test, not(target_os = "emscripten")))]
 #[path = "web/seg.rs"]
 mod web_seg;
+/// And its binding rules (WEB-W10e).
+#[cfg(all(test, not(target_os = "emscripten")))]
+#[path = "web/bind.rs"]
+mod web_bind;
+/// And the parallel resolution of a submission's command buffers (WEB-W10f).
+#[cfg(all(test, not(target_os = "emscripten")))]
+#[path = "web/par.rs"]
+mod web_par;
 
 /// Where the game's translated shaders are (`<key>.spv` + `<key>.json`, lane C's output).
 pub fn set_shader_dir(p: std::path::PathBuf) {
@@ -96,21 +104,15 @@ pub use vk::present::{close_window, set_window, set_window_raw};
 #[cfg(target_os = "linux")]
 pub use vk::present::{set_window_unix, WsKind};
 
-/// The graphics layer's control commands (served by the front end's control pipe, `nxconfig::ctl`): `shot [path]`
-/// (a screenshot of the next present), `a2c 0|1` (alpha to coverage live), `pcache` (save the pipeline cache now),
-/// `gfx` (the replay's counters).
+/// The graphics layer's control commands (served by the front end's control pipe, `nxconfig::ctl`): `a2c 0|1` (alpha
+/// to coverage live), `pcache` (save the pipeline cache now), `gfx` (the replay's counters). The game's picture read
+/// back is the front end's `fullres`; `shot` is the front end's window capture. (Graphics registered a `shot` of its
+/// own here, after the front end's, which replaced the window capture with the read-back: every harness `shot window`
+/// was the game's picture, never the window, so the present's resampling (O3) never showed in a run.)
 pub fn register_controls() {
     if std::env::var("NXGFX_A2C").as_deref() == Ok("0") {
         vk::exec::A2C.store(false, std::sync::atomic::Ordering::Relaxed);
     }
-    nxconfig::ctl::register(
-        "shot",
-        "[path]: a screenshot of the next present (PNG; default captures/shot-<n>.png)",
-        |a| {
-            vk::shot::request(a.first().copied().unwrap_or(""));
-            "ok".into()
-        },
-    );
     nxconfig::ctl::register(
         "a2c",
         "0|1: alpha to coverage off / as the game sets it (live)",

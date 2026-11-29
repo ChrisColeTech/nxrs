@@ -208,37 +208,54 @@ pub fn write_record(addr: u64, counter: u64, t: u64) {
 mod tests {
     static T: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// The guest clock of `idle_time_between_a_frames_submissions_is_left_out` (ns), set by the test.
+    static FAKE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn fake_ns() -> u64 {
+        FAKE_NS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Two submissions of one frame with the GPU idle 5 ms between them: a report at the end of the second is 5 ms
     /// earlier than its stamp says (the host's translation between them is not GPU time); a new frame counts again.
+    /// The GPU times and the guest clock at each completion are the test's own (W17: with the wall clock and a 7 ms
+    /// spin, a test thread held off past a 1 ms window on a busy machine failed it).
     #[test]
     fn idle_time_between_a_frames_submissions_is_left_out() {
+        use std::sync::atomic::Ordering::Relaxed;
         let _l = T.lock().unwrap_or_else(|e| e.into_inner());
         if !super::drs() {
             return;
         }
-        let now = || crate::nvn::device::now_ns() + 1_000_000_000;
+        super::TEST_CLOCK.with(|c| c.set(Some(fake_ns)));
+        // no offset carried from another test's submissions
+        super::CLOCK.lock().unwrap().have = false;
+        const MS: u64 = 1_000_000;
+        // the guest clock reads 30 us after each submission's end at its completion; far above any earlier report
+        const LATENCY: u64 = 30_000;
+        let t1 = 1 << 50;
         let k = super::part_key(7, 100);
-        let t1 = now();
-        super::part(k, t1 - 2_000_000, t1);
-        let a = super::report_time(Some(t1), t1 - 2_000_000, t1);
-        let s = now();
-        while now() - s < 7_000_000 {
-            std::hint::spin_loop();
-        }
-        let t2 = now();
-        super::part(k, t2 - 2_000_000, t2);
-        let b = super::report_time(Some(t2), t2 - 2_000_000, t2);
+        FAKE_NS.store(t1 + LATENCY, Relaxed);
+        super::part(k, t1 - 2 * MS, t1);
+        let a = super::report_time(Some(t1), t1 - 2 * MS, t1);
+        // the GPU idle from t1 to t1 + 5 ms, then 2 ms of work
+        let t2 = t1 + 7 * MS;
+        FAKE_NS.store(t2 + LATENCY, Relaxed);
+        super::part(k, t2 - 2 * MS, t2);
+        let b = super::report_time(Some(t2), t2 - 2 * MS, t2);
         let idle = super::CLOCK.lock().unwrap().idle;
-        assert!(idle >= 5_000_000 && idle < 6_000_000, "idle {idle}");
+        assert_eq!(idle, 5 * MS, "the gap between the frame's two submissions");
         let d = crate::nvn::device::timestamp_to_ns(b) as i64
             - crate::nvn::device::timestamp_to_ns(a) as i64;
-        let want = (t2 - t1) as i64 - idle as i64;
+        let want = (t2 - t1 - idle) as i64;
+        // exact up to NVN's 614.4 MHz ticks (a tick is 1.6 ns)
         assert!(
-            (d - want).abs() < 200_000,
+            (d - want).abs() <= 2,
             "the frame's GPU time without its idle gap: {d} ns, want {want}"
         );
-        super::part(super::part_key(8, 101), now() - 1_000, now());
+        let t3 = t2 + 3 * MS;
+        FAKE_NS.store(t3 + LATENCY, Relaxed);
+        super::part(super::part_key(8, 101), t3 - MS, t3);
         assert_eq!(super::CLOCK.lock().unwrap().idle, 0, "a new frame");
+        super::TEST_CLOCK.with(|c| c.set(None));
     }
 
     /// nvnDeviceGetCurrentTimestampInNanoseconds is on the clock the reports carry (the guest clock), not graphics'

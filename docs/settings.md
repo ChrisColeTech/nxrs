@@ -12,6 +12,9 @@ This page is generated from `src/config/src/options.rs` (`cargo test -p config s
 |---|---|---|
 | `docked` | `1` | 1 = TV mode: the game draws for a television (Switch: up to 1920x1080; Switch 2: up to 2560x1440 and more), 0 = handheld mode: the console's own screen (Switch 1280x720, Switch 2 1920x1080), softer on a monitor |
 | `fullscreen` | `1` | 1 = start in fullscreen (F11 or Alt+Enter switches while playing; the choice is kept here) |
+| `ds_layout` | `stacked` | 3DS titles only: the two screens. stacked = top over bottom, side = side by side, top / bottom = one screen, split = the top screen here and the bottom screen in a window of its own (F9 cycles, Shift+F9 back; closing the bottom screen's window puts the screens back together). Applies live |
+| `ds_screen_window` | (empty) | 3DS titles only: where the bottom screen's window was (x y width height, desktop pixels; kept when it is moved; a place on a monitor that is gone is not used) |
+| `ds_screen_fullscreen` | `0` | 3DS titles only: 1 = the bottom screen's window is fullscreen on its monitor (F11 there switches) |
 | `language` | `1` | Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish, 6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK), 13 French (Canada), 14 Spanish (Latin America) |
 | `keyboard_text` | `Player` | The text the on-screen keyboard answers when the game asks for one (a name...) |
 | `error_notice` | `1` | 1 = when the game shows an error (its error screen on the console) a message box shows it beside the game (the game goes on); 0 = logged only |

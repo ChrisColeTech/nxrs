@@ -66,6 +66,85 @@ pub const GEN_FLAGS: &[&str] = &[
     "-w",
 ];
 
+/// The 3DS game-code flags (docs/36 §7): the generated code is the 3dsrecomp donor's C, compiled at the donor's
+/// measured set (translator3ds compile.rs: floats round exactly like the interpreter, nothing fused into a
+/// multiply-add), with the MSVC CRT the Rust engine links.
+pub const GEN3DS_FLAGS: &[&str] = &[
+    "-O2",
+    "-ffp-contract=off",
+    "-fno-math-errno",
+    "-fms-runtime-lib=dll",
+    "-w",
+];
+
+impl Clang {
+    /// [`GEN3DS_FLAGS`] for this toolchain (the CRT choice only on the MSVC target; Linux objects position-independent)
+    pub fn gen3ds_flags(&self) -> Vec<String> {
+        let linux = cfg!(target_os = "linux");
+        let mut v: Vec<String> = GEN3DS_FLAGS
+            .iter()
+            .filter(|f| !((self.gnu || linux) && f.starts_with("-fms-runtime-lib")))
+            .map(|s| s.to_string())
+            .collect();
+        if linux {
+            v.push("-fPIC".into());
+        }
+        v
+    }
+}
+
+/// The 3DS code library's entry file: `nxrs_game_main` (what the loader calls) enters the 3DS engine.
+pub fn main3ds_c(windows: bool) -> String {
+    let export = if windows {
+        "__declspec(dllexport)"
+    } else {
+        "__attribute__((visibility(\"default\")))"
+    };
+    format!(
+        "int nxfront3ds_main(int argc, char **argv);\n{export} int nxrs_game_main(int argc, char **argv) {{ return nxfront3ds_main(argc, argv); }}\n"
+    )
+}
+
+/// A 32-bit Switch title's code library entry file (A32-W8): `nxrs_game_main` (what the loader calls) enters the
+/// front end's 32-bit entry; the modules' code is in libraries of their own, loaded by the boot.
+pub fn main32_c(windows: bool) -> String {
+    let export = if windows {
+        "__declspec(dllexport)"
+    } else {
+        "__attribute__((visibility(\"default\")))"
+    };
+    format!(
+        "int nxfront32_main(int argc, char **argv);\n{export} int nxrs_game_main(int argc, char **argv) {{ return nxfront32_main(argc, argv); }}\n"
+    )
+}
+
+/// The 3DS engine library a 3DS title's code DLL links (docs/36 §7): `NXRS_ENGINE3DS_LIB`, else `nxfront3ds.lib`
+/// beside nxrs-build (`gnu\libnxfront3ds.a` for llvm-mingw, `libnxfront3ds.a` on Linux), the whole engine with
+/// the front end (so the system libraries are the Switch engine's).
+pub fn find_engine3ds(gnu: bool) -> Result<Engine> {
+    if let Some(p) = std::env::var_os("NXRS_ENGINE3DS_LIB") {
+        let p = PathBuf::from(p);
+        return if p.is_file() {
+            Ok(Engine { lib: p, front: true })
+        } else {
+            Err(anyhow!("NXRS_ENGINE3DS_LIB={} does not exist", p.display()))
+        };
+    }
+    let here = std::env::current_exe()?.parent().unwrap().to_path_buf();
+    let p = if cfg!(target_os = "linux") {
+        here.join("libnxfront3ds.a")
+    } else if gnu {
+        gnu_lib_dir()?.join("libnxfront3ds.a")
+    } else {
+        here.join("nxfront3ds.lib")
+    };
+    if p.is_file() {
+        Ok(Engine { lib: p, front: true })
+    } else {
+        bail!("the 3DS engine library {} is missing (cargo build --release -p front3ds, or set NXRS_ENGINE3DS_LIB)", p.display())
+    }
+}
+
 /// The web build's optimization level for the game code (`gen_flags`), in place of `GEN_FLAGS`' -O1.
 const WEB_GEN_OPT: &str = "-O2";
 
@@ -122,6 +201,18 @@ pub const WEB_FLAGS: &[&str] = &[
     "-mrelaxed-simd",
     "-mtail-call",
 ];
+
+/// The web build's allocator: mimalloc (WEB-W10e). Emscripten's default dlmalloc has one lock for every thread; MK8D's
+/// translation lanes and replay thread spent most of their busy time waiting for it (`emscripten_futex_wake` under
+/// malloc/free), and the race went from ~24 to ~34 FPS with mimalloc's per-thread heaps. `NXRS_WEB_MALLOC=dlmalloc`
+/// (or another Emscripten `MALLOC` value) links that one instead.
+fn web_malloc(switch: Option<&str>) -> String {
+    let m = match switch {
+        Some(m) if !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => m,
+        _ => "mimalloc",
+    };
+    format!("-sMALLOC={m}")
+}
 
 /// The web build's boundary between generated code and Rust (asm.rs on the other hosts), compiled into each web link.
 const WEB_BOUNDARY: &str = include_str!("../../runtime/web/boundary.c");
@@ -991,6 +1082,34 @@ pub fn link_dll(
     Ok(())
 }
 
+/// A code library with no engine in it (A32-W5): a 32-bit Switch module's generated C, which needs only the C
+/// runtime, linked as a DLL the host loads and reads the recomp.h tables of (`recomp_entries`).
+pub fn link_code_dll(clang: &Clang, objs: &[PathBuf], obj_dir: &Path, dll: &Path) -> Result<()> {
+    let rsp = obj_dir.join("link.rsp");
+    std::fs::write(&rsp, response_file(objs))?;
+    let part = dll.with_file_name(format!("{}.part", dll.file_name().unwrap().to_string_lossy()));
+    let mut args: Vec<String> = vec!["-shared".into(), "-fuse-ld=lld".into()];
+    if !clang.gnu {
+        args.push("-fms-runtime-lib=dll".into());
+    }
+    args.extend([
+        "-o".into(),
+        part.display().to_string(),
+        format!("@{}", rsp.display()),
+        if clang.gnu {
+            format!("-Wl,--out-implib,{}", obj_dir.join("code.dll.a").display())
+        } else {
+            format!("-Wl,/implib:{}", obj_dir.join("code.lib").display())
+        },
+    ]);
+    if clang.gnu {
+        args.extend(["-static-libgcc".into(), "--rtlib=compiler-rt".into()]);
+    }
+    run_link(clang, &args, obj_dir)?;
+    rename_retry(&part, dll).with_context(|| format!("{} is in use", dll.display()))?;
+    Ok(())
+}
+
 /// The loader: `<name>.exe` loads `<name>_code.dll` beside it and calls `nxrs_game_main(argc, argv)`. Its data
 /// folder `<name>_data` is handed over as NXRS_DATA, and its `exefs` as NXRT_EXEFS (the runtime's module folder),
 /// unless the environment sets them already.
@@ -1310,6 +1429,9 @@ pub fn link_web(
             "-sINITIAL_MEMORY=256MB",
             "-sMAXIMUM_MEMORY=16GB",
             "-sPTHREAD_POOL_SIZE=16",
+        ])
+        .arg(web_malloc(std::env::var("NXRS_WEB_MALLOC").ok().as_deref()))
+        .args([
             // guest calls nest on the host stack: as deep as the native build's 8 MiB thread stacks
             "-sSTACK_SIZE=8MB",
             "-sDEFAULT_PTHREAD_STACK_SIZE=8MB",
@@ -1414,6 +1536,14 @@ pub fn link_exe(clang: &Clang, obj_dir: &Path, exe: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_build_links_mimalloc_unless_told_otherwise() {
+        assert_eq!(web_malloc(None), "-sMALLOC=mimalloc");
+        assert_eq!(web_malloc(Some("")), "-sMALLOC=mimalloc");
+        assert_eq!(web_malloc(Some("dlmalloc")), "-sMALLOC=dlmalloc");
+        assert_eq!(web_malloc(Some("x -o y")), "-sMALLOC=mimalloc", "not a setting value: the default");
+    }
 
     #[test]
     fn emscripten_cache_is_the_worktrees_own() {

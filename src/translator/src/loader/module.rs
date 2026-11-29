@@ -84,6 +84,7 @@ impl Module {
             needed: vec![],
             syms: vec![],
             relocs: vec![],
+            dyn32: None,
         };
         let hi = code + 4 * words.len() as u64;
         Module {

@@ -3,9 +3,13 @@
 //!
 //! The game maps 64 KiB pages of a texture's storage with nvnMemoryPoolMapVirtual; each mapped page binds the Vulkan
 //! sparse blocks that hold the same texels to memory of that physical page. Storage layout: a layer is its levels
-//! with whole NVN tiles (`tex::layout::sparse_tiles`), level after level, each in row-major tiles of one page; the
-//! layer stride is those pages. The levels outside the tiles (smaller than a tile, and the Vulkan mip tail) are
-//! never mapped by Mario Kart World but are copied into: they get memory of their own, bound once.
+//! with whole NVN tiles (`tex::layout::sparse_tiles`), level after level, each in row-major tiles of one page, then
+//! its tail: the levels smaller than a tile, in the page(s) up to the layer stride, which is NVN's layer size (all
+//! levels rounded up to 64 KiB: an 8192x8192 ASTC 8x8 layer is 341 tile pages + 1 tail page). The tail's Vulkan
+//! blocks and Vulkan mip tail bind memory of the physical page mapped at the layer's first tail page, so two images
+//! over one physical tail page share those levels as they share tiles (Mario Kart World maps each layer's tail page
+//! and its roadside shrubs sample level 11 there). A mip tail larger than a slot, or one for all layers, gets memory
+//! of its own, bound once.
 //!
 //! Memory: one slot (the image's block size, 64 KiB) per (physical page, Vulkan block inside it, format), so virtual
 //! pages mapped to one physical page share their texels, as on the console. Slots come zeroed from blocks of 256
@@ -71,6 +75,9 @@ struct Img {
     tiles_x: [u32; 16],
     tiles_y: [u32; 16],
     tile0: [u32; 16],
+    /// tile pages a layer (the tail pages follow)
+    tpages: u32,
+    /// pages a layer: NVN's layer size
     stride: u32,
     bx: [u32; 16],
     blk0: [u32; 16],
@@ -80,13 +87,81 @@ struct Img {
     bound: Vec<Option<SlotKey>>,
     dirty: Vec<bool>,
     dl: Vec<u32>,
-    // levels outside the tiles and the mip tail: memory of their own
+    /// a layer's tail entries: Vulkan blocks (level, x, y) of the levels outside the tiles, then (`tail_mt`) its
+    /// Vulkan mip tail; bound to slots of the physical page at the layer's first tail page
+    tail_ents: Vec<(u32, u32, u32)>,
+    tail_mt: bool,
+    tbound: Vec<Option<SlotKey>>,
+    tdirty: Vec<bool>,
+    tdl: Vec<u32>,
+    // a mip tail that cannot take a slot (larger than one, or one for all layers): memory of its own
     tail: Option<(Allocation, vk::DeviceMemory, u64)>,
     tail_pending: bool,
     tail_end: u32,
     nmips: u32,
-    tail_blocks: u32,
     tail_req: Option<vk::SparseImageMemoryRequirements>,
+}
+
+/// Slot `sub` of a tail entry (tile blocks use the block's index inside its 64 KiB tile, below this).
+const TAIL_SUB: u32 = 0x1000;
+
+/// Row-major tiles of each level with whole NVN tiles (`nnvn` levels of a `w`x`h` layer, `ntw`x`nth` texel tiles):
+/// tiles across, tiles down, first page; and the tile pages of a layer.
+fn tile_pages(
+    w: u32,
+    h: u32,
+    ntw: u32,
+    nth: u32,
+    nnvn: u32,
+) -> ([u32; 16], [u32; 16], [u32; 16], u32) {
+    let (mut tx, mut ty, mut t0) = ([0u32; 16], [0u32; 16], [0u32; 16]);
+    let mut page = 0u32;
+    for l in 0..(nnvn as usize).min(16) {
+        let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
+        tx[l] = lw.div_ceil(ntw);
+        ty[l] = lh.div_ceil(nth);
+        t0[l] = page;
+        page += tx[l] * ty[l];
+    }
+    (tx, ty, t0, page)
+}
+
+/// What page `p` of a sparse texture's storage holds.
+#[derive(Debug, PartialEq, Eq)]
+enum PageRole {
+    /// tile `tile` (row-major) of `level` of `layer`
+    Tile { layer: u32, level: u32, tile: u32 },
+    /// the first tail page of `layer` (its levels outside the tiles)
+    Tail { layer: u32 },
+    /// another tail page, or past the layers
+    None,
+}
+
+fn page_role(p: u64, stride: u32, tpages: u32, layers: u32, tile0: &[u32], nnvn: u32) -> PageRole {
+    if stride == 0 {
+        return PageRole::None;
+    }
+    let layer = (p / stride as u64) as u32;
+    let rel = (p % stride as u64) as u32;
+    if layer >= layers {
+        return PageRole::None;
+    }
+    if rel >= tpages {
+        return if rel == tpages {
+            PageRole::Tail { layer }
+        } else {
+            PageRole::None
+        };
+    }
+    let mut l = 0usize;
+    while l + 1 < nnvn as usize && rel >= tile0[l + 1] {
+        l += 1;
+    }
+    PageRole::Tile {
+        layer,
+        level: l as u32,
+        tile: rel - tile0[l],
+    }
 }
 
 #[derive(Default)]
@@ -101,6 +176,9 @@ struct State {
     n_failed: u64,
     n_binds: u64,
     n_calls: u64,
+    /// tail entries bound to a slot, and of those, to a slot another binding already named (the game's aliasing)
+    n_tail_bound: u64,
+    n_tail_shared: u64,
     timeline: vk::Semaphore,
     value: u64,
 }
@@ -263,6 +341,7 @@ pub fn create(g: &Gpu, t: &crate::nvn::obj::tex_t, ci0: &vk::ImageCreateInfo) ->
         tiles_x: [0; 16],
         tiles_y: [0; 16],
         tile0: [0; 16],
+        tpages: 0,
         stride: 0,
         bx: [0; 16],
         blk0: [0; 16],
@@ -272,30 +351,35 @@ pub fn create(g: &Gpu, t: &crate::nvn::obj::tex_t, ci0: &vk::ImageCreateInfo) ->
         bound: Vec::new(),
         dirty: Vec::new(),
         dl: Vec::new(),
+        tail_ents: Vec::new(),
+        tail_mt: false,
+        tbound: Vec::new(),
+        tdirty: Vec::new(),
+        tdl: Vec::new(),
         tail: None,
         tail_pending: false,
         tail_end: ci.mip_levels,
         nmips: ci.mip_levels,
-        tail_blocks: 0,
         tail_req: sr0,
     };
     if let Some(r) = sr0 {
         s.nlev = s.nlev.min(r.image_mip_tail_first_lod);
     }
-    let (mut page, mut blk) = (0u32, 0u32);
-    for l in 0..s.nnvn as usize {
+    (s.tiles_x, s.tiles_y, s.tile0, s.tpages) = tile_pages(s.w, s.h, s.ntw, s.nth, s.nnvn);
+    // NVN's layer size (tiles and tail pages); a texture without one: the tile pages
+    let layer_pages = if s.layers > 1 {
+        t.l.layer_size / PAGE
+    } else {
+        t.l.size / PAGE
+    };
+    s.stride = (layer_pages as u32).max(s.tpages);
+    let mut blk = 0u32;
+    for l in 0..s.nlev as usize {
         let (lw, lh) = ((s.w >> l).max(1), (s.h >> l).max(1));
-        s.tiles_x[l] = lw.div_ceil(s.ntw);
-        s.tiles_y[l] = lh.div_ceil(s.nth);
-        s.tile0[l] = page;
-        page += s.tiles_x[l] * s.tiles_y[l];
-        s.stride = page;
-        if (l as u32) < s.nlev {
-            s.bx[l] = lw.div_ceil(s.gw);
-            s.blk0[l] = blk;
-            blk += s.bx[l] * lh.div_ceil(s.gh);
-            s.nblk = blk;
-        }
+        s.bx[l] = lw.div_ceil(s.gw);
+        s.blk0[l] = blk;
+        blk += s.bx[l] * lh.div_ceil(s.gh);
+        s.nblk = blk;
     }
     let n = (s.layers * s.nblk) as usize;
     s.bound = vec![None; n];
@@ -303,6 +387,12 @@ pub fn create(g: &Gpu, t: &crate::nvn::obj::tex_t, ci0: &vk::ImageCreateInfo) ->
     tail_alloc(g, &mut s);
     let mut lk = ST.lock().unwrap();
     let st = lk.get_or_insert_with(Default::default);
+    if s.stride > s.tpages {
+        for y in 0..s.layers {
+            let lo = s.addr + (y as u64 * s.stride as u64 + s.tpages as u64) * PAGE;
+            bind_range(g, st, &mut s, lo, lo + PAGE);
+        }
+    }
     // coarse levels first: a full budget leaves fine detail out rather than whole layers
     for l in (0..s.nlev as usize).rev() {
         for y in 0..s.layers {
@@ -330,13 +420,16 @@ pub fn create(g: &Gpu, t: &crate::nvn::obj::tex_t, ci0: &vk::ImageCreateInfo) ->
         st.n_slots
     );
     crate::vklog!(
-        "sparse image {}: ser{} storage {:#x} ({} pages; layers x pages {}), levels {}, Vulkan mip tail from {:?}",
+        "sparse image {}: ser{} storage {:#x} ({} pages; layers x pages {}, {} tile pages a layer), levels {}, tail entries a layer {} (mip tail in a slot: {}), Vulkan mip tail from {:?}",
         st.imgs.len() + 1,
         t.serial,
         s.size,
         s.size / PAGE,
         s.layers as u64 * s.stride as u64,
+        s.tpages,
         s.nmips,
+        s.tail_ents.len(),
+        s.tail_mt,
         s.tail_req.map(|r| (
             r.image_mip_tail_first_lod,
             r.image_mip_tail_size,
@@ -386,7 +479,23 @@ fn round_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
 }
 
-/// Memory for the levels outside NVN's tiles and the Vulkan mip tail.
+/// Whether a layer's tail entries bind slots of its tail page (NVN's layout has one); otherwise they are memory of
+/// the image's own.
+fn tail_slots(s: &Img) -> bool {
+    s.stride > s.tpages
+}
+
+/// Tail entries a layer when they bind slots (0 otherwise).
+fn tail_n(s: &Img) -> u32 {
+    if tail_slots(s) {
+        s.tail_ents.len() as u32 + s.tail_mt as u32
+    } else {
+        0
+    }
+}
+
+/// The levels outside NVN's tiles and the Vulkan mip tail: their entries, slots of the tail page when NVN's layout
+/// has one, and memory of the image's own for what cannot take a slot.
 fn tail_alloc(g: &Gpu, s: &mut Img) {
     s.tail_end = s
         .tail_req
@@ -394,14 +503,29 @@ fn tail_alloc(g: &Gpu, s: &mut Img) {
         .unwrap_or(s.nmips);
     for l in s.nlev..s.tail_end {
         let (lw, lh) = ((s.w >> l).max(1), (s.h >> l).max(1));
-        s.tail_blocks += lw.div_ceil(s.gw) * lh.div_ceil(s.gh);
+        let mut y = 0;
+        while y < lh {
+            let mut x = 0;
+            while x < lw {
+                s.tail_ents.push((l, x, y));
+                x += s.gw;
+            }
+            y += s.gh;
+        }
     }
-    let bytes = s.layers as u64 * s.tail_blocks as u64 * s.slot_size
-        + tail_count(s) as u64
-            * round_up(
-                s.tail_req.map(|r| r.image_mip_tail_size).unwrap_or(0),
-                s.slot_size,
-            );
+    let mt_size = s.tail_req.map(|r| r.image_mip_tail_size).unwrap_or(0);
+    s.tail_mt = tail_slots(s) && tail_count(s) == s.layers && mt_size <= s.slot_size;
+    let n = (s.layers * tail_n(s)) as usize;
+    s.tbound = vec![None; n];
+    s.tdirty = vec![false; n];
+    let own_blocks = if tail_slots(s) {
+        0
+    } else {
+        s.tail_ents.len() as u64
+    };
+    let own_tails = if s.tail_mt { 0 } else { tail_count(s) as u64 };
+    let bytes = s.layers as u64 * own_blocks * s.slot_size
+        + own_tails * round_up(mt_size, s.slot_size);
     if bytes == 0 {
         return;
     }
@@ -524,20 +648,48 @@ fn slot_unref(st: &mut State, k: SlotKey) {
     }
 }
 
+/// The tail entries of `layer` bind slots of physical page `pa` (None: unbound, as an unmapped tile).
+fn bind_tail(g: &Gpu, st: &mut State, s: &mut Img, layer: u32, pa: Option<u64>) {
+    let n = tail_n(s);
+    for e in 0..n {
+        let i = (layer * n + e) as usize;
+        let want = pa.and_then(|pa| slot_get(g, st, s, pa, TAIL_SUB + e));
+        if want == s.tbound[i] {
+            continue;
+        }
+        if let Some(k) = want {
+            if let Some(sl) = st.slots.get_mut(&k) {
+                sl.refs += 1;
+                st.n_tail_bound += 1;
+                if sl.refs > 1 {
+                    st.n_tail_shared += 1;
+                }
+            }
+        }
+        if let Some(old) = s.tbound[i] {
+            slot_unref(st, old);
+        }
+        s.tbound[i] = want;
+        if !s.tdirty[i] {
+            s.tdirty[i] = true;
+            s.tdl.push(i as u32);
+        }
+    }
+}
+
 fn bind_page(g: &Gpu, st: &mut State, s: &mut Img, p: u64) {
-    let layer = (p / s.stride as u64) as u32;
-    let rel = (p % s.stride as u64) as u32;
-    if layer >= s.layers {
-        return;
-    }
-    let mut l = 0usize;
-    while l + 1 < s.nnvn as usize && rel >= s.tile0[l + 1] {
-        l += 1;
-    }
+    let (layer, l, t) = match page_role(p, s.stride, s.tpages, s.layers, &s.tile0, s.nnvn) {
+        PageRole::Tile { layer, level, tile } => (layer, level as usize, tile),
+        PageRole::Tail { layer } => {
+            let pa = crate::nvn::vpool::translate(s.addr + p * PAGE, 1).map(|a| a & !(PAGE - 1));
+            bind_tail(g, st, s, layer, pa);
+            return;
+        }
+        PageRole::None => return,
+    };
     if l as u32 >= s.nlev {
         return;
     }
-    let t = rel - s.tile0[l];
     let (tx, ty) = (t % s.tiles_x[l], t / s.tiles_x[l]);
     let (lw, lh) = ((s.w >> l).max(1), (s.h >> l).max(1));
     let pa = crate::nvn::vpool::translate(s.addr + p * PAGE, 1).map(|a| a & !(PAGE - 1));
@@ -593,13 +745,13 @@ pub fn remap(lo: u64, size: u64) {
 }
 
 /// (diagnostics, `NXGFX_COPY_TRACE`) The physical pages behind a sparse image's layer: its last whole-tile level's first
-/// page and the page past every layer's tiles that belongs to it (storage page layers x stride + layer), when mapped.
+/// page and its first tail page, when mapped.
 pub fn layer_pages(img: vk::Image, layer: u32) -> Option<(Option<u64>, Option<u64>)> {
     let lk = ST.lock().unwrap();
     let s = lk.as_ref()?.imgs.iter().find(|s| s.image == img)?;
     let last = s.nnvn.saturating_sub(1) as usize;
     let tile = s.addr + (layer as u64 * s.stride as u64 + s.tile0[last] as u64) * PAGE;
-    let tail = s.addr + (s.layers as u64 * s.stride as u64 + layer as u64) * PAGE;
+    let tail = s.addr + (layer as u64 * s.stride as u64 + s.tpages as u64) * PAGE;
     let ph = |a: u64| (a + PAGE <= s.addr + s.size).then(|| crate::nvn::vpool::translate(a, PAGE)).flatten();
     Some((ph(tile), ph(tail)))
 }
@@ -619,11 +771,59 @@ pub fn destroy(img: vk::Image) {
         return;
     };
     let s = st.imgs.swap_remove(i);
-    for k in s.bound.iter().flatten() {
+    for k in s.bound.iter().chain(s.tbound.iter()).flatten() {
         slot_unref(st, *k);
     }
     if let Some((a, _, _)) = s.tail {
         st.dying_tails.push(a);
+    }
+}
+
+/// The bind of tail entry `(level, x, y)` of `layer` (null memory: unbound).
+fn tail_block_bind(
+    s: &Img,
+    layer: u32,
+    (l, x, y): (u32, u32, u32),
+    memory: vk::DeviceMemory,
+    memory_offset: u64,
+) -> vk::SparseImageMemoryBind {
+    let (lw, lh) = ((s.w >> l).max(1), (s.h >> l).max(1));
+    vk::SparseImageMemoryBind {
+        subresource: vk::ImageSubresource {
+            aspect_mask: s.aspect,
+            mip_level: l,
+            array_layer: layer,
+        },
+        offset: vk::Offset3D {
+            x: x as i32,
+            y: y as i32,
+            z: 0,
+        },
+        extent: vk::Extent3D {
+            width: (lw - x).min(s.gw),
+            height: (lh - y).min(s.gh),
+            depth: 1,
+        },
+        memory,
+        memory_offset,
+        flags: vk::SparseMemoryBindFlags::empty(),
+    }
+}
+
+/// The bind of Vulkan mip tail `t` (a layer's, or the one for all layers; null memory: unbound).
+fn mip_tail_bind(
+    s: &Img,
+    t: u32,
+    memory: vk::DeviceMemory,
+    memory_offset: u64,
+) -> vk::SparseMemoryBind {
+    let r = s.tail_req.unwrap_or_default();
+    vk::SparseMemoryBind {
+        resource_offset: r.image_mip_tail_offset + t as u64 * r.image_mip_tail_stride,
+        size: r.image_mip_tail_size,
+        memory,
+        memory_offset,
+        flags: vk::SparseMemoryBindFlags::empty(),
     }
 }
 
@@ -772,7 +972,11 @@ pub fn flush(
             }),
         );
     }
-    let any = st.imgs.iter().any(|s| !s.dl.is_empty() || s.tail_pending) || !bufs.is_empty();
+    let any = st
+        .imgs
+        .iter()
+        .any(|s| !s.dl.is_empty() || !s.tdl.is_empty() || s.tail_pending)
+        || !bufs.is_empty();
     if any {
         // pool buffers' granules, by buffer
         let mut by_buf: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)> = Vec::new();
@@ -798,63 +1002,51 @@ pub fn flush(
         let mut imgs = std::mem::take(&mut st.imgs);
         for s in imgs.iter_mut() {
             let mut v = Vec::new();
+            let mut ob = Vec::new();
             if s.tail_pending {
                 s.tail_pending = false;
                 if let Some((_, mem, base)) = s.tail.as_ref().map(|(a, m, b)| (a, *m, *b)) {
                     let mut off = base;
-                    for layer in 0..s.layers {
-                        for l in s.nlev..s.tail_end {
-                            let (lw, lh) = ((s.w >> l).max(1), (s.h >> l).max(1));
-                            let mut y = 0;
-                            while y < lh {
-                                let mut x = 0;
-                                while x < lw {
-                                    v.push(vk::SparseImageMemoryBind {
-                                        subresource: vk::ImageSubresource {
-                                            aspect_mask: s.aspect,
-                                            mip_level: l,
-                                            array_layer: layer,
-                                        },
-                                        offset: vk::Offset3D {
-                                            x: x as i32,
-                                            y: y as i32,
-                                            z: 0,
-                                        },
-                                        extent: vk::Extent3D {
-                                            width: (lw - x).min(s.gw),
-                                            height: (lh - y).min(s.gh),
-                                            depth: 1,
-                                        },
-                                        memory: mem,
-                                        memory_offset: off,
-                                        flags: vk::SparseMemoryBindFlags::empty(),
-                                    });
-                                    off += s.slot_size;
-                                    x += s.gw;
-                                }
-                                y += s.gh;
+                    if !tail_slots(s) {
+                        for layer in 0..s.layers {
+                            for &e in &s.tail_ents {
+                                v.push(tail_block_bind(s, layer, e, mem, off));
+                                off += s.slot_size;
                             }
                         }
                     }
-                    let nt = tail_count(s);
-                    if nt > 0 {
-                        let r = s.tail_req.unwrap();
-                        let mut ob = Vec::new();
-                        for t in 0..nt {
-                            ob.push(vk::SparseMemoryBind {
-                                resource_offset: r.image_mip_tail_offset
-                                    + t as u64 * r.image_mip_tail_stride,
-                                size: r.image_mip_tail_size,
-                                memory: mem,
-                                memory_offset: off,
-                                flags: vk::SparseMemoryBindFlags::empty(),
-                            });
-                            off += round_up(r.image_mip_tail_size, s.slot_size);
+                    if !s.tail_mt {
+                        for t in 0..tail_count(s) {
+                            ob.push(mip_tail_bind(s, t, mem, off));
+                            off += round_up(s.tail_req.unwrap().image_mip_tail_size, s.slot_size);
                         }
-                        opaque.push(ob);
-                        imgs_o.push(s.image);
                     }
                 }
+            }
+            if !s.tdl.is_empty() {
+                let n = tail_n(s);
+                for &i in &s.tdl {
+                    let (layer, e) = (i / n, (i % n) as usize);
+                    let (mem, off) = match s.tbound[i as usize].and_then(|k| st.slots.get(&k)) {
+                        Some(sl) => {
+                            let b = &st.blocks[sl.blk];
+                            (b.mem, b.base + sl.idx as u64 * b.slot_size)
+                        }
+                        None => (vk::DeviceMemory::null(), 0),
+                    };
+                    if e < s.tail_ents.len() {
+                        v.push(tail_block_bind(s, layer, s.tail_ents[e], mem, off));
+                    } else {
+                        ob.push(mip_tail_bind(s, layer, mem, off));
+                    }
+                    s.tdirty[i as usize] = false;
+                }
+                blocks += s.tdl.len();
+                s.tdl.clear();
+            }
+            if !ob.is_empty() {
+                opaque.push(ob);
+                imgs_o.push(s.image);
             }
             if !s.dl.is_empty() {
                 s.dl.sort_unstable();
@@ -917,12 +1109,14 @@ pub fn flush(
         st.n_binds += blocks as u64;
         if st.n_calls <= 4 || st.n_calls.is_power_of_two() {
             crate::vklog!(
-                "sparse bind {}: {blocks} blocks in {} images as {} binds, {} pool granules ({} blocks so far, {} tiles live = {} MB), {:.1} ms in the call",
+                "sparse bind {}: {blocks} blocks in {} images as {} binds, {} pool granules ({} blocks so far, tail entries bound {} of which shared {}, {} tiles live = {} MB), {:.1} ms in the call",
                 st.n_calls,
                 ib.len(),
                 binds.iter().map(|v| v.len()).sum::<usize>(),
                 bufs.len(),
                 st.n_binds,
+                st.n_tail_bound,
+                st.n_tail_shared,
                 st.n_slots,
                 (st.n_slots * st.blocks.first().map(|b| b.slot_size).unwrap_or(65536)) >> 20,
                 t0.elapsed().as_secs_f64() * 1000.0
@@ -930,4 +1124,60 @@ pub fn flush(
         }
     }
     (st.value > 0).then_some((st.timeline, st.value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tex::layout::{sparse_tiles, tex_layout, TexDesc};
+
+    /// Mario Kart World's terrain arrays: 8192x8192, 68 layers, 12 levels, sparse.
+    fn terrain(format: i32) -> TexDesc {
+        TexDesc {
+            target: crate::nvn::types::target::T2D_ARRAY,
+            format,
+            flags: 0x20,
+            width: 8192,
+            height: 8192,
+            depth: 68,
+            levels: 12,
+            ..Default::default()
+        }
+    }
+
+    /// A layer is its tile pages and then its tail page (NVN's layer size), and pages are found by that stride: the
+    /// game maps layer 1's level 3 at page stride + level 3's first tile, and each layer's tail page after its tiles.
+    #[test]
+    fn layer_stride_is_nvn_layer_size_with_its_tail_page() {
+        // ASTC 8x8 (MKW's BC7-shown arrays): 512x512 tiles, levels 0-4 tiled; a 16-byte 4x4 format (as BC6H):
+        // 256x256 tiles, levels 0-5 tiled. MKW's first mappings: pages 336-341 and 1344-1365 of layer 0.
+        for (fmt, tiled, tpages, level3, what) in
+            [(0x80, 5, 341, 336, "ASTC 8x8"), (0x48, 6, 1365, 1344, "16-byte 4x4")]
+        {
+            let d = terrain(fmt);
+            let (ntl, ntw, nth, _) = sparse_tiles(&d);
+            let (_, _, t0, tp) = tile_pages(8192, 8192, ntw, nth, ntl as u32);
+            let l = tex_layout(&d);
+            let stride = (l.layer_size / PAGE) as u32;
+            assert_eq!((ntl, tp, t0[3]), (tiled, tpages, level3), "{what}: tiles");
+            assert_eq!(stride, tpages + 1, "{what}: one tail page a layer");
+            assert_eq!(l.size / PAGE, 68 * stride as u64, "{what}: storage");
+            let role = |p: u64| page_role(p, stride, tp, 68, &t0, ntl as u32);
+            assert_eq!(role(0), PageRole::Tile { layer: 0, level: 0, tile: 0 });
+            assert_eq!(role(stride as u64 + level3 as u64), PageRole::Tile { layer: 1, level: 3, tile: 0 }, "{what}");
+            assert_eq!(role(tp as u64), PageRole::Tail { layer: 0 }, "{what}");
+            assert_eq!(role(2 * stride as u64 - 1), PageRole::Tail { layer: 1 }, "{what}");
+            assert_eq!(role(67 * stride as u64), PageRole::Tile { layer: 67, level: 0, tile: 0 }, "{what}");
+            assert_eq!(role(68 * stride as u64), PageRole::None, "{what}: past the layers");
+        }
+    }
+
+    /// A texture whose levels all fill whole tiles has no tail page: every page is a tile.
+    #[test]
+    fn no_tail_page_without_one_in_the_layout() {
+        let (_, _, t0, tp) = tile_pages(1024, 1024, 512, 512, 2);
+        assert_eq!(tp, 5);
+        assert_eq!(page_role(4, tp, tp, 2, &t0, 2), PageRole::Tile { layer: 0, level: 1, tile: 0 });
+        assert_eq!(page_role(5, tp, tp, 2, &t0, 2), PageRole::Tile { layer: 1, level: 0, tile: 0 });
+    }
 }

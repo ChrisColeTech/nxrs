@@ -3,7 +3,8 @@
 use super::files::{read_text, write_atomic};
 use crate::model::game::Game;
 use crate::model::ini_text::{
-    self, ASK_USER, BUTTON_LAYOUT, DOCKED, MUTE, PAUSE, RENDERER, SETTINGS_VERSION,
+    self, ASK_USER, BUTTON_LAYOUT, DOCKED, DS_LAYOUT, DS_LAYOUTS, MUTE, PAUSE, RENDERER,
+    SETTINGS_VERSION,
 };
 use crate::model::play::{PlaySettings, effective_button_layout, play_for};
 
@@ -34,6 +35,18 @@ pub fn read_mute(ini: &str) -> bool {
 }
 pub fn read_ask_user(ini: &str) -> bool {
     value(ini, ASK_USER).is_some_and(|v| v == "1")
+}
+/// A 3DS title's screen layout; `stacked` when the INI has none or an unknown one.
+pub fn read_ds_layout(ini: &str) -> String {
+    value(ini, DS_LAYOUT)
+        .filter(|v| DS_LAYOUTS.contains(&v.as_str()))
+        .unwrap_or_else(|| DS_LAYOUTS[0].into())
+}
+pub fn write_ds_layout(ini: &str, layout: &str) -> Result<(), String> {
+    if !DS_LAYOUTS.contains(&layout) {
+        return Err("Unknown screen layout.".into());
+    }
+    write_key(ini, DS_LAYOUT, layout)
 }
 
 fn flag(on: bool) -> &'static str {

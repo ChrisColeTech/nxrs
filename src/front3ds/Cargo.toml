@@ -1,0 +1,31 @@
+[package]
+name = "front3ds"
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+description = "RecompLauncher engine: a built 3DS game's entry (nxfront3ds.lib): the front end's window, ini, input, control pipe and metrics over the 3DS runtime, OS services and GPU"
+
+[lib]
+name = "nxfront3ds"
+path = "src/lib.rs"
+# staticlib nxfront3ds.lib carries the whole 3DS engine (front + os3ds + gpu3ds + runtime3ds and what they use): what
+# a 3DS game's code DLL links. One crate: two Rust static libraries cannot share one link (each carries std).
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+nxfront = { package = "front", path = "../front" }
+nxos = { package = "os", path = "../os" }
+nxconfig = { package = "config", path = "../config" }
+os3ds = { path = "../os3ds" }
+runtime3ds = { path = "../runtime3ds" }
+gpu3ds = { path = "../gpu3ds" }
+translator3ds = { path = "../translator3ds" }
+png = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

@@ -4,6 +4,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod boot;
+pub mod boot32;
 pub mod cheats;
 pub mod clock;
 #[cfg(target_os = "linux")]
@@ -13,10 +14,12 @@ pub mod fstep;
 pub mod gamefix;
 pub mod guest;
 pub mod hle;
+pub mod hle32;
 pub mod input;
 pub mod ipc;
 pub mod kobj;
 pub mod log;
+pub mod mangle;
 pub mod media;
 pub mod mem;
 pub mod mods;

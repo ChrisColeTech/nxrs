@@ -436,6 +436,8 @@ pub struct Space {
     lazy: AtomicBool,
     /// The heap's current size, for the fault handler (no lock there).
     heap_end: AtomicU64,
+    /// Where the guest's address space ends: 2^39, or the 32-bit space's end for an AArch32 process (`Space::a32`).
+    limit: u64,
     st: Mutex<State>,
 }
 
@@ -712,6 +714,7 @@ impl Space {
             map_limit: AtomicBool::new(false),
             lazy: AtomicBool::new(false),
             heap_end: AtomicU64::new(0),
+            limit: ADDRESS_LIMIT,
             st: Mutex::new(State {
                 heap_size: 0,
                 kernel_top: kernel_base,
@@ -720,6 +723,50 @@ impl Space {
                 free_tls: vec![],
             }),
         }
+    }
+
+    /// A 32-bit (AArch32) process's space (A32-W5): guest addresses are host addresses in the low 4 GiB, every
+    /// region at its fixed place (`translator::loader::layout::a32`, which W1's probe found free at process start):
+    /// the code region holds the modules, the stack region the thread stacks, the kernel region the TLS pages and the
+    /// host's own objects, the host-function window stays reserved only, the heap grows from its base. No alias
+    /// region (address space type 2); the space ends at `limit`. The stack and heap regions are write-watched, as a
+    /// 64-bit process's stack and heap block is (A32-W9: graphics finds the CPU's writes to the memory pools it
+    /// mirrors from the write watch; without it every mirrored pool in the heap was compared whole with a snapshot at
+    /// every sync, 36 ms a frame on NSMBU's world map).
+    pub fn a32(code: Range, stack: Range, kernel: Range, hostfn: Range, heap: Range, limit: u64) -> Result<Space, String> {
+        for (name, r, watch) in [
+            ("code", code, false),
+            ("stack", stack, true),
+            ("kernel", kernel, false),
+            ("host-function", hostfn, false),
+            ("heap", heap, true),
+        ] {
+            if r.end() > 1 << 32 || !reserve(r.base, r.size, watch) {
+                return Err(format!(
+                    "memory: the 32-bit {name} region {:#x}+{:#x} is taken{}",
+                    r.base,
+                    r.size,
+                    describe_taken(r.base)
+                ));
+            }
+        }
+        let mut s = Space::with(
+            code,
+            Range { base: code.base, size: limit - code.base },
+            stack,
+            heap,
+            Range::default(),
+            kernel.base,
+            0,
+        );
+        s.kernel = kernel;
+        s.limit = limit;
+        Ok(s)
+    }
+
+    /// Where the guest's address space ends (QueryMemory past it is Inaccessible; GetInfo's address space size).
+    pub fn address_limit(&self) -> u64 {
+        self.limit
     }
 
     /// Commits a module's image read-write (the loader copies and relocates it, then `protect_module`).
@@ -1184,6 +1231,45 @@ mod tests {
             "{}",
             describe_taken(a)
         );
+    }
+
+    /// A 32-bit space's stack and heap regions are write-watched (graphics finds the CPU's writes to mirrored pools
+    /// from it), its code region is not (A32-W9).
+    #[cfg(windows)]
+    #[test]
+    fn a32_stack_and_heap_are_write_watched() {
+        const M: u64 = 1 << 20;
+        // five 1 MiB regions somewhere free below 2 GiB
+        let at = (1..0x7f_u64)
+            .rev()
+            .map(|k| k << 24)
+            .find(|&at| {
+                let free = reserve(at, 5 * M, false);
+                if free {
+                    release(at);
+                }
+                free
+            })
+            .expect("5 MiB free below 2 GiB");
+        let r = |k: u64| Range {
+            base: at + k * M,
+            size: M,
+        };
+        let s = Space::a32(r(0), r(1), r(2), r(3), r(4), at + 5 * M).unwrap();
+        for (region, watched) in [(r(0), false), (r(1), true), (r(4), true)] {
+            assert!(commit(region.base, PAGE));
+            let _ = written_pages(region.base, PAGE, true);
+            unsafe { (region.base as *mut u8).write_volatile(1) };
+            let seen = written_pages(region.base, PAGE, true);
+            assert_eq!(seen.is_some(), watched, "region {:#x}", region.base);
+            if watched {
+                assert_eq!(seen.unwrap(), [region.base]);
+            }
+        }
+        drop(s);
+        for k in 0..5 {
+            release(at + k * M);
+        }
     }
 
     #[test]

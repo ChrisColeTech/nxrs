@@ -88,6 +88,10 @@ struct Thread {
     wseq: u64,
     wobjs: Vec<SyncRef>,
     widx: Option<usize>,
+    /// Who ended the current wait (`waitacct`: a guest handle, a host thread, or `BY_NONE`), and whether a
+    /// condition variable's signaller set it (the lock's later handoff then does not overwrite it).
+    wby: u32,
+    wsig: bool,
     /// When the current wait times out (None: no time limit), for the thread dump.
     wuntil: Option<Instant>,
     cv: Arc<Condvar>,
@@ -292,7 +296,19 @@ impl State {
         best
     }
 
+    /// The calling thread as the one that ends a wait (`waitacct`; only when it is on).
+    fn waker(&self) -> u32 {
+        match CUR.get().and_then(|c| self.threads.get(c)?.as_ref()) {
+            Some(t) => t.handle,
+            None => crate::waitacct::waker(),
+        }
+    }
+
     fn wake(&mut self, i: usize, res: u64) {
+        if crate::waitacct::on() && !self.t(i).wsig {
+            let by = self.waker();
+            self.t(i).wby = by;
+        }
         let t = self.t(i);
         t.wkind = Wait::None;
         t.woke = true;
@@ -530,6 +546,8 @@ fn block<'a>(
     t.wkind = kind;
     t.woke = false;
     t.wseq = s;
+    t.wby = crate::waitacct::BY_NONE;
+    t.wsig = false;
     if ns == 0 {
         t.wkind = Wait::None;
         return (g, R_TIMEOUT);
@@ -556,6 +574,19 @@ fn block<'a>(
     }
     let r = g.t(i).wres;
     (g, r)
+}
+
+/// `waitacct`: thread i's wait (`kind` on `key`, since `t0`) ended; who ended it is the thread's `wby`.
+fn acct(g: &mut State, i: usize, kind: u8, key: u64, t0: Option<Instant>) {
+    if let Some(t0) = t0 {
+        let by = g.t(i).wby;
+        crate::waitacct::add(kind, key, t0.elapsed().as_nanos() as u64, by);
+    }
+}
+
+/// The start of a wait when the accounting is on.
+fn acct_t0() -> Option<Instant> {
+    crate::waitacct::on().then(Instant::now)
 }
 
 fn cur(svc: u32) -> usize {
@@ -757,6 +788,8 @@ impl Kernel {
             wseq: 0,
             wobjs: vec![],
             widx: None,
+            wby: 0,
+            wsig: false,
             cv: Arc::new(Condvar::new()),
             tls,
             cpu,
@@ -823,6 +856,20 @@ impl Kernel {
     }
 }
 
+/// What runs a guest thread's entry in place of `boundary::call_guest`: a 32-bit process's run loop (A32-W5,
+/// `a32::run`). It gets the thread's `Cpu` as start-up filled it (x0 the argument, x1 the main thread's handle, sp, the
+/// TLS address in tpidrro), the entry and whether it is the main thread, and returns when the thread has ended.
+pub type GuestRunner = fn(&mut Cpu, u64, bool);
+
+static GUEST_RUNNER: OnceLock<GuestRunner> = OnceLock::new();
+
+/// Installs the guest runner (once, before any guest thread starts); the 64-bit path never sets one.
+pub fn set_guest_runner(f: GuestRunner) {
+    if GUEST_RUNNER.set(f).is_err() {
+        crate::rt::fatal("kernel: a guest runner is installed twice");
+    }
+}
+
 fn thread_main(slot: usize) {
     crate::boundary::guard("a guest thread's host thread", || thread_body(slot));
 }
@@ -857,6 +904,7 @@ fn thread_body(slot: usize) {
         unsafe { ((tls + 0x110) as *mut u32).write_unaligned(t.id as u32) };
     }
     let core = lock(&k.g).t(slot).core;
+    crate::waitacct::thread_start(handle, entry);
     sched().thread_start(handle, core);
     crate::profile::add_current(handle, cpu);
     CPU.set(cpu);
@@ -870,6 +918,15 @@ fn thread_body(slot: usize) {
         c.sp = sp;
         c.tpidrro = tls;
         c.thread = slot as *mut _;
+        if let Some(run) = GUEST_RUNNER.get() {
+            // a 32-bit process: its own run loop has the thread until the thread ends
+            run(c, entry, main);
+            CPU.set(core::ptr::null_mut());
+            crate::profile::remove(handle);
+            sched().thread_exit(handle);
+            k.host_finished(slot);
+            return;
+        }
         match crate::boundary::call_guest(c, entry) {
             crate::boundary::GuestCall::Returned => {
                 if main {
@@ -949,6 +1006,39 @@ fn wait_counters(
     }]
 }
 
+/// `NXRS_SLEEP_SPIN_US` (default 1000; 0 = the host's sleep alone): the last part of a SleepThread that is waited by
+/// yielding instead of the host's timer.
+fn sleep_spin() -> Duration {
+    static V: OnceLock<Duration> = OnceLock::new();
+    *V.get_or_init(|| {
+        let us = std::env::var("NXRS_SLEEP_SPIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1000);
+        Duration::from_micros(us)
+    })
+}
+
+/// SleepThread: as long as asked. Horizon wakes a sleeper on its tick (microseconds); the host's sleep wakes on its
+/// timer, ~0.6 ms past the time asked on this machine (Windows' high-resolution waitable timer). Ocarina of Time's job
+/// threads and its main thread back off with 20 us sleeps ~3 times a frame each and slept ~0.58 ms each (OOT-WAIT): a
+/// host sleep for all but the last `sleep_spin()` of it, then yields until the time is up.
+pub(crate) fn sleep_thread(ns: u64) {
+    let spin = sleep_spin();
+    let want = Duration::from_nanos(ns);
+    if spin.is_zero() {
+        std::thread::sleep(want);
+        return;
+    }
+    let until = Instant::now() + want;
+    if want > spin {
+        std::thread::sleep(want - spin);
+    }
+    while Instant::now() < until {
+        std::thread::yield_now();
+    }
+}
+
 fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
     let k = get();
     match imm {
@@ -961,7 +1051,17 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
         0x0B => {
             let ns = c.x[0] as i64;
             if ns > 0 {
-                std::thread::sleep(Duration::from_nanos(ns as u64));
+                let t0 = acct_t0();
+                sleep_thread(ns as u64);
+                if let Some(t0) = t0 {
+                    // keyed by the time asked for: what the host's sleep makes of it
+                    crate::waitacct::add(
+                        crate::waitacct::K_SLEEP,
+                        ns as u64,
+                        t0.elapsed().as_nanos() as u64,
+                        crate::waitacct::BY_NONE,
+                    );
+                }
             } else {
                 std::thread::yield_now();
             }
@@ -1060,7 +1160,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                 let t = g.t(i);
                 t.waddr = addr;
                 t.wtag = tag;
+                let t0 = acct_t0();
                 (g, r) = block(g, i, Wait::Lock, -1);
+                acct(&mut g, i, crate::waitacct::K_MUTEX, addr, t0);
             }
             drop(g);
             c.x[0] = r;
@@ -1083,7 +1185,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                 t.wtag = tag;
             }
             g.lock_handoff(addr);
-            let (g, r) = block(g, i, Wait::CondVar, ns);
+            let t0 = acct_t0();
+            let (mut g, r) = block(g, i, Wait::CondVar, ns);
+            acct(&mut g, i, crate::waitacct::K_CONDVAR, key, t0);
             drop(g);
             c.x[0] = r;
         }
@@ -1097,6 +1201,12 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                     break;
                 };
                 let (a, tag) = (g.t(w).waddr, g.t(w).wtag);
+                if crate::waitacct::on() {
+                    // the signaller ended this wait, not the lock's later handoff
+                    let by = g.waker();
+                    g.t(w).wby = by;
+                    g.t(w).wsig = true;
+                }
                 g.lock_acquire_for(w, a, tag);
                 n += 1;
             }
@@ -1137,7 +1247,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             } else {
                 g.t(i).waddr = addr;
                 let r;
+                let t0 = acct_t0();
                 (g, r) = block(g, i, Wait::Address, ns);
+                acct(&mut g, i, crate::waitacct::K_ADDRESS, addr, t0);
                 r
             };
             drop(g);
@@ -1257,8 +1369,12 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                 } else {
                     g.t(i).wobjs = objs.clone();
                     g.t(i).widx = None;
+                    let t0 = acct_t0();
                     (g, r) = block(g, i, Wait::Sync, ns);
                     idx = g.t(i).widx;
+                    // the object that ended the wait (the first, on a timeout)
+                    let h = hs.get(idx.unwrap_or(0)).copied().unwrap_or(0);
+                    acct(&mut g, i, crate::waitacct::K_SYNC, h as u64, t0);
                     g.t(i).wobjs.clear();
                 }
                 for &o in &objs {
@@ -1384,6 +1500,8 @@ mod tests {
                 wseq: 0,
                 wobjs: vec![],
                 widx: None,
+                wby: 0,
+                wsig: false,
                 cv: Arc::new(Condvar::new()),
                 tls: 0,
                 cpu: core::ptr::null_mut(),
@@ -1442,6 +1560,57 @@ mod tests {
             assert!(second.is_some() && s.threads[0].is_none());
             assert!(s.threads[1].is_some(), "the other thread is untouched");
         }
+    }
+
+    /// OOT-WAIT: SleepThread never returns before the time asked (20 us, Ocarina of Time's job threads' backoff, and
+    /// 3 ms). How much sooner than the host's timer it wakes is `sleep_thread_beats_the_host_timer` (opt-in).
+    #[test]
+    fn sleep_thread_sleeps_as_long_as_asked() {
+        fn best(ns: u64, n: u32, f: fn(u64)) -> Duration {
+            (0..5)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    for _ in 0..n {
+                        f(ns);
+                    }
+                    let each = t0.elapsed() / n;
+                    assert!(each >= Duration::from_nanos(ns), "{ns} ns sleeps took {each:?} each: short");
+                    each
+                })
+                .min()
+                .unwrap()
+        }
+        best(20_000, 20, sleep_thread);
+        best(3_000_000, 1, sleep_thread);
+    }
+
+    /// OOT-WAIT's gain, opt-in (`cargo test -p runtime --lib -- --ignored sleep_thread_beats`): on this machine a 20 us
+    /// SleepThread beats the host's sleep (~0.58 ms on Windows' timer). Not in the default run: on CI's 2-core Windows
+    /// runner with the whole workspace's tests at once the yields lose the core (316 us, then 728 us against the
+    /// host's 678 us), so the comparison measured the runner's load, not the engine.
+    #[test]
+    #[ignore = "timing: needs an idle machine"]
+    fn sleep_thread_beats_the_host_timer() {
+        fn best(ns: u64, n: u32, f: fn(u64)) -> Duration {
+            (0..5)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    for _ in 0..n {
+                        f(ns);
+                    }
+                    t0.elapsed() / n
+                })
+                .min()
+                .unwrap()
+        }
+        let host = |ns: u64| std::thread::sleep(Duration::from_nanos(ns));
+        let (ours, theirs) = (best(20_000, 20, sleep_thread), best(20_000, 20, host));
+        // Windows' timer wakes ~0.5 ms or more past a 20 us sleep; elsewhere the host's sleep may already be close
+        if cfg!(windows) {
+            assert!(ours < theirs, "20 us sleeps: {ours:?} each at best, the host's sleep {theirs:?}");
+        }
+        let (ours, theirs) = (best(3_000_000, 1, sleep_thread), best(3_000_000, 1, host));
+        assert!(ours <= theirs + Duration::from_millis(1), "3 ms sleeps: {ours:?} at best, the host's sleep {theirs:?}");
     }
 
     #[test]

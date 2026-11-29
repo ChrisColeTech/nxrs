@@ -98,8 +98,128 @@ pub struct Sub {
 pub(crate) const DB_CHUNK: u64 = 4 << 20;
 unsafe impl Send for Sub {}
 
-/// A 128-bit content hash (two FNV-1a lanes) for the submission's memos.
 const ARENA_CHUNK: u64 = 64 << 20;
+
+/// (MEM3) Scratch chunks of completed submissions, shared by all: a submission that needs scratch takes one from here
+/// before allocating. Each pooled submission kept its own 64 MB chunk for its next use, so the chunks held were the
+/// submissions that ever used scratch, not the ones using it at once (OoT's house: 20 chunks, 1.28 GB, device-local
+/// memory this driver charges to the process's private bytes; a frame uses a few). At most `scratch_keep()` wait here;
+/// the rest are freed.
+static SCRATCH_FREE: Mutex<Spare<Buf>> = Mutex::new(Spare::new());
+
+/// Free scratch chunks kept for the next submissions: `NXGFX_SCRATCH_KEEP` (default 4).
+fn scratch_keep() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("NXGFX_SCRATCH_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
+    })
+}
+
+/// Spare buffers kept for reuse, at most a given number: `give` hands back what does not fit, for the caller to free.
+pub(crate) struct Spare<T> {
+    list: Vec<T>,
+}
+
+impl<T> Spare<T> {
+    pub(crate) const fn new() -> Self {
+        Spare { list: Vec::new() }
+    }
+    pub(crate) fn take(&mut self) -> Option<T> {
+        self.list.pop()
+    }
+    /// `t` kept when fewer than `keep` are; else back to the caller.
+    pub(crate) fn give(&mut self, t: T, keep: usize) -> Option<T> {
+        if self.list.len() < keep {
+            self.list.push(t);
+            None
+        } else {
+            Some(t)
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.list.len()
+    }
+}
+
+/// (MEM3) Staging chunks of completed submissions, shared as the scratch ones are. A submission kept every staging
+/// chunk it filled until it was used again (`make_sub` let them go only then), so the chunks of every completed
+/// submission waiting in the free lists stayed allocated: in Ocarina of Time's house burst, 3.4-3.8 GB of staging
+/// (host-visible memory, charged to the process) while the textures were made, the run's peak. At most `STAGE_KEEP`
+/// wait here (256 MB).
+static STAGE_FREE: Mutex<Spare<Buf>> = Mutex::new(Spare::new());
+const STAGE_KEEP: usize = 32;
+
+/// (MEM3) Descriptor-buffer chunks of trimmed free submissions (`trim_free`), for the next submission that needs one:
+/// each is a host-visible device allocation of its own (`tables::desc_buffer`, a driver call), so trimmed submissions
+/// hand theirs here instead of freeing them all. At most `DB_KEEP` wait (128 MB).
+static DB_FREE: Mutex<Spare<super::tables::DescBuf>> = Mutex::new(Spare::new());
+const DB_KEEP: usize = 32;
+
+/// Chunks made new (not taken from a spare) so far: staging, scratch, descriptor buffers (the memory line).
+pub static MADE_NEW: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The spares' state for the memory line: kept now and made new so far, per kind.
+pub fn spares_line() -> String {
+    let n = |i: usize| MADE_NEW[i].load(Ordering::Relaxed);
+    format!(
+        "spare chunks kept / made new so far: staging {} / {}, scratch {} / {}, descriptor buffers {} / {}",
+        STAGE_FREE.lock().unwrap().list.len(),
+        n(0),
+        SCRATCH_FREE.lock().unwrap().list.len(),
+        n(1),
+        DB_FREE.lock().unwrap().list.len(),
+        n(2)
+    )
+}
+
+/// A completed submission's staging chunks: the ordinary ones to the shared spares, the rest freed.
+fn give_stage(g: &Gpu, stage: &mut Vec<Buf>) {
+    for b in stage.drain(..) {
+        let over = if b.size == STAGE_CHUNK {
+            STAGE_FREE.lock().unwrap().give(b, STAGE_KEEP)
+        } else {
+            Some(b)
+        };
+        if let Some(b) = over {
+            g.free_buffer(b);
+        }
+    }
+}
+
+/// A completed submission's scratch chunks: the ordinary ones to the shared spares, the rest (and the overflow) freed.
+fn give_scratch(g: &Gpu, arena: &mut Vec<Buf>) {
+    for b in arena.drain(..) {
+        let over = if b.size == ARENA_CHUNK {
+            SCRATCH_FREE.lock().unwrap().give(b, scratch_keep())
+        } else {
+            Some(b)
+        };
+        if let Some(b) = over {
+            g.free_buffer(b);
+        }
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    /// MEM3: spares are kept up to the limit and taken back newest first; past the limit the caller gets them back
+    /// to free (each pooled submission kept a 64 MB scratch chunk of its own before).
+    #[test]
+    fn spares_keep_at_most_the_limit_and_hand_back_the_rest() {
+        let mut s = super::Spare::new();
+        assert_eq!(s.give(1, 2), None);
+        assert_eq!(s.give(2, 2), None);
+        assert_eq!(s.give(3, 2), Some(3), "over the limit: back to the caller");
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.take(), Some(2));
+        assert_eq!(s.take(), Some(1));
+        assert_eq!(s.take(), None);
+        assert_eq!(s.give(4, 0), Some(4), "a limit of 0 keeps none");
+    }
+}
+
+/// A 128-bit content hash (two FNV-1a lanes) for the submission's memos.
 
 pub fn memo_hash(b: &[u8]) -> u128 {
     let (mut a, mut c) = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
@@ -148,8 +268,13 @@ struct Inflight {
     value: u64,
     sub: Sub,
     wb: Vec<(u64, u64, u64, *const u8, *const u8, u64)>,
+    /// per write-back: its landing flags when the GPU compared it (`wbdiff`), else null
+    wbf: Vec<*const u32>,
     readback: Option<Buf>,
     before: Option<Buf>,
+    /// the GPU compare's device baselines and host flags (`wbdiff`)
+    dbase: Option<Buf>,
+    flags: Option<Buf>,
     /// the recording epoch its GPU-write notes stamped (`upskip`)
     epoch: u64,
 }
@@ -193,9 +318,9 @@ pub struct Queue {
     inflight_cv: Condvar,
     recycled: Mutex<Vec<Sub>>,
     deferred: Mutex<Vec<(u64, Box<dyn FnOnce(&Gpu) + Send>)>>,
-    /// a submission is being recorded (under `sub`): releases wait for its fence, which it does not have yet
-    recording: AtomicBool,
-    after_current: Mutex<Vec<Box<dyn FnOnce(&Gpu) + Send>>>,
+    /// releases asked for while submissions are recorded: each waits for the fence of the submission that may still use
+    /// it, which it does not have yet (`AfterUse`)
+    after_use: Mutex<AfterUse<Box<dyn FnOnce(&Gpu) + Send>>>,
     receipts: Mutex<HashMap<u64, u64>>,
     next_receipt: AtomicU64,
     thread_started: AtomicBool,
@@ -237,8 +362,7 @@ impl Queue {
             inflight_cv: Condvar::new(),
             recycled: Mutex::new(Vec::new()),
             deferred: Mutex::new(Vec::new()),
-            recording: AtomicBool::new(false),
-            after_current: Mutex::new(Vec::new()),
+            after_use: Mutex::new(AfterUse::new()),
             receipts: Mutex::new(HashMap::new()),
             next_receipt: AtomicU64::new(1),
             thread_started: AtomicBool::new(false),
@@ -276,15 +400,102 @@ impl Queue {
             after_queued(Box::new(move |g: &'static Gpu| g.q.defer_after_use(f)));
             return;
         }
-        if self.recording.load(Ordering::Acquire) {
-            let mut l = self.after_current.lock().unwrap();
-            // re-check under the list lock: submit_sub drains it under the same lock before clearing the flag
-            if self.recording.load(Ordering::Acquire) {
-                l.push(f);
-                return;
-            }
+        // under the list's lock: submit_sub takes its releases under the same lock
+        let rest = self.after_use.lock().unwrap().push(f);
+        if let Err(f) = rest {
+            self.defer(self.last_fence(), f);
         }
-        self.defer(self.last_fence(), f);
+    }
+}
+
+/// Releases asked for while submissions are being recorded (`Queue::defer_after_use`), each tagged with the newest
+/// submission begun when it was asked (its serial). A submission's submit takes only the releases asked before any
+/// later submission began, with its own fence; the rest wait for the later one's. OOT-LOAD: the chained path
+/// (`chain_parked`) begins the next submission before it submits the previous one, and a single "recording" flag let
+/// that submit take the next one's releases and then say nothing was being recorded, so every release asked while the
+/// next one recorded ran when the previous one completed: Ocarina of Time's load freed an image made again with
+/// storage use (its old backing) before the submission that still read it was submitted, and the GPU read the freed
+/// memory (device lost, `build/play/20261128-090743-diag2`).
+pub(crate) struct AfterUse<F> {
+    /// the newest submission begun (its serial)
+    begun: u64,
+    /// the newest submission whose submit took its releases (the largest serial it covered)
+    covered: u64,
+    list: Vec<(u64, F)>,
+}
+
+impl<F> AfterUse<F> {
+    pub(crate) const fn new() -> Self {
+        AfterUse { begun: 0, covered: 0, list: Vec::new() }
+    }
+    /// Submission `serial` is begun (`make_sub`).
+    pub(crate) fn begin(&mut self, serial: u64) {
+        self.begun = self.begun.max(serial);
+    }
+    /// A submission begun is not submitted yet.
+    pub(crate) fn recording(&self) -> bool {
+        self.begun > self.covered
+    }
+    /// `f` held for the submission being recorded; back when none is (it waits for what was submitted).
+    pub(crate) fn push(&mut self, f: F) -> Result<(), F> {
+        if !self.recording() {
+            return Err(f);
+        }
+        self.list.push((self.begun, f));
+        Ok(())
+    }
+    /// A submission covering the submissions begun up to serial `upto` (itself and its children) is submitted: the
+    /// releases asked before any later one began, in order.
+    pub(crate) fn submit(&mut self, upto: u64) -> Vec<F> {
+        self.covered = self.covered.max(upto);
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.list).into_iter().partition(|e| e.0 <= upto);
+        self.list = later;
+        now.into_iter().map(|e| e.1).collect()
+    }
+}
+
+#[cfg(test)]
+mod sync_lag_tests {
+    #[test]
+    fn syncs_are_counted_by_none_one_or_more_presents_queued() {
+        assert_eq!(super::lag_bucket(0), 0);
+        assert_eq!(super::lag_bucket(1), 1);
+        assert_eq!(super::lag_bucket(2), 2);
+        assert_eq!(super::lag_bucket(9), 2);
+    }
+}
+
+#[cfg(test)]
+mod after_use_tests {
+    use super::AfterUse;
+
+    /// OOT-LOAD: the next submission begun before the previous one is submitted keeps its releases until its own
+    /// submit (with one flag the previous submit took them and later ones ran at once: the image freed early).
+    #[test]
+    fn a_release_asked_while_the_next_submission_records_waits_for_it() {
+        let mut a = AfterUse::new();
+        a.begin(10);
+        assert_eq!(a.push("old view"), Ok(()));
+        a.begin(11); // chain_parked: the next submission begins first
+        assert_eq!(a.push("old image of 11's upgrade"), Ok(()));
+        assert_eq!(a.submit(10), vec!["old view"], "10's submit takes only what was asked before 11 began");
+        assert!(a.recording(), "11 is still being recorded");
+        assert_eq!(a.push("freed while 11 records"), Ok(()), "held for 11, not run after 10");
+        assert_eq!(a.submit(11), vec!["old image of 11's upgrade", "freed while 11 records"]);
+        assert!(!a.recording());
+        assert_eq!(a.push("nothing recorded"), Err("nothing recorded"));
+    }
+
+    /// A submission's children (begun after it, submitted with it) are covered by its submit.
+    #[test]
+    fn children_are_covered_by_their_parent_submit() {
+        let mut a = AfterUse::new();
+        a.begin(20);
+        a.begin(21);
+        a.begin(22);
+        assert_eq!(a.push(1), Ok(()));
+        assert_eq!(a.submit(22), vec![1]);
+        assert!(!a.recording());
     }
 }
 
@@ -329,16 +540,28 @@ impl Sub {
             }
         }
         let size = n.max(ARENA_CHUNK);
-        let b = g
-            .buffer(
-                size,
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-                "scratch",
-            )
-            .ok()?;
+        // a completed submission's chunk (`give_scratch`), else a new one
+        let spare = if size == ARENA_CHUNK {
+            SCRATCH_FREE.lock().unwrap().take()
+        } else {
+            None
+        };
+        if spare.is_none() {
+            MADE_NEW[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let b = match spare {
+            Some(b) => b,
+            None => g
+                .buffer(
+                    size,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuOnly,
+                    "scratch",
+                )
+                .ok()?,
+        };
         let buf = b.buf;
         // older chunks stay allocated until the submission is recycled
         self.arena.push(b);
@@ -367,6 +590,15 @@ impl Sub {
                 "staging",
             )
         };
+        // a completed submission's chunk (`give_stage`) first
+        if size == STAGE_CHUNK {
+            if let Some(b) = STAGE_FREE.lock().unwrap().take() {
+                self.stage.push(b);
+                self.stage_used = n;
+                return (self.stage.len() - 1, 0);
+            }
+        }
+        MADE_NEW[0].fetch_add(1, Ordering::Relaxed);
         // over the system memory cap: what completed submissions free first, then once more
         let b = mk(g)
             .or_else(|_| {
@@ -406,6 +638,27 @@ impl Sub {
             )
         });
         unsafe { g.dev().cmd_copy_buffer(self.pre, sb, dst, &r) };
+    }
+    /// Copies `regions` from buffer `src` into `dst` in the upload commands (where `upload` puts its copies), with no
+    /// staging: a hot mirror's CPU-written ranges from its guest pages' import into its buffer (`hotcopy`).
+    pub fn copy_in(&mut self, g: &Gpu, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
+        if regions.is_empty() {
+            return;
+        }
+        if !super::gate::pre_held() {
+            crate::log::red_once("a copy recorded into a parallel run's shared upload buffer without its lock (gate::pre_lock)");
+        }
+        super::lost::checkpoint(g, self.pre, true, || {
+            format!(
+                "{} copies from import {:#x} into buffer {:#x}, the first {:#x} bytes at {:#x}",
+                regions.len(),
+                vk::Handle::as_raw(src),
+                vk::Handle::as_raw(dst),
+                regions[0].size,
+                regions[0].dst_offset
+            )
+        });
+        unsafe { g.dev().cmd_copy_buffer(self.pre, src, dst, regions) };
     }
     /// A descriptor set of the given stage set layout, from this submission's pools.
     pub fn alloc_set(&mut self, g: &Gpu, layout: vk::DescriptorSetLayout) -> vk::DescriptorSet {
@@ -465,8 +718,15 @@ impl Sub {
                 self.db_cur += 1;
             }
             if self.db_cur == self.db.len() {
-                let b = super::tables::desc_buffer(&g.d, DB_CHUNK.max(n))
-                    .expect("descriptor buffer chunk");
+                let spare = if n <= DB_CHUNK { DB_FREE.lock().unwrap().take() } else { None };
+                let b = match spare {
+                    Some(b) => b,
+                    None => {
+                        MADE_NEW[2].fetch_add(1, Ordering::Relaxed);
+                        super::tables::desc_buffer(&g.d, DB_CHUNK.max(n))
+                            .expect("descriptor buffer chunk")
+                    }
+                };
                 self.db.push(b);
             }
             self.db_used = 0;
@@ -781,7 +1041,7 @@ fn make_sub(
     s.serial = SUB_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
     s.pre_serial = s.serial;
     s.frame = super::present::frames();
-    g.q.recording.store(true, Ordering::Release);
+    g.q.after_use.lock().unwrap().begin(s.serial);
     let bi =
         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
     unsafe {
@@ -945,13 +1205,17 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
         std::mem::swap(&mut s.pre, &mut l.pre);
         std::mem::swap(&mut s.main, &mut l.main);
     }
-    super::gmem::end(g, &mut s);
+    super::gmem::end_submit(g, &mut s);
     // write-backs: copy the GPU-written ranges into one readback buffer at the end of the replay
     exec::seg_stats::WB_RANGES.fetch_add(s.writebacks.len() as u64, Ordering::Relaxed);
     let total: u64 = s.writebacks.iter().map(|w| (w.2 + 15) & !15).sum();
     let mut readback = None;
     let mut before: Option<Buf> = None;
     let mut wb = Vec::new();
+    // per write-back: its first landing flag when the GPU compared it (`wbdiff`), else null
+    let mut wbf: Vec<*const u32> = Vec::new();
+    let mut dbase: Option<Buf> = None;
+    let mut flags: Option<Buf> = None;
     if total > 0 {
         barrier_all(g, s.main);
         let rb = wb_bufs::take(g, total, "write-back").expect("readback");
@@ -963,24 +1227,80 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
         if bf.is_some() {
             barrier_all(g, s.pre);
         }
+        // ranges the GPU compares (`wbdiff`): their baselines go to a device buffer and only the pages the GPU changed
+        // come back to `rb` / `bf`; the rest are copied back whole as before
+        let kernel = if super::wbdiff::on() && bf.as_ref().is_some_and(|b| b.addr != 0) && rb.addr != 0 {
+            super::wbdiff::pipe(g)
+        } else {
+            None
+        };
+        let fits: Vec<bool> = s
+            .writebacks
+            .iter()
+            .map(|w| kernel.is_some() && super::wbdiff::fits(w.1, w.2, w.4))
+            .collect();
+        let nflags: u64 = s
+            .writebacks
+            .iter()
+            .zip(&fits)
+            .filter(|(_, &f)| f)
+            .map(|(w, _)| super::wbdiff::chunks(w.1, w.2))
+            .sum();
+        if nflags > 0 {
+            dbase = super::wbdiff::take(g, total);
+            if dbase.is_some() {
+                flags = wb_bufs::take(g, nflags * 4, "write-back flags").ok().filter(|f| f.addr != 0);
+            }
+        }
+        let diff = dbase.is_some() && flags.is_some();
+        if !diff {
+            if let Some(b) = dbase.take() {
+                super::wbdiff::give(g, b);
+            }
+            if let Some(b) = flags.take() {
+                wb_bufs::give(g, b);
+            }
+        }
+        let mut jobs: Vec<super::wbdiff::Job> = Vec::new();
+        let mut foff = 0u64;
         let mut off = 0;
         super::lost::checkpoint(g, s.main, false, || {
             format!("the write-back copies of {} range(s)", s.writebacks.len())
         });
-        for &(pool, a, n, buf, boff, identity) in &s.writebacks {
+        for (i, &(pool, a, n, buf, boff, identity)) in s.writebacks.iter().enumerate() {
             let r = [vk::BufferCopy {
                 src_offset: boff,
                 dst_offset: off,
                 size: n,
             }];
-            record_writeback_pair(bf.is_some(), |copy| match copy {
-                WritebackCopy::Result => unsafe { g.dev().cmd_copy_buffer(s.main, buf, rb.buf, &r) },
-                WritebackCopy::Baseline => {
-                    if let Some(b) = &bf {
-                        unsafe { g.dev().cmd_copy_buffer(s.pre, buf, b.buf, &r) };
+            if diff && fits[i] {
+                let (db, fl, bfb) = (dbase.as_ref().unwrap(), flags.as_ref().unwrap(), bf.as_ref().unwrap());
+                unsafe { g.dev().cmd_copy_buffer(s.pre, buf, db.buf, &r) };
+                let src = unsafe {
+                    g.dev().get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf))
+                };
+                jobs.push(super::wbdiff::Job {
+                    src: src + boff,
+                    base: db.addr + off,
+                    rb: rb.addr + off,
+                    bf: bfb.addr + off,
+                    flags: fl.addr + foff,
+                    n,
+                    a,
+                });
+                wbf.push(unsafe { fl.ptr.add(foff as usize) } as *const u32);
+                foff += super::wbdiff::chunks(a, n) * 4;
+            } else {
+                record_writeback_pair(bf.is_some(), |copy| match copy {
+                    WritebackCopy::Result => unsafe { g.dev().cmd_copy_buffer(s.main, buf, rb.buf, &r) },
+                    WritebackCopy::Baseline => {
+                        if let Some(b) = &bf {
+                            unsafe { g.dev().cmd_copy_buffer(s.pre, buf, b.buf, &r) };
+                        }
                     }
-                }
-            });
+                });
+                wbf.push(core::ptr::null());
+            }
             let base = bf.as_ref().map_or(core::ptr::null(), |b| unsafe {
                 b.ptr.add(off as usize) as *const u8
             });
@@ -993,6 +1313,9 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
                 identity,
             ));
             off += (n + 15) & !15;
+        }
+        if let Some((layout, pipe)) = kernel.filter(|_| !jobs.is_empty()) {
+            super::wbdiff::record(g, s.main, layout, pipe, &jobs);
         }
         readback = Some(rb);
         before = bf;
@@ -1117,30 +1440,40 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
     }
     super::newndve::trace::link(s.serial, value, true);
     {
-        let mut l = q.after_current.lock().unwrap();
+        // this submission and every child recorded into it (begun after it, submitted with it)
+        let upto = s.children.iter().chain(s.dropped.iter()).map(|c| c.serial).fold(s.serial, u64::max);
+        let mut l = q.after_use.lock().unwrap();
         let mut d = q.deferred.lock().unwrap();
-        for f in l.drain(..) {
+        for f in l.submit(upto) {
             d.push((value, f));
         }
-        q.recording.store(false, Ordering::Release);
     }
     wait_diag::phase("submit: present/enqueue completion");
     // every GPU-write note of this recording is made: its landing re-arms the pages stamped with this epoch
     let epoch = super::upskip::next_epoch();
     let presents = std::mem::take(&mut s.present);
-    if presents.len() == 1 {
+    let threaded = presents.len() == 1 && super::present::present_thread_on();
+    if presents.len() == 1 && !threaded {
         super::present::queue_present(g, presents.into_iter().next().unwrap());
     } else if !presents.is_empty() {
-        // generated frames: spaced over the game's frame interval by frame generation's presenting thread
         drop(_vq);
-        super::framegen::schedule(g, presents);
+        if threaded {
+            // the present call (the display's wait) on the present thread, not this one (docs/38 H-03)
+            super::present::hand_over(g, presents.into_iter().next().unwrap());
+        } else {
+            // generated frames: spaced over the game's frame interval by frame generation's presenting thread
+            super::framegen::schedule(g, presents);
+        }
         start_completion(g);
         q.inflight.lock().unwrap().push_back(Inflight {
             value,
             sub: s,
             wb,
+            wbf,
             readback,
             before,
+            dbase,
+            flags,
             epoch,
         });
         q.inflight_cv.notify_one();
@@ -1152,8 +1485,11 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
         value,
         sub: s,
         wb,
+        wbf,
         readback,
         before,
+        dbase,
+        flags,
         epoch,
     });
     q.inflight_cv.notify_one();
@@ -1165,7 +1501,8 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
 /// block of host memory from the driver (`vkAllocateMemory`, ~15 % of Ocarina of Time's replay thread, and its
 /// `vkFreeMemory` ~6 % of the completion thread's). A kept buffer is handed out again only after the completion of the
 /// submission that used it has landed its write-backs (`give` runs after `apply_writebacks`), and a submission writes
-/// every byte of the ranges it reads back (`submit_sub`). `NXGFX_WB_RECYCLE=0`: made and freed each time, as before.
+/// every byte of the ranges it reads back (`submit_sub`), except the pages a GPU compare flags unchanged, which its
+/// landing never reads (`wbdiff`). `NXGFX_WB_RECYCLE=0`: made and freed each time, as before.
 pub(crate) mod wb_bufs {
     use super::{Buf, Gpu};
     use ash::vk;
@@ -1240,17 +1577,19 @@ pub(crate) mod wb_bufs {
     pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
     pub(crate) static REUSED: AtomicU64 = AtomicU64::new(0);
 
-    /// A mapped host buffer of at least `n` bytes for a submission's write-back copies.
+    /// A mapped host buffer of at least `n` bytes for a submission's write-back copies. Storage usage gives it a device
+    /// address: the GPU compare (`wbdiff`) writes the pages it copies back through it.
     pub(crate) fn take(g: &Gpu, n: u64, name: &str) -> Result<Buf, String> {
+        let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
         if !on() {
-            return g.buffer(n, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, name);
+            return g.buffer(n, usage, MemoryLocation::GpuToCpu, name);
         }
         if let Some(b) = SHELF.lock().unwrap().take(n) {
             REUSED.fetch_add(1, Ordering::Relaxed);
             return Ok(b);
         }
         MADE.fetch_add(1, Ordering::Relaxed);
-        g.buffer(class(n), vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, name)
+        g.buffer(class(n), usage, MemoryLocation::GpuToCpu, name)
     }
 
     /// A completed submission's write-back buffer: kept for the next ones (or freed past the cap, or with the switch off).
@@ -1260,7 +1599,11 @@ pub(crate) mod wb_bufs {
             return;
         }
         let size = b.size;
-        let back = SHELF.lock().unwrap().put(size, b, KEEP, PER_SIZE);
+        // small buffers (the raw write logs' copies and the GPU compare's flags: one or more a submission and segment)
+        // are kept up to 16 MB of a size, more than `PER_SIZE` of them (OOT-FPS: at 64 the 64 KiB ones were made
+        // again ~7 times a second in Ocarina of Time's walk)
+        let per_size = PER_SIZE.max(((16u64 << 20) / size.max(1)) as usize);
+        let back = SHELF.lock().unwrap().put(size, b, KEEP, per_size);
         if let Some(b) = back {
             g.free_buffer(b);
         }
@@ -1377,7 +1720,7 @@ fn completion_loop(g: &'static Gpu) {
         }
         // CPU-visible effects, in order: write-backs first (an event may tell the game to read them)
         wait_diag::mark(2, "CPU writebacks", [item.value, 0]);
-        super::mem::apply_writebacks(g, &item.wb, item.epoch, item.value);
+        super::mem::apply_writebacks(g, &item.wb, &item.wbf, item.epoch, item.value);
         wait_diag::mark(2, "queries/post effects", [item.value, 0]);
         let mut sub = item.sub;
         if super::exec::db_poison_on() {
@@ -1458,15 +1801,21 @@ fn completion_loop(g: &'static Gpu) {
         if let Some(b) = item.before {
             wb_bufs::give(g, b);
         }
+        if let Some(b) = item.flags {
+            wb_bufs::give(g, b);
+        }
+        if let Some(b) = item.dbase {
+            super::wbdiff::give(g, b);
+        }
         for b in sub.transient.drain(..) {
             g.free_buffer(b);
         }
-        // scratch: one ordinary chunk kept for the next use of this submission
+        // scratch and staging: the ordinary chunks to the shared spares (MEM3: kept per submission until its next use,
+        // they were never in use at once)
         sub.arena_used = 0;
-        while sub.arena.len() > 1 || sub.arena.last().is_some_and(|b| b.size > ARENA_CHUNK) {
-            let b = sub.arena.pop().unwrap();
-            g.free_buffer(b);
-        }
+        give_scratch(g, &mut sub.arena);
+        sub.stage_used = 0;
+        give_stage(g, &mut sub.stage);
         for v in sub.transient_views.drain(..) {
             unsafe { g.dev().destroy_image_view(v, None) };
         }
@@ -1497,10 +1846,9 @@ fn completion_loop(g: &'static Gpu) {
                 g.free_buffer(b);
             }
             c.arena_used = 0;
-            while c.arena.len() > 1 || c.arena.last().is_some_and(|b| b.size > ARENA_CHUNK) {
-                let b = c.arena.pop().unwrap();
-                g.free_buffer(b);
-            }
+            give_scratch(g, &mut c.arena);
+            c.stage_used = 0;
+            give_stage(g, &mut c.stage);
             for v in c.transient_views.drain(..) {
                 unsafe { g.dev().destroy_image_view(v, None) };
             }
@@ -1693,14 +2041,26 @@ fn trim_free(g: &Gpu, free: &mut [Sub], keep: usize) -> u64 {
         if i >= n && (idle == 0 || now.saturating_sub(s.frame) <= idle) {
             continue;
         }
-        for b in s.stage.drain(..) {
+        bytes += s.stage.iter().chain(s.arena.iter()).map(|b| b.size).sum::<u64>();
+        give_stage(g, &mut s.stage);
+        give_scratch(g, &mut s.arena);
+        // (MEM3) and its descriptor-buffer chunks (host-visible device memory of 4 MB each, charged to the process):
+        // pooled submissions are never freed, so each kept every chunk it ever filled for the rest of the run; the
+        // ordinary ones go to the shared spares (`DB_FREE`), the rest are freed
+        for b in s.db.drain(..) {
             bytes += b.size;
-            g.free_buffer(b);
+            let over = if (DB_CHUNK..2 * DB_CHUNK).contains(&b.size) {
+                DB_FREE.lock().unwrap().give(b, DB_KEEP)
+            } else {
+                Some(b)
+            };
+            if let Some(b) = over {
+                super::tables::free_desc_buffer(g.dev(), b);
+            }
         }
-        for b in s.arena.drain(..) {
-            bytes += b.size;
-            g.free_buffer(b);
-        }
+        s.db_cur = 0;
+        s.db_used = 0;
+        s.db_bound = None;
         s.stage_used = 0;
         s.arena_used = 0;
     }
@@ -1833,6 +2193,20 @@ fn aq_max_presents() -> u64 {
     })
 }
 static AQ_PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// (docs/38 H-10, diagnosis) Pool syncs by how many of the game's presents were queued behind them, not yet
+/// replayed: 0, 1, 2 or more. A sync reads guest memory at replay time; with presents queued, the game has already
+/// gone on to later frames, and only its own fences keep it from rewriting what this submission reads.
+pub static SYNC_LAG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts a pool sync by the presents queued ahead of the replay thread now (`SYNC_LAG`).
+pub fn note_sync_lag() {
+    SYNC_LAG[lag_bucket(AQ_PRESENTS.load(Ordering::Acquire))].fetch_add(1, Ordering::Relaxed);
+}
+
+fn lag_bucket(queued: u64) -> usize {
+    queued.min(2) as usize
+}
 
 /// Before a submit or present is queued: waits while the replay thread is that far behind (the game's thread, inside
 /// the OS's blocking hook). Without it a game that does not wait for its frames ran ahead with copies of its records.

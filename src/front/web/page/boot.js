@@ -169,6 +169,14 @@
     };
   }
 
+  // ---- movies: the media worker (WEB-W10d), started when the engine opens its first movie decoder
+  function startMedia(memory, table) {
+    const worker = new Worker('media-worker.js');
+    worker.onerror = (e) => log('[RED] [web] media-worker.js: ' + (e.message || e));
+    worker.onmessage = (e) => { if (e.data.log) log('[web] ' + e.data.log); };
+    worker.postMessage({ start: { memory, table } });
+  }
+
   // A save stored by the I/O worker: the menu lists it; the first one asks the browser to keep this site's storage
   // (navigator.storage.persist), so Chrome does not clear the saves under storage pressure.
   let persistAsked = false;
@@ -435,6 +443,8 @@
         input: (memory, block, words) => NxrsInput.publish(memory, block, words, log),
         // WEB-W4: the GPU worker (gpu.js) gets the memory and the engine's command ring
         gpu: (memory, ring) => NXRS_GPU.start(memory, ring),
+        // WEB-W10d: the media worker (WebCodecs) gets the memory and the movie decoders' slots
+        media: (memory, table) => startMedia(memory, table),
       },
       print: (t) => log(t),
       printErr: (t) => log(t),

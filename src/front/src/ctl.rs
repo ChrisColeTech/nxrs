@@ -199,11 +199,27 @@ fn register() {
                 crate::capture::captures_dir().join(format!("ctl_{}.png", nxos::nvn::presents()))
             }
         };
-        if crate::capture::screenshot_to(&p) {
-            format!("{}", p.display())
-        } else {
-            "failed".into()
+        if !crate::capture::screenshot_to(&p) {
+            return "failed".into();
         }
+        // a 3DS title in split: the bottom screen's window beside it, `<name>-screen.png`
+        #[cfg(windows)]
+        if crate::ds::screens::split() {
+            let screen = p.with_file_name(format!(
+                "{}-screen.png",
+                p.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()
+            ));
+            match crate::capture::grab_print_of(crate::screen_window::hwnd())
+                .map(|f| crate::capture::write_png(&screen, &f).map(|_| (f.w, f.h)))
+            {
+                Some(Ok((w, h))) => {
+                    crate::flog!("screenshot: {} ({w}x{h}, the screen window)", screen.display());
+                    return format!("{}\n{}", p.display(), screen.display());
+                }
+                _ => crate::flog!("[RED] screenshot: the screen window could not be captured"),
+            }
+        }
+        format!("{}", p.display())
     });
     register(
         "fullres",
@@ -321,4 +337,19 @@ pub fn start() {
             .ok();
     }
     let _ = Ordering::Relaxed;
+}
+
+#[cfg(test)]
+mod tests {
+    /// `shot` stays the window capture after graphics registers its controls (it is registered later, at NVN's
+    /// start): a `shot` of graphics' replaced it, so every harness `shot window` was the game's picture read back.
+    #[test]
+    fn shot_is_the_window_capture_after_graphics_registers() {
+        super::register();
+        nxgfx::register_controls();
+        let help = nxconfig::ctl::help();
+        let shot: Vec<&str> = help.lines().filter(|l| l.starts_with("shot ")).collect();
+        assert_eq!(shot, ["shot [path]: the window as shown, now (PNG)"]);
+        assert!(help.lines().any(|l| l.starts_with("fullres ")));
+    }
 }

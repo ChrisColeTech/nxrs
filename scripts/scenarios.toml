@@ -89,6 +89,17 @@ steps = ["wait 40", "shot boot",
 grid = { about = "race start grid or racing (coin counter, place badge)", regions = "kart-hud" }
 pop_end = { about = "in the race (coin counter, place badge)", regions = "kart-hud" }
 
+[mkw-still]
+title = "Mario Kart World"
+about = "as mkw to the race, then no driving: the kart stops by the start line and the camera holds (the same view in every run, for picture A/B of scenery; MKW-FOLIAGE)"
+# the menu A presses that land after the start only creep the kart forward; 20 s later the camera is still
+seconds = 330
+window = [270, 320]
+steps = ["wait 40", "shot boot", "press A ; 6 * 16", "shot title", "press A ; 6 * 3", "shot menus",
+         "press A ; 6 * 15", "shot grid", "wait 20", "shot still ; 2 * 10", "shot still end"]
+[mkw-still.checks]
+grid = { about = "race start grid or racing (coin counter, place badge)", regions = "kart-hud" }
+
 [mkw180]
 title = "Mario Kart World v1.8.0"
 about = "as mkw, on the 1.8.0 build"
@@ -151,6 +162,34 @@ h7 = "Link in his house"
 walk1 = "Link walking in his house"
 last = "Link in his house"
 
+[oot-still]
+title = "The Legend of Zelda Ocarina of Time"
+about = "as oot (the same steps, shots and checks); the window is the standing stretch h2-h7 (fixed view)"
+# OOT-REPLAY2: oot's walk differs from run to run (1,072-1,522 draws a frame in [845, 915] over OOT-LOCK's runs), so
+# its FPS moves with the walk. Over [660, 820] (h2-h7) Link stands in his house with A every 1.5 s: 2,007-2,093 draws
+# in each of those runs, frame time 20.7-21.6 ms. The walk window's numbers come from the same run.
+seconds = 935
+window = [660, 820]
+fps = 59
+steps = ["wait 25", "shot title", "press A ; 3 * 25", "shot story", "press A ; 3 * 25", "shot nightmare",
+         "press A ; 3 * 25", "shot house", "press A ; 3 * 25", "shot forest load", "press A ; 3 * 10",
+         "shot deku tree", "press A ; 3 * 10", "shot navi", "press A ; 3 * 10", "shot end",
+         "press A ; 3 * 10", "shot x1", "press A ; 3 * 10", "shot x2", "press A ; 3 * 10", "shot x3",
+         "press A ; 3 * 10", "shot x4", "press A ; 3 * 10", "shot x5",
+         "press A ; 1.5 * 20", "shot h1", "press A ; 1.5 * 20", "shot h2", "press A ; 1.5 * 20", "shot h3",
+         "press A ; 1.5 * 20", "shot h4", "press A ; 1.5 * 20", "shot h5", "press A ; 1.5 * 20", "shot h6",
+         "press A ; 1.5 * 20", "shot h7", "replay oot_house_walk.txt ; 3", "shot walk1", "wait 6", "shot walk2", "wait 6", "shot walk3",
+         "wait 9", "replay oot_house_walk.txt ; 3", "shot walk4", "wait 6", "shot walk5", "wait 6",
+         "shot walk6", "wait 9", "replay oot_house_walk.txt ; 3", "shot walk7", "wait 6", "shot walk8",
+         "wait 6", "shot walk9", "wait 9", "shot last"]
+[oot-still.checks]
+x5 = "Link in his house, 'Move / Change View'"
+h1 = "Link in his house"
+h4 = "Link in his house"
+h7 = "Link in his house"
+walk1 = "Link walking in his house"
+last = "Link in his house"
+
 [oot-house]
 title = "The Legend of Zelda Ocarina of Time"
 about = "as oot to Link under control in his house, then A every 1.5 s with a shot after each (UPLOAD-SYNC check)"
@@ -177,6 +216,79 @@ d10 = "Link in his house"
 d20 = "Link in his house"
 d30 = "Link in his house"
 last = "Link in his house"
+
+[oot-saved]
+title = "The Legend of Zelda Ocarina of Time"
+about = "the house autosave (build/saves/oot-house): title, load, Link standing in his house, three walk squares"
+# The quick OoT scenario (~4 min against oot's 15). The save is the autosave an oot run writes at ~413 s
+# (build/play/20261128-044556-r2-base/save; build/ is not in git, so it stays on this machine). A at 25 s passes the
+# intro to the title (Continue); A -> the Load list (the autosave "Kokiri Forest" selected) -> A -> Load / Cancel ->
+# A at ~38 s loads: black from ~41 s (one ~3.6 s replay frame at ~50 s), Link under control in his house ("Move /
+# Change View", the camera by the bed) by ~60-65 s (OOT-LOAD: build/play/20261128-091353-fix1, -091717-saved-r1).
+# That load lost the device until OOT-LOAD (an image's old backing freed before the submission reading it was
+# submitted). Shots every 2.5 s over the load; Link then stands untouched from ~64 to ~162 s (the window, as
+# oot-still's h2-h7; s1-s8) and walks oot_house_walk.txt three times from ~162 to ~236 s (oot-saved-walk's window).
+save = "build/saves/oot-house"
+seconds = 245
+window = [80, 155]
+fps = 59
+steps = ["wait 25", "shot intro", "press A ; 4", "shot title", "press A ; 4", "shot loadlist", "press A ; 4",
+         "shot confirm", "press A ; 2.5", "shot l01", "wait 2.5", "shot l02", "wait 2.5", "shot l03", "wait 2.5",
+         "shot l04", "wait 2.5", "shot l05", "wait 2.5", "shot l06", "wait 2.5", "shot l07", "wait 2.5", "shot l08",
+         "wait 2.5", "shot l09", "wait 2.5", "shot l10", "wait 2.5", "shot l11", "wait 2.5", "shot l12",
+         "wait 10", "shot s1", "wait 10", "shot s2", "wait 10", "shot s3", "wait 10", "shot s4", "wait 10", "shot s5",
+         "wait 10", "shot s6", "wait 10", "shot s7", "wait 10", "shot s8",
+         "replay oot_house_walk.txt ; 3", "shot walk1", "wait 6", "shot walk2", "wait 6", "shot walk3",
+         "wait 9", "replay oot_house_walk.txt ; 3", "shot walk4", "wait 6", "shot walk5", "wait 6",
+         "shot walk6", "wait 9", "replay oot_house_walk.txt ; 3", "shot walk7", "wait 6", "shot walk8",
+         "wait 6", "shot walk9", "wait 9", "shot last"]
+[oot-saved.checks]
+loadlist = "the Load list, the 'Kokiri Forest' autosave"
+s1 = "Link in his house"
+s8 = "Link in his house"
+walk1 = "Link walking in his house"
+last = "Link in his house"
+
+[oot-saved-walk]
+title = "The Legend of Zelda Ocarina of Time"
+about = "as oot-saved (the same steps, shots and checks); the window is the three walk squares"
+save = "build/saves/oot-house"
+seconds = 245
+window = [165, 233]
+fps = 59
+steps = ["wait 25", "shot intro", "press A ; 4", "shot title", "press A ; 4", "shot loadlist", "press A ; 4",
+         "shot confirm", "press A ; 2.5", "shot l01", "wait 2.5", "shot l02", "wait 2.5", "shot l03", "wait 2.5",
+         "shot l04", "wait 2.5", "shot l05", "wait 2.5", "shot l06", "wait 2.5", "shot l07", "wait 2.5", "shot l08",
+         "wait 2.5", "shot l09", "wait 2.5", "shot l10", "wait 2.5", "shot l11", "wait 2.5", "shot l12",
+         "wait 10", "shot s1", "wait 10", "shot s2", "wait 10", "shot s3", "wait 10", "shot s4", "wait 10", "shot s5",
+         "wait 10", "shot s6", "wait 10", "shot s7", "wait 10", "shot s8",
+         "replay oot_house_walk.txt ; 3", "shot walk1", "wait 6", "shot walk2", "wait 6", "shot walk3",
+         "wait 9", "replay oot_house_walk.txt ; 3", "shot walk4", "wait 6", "shot walk5", "wait 6",
+         "shot walk6", "wait 9", "replay oot_house_walk.txt ; 3", "shot walk7", "wait 6", "shot walk8",
+         "wait 6", "shot walk9", "wait 9", "shot last"]
+[oot-saved-walk.checks]
+loadlist = "the Load list, the 'Kokiri Forest' autosave"
+s1 = "Link in his house"
+s8 = "Link in his house"
+walk1 = "Link walking in his house"
+last = "Link in his house"
+
+[oot-grid]
+title = "The Legend of Zelda Ocarina of Time"
+about = "as oot-saved to Link standing in his house, then window and fullres shots of the same view (O3, the grid)"
+# OOT-GRID: the window capture is where the 34.7 px lattice showed (the present's resample), the fullres one is the
+# game's own picture; both of Link standing untouched in his house (~64 s on), twice.
+save = "build/saves/oot-house"
+seconds = 110
+window = [70, 100]
+fps = 59
+steps = ["wait 25", "shot intro", "press A ; 4", "shot title", "press A ; 4", "shot loadlist", "press A ; 4",
+         "shot confirm", "press A ; 2.5", "wait 35", "shot s1", "shot window w1", "wait 10", "shot s2",
+         "shot window w2", "wait 10", "shot window w3"]
+[oot-grid.checks]
+loadlist = "the Load list, the 'Kokiri Forest' autosave"
+s1 = "Link in his house"
+s2 = "Link in his house"
 
 [mk8d]
 title = "Mario Kart 8 Deluxe"
@@ -324,6 +436,123 @@ steps = ["wait 40", "shot boot", "press A ; 8 * 7", "wait 3", "shot character se
          "replay smash_fight.txt ; 30", "shot fight", "wait 30", "shot fight later", "wait 30", "shot fight end",
          "wait 100", "shot results", "wait 60", "shot second fight", "wait 60", "shot second fight later",
          "wait 60", "shot second fight end"]
+
+[sonic3ds]
+title = "Sonic Generations"
+about = "3DS: logos, title, Start, main menu, A on Play Game, the Green Hill ACT 1 load, a short run (run, jump, spin dash, boost)"
+# A 3DS title (front3ds): shots are both screens stacked (400x480). The built exe shows the title by ~20 s
+# (build/play/20261128-131612-sonic3ds-smoke); Start (Plus) -> the Mii data / save -> the main menu, A on Play
+# Game -> the Green Hill ACT 1 card. Plus is the 3DS Start, A is A. Run on the second GPU: --env NXGFX_GPU=1.
+seconds = 300
+window = [60, 280]
+fps = 60
+# 3DS-W5f: the title is up at ~8 s and holds with no input (no attract demo in 45 s,
+# build/play/20261128-214728-sonic-idle); Start goes in at 11 s and A on Play Game at ~25 s, so the
+# menus wait as little as they can for a stray key (the lead's 20261128-213943 run left the title at
+# 14.5 s and the menu at 18.5 s with no scripted press); the stage then waits for the replay at
+# ~178 s as before, Sonic standing at the act's start
+steps = ["wait 8", "shot logos", "wait 3", "shot title", "shot window title screen", "press Plus ; 5", "shot start",
+         "wait 6", "shot menu", "wait 2", "shot menu later", "threads", "gfx", "press A ; 5", "shot play game",
+         # 3DS-W5f: the replay starts right after the load, not at 178 s: the enemies' places at the replay go
+         # with the game time spent standing, which at ~55 FPS (1 game s per wall s) was 4:44 against 1:28-2:06
+         # at 27-30 FPS, and the Motobug met Sonic at the dash (20261128-222104)
+         "wait 10", "shot loading", "wait 2", "shot green hill", "gaps",
+         # Green Hill under scripted input (scripts/inputs/sonic3ds_run.txt). 3DS-W5e: every move an attack,
+         # and the run ends where it began, so the route does not depend on the frame rate (D21): spin charge
+         # 0.5-2.3 s, spin dash, run right with a jump every 0.8 s 4.5-10 s, back left with jumps 10-24 s (a
+         # boost 13-16 s) to the act's start, then standing there. 3DS-W5f: at ~54 FPS the dash alone reached
+         # the Crabmeats, so the run right is the dash and a coast; Sonic turns back left at 3.5 s
+         "replay sonic3ds_run.txt ; 1.5", "shot spin charge ; 1.5", "shot spin dash ; 3", "shot run ; 2",
+         "shot jump ; 6.5", "shot boost ; 10", "shot after run ; 12", "shot standing ; 18", "wait 120",
+         "shot end"]
+[sonic3ds.checks]
+# references: build/play/20261128-133121-sonic3ds (sheets read: logos, title, menu, Green Hill HUD)
+title = "the title screen: SONIC GENERATIONS logo over Press START"
+# 3DS-W5f: the menu right after Start (a stray key before it shows here first)
+start = "the main menu right after Start: logo over Play Game ... Options"
+menu_later = "the main menu: logo over Play Game ... Options"
+# 3DS-W5c reference: build/play/20261128-143756-sonic3ds (stage drawn: terrain, palms, Sonic; sky still black)
+green_hill = "Green Hill ACT 1 in play: checkered terrain, palms and flowers, the HUD timer, START->GOAL bar"
+
+[moon3ds]
+title = "Pokémon Moon"
+about = "3DS (.cia): boot, the first-boot language choice, the professor, the name typed by touch, the 3D opening, then the player's room: up from the bed, walking, the TV"
+# 3DS-MOON. Moon loads its code as CROs (ldr:ro). 3DS-MOON3: a fresh save boots straight into the
+# language choice (LangSelect.cro, before any logo); A takes English, A again "Begin game", the
+# settings are saved and the opening's CROs load (AppDemo, SeqEditor, SequencePlayer, Object) at
+# ~68 s; A advances the text after that. Plus is the 3DS Start. GPU 1. 3DS-MOON4: past C-37 the
+# professor's introduction (~105 s) leads to the name entry (~145 s); the touches type "SUN" on
+# the bottom-screen keyboard (window x - 40, y - 240) and the enter key confirms it. 3DS-MOON5:
+# one letter per touch (C-40): the taps type "Sub" (the keyboard shifts to lower case after the
+# first letter). The opening's cutscene runs to the player's room (~354 s) and the player asleep on
+# the bed (~396 s), which waits for the stick: A does nothing there. LDown gets up (first control),
+# the stick walks the room, A at the TV reads it ("They are showing a movie on TV."). GPU 0.
+# Where the stick leaves the player varies a little between runs: in some runs LDown~3 walks out
+# of the room and Mom and Kukui's scene in the living room starts (~492-546 s, "Let's get a move
+# on to the next town over, cousin!"). X was only ever pressed during text (nothing opened); Moon writes no save here
+# (save/main only at boot), so the saved-boot scenario (D32) waits for the first save point.
+seconds = 760
+window = [60, 400]
+fps = 30
+steps = ["wait 10", "shot boot", "wait 15", "shot language", "wait 20", "shot language later", "shot window whole window",
+         "threads", "gfx", "gaps", "press Plus ; 6", "shot after start", "press A ; 6", "shot confirm",
+         "press A ; 6", "shot saved", "press A ; 4 * 10", "shot opening 1", "gaps",
+         "press A ; 4 * 10", "wait 3", "shot name entry",
+         "touch 68 145 0.15 ; 1", "touch 159 110 0.15 ; 1", "touch 140 180 0.15 ; 1", "shot name typed",
+         "touch 259 110 0.15 ; 4", "shot name confirm", "press A ; 4 * 5", "shot after name",
+         "press A ; 4 * 10", "shot opening 3", "threads", "gfx", "press A ; 4 * 10", "shot opening 4",
+         "press A ; 4 * 10", "shot opening 5", "gaps", "wait 10", "shot opening 6",
+         "press A ; 4 * 10", "shot opening 7", "press A ; 4 * 10", "shot opening 8",
+         "press A ; 3 * 10", "shot room 1", "press A ; 3 * 10", "shot room 2", "threads", "gaps",
+         "press LDown~1.5 ; 2", "shot walk 1", "press LLeft~1.5 ; 2", "shot walk 2",
+         "press LUp~1.5 ; 2", "shot walk 3", "press A ; 3 * 5", "shot room 3",
+         "press LDown~3 ; 3", "shot walk 4", "press A ; 3 * 5", "shot room 4", "threads", "gaps",
+         "press A ; 2 * 3", "press B ; 2 * 2", "press LRight~1 ; 2", "shot room 5", "press X ; 3", "shot house 1",
+         "press A ; 3 * 4", "shot house 2", "press A ; 3 * 4", "shot house 3", "press A ; 6", "shot end"]
+
+[moon3ds.checks]
+# 3DS-MOON3 references (sheets read): the first-boot language choice and its confirmation
+language = "the language choice: Pikachu on a float at the beach, 'Play the game in' English / Español / Français / Deutsch, the help text on the bottom screen"
+confirm = "'Selected language: English' with Begin game / Select language, 'Would you like to start the game with this language?' below"
+# 3DS-MOON4 references (sheets read, `20261128-212855-moon3ds`): past C-37, the professor and the name entry
+opening_1 = "Professor Kukui holding a Poké Ball in a framed panel on the top screen, 'Such mysterious creatures!' below; bottom screen black"
+name_entry = "'Your name?' on the top screen over a sea-blue backdrop; the on-screen keyboard (QWERTY, Delete, Space) on the bottom screen"
+after_name = "Kukui with Rockruff in the framed panel, the player's portrait at the right, 'Can't wait to see you in person then, cousin!'"
+# 3DS-MOON5 references (sheets read, `20261128-223726-moon3ds-w5f-faults`; the same in r4/r5): first gameplay
+opening_8 = "the player asleep face down on the yellow checked bed in their room, desk and globe behind, Meowth at the rug's edge; bottom screen black"
+walk_1 = "the player standing in the room beside the bed (up on the stick), Meowth on the blue rug; the bottom screen gray striped"
+room_3 = "the player facing the TV (green screen, Pikachu doll on the drawers), 'They are showing a movie on TV.'"
+
+[nsmbu]
+title = "New Super Mario Bros U Deluxe"
+about = "a 32-bit (AArch32) title (A32-W8): the title screen (up by ~10 s), L+R past it, A through what follows"
+# the title's attract demo (airships, the world map flight) starts ~40 s in when nothing is pressed
+seconds = 240
+window = [172, 185]
+fps = 60
+# A32-W9: the opening (castle, plain) runs to ~105 s, the flight over the world to ~160 s, then the Acorn Plains map
+# with Mario at its start (~165 s); Right walks him to Acorn Plains-1, A enters it (an iris wipe, the course by ~172 s);
+# in the course he walks, jumps and hops to the right (Right+A held 0.8 s, again and again). The blind hops meet the
+# Waddlewing by the first cliff at ~185 s and Mario loses a life (back to the map, in again, and so on): the window is
+# the first stretch in the course
+steps = ["wait 15", "shot title", "press L+R ; 6", "shot after start", "press A ; 4 * 3", "shot menu 1",
+         "press A ; 4 * 3", "shot menu 2", "press A ; 4 * 3", "shot menu 3", "wait 20", "shot later",
+         "wait 20", "shot end", "press A ; 8 * 4", "shot flight", "press A ; 8 * 4", "shot map",
+         "press Right~2 ; 1", "shot at 1 1", "press A ; 8", "shot course", "press Right~0.5 ; 0.1", "shot walk",
+         "press A~0.3 ; 0.1", "shot jump", "press Right+A~0.8 ; 0.2 * 4", "shot hop 1", "press Right+A~0.8 ; 0.2 * 4",
+         "shot hop 2", "press Right+A~0.8 ; 0.2 * 4", "shot hop 3", "press Right+A~0.8 ; 0.2 * 4", "shot hop 4",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 5", "press Right+A~0.8 ; 0.2 * 4", "shot hop 6",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
+         "press Right+A~0.8 ; 0.2 * 4", "shot course end"]
+
+[nsmbu.checks]
+# A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)
+title = "the title screen: the New Super Mario Bros. U Deluxe logo, 'Press L + R to start', Toadette, Toad, Luigi and Mario on the flower field"
+after_start = "the file select: Play New Super Luigi U, Story Mode with three NEW! files, Play with Mii (Challenges, Boost Rush, Coin Battle), Title Screen, Hints, Videos"
+# A32-W9 references (sheets read, `20261129-041225-nsmbu`, the launcher's build)
+map = "the Acorn Plains world map: 'Acorn Plains' start label, x05 lives, Mario at the start beside the acorn house, the red and yellow pipes, the tower top right, Map View and Items buttons"
+course = "Acorn Plains-1: Mario at the start on the grass, the big striped tree, ? blocks and bricks, the slanted rock pillars, HUD x05, coins 00, time ~396"
+hop_1 = "Acorn Plains-1 further right: Mario past the big tree, the four coins in the air, the first rock cliff with a Waddlewing on it and the green pipe"
 
 [smoke]
 title = "Super Mario Bros Wonders"

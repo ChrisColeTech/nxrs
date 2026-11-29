@@ -79,6 +79,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -104,6 +110,15 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "cia3ds"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64",
+ "sha2",
+]
 
 [[package]]
 name = "cipher"
@@ -352,10 +367,12 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "oracle"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "dynarmic-sys-mythrax",
  "libloading",
  "runtime",
  "translator",
+ "translator3ds",
  "windows-sys",
 ]
 
@@ -540,6 +557,16 @@ dependencies = [
  "sha2",
  "thiserror",
  "zstd",
+]
+
+[[package]]
+name = "translator3ds"
+version = "0.1.0"
+dependencies = [
+ "cia3ds",
+ "libc",
+ "sha2",
+ "translator",
 ]
 
 [[package]]

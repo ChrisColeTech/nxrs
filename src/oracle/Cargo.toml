@@ -13,8 +13,17 @@ publish = false
 name = "nx-oracle"
 path = "src/main.rs"
 
+# A32-W2: translator3ds' Switch32 C against dynarmic's A32 JIT (src/a32.rs, its shim src/a32.cpp)
+[[bin]]
+name = "nx-oracle32"
+path = "src/a32.rs"
+
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 translator = { path = "../translator" }
+translator3ds = { path = "../translator3ds" }
 # --interp: the runtime's interpreter (nxrt::interp) on the same words and states
 runtime = { path = "../runtime" }
 dynarmic-sys = { package = "dynarmic-sys-mythrax", version = "=0.3.7" }

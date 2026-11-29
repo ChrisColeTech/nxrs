@@ -305,6 +305,8 @@ impl Image {
         let old = (self.image, self.creation);
         self.image = image;
         self.view_metadata.clear();
+        // views kept across submissions name the old image (docs/38 H-02)
+        super::viewfast::bump(self.tex.serial);
         self.creation = creation.and_then(|c| c.for_image(image));
         old
     }
@@ -762,6 +764,68 @@ mod decode_in_tests {
         }
     }
 
+    /// (`texahead`) An ASTC texture decoded ahead from its storage is taken by its image only while it fits: the same
+    /// memory, shape and BC7 choice, and storage that still hashes as it did before the decode read it (a CPU write
+    /// since changes the page hashes, and the upload then reads the storage itself).
+    #[test]
+    fn a_texture_decoded_ahead_fits_its_image_only_while_unchanged() {
+        let d = TexDesc { target: 1, format: 0x79, width: 256, height: 256, depth: 1, levels: 1, ..Default::default() };
+        // SAFETY: tex_t is plain data; all zero is a valid value
+        let mut t: tex_t = unsafe { std::mem::zeroed() };
+        t.d = d;
+        t.l = tex_layout(&d);
+        let mut storage: Vec<u8> = (0..t.l.size as usize).map(|i| (i * 13) as u8).collect();
+        t.mem = storage.as_mut_ptr();
+        let a = ahead_decode(&t, false).expect("an ASTC texture of 64 KiB is decoded ahead");
+        assert_eq!(a.parts.len(), 1);
+        assert_eq!(a.parts[0].data.len() as u64, t.l.size, "16-byte blocks, laid out");
+        let im = Image {
+            tex: t,
+            image: vk::Image::null(),
+            creation: None,
+            alloc: None,
+            format: vk::Format::R8G8B8A8_UNORM,
+            tf: format::tex_format(0x79).unwrap(),
+            ty: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D { width: 256, height: 256, depth: 1 },
+            levels: 1,
+            layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage: vk::ImageUsageFlags::SAMPLED,
+            views: HashMap::new(),
+            view_metadata: HashMap::new(),
+            gpu_owned: false,
+            needs_init: true,
+            needs_upload: true,
+            bc7: false,
+            decoded: None,
+            sparse: None,
+            page_hash: Vec::new(),
+            rewrites: 0,
+            hashed_early: false,
+            scale: 1.0,
+            alias_of: None,
+            gpu_seq: 0,
+        };
+        assert!(ahead_fits(&a, &im));
+        assert_eq!(page_hashes(a.lo, a.lo + a.size), a.hashes, "the storage as it was read");
+        let mut other = Image { bc7: true, ..im };
+        assert!(!ahead_fits(&a, &other), "another BC7 choice");
+        other.bc7 = false;
+        other.tex.d.width = 128;
+        assert!(!ahead_fits(&a, &other), "another shape");
+        other.tex.d.width = 256;
+        other.needs_upload = false;
+        assert!(!ahead_fits(&a, &other), "nothing to upload");
+        // a CPU write into the storage since: its page hashes no longer match
+        storage[100] ^= 0xff;
+        assert_ne!(page_hashes(a.lo, a.lo + a.size), a.hashes);
+        // not ASTC: not decoded ahead
+        let mut plain = t;
+        plain.d.format = 0x25;
+        assert!(ahead_decode(&plain, false).is_none());
+    }
+
     /// The cache lookup made ahead applies only where `record` would use the cache: BC7 output, a level of at least
     /// `MIN_BYTES`, the full encoder ready and the pack open; ASTC blocks outside 4..=12 never.
     #[test]
@@ -904,6 +968,78 @@ mod remade {
         assert_eq!(due(100 + KEEP).iter().filter(|&&s| s >> 4 == 0xBEE).count(), 1);
         assert!(due(100 + KEEP).iter().all(|&s| s != 0xBEE1), "taken once");
         assert!(due(130 + KEEP).contains(&0xBEE2));
+    }
+}
+
+/// (MKW-TEXLIFE) Texture-lifetime counters since start, printed with the image census: bound uses of a slot whose
+/// image went (a placeholder, `exec::tex_view_uncached`) that bound the zero stand-in or had their image made again;
+/// GPU-written images destroyed; images made new over the identity (storage and description) of a GPU-written image
+/// destroyed within `GONE_WINDOW` frames, whose drawn content was therefore lost.
+pub mod texlife {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Mutex;
+
+    pub static PLACEHOLDER_STAND_IN: AtomicU64 = AtomicU64::new(0);
+    /// pool slots pointed at the zero stand-in because the image they name went (`scrub_slots`): what a shader that
+    /// indexes the pool itself would read there, unseen by the bound-use count
+    pub static SCRUBBED: AtomicU64 = AtomicU64::new(0);
+    static GPU_DESTROYED: AtomicU64 = AtomicU64::new(0);
+    static MADE_OVER_GPU: AtomicU64 = AtomicU64::new(0);
+    /// Frames a destroyed GPU-written image's identity is remembered.
+    pub const GONE_WINDOW: u64 = 600;
+    const GONE_MAX: usize = 1 << 14;
+    static GONE: Mutex<Option<HashMap<u128, u64>>> = Mutex::new(None);
+
+    /// A GPU-written image with identity `key` destroyed at `frame`.
+    pub fn gpu_gone(key: u128, frame: u64) {
+        GPU_DESTROYED.fetch_add(1, Relaxed);
+        let mut g = GONE.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= GONE_MAX {
+            m.retain(|_, f| f.saturating_add(GONE_WINDOW) > frame);
+            if m.len() >= GONE_MAX {
+                m.clear();
+            }
+        }
+        m.insert(key, frame);
+    }
+
+    /// An image made new with identity `key` at `frame`: whether it replaces a GPU-written image destroyed within the
+    /// window (counted).
+    pub fn made_new(key: u128, frame: u64) -> bool {
+        let mut g = GONE.lock().unwrap();
+        let Some(at) = g.as_mut().and_then(|m| m.remove(&key)) else {
+            return false;
+        };
+        let hit = at.saturating_add(GONE_WINDOW) > frame;
+        if hit {
+            MADE_OVER_GPU.fetch_add(1, Relaxed);
+        }
+        hit
+    }
+
+    pub fn line() -> String {
+        format!(
+            "texture lifetime: placeholder binds {} (zero stand-in), pool slots scrubbed {}, GPU-written images destroyed {}, made new over a GPU-written image destroyed within {GONE_WINDOW} frames {}",
+            PLACEHOLDER_STAND_IN.load(Relaxed),
+            SCRUBBED.load(Relaxed),
+            GPU_DESTROYED.load(Relaxed),
+            MADE_OVER_GPU.load(Relaxed)
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_new_image_over_a_destroyed_gpu_written_one_is_counted_within_the_window() {
+        let before = MADE_OVER_GPU.load(Relaxed);
+        gpu_gone(0x7e11fe_0001, 1000);
+        gpu_gone(0x7e11fe_0002, 1000);
+        assert!(made_new(0x7e11fe_0001, 1000 + GONE_WINDOW - 1), "within the window");
+        assert!(!made_new(0x7e11fe_0001, 1001), "counted once");
+        assert!(!made_new(0x7e11fe_0002, 1000 + GONE_WINDOW), "past the window");
+        assert!(!made_new(0x7e11fe_0003, 1001), "never GPU-written");
+        assert!(MADE_OVER_GPU.load(Relaxed) > before);
     }
 }
 
@@ -1106,6 +1242,70 @@ fn decode_parts_of(im: &DecodeIn, storage: &[u8]) -> Vec<Part> {
 /// Uploads from storage smaller than this are decoded under the images' lock (`Gpu::decode_unlocked`): releasing and
 /// taking the lock again costs more than they do.
 const UNLOCKED_MIN: u64 = 64 << 10;
+
+/// (HOOKSHOT-EXEC, `texahead`) An ASTC texture's upload, its CPU part made ahead: the storage's page hashes (taken
+/// before it was read), its levels laid out linearly with their pack lookups, and the shape they were cut to.
+pub struct AheadDone {
+    lo: u64,
+    size: u64,
+    desc: (i32, u32, u32, u32, u32, i32, i32, u32),
+    layers: u32,
+    levels: u32,
+    expand3: u32,
+    bc7: bool,
+    hashes: Vec<u64>,
+    parts: Vec<Part>,
+    pub bytes: u64,
+}
+
+fn desc_key(t: &tex_t) -> (i32, u32, u32, u32, u32, i32, i32, u32) {
+    let d = &t.d;
+    (d.format, d.width, d.height, d.depth, d.levels, d.target, d.flags, d.stride)
+}
+
+/// Whether a result decoded ahead is of image `im` as it is now (the shape and memory the upload would read); the
+/// storage's bytes are checked apart, by their page hashes.
+fn ahead_fits(a: &AheadDone, im: &Image) -> bool {
+    im.needs_upload
+        && !im.gpu_owned
+        && im.decoded.is_none()
+        && im.tf.astc.is_some()
+        && im.tex.mem as u64 == a.lo
+        && im.tex.l.size == a.size
+        && desc_key(&im.tex) == a.desc
+        && (im.layers, im.levels, im.tf.expand3, im.bc7) == (a.layers, a.levels, a.expand3, a.bc7)
+}
+
+/// The CPU part of ASTC texture `t`'s upload, on a `texahead` worker (no lock of graphics' held): page hashes first,
+/// then the storage read and laid out, then each level's pack lookup. None for what an ahead decode does not cover.
+pub(super) fn ahead_decode(t: &tex_t, bc7: bool) -> Option<AheadDone> {
+    let tf = format::tex_format(t.d.format)?;
+    let (abw, abh, srgb) = tf.astc?;
+    let (lo, size) = (t.mem as u64, t.l.size);
+    if t.mem.is_null() || size < UNLOCKED_MIN || crate::nvn::vpool::is_sparse(lo) {
+        return None;
+    }
+    let inp = DecodeIn { tex: *t, layers: shape(t).2, levels: t.d.levels.max(1), astc: true, expand3: tf.expand3 };
+    let hashes = page_hashes(lo, lo + size);
+    super::lazy::touch(lo, size);
+    let mut parts = decode_parts_of(&inp, &super::mem::guest_bytes(lo, size));
+    for p in &mut parts {
+        p.pre = crate::tex::astc::cache_probe(&p.data, p.lw, p.lh, p.slices, abw, abh, srgb, bc7);
+    }
+    let bytes = parts.iter().map(|p| p.data.len() as u64).sum::<u64>() + size;
+    Some(AheadDone {
+        lo,
+        size,
+        desc: desc_key(t),
+        layers: inp.layers,
+        levels: inp.levels,
+        expand3: inp.expand3,
+        bc7,
+        hashes,
+        parts,
+        bytes,
+    })
+}
 
 /// `NXGFX_UPLOAD_UNLOCKED=1`: a lane's upload from storage is decoded with the images' lock released (MKW-SPIKE).
 /// Opt-in: the one MKW run that reset the GPU (TDR, exit 72) had it on, cause not found (lead, 2026-11-27).
@@ -1965,6 +2165,25 @@ pub fn aspect(tf: &TexFormat) -> vk::ImageAspectFlags {
 }
 
 impl Gpu {
+    /// (`texahead`) Whether ASTC texture `t`'s image will hold BC7, by `create_image`'s rule; None for a texture not
+    /// decoded ahead (not ASTC, scaled, or ahead decoding off).
+    fn ahead_bc7(&self, t: &tex_t) -> Option<bool> {
+        if !super::texahead::on() || t.mem.is_null() || t.l.size < UNLOCKED_MIN {
+            return None;
+        }
+        format::tex_format(t.d.format)?.astc?;
+        if super::scale::for_new(t) != 1.0 {
+            return None;
+        }
+        let e = shape(t).1;
+        Some(
+            e.width >= 256
+                && e.height >= 256
+                && std::env::var("NXGFX_ASTC").as_deref() != Ok("rgba8")
+                && !self.d.format_features(vk::Format::BC7_UNORM_BLOCK).is_empty(),
+        )
+    }
+
     fn create_image(&self, t: &tex_t) -> Option<Image> {
         {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2288,7 +2507,13 @@ impl Gpu {
             h(5),
             cb >> 20,
             top.join(", ")
-        )
+        ) + "; "
+            + &texlife::line()
+            + &format!(
+                "; first-invocation resets dispatched first {} (indirect {})",
+                super::exec::FIRST_STORE_SPLITS.load(std::sync::atomic::Ordering::Relaxed),
+                super::exec::FIRST_STORE_SPLITS_INDIRECT.load(std::sync::atomic::Ordering::Relaxed)
+            )
     }
 
     pub fn ensure_image(&self, imgs: &mut Images, t: &tex_t) -> bool {
@@ -2368,6 +2593,7 @@ impl Gpu {
                 return None;
             }
             let mut im = imgs.by_serial.remove(&old)?;
+            super::viewfast::bump(old);
             textrace::ev(old, || format!("image taken over by ser{}", t.serial));
             super::gate::note_takeover(old, t.serial);
             if let Some(v) = imgs.by_addr.get_mut(&(t.mem as u64)) {
@@ -2415,6 +2641,12 @@ impl Gpu {
         if imgs.released.contains_key(&t.serial) {
             how_inc(9);
         }
+        if how.get() == "made new" && !t.mem.is_null() && texlife::made_new(key, super::present::frames()) {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                crate::vklog!("texture ser{} {}x{}x{} format {:#x} flags {:#x} at {:#x}: made new over a GPU-written image of the same storage and description destroyed {} frames ago or less (its drawn content lost)", t.serial, t.d.width, t.d.height, t.d.depth, t.d.format, t.d.flags, t.mem as u64, texlife::GONE_WINDOW);
+            }
+        }
         how_inc(match how.get() {
             "made new" => 0,
             "a parked image reused" => 1,
@@ -2422,6 +2654,26 @@ impl Gpu {
             _ => 3,
         });
         life_log(t, || format!("{}: {}", how.get(), img_desc(&im)));
+        // (diagnosis, OOT-FLASH2) `NXGFX_IMG_EVENTS=1`: every image not taken over, with where it was made
+        static EV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *EV.get_or_init(|| std::env::var("NXGFX_IMG_EVENTS").as_deref() == Ok("1"))
+            && how.get() != "taken over from an older object"
+        {
+            crate::vklog!(
+                "image event: ser{} {} at present {} ({}x{}x{} fmt {:#x} at {:#x} +{:#x}; parallel {}): {}",
+                t.serial,
+                how.get(),
+                super::present::frames(),
+                t.d.width,
+                t.d.height,
+                t.d.depth,
+                t.d.format,
+                t.mem as u64,
+                t.l.size,
+                super::gate::parallel(),
+                img_desc(&im)
+            );
+        }
         if !t.mem.is_null() {
             // textures of sparse virtual pools are checked through their pages, not by address (a 5.8 GB terrain
             // array in this map made every CPU write scan every image: Mario Kart World's first frame took 76 s)
@@ -2442,6 +2694,7 @@ impl Gpu {
             imgs.sparse_list.push(t.serial);
         }
         imgs.by_serial.insert(t.serial, im);
+        super::viewfast::bump(t.serial);
         imgs.addr_gen += 1;
         self.tables.invalidate_images();
         true
@@ -3152,6 +3405,10 @@ impl Gpu {
                 self.tables.write_image(&self.d, id, view, sview, false);
             }
             lazy::put(id, *t, v);
+            // (`texahead`) an ASTC texture's upload, its CPU part decoded on a worker now, before its first use
+            if let Some(bc7) = self.ahead_bc7(t) {
+                super::texahead::queue(t.serial, *t, bc7);
+            }
             textrace::ev(t.serial, || format!("registered lazily at ID {id} (mem {:#x})", t.mem as u64));
             return;
         }
@@ -3404,6 +3661,7 @@ impl Gpu {
         lazy::finalized(serial);
         self.forget_cube_twin(serial);
         let mut imgs = self.images.lock().unwrap();
+        super::viewfast::bump(serial);
         let Some(mut im) = imgs.by_serial.remove(&serial) else {
             return;
         };
@@ -3432,6 +3690,7 @@ impl Gpu {
                 life_log(&im.tex, || format!("its image and memory go to ser{heir}"));
                 let a = imgs.by_serial.get_mut(&heir).unwrap();
                 a.promote_from(&mut im);
+                super::viewfast::bump(heir);
                 for r in rest {
                     imgs.by_serial.get_mut(r).unwrap().alias_of = Some(heir);
                 }
@@ -3771,6 +4030,7 @@ impl Gpu {
             a.replace_backing(o, creation);
             a.extent = ext;
             a.scale = sc;
+            super::viewfast::bump(f);
             done.insert(f);
         }
         // the texture pool's descriptors of the images made again
@@ -3980,6 +4240,7 @@ impl Gpu {
             a.usage = usage;
             a.needs_init = false;
             a.needs_upload = false;
+            super::viewfast::bump(f);
             done.insert(f);
         }
         for (id, serial, v) in self.tables.texture_slots() {
@@ -4071,6 +4332,7 @@ impl Gpu {
             self.tables.write_image(&self.d, id, view, sview, false);
             n += 1;
         }
+        texlife::SCRUBBED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
             crate::vklog!("texture pool: {n} slot(s) of an image that goes now name the zero stand-in (NXGFX_SCRUB_SLOTS=0 off)");
@@ -4079,6 +4341,9 @@ impl Gpu {
 
     fn destroy_released(&self, im: Image) {
         how_inc(5);
+        if im.gpu_owned && !im.tex.mem.is_null() {
+            texlife::gpu_gone(tex_identity(&im.tex), super::present::frames());
+        }
         life_log(&im.tex, || {
             format!("destroyed (after its last use): {}", img_desc(&im))
         });
@@ -4107,6 +4372,15 @@ impl Gpu {
                 g.dev().destroy_image(im.image, None);
                 if let Some(a) = im.alloc {
                     let _ = g.alloc.lock().unwrap().free(a);
+                    super::lost::note_freed(g.q.completed(), g.q.last_fence(), || {
+                        format!(
+                            "image {:#x} of texture ser{} ({}x{})",
+                            vk::Handle::as_raw(im.image),
+                            im.tex.serial,
+                            im.extent.width,
+                            im.extent.height
+                        )
+                    });
                 }
             }));
         }
@@ -4752,6 +5026,7 @@ impl Gpu {
                             im.gpu_owned = false;
                         }
                         im.needs_upload = true;
+                        super::viewfast::bump(s);
                     }
                 }
             }
@@ -4780,6 +5055,7 @@ impl Gpu {
                         .any(|&(a, n)| runs.iter().any(|&(b, m)| a < b + m && b < a + n));
                     if hit || (look && crate::nvn::vpool::gen_in(im.tex.mem as u64, im.tex.l.size) > *gen) {
                         im.needs_upload = true;
+                        super::viewfast::bump(s);
                     }
                 }
                 if im.needs_init || im.needs_upload {
@@ -4797,6 +5073,7 @@ impl Gpu {
                     .any(|&(a, n)| runs.iter().any(|&(b, m)| a < b + m && b < a + n));
                 if hit || (look && crate::nvn::vpool::gen_in(im.tex.mem as u64, im.tex.l.size) > *gen) {
                     im.needs_upload = true;
+                    super::viewfast::bump(*s);
                 }
             }
             if im.needs_init || im.needs_upload {
@@ -4857,6 +5134,24 @@ impl Gpu {
     /// prepares a texture at its first use; with that work under the lock every other lane's lookup waited for it
     /// (MKW: the lanes' set time doubled in the ~6 % of race frames with an upload). Nothing is kept when the image
     /// changed meanwhile, or when the CPU wrote texture storage (`TEX_DUE`): `prepare_image` then reads it as before.
+    /// (`texahead`) At an ASTC texture's first upload, under the images' lock: the CPU part decoded ahead at its
+    /// registration is handed to the upload (`decoded`) when the image is the shape decoded and its storage still
+    /// hashes as it did before the decode read it; otherwise the upload reads the storage itself, as before.
+    pub fn take_ahead(&self, imgs: &mut Images, serial: u64) {
+        let Some(im) = imgs.by_serial.get_mut(&serial) else { return };
+        if !im.needs_upload || im.decoded.is_some() || im.tf.astc.is_none() || !super::texahead::on() {
+            return;
+        }
+        let Some(a) = super::texahead::take(serial) else { return };
+        // the shape decoded, and the storage's bytes as they were hashed before the decode read them
+        if ahead_fits(&a, im) && page_hashes(a.lo, a.lo + a.size) == a.hashes {
+            im.decoded = Some(a.parts);
+            super::texahead::USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            super::texahead::REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub fn decode_unlocked<'a>(
         &'a self,
         imgs: std::sync::MutexGuard<'a, Images>,
@@ -5264,6 +5559,7 @@ impl Gpu {
                 if a < lo + n && lo < b && im.sparse.is_none() {
                     im.gpu_owned = false;
                     im.needs_upload = true;
+                    super::viewfast::bump(s);
                     images.due.push(s);
                 }
             }
@@ -5851,7 +6147,7 @@ pub mod upload_stats {
             un[1],
             super::REMADE.swap(0, Relaxed),
             top.join("; ")
-        ))
+        ) + "; " + &super::super::texahead::summary())
     }
 }
 

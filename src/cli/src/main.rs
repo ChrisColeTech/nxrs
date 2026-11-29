@@ -10,6 +10,10 @@
 //! Contract v2 (subcommands; `--machine` adds `@progress` / `@result` lines):
 //!
 //!   nxrs-build build <input> [-o <name>] [--outdir <dir>] [--jobs N (the CPU count)] [--update <pkg> | --no-update] [--keys <prod.keys>]
+//!        <input> is a Switch package or folder (.nsp, .nup, .xci, .nro, exefs/) or a 3DS dump
+//!        (.3ds .cia .cxi .app; encrypted dumps are decrypted with the built-in key set;
+//!        a 3DS build links its code DLL with nxfront3ds.lib, the 3DS engine;
+//!        `--no-build` stages the C and the data folder only)
 //!   nxrs-build update-info [--game <game>] <package>...
 //!   nxrs-build dlc install|sync|remove|list --datadir <dir> [package or title id...]
 //!   nxrs-build profile <title id> [<main build id>]
@@ -20,6 +24,7 @@
 //!
 //! Exit codes: 0 done, 1 failed (the reason on stderr, or the UPDATE / DLC error lines), 2 bad arguments.
 
+mod card3ds;
 mod cc;
 mod cheats;
 mod fpsfind;
@@ -59,7 +64,7 @@ pub const CONTRACT: &str = "nxrs-contract 2";
     about = "Builds a Switch game into a native x86-64 program for this system, Windows or Linux (contract v1; `nxrs-build help` for the subcommands)."
 )]
 struct V1 {
-    /// game folder (exefs/ + romfs/), .nsp or .nup package
+    /// game folder (exefs/ + romfs/), .nsp or .nup package, or a 3DS dump (.3ds .cia .cxi)
     input: Option<PathBuf>,
     /// output name (no extension)
     #[arg(short = 'o', long = "out")]
@@ -372,7 +377,7 @@ fn update_info(o: &Out, packages: &[PathBuf], game: Option<&Path>, keys: Option<
 #[derive(Parser)]
 #[command(
     name = "nxrs-build",
-    about = "nxrs engine: builds Switch games into native Windows programs"
+    about = "nxrs engine: builds Switch games into native programs, and translates 3DS dumps (.3ds .cia .cxi) the same way"
 )]
 struct V2 {
     #[command(subcommand)]
@@ -398,7 +403,9 @@ struct PkgArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Build a game: <outdir>\<name>.exe, <name>_code.dll and <name>_data\.
+    /// Build a game: <outdir>\<name>.exe, <name>_code.dll and <name>_data\. Switch packages and
+    /// folders build and play; a 3DS dump (.3ds .cia .cxi .app, encrypted or not) builds the same
+    /// layout over the 3DS engine (nxfront3ds.lib).
     Build {
         input: PathBuf,
         #[arg(short = 'o', long = "out")]
@@ -465,12 +472,50 @@ enum Cmd {
     Doctor,
     /// Print the contract version.
     Contract,
+    /// Write a 3DS dump's SMDH (its icons and titles, the ExeFS `icon`) to --out, decrypting an
+    /// encrypted dump with the built-in keys as a build does; prints `SMDH\t<out>`.
+    Smdh {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Translate one shader a web build's page asked for (stdin: u32 LE ctl length, ctl, code) into
     /// <shaders>\live\<key>\ as a native run's live translator does; prints the key.
     ShaderXlate { shaders: PathBuf },
     /// Drive the pads' rumble and lights for a web page (stdin: `pad <active> <low> <high> x4` lines from the
     /// launcher's server) with the engine's native input layer; quiet and exit at the end of stdin.
     PadBridge,
+    /// (development) A 32-bit (AArch32) program's modules: Elf32 symbols and relocations, the functions
+    /// discovery finds from them and how much of the text they reach (A32-W1; nothing is written).
+    A32Info {
+        input: PathBuf,
+        #[command(flatten)]
+        pkg: PkgArgs,
+        /// symbol names to look for (default: nn::init::Start and nninitStartup)
+        #[arg(long)]
+        find: Vec<String>,
+        /// write each module's Switch32 C into <gen>\<module>\ and count its INTERPRET/UNDEFINED32 sites (A32-W2)
+        #[arg(long)]
+        gen: Option<PathBuf>,
+    },
+    /// (development) A 32-bit program's modules as Switch32 C, compiled into one code DLL per module, with the
+    /// ExeFS staged: what the headless runner nxos-boot32 runs (A32-W5).
+    A32Build {
+        /// the game (not with --fixture)
+        input: Option<PathBuf>,
+        /// build the host's end-to-end fixture (a32fixture.c) instead of a game
+        #[arg(long)]
+        fixture: bool,
+        #[command(flatten)]
+        pkg: PkgArgs,
+        #[arg(long)]
+        out: PathBuf,
+        /// the C compiler (default: the one nxrs-build finds)
+        #[arg(long)]
+        cc: Option<String>,
+        #[arg(long, default_value_t = pipeline::default_jobs())]
+        jobs: usize,
+    },
     /// (development) Translate to C and stage the data folder: what nxrt-dev's end-to-end tests run.
     Translate {
         input: PathBuf,
@@ -521,8 +566,11 @@ const SUBCOMMANDS: &[&str] = &[
     "profile",
     "doctor",
     "contract",
+    "smdh",
     "shader-xlate",
     "pad-bridge",
+    "a32-info",
+    "a32-build",
     "translate",
     "help",
 ];
@@ -540,6 +588,13 @@ fn run_v2(args: Vec<String>) -> i32 {
             out::line(CONTRACT);
             0
         }
+        Cmd::Smdh { input, out } => match card3ds::smdh(&input, &out) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                1
+            }
+        },
         Cmd::Build {
             input,
             out,
@@ -651,6 +706,25 @@ fn run_v2(args: Vec<String>) -> i32 {
             Err(e) => fail(&e),
         },
         Cmd::PadBridge => pad_bridge(),
+        Cmd::A32Info { input, pkg, find, gen } => {
+            let update = update_choice(&pkg.update, pkg.no_update);
+            match pipeline::a32_info(&input, &update, pkg.keys, &find, gen.as_deref()) {
+                Ok(()) => 0,
+                Err(e) => fail(&e),
+            }
+        }
+        Cmd::A32Build { input, fixture, pkg, out, cc, jobs } => {
+            let update = update_choice(&pkg.update, pkg.no_update);
+            let r = match (input, fixture) {
+                (None, true) => pipeline::a32_fixture(&out, cc.as_deref(), jobs),
+                (Some(input), false) => pipeline::a32_build(&input, &update, pkg.keys, &out, cc.as_deref(), jobs),
+                _ => Err(anyhow::anyhow!("a32-build takes a game or --fixture")),
+            };
+            match r {
+                Ok(()) => 0,
+                Err(e) => fail(&e),
+            }
+        }
         Cmd::Translate {
             input,
             out,
@@ -706,7 +780,9 @@ fn pad_bridge() -> i32 {
 
 #[cfg(not(windows))]
 fn pad_bridge() -> i32 {
-    eprintln!("pad-bridge: not built on this platform (Windows only); the page keeps its own rumble");
+    eprintln!(
+        "pad-bridge: not built on this platform (Windows only); the page keeps its own rumble"
+    );
     1
 }
 
@@ -840,6 +916,9 @@ fn doctor() -> i32 {
         Some(p) => check(p.is_file(), format!("keys: {} (present; never read here)", p.display())),
         None => check(false, "keys: none installed (NXRS_PROD_KEYS or the launcher's keys folder); NSP games need them".into()),
     }
+    out::line(
+        "info  3DS: decrypted dumps need no keys; encrypted dumps are read with the built-in retail key set",
+    );
     i32::from(bad > 0)
 }
 

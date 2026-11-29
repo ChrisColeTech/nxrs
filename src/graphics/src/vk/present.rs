@@ -13,7 +13,8 @@ use super::queue::Sub;
 use super::Gpu;
 use crate::nvn::obj::tex_t;
 use ash::vk;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 pub struct PendingPresent {
@@ -37,7 +38,6 @@ pub struct Presenter {
     rendered_sems: Vec<vk::Semaphore>,
     next_sem: usize,
     stale: bool,
-    pub presented: u64,
     /// the swap chain waits for the display's refresh (forced_vsync)
     vsync: bool,
     /// made with room for frame generation's extra images
@@ -232,6 +232,7 @@ pub fn window_resized() {
 pub fn close_window() {
     let Some(g) = Gpu::try_get() else { return };
     super::queue::finish();
+    drain_presents();
     unsafe { g.dev().device_wait_idle() }.ok();
     let mut p = g.present.lock().unwrap();
     destroy_swapchain(g, &mut p);
@@ -317,7 +318,9 @@ fn create_swapchain(g: &Gpu, p: &mut Presenter, srgb: bool) -> Result<(), String
             caps.max_image_count
         });
     if p.swapchain != vk::SwapchainKHR::null() {
-        // the old chain's semaphores and images may still be in use: let everything submitted finish first
+        // the old chain's semaphores and images may still be in use: let everything submitted finish first, and
+        // every present handed to the present thread be made (it names this chain)
+        drain_presents();
         super::queue::wait_fence(g.q.last_fence(), u64::MAX);
         destroy_swapchain(g, p);
     }
@@ -450,6 +453,12 @@ pub fn record_present(g: &Gpu, sub: &mut Sub, t: &tex_t, origin_ll: bool, crop: 
     } else {
         (cy, cy + ch)
     };
+    // the window fits itself to the game's picture in game pixels (the resolution scale is nxrs's, not the game's)
+    note_picture(
+        hwnd,
+        (cw as f32 / sscale).round() as u32,
+        (ch as f32 / sscale).round() as u32,
+    );
     // frame generation: the generated frames first, then the game's frame (from the history, upright)
     if let Some(out) = super::framegen::process(g, sub, src, cx, sy0, cx + cw, sy1) {
         for gi in out.gens {
@@ -477,6 +486,55 @@ pub fn record_present(g: &Gpu, sub: &mut Sub, t: &tex_t, origin_ll: bool, crop: 
     present_image(g, sub, src, sfmt, srgb, [cx, sy0, cx + cw, sy1]);
 }
 
+/// How far above a whole multiple `k` of the picture a window may be (as a fraction of `k`) and still show the picture
+/// at exactly `k` times its size. Resampling by a scale `s` just above `k` slides the source's pixel grid against the
+/// window's by `s - k` source pixels per pixel: detail at the source's pixel pitch (OoT's hair, grass) comes in and
+/// out of step every `k * s / (s - k)` window pixels, a lattice over the whole picture (O3: the default 2637x1483
+/// window over OoT's 2560x1440, a 34.7 px grid). Below 1/8 that lattice is 9 or more window pixels per `k`; above it
+/// the alias is a fine even texture, and the window's extra size is worth more than a whole multiple's border.
+const WHOLE_SNAP: f64 = 0.125;
+
+/// Where an `sw` x `sh` picture goes in an `ew` x `eh` window: `[x, y, w, h]`, centred and letterboxed to the
+/// picture's aspect. A window just above a whole multiple of the picture (`WHOLE_SNAP`) shows it at exactly that
+/// multiple, so every source pixel covers the same whole block of window pixels; a window smaller than the picture
+/// (scale below 1) is fitted as before.
+pub(crate) fn destination(sw: u32, sh: u32, ew: u32, eh: u32) -> [i32; 4] {
+    let (sw, sh) = (sw.max(1) as f64, sh.max(1) as f64);
+    let fit = (ew as f64 / sw).min(eh as f64 / sh);
+    let whole = fit.floor();
+    let scale = if whole >= 1.0 && fit < whole * (1.0 + WHOLE_SNAP) {
+        whole
+    } else {
+        fit
+    };
+    let (dw, dh) = ((sw * scale) as i32, (sh * scale) as i32);
+    [(ew as i32 - dw) / 2, (eh as i32 - dh) / 2, dw, dh]
+}
+
+/// The game's picture size last shown (`w << 32 | h`), and the window message that tells the front end of a new one
+/// (`wparam` w, `lparam` h): a window still at the size nxrs chose is fitted to a whole multiple of it.
+static PICTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub const WM_APP_PICTURE: u32 = 0x8000 + 3;
+
+/// Tells the window the game's picture size when it changes (Windows: a posted `WM_APP_PICTURE`).
+fn note_picture(hwnd: isize, w: u32, h: u32) {
+    let v = (w as u64) << 32 | h as u64;
+    if w == 0 || h == 0 || PICTURE.swap(v, std::sync::atomic::Ordering::Relaxed) == v {
+        return;
+    }
+    crate::vklog!("present: the game's picture is {w}x{h}");
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PostMessageW(h: isize, msg: u32, w: usize, l: isize) -> i32;
+        }
+        unsafe { PostMessageW(hwnd, WM_APP_PICTURE, w as usize, h as isize) };
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
 /// Acquires a swap chain image and records the blit of `src`'s region [x0, y0, x1, y1] (y0 > y1: turned over) into it,
 /// letterboxed; the present goes to `sub.present`. False when no image could be acquired.
 /// `fmt`: the source's format (UNDEFINED: not known, no sharp upscale).
@@ -491,6 +549,9 @@ fn present_image(
     let mut p = g.present.lock().unwrap();
     let done = g.q.completed();
     let fg = super::framegen::wanted();
+    if STALE_AT_PRESENT.swap(false, Ordering::AcqRel) {
+        p.stale = true;
+    }
     if p.swapchain == vk::SwapchainKHR::null()
         || p.stale
         || p.srgb != srgb
@@ -554,13 +615,12 @@ fn present_image(
         .subresource_range(range)];
     // the letterboxed destination
     let [x0, y0, x1, y1] = r;
-    let (sw, sh) = (
-        ((x1 - x0).abs()).max(1) as f64,
-        ((y1 - y0).abs()).max(1) as f64,
+    let [dx, dy, dw, dh] = destination(
+        (x1 - x0).unsigned_abs(),
+        (y1 - y0).unsigned_abs(),
+        ext.width,
+        ext.height,
     );
-    let scale = (ext.width as f64 / sw).min(ext.height as f64 / sh);
-    let (dw, dh) = ((sw * scale) as i32, (sh * scale) as i32);
-    let (dx, dy) = ((ext.width as i32 - dw) / 2, (ext.height as i32 - dh) / 2);
     // a window larger than the picture: upscaled sharp into an image of the letterboxed size, copied 1:1
     let up = if fmt != vk::Format::UNDEFINED {
         super::upscale::record(g, sub, src, fmt, r, dw.max(1) as u32, dh.max(1) as u32)
@@ -651,6 +711,12 @@ fn present_image(
     true
 }
 
+/// Presents handed to the display so far (`queue_present`), counted without the presenter's lock: a present made on
+/// the present thread must not wait for that lock, which `present_image` holds while it acquires the next image.
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+/// A present found the swap chain out of date or suboptimal: `present_image` makes it again (read and cleared there).
+static STALE_AT_PRESENT: AtomicBool = AtomicBool::new(false);
+
 /// After the present's submission: hands the image to the display (queue lock held by the caller).
 pub fn queue_present(g: &Gpu, p: PendingPresent) {
     let sems = [p.rendered];
@@ -660,15 +726,97 @@ pub fn queue_present(g: &Gpu, p: PendingPresent) {
         .wait_semaphores(&sems)
         .swapchains(&scs)
         .image_indices(&idx);
-    match unsafe { g.d.swapchain.queue_present(g.d.queue, &pi) } {
-        Ok(false) => {}
-        Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => g.present.lock().unwrap().stale = true,
-        Err(e) => {
+    let t = std::time::Instant::now();
+    let r = unsafe { g.d.swapchain.queue_present(g.d.queue, &pi) };
+    PRESENT_CALL_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if present_outcome(r) {
+        STALE_AT_PRESENT.store(true, Ordering::Release);
+    }
+    if let Err(e) = r {
+        if e != vk::Result::ERROR_OUT_OF_DATE_KHR {
             super::lost::check(g, e, "vkQueuePresentKHR");
             crate::log::red_once(&format!("vkQueuePresentKHR: {e}"))
         }
     }
-    g.present.lock().unwrap().presented += 1;
+    PRESENTED.fetch_add(1, Ordering::Release);
+}
+
+/// Time inside `vkQueuePresentKHR`, on whichever thread presents (the pipelining line reads it: `take_present_call_ms`).
+static PRESENT_CALL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The present call's ns since the last take (diagnosis: what the present costs the thread that makes it).
+pub fn take_present_call_ns() -> u64 {
+    PRESENT_CALL_NS.swap(0, Ordering::Relaxed)
+}
+
+/// Whether a present's result asks for the swap chain to be made again (suboptimal or out of date).
+fn present_outcome(r: Result<bool, vk::Result>) -> bool {
+    matches!(r, Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR))
+}
+
+// ---------- the present thread (docs/38 H-03) ----------
+// `vkQueuePresentKHR` waits (for the display, in the driver) on the thread that calls it. Called by the replay thread
+// inside `submit_sub`, that wait was the replay thread's, the thread every frame is bound by. The present thread makes
+// the call instead, on the same queue under the same queue lock, in the order the presents were handed over; the
+// replay thread goes on translating the next frame. `NXGFX_PRESENT_THREAD=0`: presented on the replay thread as before.
+
+/// Presents handed to the present thread and not yet made.
+static HANDED: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+static PRESENTER_TX: Mutex<Option<std::sync::mpsc::Sender<PendingPresent>>> = Mutex::new(None);
+
+/// `NXGFX_PRESENT_THREAD` (default on; `0`: off).
+pub fn present_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("NXGFX_PRESENT_THREAD").ok().as_deref()))
+}
+
+/// A switch that is on unless set to `0`.
+fn switch_on(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+/// Hands a present to the present thread (started at the first one). The caller holds no queue lock.
+pub fn hand_over(g: &'static Gpu, p: PendingPresent) {
+    let mut tx = PRESENTER_TX.lock().unwrap();
+    if tx.is_none() {
+        let (s, r) = std::sync::mpsc::channel::<PendingPresent>();
+        let started = std::thread::Builder::new()
+            .name("vk present".into())
+            .spawn(move || {
+                while let Ok(pp) = r.recv() {
+                    {
+                        let _vq = g.q.vkq_lock();
+                        queue_present(g, pp);
+                    }
+                    let (n, cv) = &HANDED;
+                    *n.lock().unwrap() -= 1;
+                    cv.notify_all();
+                }
+            });
+        if started.is_err() {
+            drop(tx);
+            let _vq = g.q.vkq_lock();
+            queue_present(g, p);
+            return;
+        }
+        *tx = Some(s);
+    }
+    *HANDED.0.lock().unwrap() += 1;
+    if let Err(e) = tx.as_ref().unwrap().send(p) {
+        *HANDED.0.lock().unwrap() -= 1;
+        drop(tx);
+        let _vq = g.q.vkq_lock();
+        queue_present(g, e.0);
+    }
+}
+
+/// Waits until every present handed over has been made (before the swap chain they name goes).
+pub fn drain_presents() {
+    let (n, cv) = &HANDED;
+    let mut left = n.lock().unwrap();
+    while *left > 0 {
+        left = cv.wait(left).unwrap();
+    }
 }
 
 // ---------- a picture made on the CPU ----------
@@ -974,16 +1122,86 @@ pub fn precise_sleep(ns: u64) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_present_thread_is_on_unless_set_to_zero() {
+        assert!(super::switch_on(None));
+        assert!(super::switch_on(Some("1")));
+        assert!(super::switch_on(Some("")));
+        assert!(!super::switch_on(Some("0")));
+        assert!(!super::switch_on(Some(" 0 ")));
+    }
+
+    #[test]
+    fn a_suboptimal_or_out_of_date_present_remakes_the_chain() {
+        use ash::vk::Result as R;
+        assert!(!super::present_outcome(Ok(false)));
+        assert!(super::present_outcome(Ok(true)));
+        assert!(super::present_outcome(Err(R::ERROR_OUT_OF_DATE_KHR)));
+        assert!(!super::present_outcome(Err(R::ERROR_DEVICE_LOST)));
+    }
+
+    #[test]
+    fn drain_returns_once_every_handed_present_is_made() {
+        // the bookkeeping the present thread keeps: a drain waits while a present is handed over and not yet made
+        let (n, cv) = &super::HANDED;
+        *n.lock().unwrap() += 1;
+        let t = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let (n, cv) = &super::HANDED;
+            *n.lock().unwrap() -= 1;
+            cv.notify_all();
+        });
+        let t0 = std::time::Instant::now();
+        super::drain_presents();
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(25), "returned before the present was made");
+        assert_eq!(*n.lock().unwrap(), 0);
+        let _ = cv;
+        t.join().unwrap();
+    }
+
+    #[test]
     fn pacing_line_matches_the_parser() {
         let mut v: Vec<f64> = (0..60).map(|i| if i == 10 { 40.0 } else { 16.6 }).collect();
         let l = super::pacing_line(&mut v, 1.0);
         assert_eq!(l, "pacing: 60.00 FPS | p95 16.60 p99 40.00 max 40.00 ms | >16.67 1 >33/50/100 1/0/0 (last 60 intervals)");
     }
+
+    use super::destination;
+
+    #[test]
+    fn a_window_just_above_the_picture_shows_it_one_to_one() {
+        // O3: the default window on this machine over OoT's picture; the fitted 1.030 scale made a 34.7 px lattice
+        assert_eq!(destination(2560, 1440, 2637, 1483), [38, 21, 2560, 1440]);
+        assert_eq!(destination(2560, 1440, 2560, 1440), [0, 0, 2560, 1440]);
+        assert_eq!(destination(1920, 1080, 2150, 1210), [115, 65, 1920, 1080]);
+    }
+
+    #[test]
+    fn a_window_just_above_twice_the_picture_shows_it_at_exactly_twice() {
+        assert_eq!(destination(1280, 720, 2637, 1483), [38, 21, 2560, 1440]);
+        assert_eq!(destination(1280, 720, 3840, 2160), [0, 0, 3840, 2160]);
+    }
+
+    #[test]
+    fn a_window_well_above_a_whole_multiple_is_fitted() {
+        // 1.5x: the sharp upscale's size, as before
+        assert_eq!(destination(2560, 1440, 3840, 2160), [0, 0, 3840, 2160]);
+        // 1.2x
+        assert_eq!(destination(1280, 720, 1536, 864), [0, 0, 1536, 864]);
+    }
+
+    #[test]
+    fn other_aspects_are_letterboxed_and_small_windows_fitted() {
+        // a wide window, 1.0x by height: one to one, centred
+        assert_eq!(destination(2560, 1440, 3000, 1450), [220, 5, 2560, 1440]);
+        // a tall window, 1.5x by width
+        assert_eq!(destination(1280, 720, 1920, 1600), [0, 260, 1920, 1080]);
+        // smaller than the picture: scaled down to fit, as before
+        assert_eq!(destination(2560, 1440, 1280, 800), [0, 40, 1280, 720]);
+        assert_eq!(destination(2560, 1440, 933, 524), [1, 0, 931, 524]);
+    }
 }
 
 /// Presents handed to the display so far.
 pub fn presented() -> u64 {
-    Gpu::try_get()
-        .map(|g| g.present.lock().unwrap().presented)
-        .unwrap_or(0)
+    PRESENTED.load(Ordering::Acquire)
 }

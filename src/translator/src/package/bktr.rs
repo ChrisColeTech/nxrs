@@ -39,6 +39,11 @@ fn buckets(
     path: &str,
     ex: bool,
 ) -> Result<(Vec<(u64, u64, u32)>, u64)> {
+    // a tree without entries is stored as nothing at all (its header in the section says 0 entries): an update
+    // whose RomFS patch takes every byte from the game has an AesCtrEx table of size 0 (NSMBU Deluxe 1.0.2)
+    if table.is_empty() {
+        return Ok((vec![], 0));
+    }
     if table.len() < 0x4000 {
         return fmt(format!("{path}: a BKTR table is cut short"));
     }
@@ -122,7 +127,12 @@ impl Patched {
         let relocations: Vec<(u64, u64, u32)> = relocations;
         let (gens, _) = buckets(&patch.read(ex_at, ex_size)?, 0x10, &path, true)?;
         let generations: Vec<(u64, u32)> = gens.into_iter().map(|(at, _, g)| (at, g)).collect();
-        if relocations.is_empty() || relocations[0].0 != 0 || generations.is_empty() {
+        // counter generations are needed only for ranges read from the patch
+        let reads_patch = relocations.iter().any(|r| r.2 != 0);
+        if relocations.is_empty()
+            || relocations[0].0 != 0
+            || (reads_patch && generations.is_empty())
+        {
             return fmt(format!(
                 "{path}: the BKTR tables of the update are empty or do not start at 0 (wrong keys?)"
             ));
@@ -251,6 +261,16 @@ mod tests {
             .to_string()
             .contains("not sorted"));
         assert!(buckets(&t[..0x100], 0x14, "t", false)
+            .unwrap_err()
+            .to_string()
+            .contains("cut short"));
+    }
+
+    #[test]
+    fn a_table_of_size_zero_is_an_empty_tree() {
+        // NSMBU Deluxe 1.0.2: the AesCtrEx table at 0x8000 with size 0 (its header says 0 entries)
+        assert_eq!(buckets(&[], 0x10, "t", true).unwrap(), (vec![], 0));
+        assert!(buckets(&[0u8; 0x10], 0x10, "t", true)
             .unwrap_err()
             .to_string()
             .contains("cut short"));

@@ -348,6 +348,13 @@ impl Run {
         }
     }
 
+    /// The takeovers made in this run (diagnosis, `exec::run_ring`): (segment, old serial, new serial).
+    pub fn takeover_list(&self) -> Vec<(usize, u64, u64)> {
+        let mut v: Vec<_> = self.takeovers.lock().unwrap().iter().map(|(&o, &(k, n))| (k, o, n)).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// This thread translates segment `k` again at the join, in order (`taken_later` knows its place); `None` ends it.
     pub fn redo(&self, k: Option<usize>) {
         JOIN.with(|c| {

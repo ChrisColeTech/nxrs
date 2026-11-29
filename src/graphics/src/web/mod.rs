@@ -6,10 +6,12 @@
 //! `src/front/web/page/gpu-worker.js` executes. Shader modules become WGSL (`shaders::wgsl`). Native builds do not compile this
 //! module.
 
+pub mod bind;
 pub mod cmd;
 pub mod fmt;
 pub mod icd;
 pub mod obj;
+pub mod par;
 pub mod ring;
 pub mod seg;
 pub mod submit;

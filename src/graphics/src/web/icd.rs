@@ -813,12 +813,12 @@ unsafe extern "system" fn destroy_image_view(_d: vk::Device, v: vk::ImageView, _
 unsafe extern "system" fn create_sampler(_d: vk::Device, ci: *const vk::SamplerCreateInfo<'_>, _a: *const c_void, out: *mut vk::Sampler) -> R {
     let id = obj::gpu_sampler(&*ci);
     let h = obj::new_handle();
-    objs().sampler.insert(h, id);
+    objs().sampler.insert(h, (id, (*ci).compare_enable != 0));
     *out = vk::Sampler::from_raw(h);
     OK
 }
 unsafe extern "system" fn destroy_sampler(_d: vk::Device, s: vk::Sampler, _a: *const c_void) {
-    if let Some(id) = objs().sampler.remove(&s.as_raw()) {
+    if let Some((id, _)) = objs().sampler.remove(&s.as_raw()) {
         submit::release(id);
     }
 }

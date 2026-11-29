@@ -200,7 +200,7 @@ pub fn snapshot() -> Vec<(&'static str, u64)> {
 }
 
 /// Graphics' columns of the per-frame metrics CSV (`frames-*.csv`, os `frame_row`): the header part.
-pub const FRAME_COLUMNS: &str = "draws,draws_skipped,passes,dispatches,gpu_ms,replay_ms,acquire_wait_ms,tex_upload_ms,pipelines_made,prep_ms,pool_sync_ms,descriptor_ms,pipeline_ms";
+pub const FRAME_COLUMNS: &str = "draws,draws_skipped,passes,dispatches,gpu_ms,replay_ms,acquire_wait_ms,tex_upload_ms,pipelines_made,prep_ms,pool_sync_ms,descriptor_ms,pipeline_ms,images_new,images_reused";
 
 /// Graphics' columns of one row: what the counters moved since the previous row (one row a present).
 pub fn frame_columns() -> String {
@@ -247,6 +247,15 @@ pub fn frame_columns() -> String {
         } else {
             out += &d.to_string();
         }
+    }
+    // (HOOKSHOT-EXEC, docs/38 H-06) images made new and parked images reused in the frame: a one-frame hitch with a
+    // burst of new images is the game's dynamic resolution making a new set of render targets
+    static LAST_IMG: std::sync::Mutex<[u64; 2]> = std::sync::Mutex::new([0; 2]);
+    let mut li = LAST_IMG.lock().unwrap();
+    for (i, how) in [0usize, 1].into_iter().enumerate() {
+        let v = super::image::HOW[how].load(Ordering::Relaxed);
+        out += &format!(",{}", v.saturating_sub(li[i]));
+        li[i] = v;
     }
     out
 }
@@ -564,6 +573,37 @@ pub fn frame(frame: u64) {
             d(C::Chained, &p) as f64 / df,
             d(C::PresentsLean, &p) as f64 / df
         );
+        crate::vklog!(
+            "presents up to frame {frame}: {:.2} ms per frame inside vkQueuePresentKHR, on the {} thread (NXGFX_PRESENT_THREAD)",
+            super::present::take_present_call_ns() as f64 / 1e6 / df,
+            if super::present::present_thread_on() { "present" } else { "replay" }
+        );
+        {
+            // (HOOKSHOT-EXEC, MKW-HITCH) the ASTC -> BC7 pack's reads: hits since the last line and their time
+            static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+            let (h, _, _) = crate::tex::astc_cache::stats();
+            let ns = crate::tex::astc_cache::READ_NS.load(Ordering::Relaxed);
+            let mut l = LAST.lock().unwrap();
+            crate::vklog!(
+                "ASTC pack up to frame {frame}: {} levels read, {:.2} ms reading in all",
+                h - l.0,
+                (ns - l.1) as f64 / 1e6
+            );
+            *l = (h, ns);
+        }
+        let lag: Vec<u64> = super::queue::SYNC_LAG
+            .iter()
+            .map(|c| c.swap(0, Ordering::Relaxed))
+            .collect();
+        crate::vklog!(
+            "pool syncs up to frame {frame} by the game's presents queued behind them: {} with none, {} with one, {} with two or more (docs/38 H-10)",
+            lag[0], lag[1], lag[2]
+        );
+        crate::vklog!(
+            "kept views up to frame {frame}: {:.0} found, {:.0} looked up again a frame (NXGFX_VIEW_FAST)",
+            super::viewfast::HITS.swap(0, Ordering::Relaxed) as f64 / df,
+            super::viewfast::MISSES.swap(0, Ordering::Relaxed) as f64 / df
+        );
     }
     crate::vklog!(
         "replay up to frame {frame}, per frame: {:.1} draws ({:.1} skipped: no shader {}, no pipeline {}, no target {} in all), {:.1} passes, {:.1} dispatches, {:.1} clears, {:.1} texture copies, {:.1} buffer copies, {:.1} descriptor sets ({:.1} reused, {:.1} patched, {:.1} of them from a seed, {:.1} seeds stale), {:.1} vertex inputs unchanged, {:.1} dynamic states / set offsets unchanged, {:.1} write-backs, {:.1} uniform updates ({:.1} ending a pass), {:.1} written storage buffers with no size; {} graphics + {} compute pipelines ({:.1} ms creating, worst {:.1} ms; {} linked from parts, {} of them optimized since, {} shader parts made ahead); dropped work {}",
@@ -607,6 +647,7 @@ pub fn frame(frame: u64) {
             crate::vklog!("{l}");
         }
         crate::vklog!("{}", memory_line());
+        super::census::start();
         if let Some(g) = super::Gpu::try_get() {
             crate::vklog!("{}", g.image_census());
         }
@@ -664,13 +705,14 @@ pub fn memory_line() -> String {
         .collect();
     let (ni, parked) = g.image_counts();
     format!(
-        "memory: private {private} MB; allocator {} MB in blocks, {} MB allocated ({}); this layer's system memory {} MB ({} refused over its cap); {}; images {ni}, parked {parked}, {} registered without one yet; replay queue {} ops behind, {} submits replayed with the one before",
+        "memory: private {private} MB; allocator {} MB in blocks, {} MB allocated ({}); this layer's system memory {} MB ({} refused over its cap); {}; {}; images {ni}, parked {parked}, {} registered without one yet; replay queue {} ops behind, {} submits replayed with the one before",
         rep.total_reserved_bytes >> 20,
         rep.total_allocated_bytes >> 20,
         top.join(", "),
         super::HOST_LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 20,
         super::HOST_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
         super::queue::wb_bufs::line(),
+        super::queue::spares_line(),
         super::image::lazy_waiting(),
         super::queue::aq_backlog(),
         super::queue::AQ_MERGED.load(std::sync::atomic::Ordering::Relaxed)

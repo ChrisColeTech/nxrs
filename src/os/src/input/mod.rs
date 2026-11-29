@@ -363,11 +363,15 @@ pub fn set_touch(down: bool, x: u32, y: u32) {
 
 /// Finger `slot` (0..FINGERS) pressed at (x, y), moved there, or released.
 pub fn set_finger(slot: usize, down: bool, x: u32, y: u32) {
+    set_finger_at(slot, down, x, y, std::time::Instant::now());
+}
+
+/// `set_finger` at `now` (the tests give their own instants: the latch is timed).
+fn set_finger_at(slot: usize, down: bool, x: u32, y: u32, now: std::time::Instant) {
     if slot >= FINGERS {
         return;
     }
     let mut g = TOUCH.lock().unwrap();
-    let now = std::time::Instant::now();
     let fresh = down && (!g.0[slot].down || g.0[slot].released_at.is_some());
     if fresh {
         g.1 = g.1.wrapping_add(1);
@@ -413,8 +417,12 @@ pub fn touch_peek() -> Option<(u32, u32)> {
 
 /// The touches the game reads now, in slot order (each finger's Start on its first read, End on its last).
 pub fn touches_now() -> Vec<Touch> {
+    touches_at(std::time::Instant::now())
+}
+
+/// `touches_now` at `now`.
+fn touches_at(now: std::time::Instant) -> Vec<Touch> {
     let mut g = TOUCH.lock().unwrap();
-    let now = std::time::Instant::now();
     let mut v = vec![];
     for t in g.0.iter_mut().filter(|t| t.down) {
         let held_long_enough = t
@@ -1820,28 +1828,45 @@ mod touch_tests {
     /// The touch screen is one global: its tests take turns.
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// `ms` after `t0`: the tests give the touch screen their own instants (W15: with the wall clock, a test thread
+    /// held off for the 60 ms latch on a busy machine read the release early and failed).
+    fn at(t0: std::time::Instant, ms: u64) -> std::time::Instant {
+        t0 + std::time::Duration::from_millis(ms)
+    }
+
     /// The touch screen the front end feeds: a press is one finger with Start on its first sample; a quick click
     /// stays down for the latch so the game samples it; End on the last sample; then nothing.
     #[test]
     fn touch_press_latch_and_release() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        super::set_touch(true, 100, 200);
-        super::set_touch(false, 100, 200);
-        let a = super::touch_now().unwrap();
+        let t0 = std::time::Instant::now();
+        let latch = super::TOUCH_LATCH.as_millis() as u64;
+        super::set_finger_at(0, true, 100, 200, t0);
+        super::set_finger_at(0, false, 100, 200, at(t0, 1));
+        let a = super::touches_at(at(t0, 2))[0];
         assert!(a.start && !a.end && (a.x, a.y) == (100, 200), "{a:?}");
-        let b = super::touch_now().unwrap();
+        let b = super::touches_at(at(t0, latch - 1))[0];
         assert!(!b.start && !b.end, "a quick click is latched: still down");
-        std::thread::sleep(super::TOUCH_LATCH);
-        let c = super::touch_now().unwrap();
+        let c = super::touches_at(at(t0, latch))[0];
         assert!(c.end && c.finger == a.finger, "{c:?}");
-        assert_eq!(super::touch_now(), None);
-        super::set_touch(true, 5000, 5000);
-        let d = super::touch_now().unwrap();
+        assert!(super::touches_at(at(t0, latch)).is_empty());
+        super::set_finger_at(0, true, 5000, 5000, at(t0, latch + 1));
+        let d = super::touches_at(at(t0, latch + 1))[0];
         assert!(
-            d.start && d.finger == a.finger + 1 && (d.x, d.y) == (1279, 719),
+            d.start && !d.end && d.finger == a.finger + 1 && (d.x, d.y) == (1279, 719),
             "a new finger, clamped: {d:?}"
         );
-        super::set_touch(false, 0, 0);
+        // held past the latch, then released: End on the next read
+        super::set_finger_at(0, false, 0, 0, at(t0, latch * 3));
+        let e = super::touches_at(at(t0, latch * 3))[0];
+        assert!(e.end && e.finger == d.finger, "{e:?}");
+        // the wall-clock entry points are these with now
+        super::set_touch(true, 7, 8);
+        let f = super::touch_now().unwrap();
+        assert!(f.start && f.finger == d.finger + 1 && (f.x, f.y) == (7, 8), "{f:?}");
+        super::set_touch(false, 7, 8);
+        let g = super::touches_at(std::time::Instant::now() + super::TOUCH_LATCH)[0];
+        assert!(g.end && g.finger == f.finger, "{g:?}");
     }
 
     /// Two fingers at once (slots 2 and 3 here): two touches with their own ids, released one by one; the gesture
@@ -1849,25 +1874,26 @@ mod touch_tests {
     #[test]
     fn two_fingers_read_together() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        super::set_finger(2, true, 100, 100);
-        super::set_finger(3, true, 300, 100);
+        let t0 = std::time::Instant::now();
+        let latch = super::TOUCH_LATCH.as_millis() as u64;
+        super::set_finger_at(2, true, 100, 100, t0);
+        super::set_finger_at(3, true, 300, 100, t0);
         let peek = super::touches_peek();
         assert!(peek.contains(&(100, 100)) && peek.contains(&(300, 100)));
-        let v: Vec<_> = super::touches_now()
+        let v: Vec<_> = super::touches_at(at(t0, 1))
             .into_iter()
             .filter(|t| t.y == 100)
             .collect();
         assert_eq!(v.len(), 2);
         assert!(v[0].start && v[1].start && v[0].finger != v[1].finger);
-        super::set_finger(2, false, 100, 100);
-        super::set_finger(3, false, 300, 100);
-        std::thread::sleep(super::TOUCH_LATCH);
-        let v: Vec<_> = super::touches_now()
+        super::set_finger_at(2, false, 100, 100, at(t0, 2));
+        super::set_finger_at(3, false, 300, 100, at(t0, 2));
+        let v: Vec<_> = super::touches_at(at(t0, latch))
             .into_iter()
             .filter(|t| t.y == 100)
             .collect();
         assert!(v.len() == 2 && v.iter().all(|t| t.end));
-        assert!(super::touches_now().iter().all(|t| t.y != 100));
+        assert!(super::touches_at(at(t0, latch)).iter().all(|t| t.y != 100));
     }
 
     /// Ctrl + drag mirrors a second finger about the press point (pinch / rotate); Shift + drag keeps both 100 px

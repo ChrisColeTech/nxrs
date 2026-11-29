@@ -77,6 +77,16 @@ impl App {
         if let Some(n) = note {
             self.console.push(n);
         }
+        // the build's own cover becomes the card of an entry that has none (a 3DS build stages
+        // its control.smdh even when the build stops before linking)
+        if !run.job.cancelled()
+            && self
+                .lib
+                .find_mut(&id)
+                .is_some_and(markers::adopt_build_cover)
+        {
+            self.own_artwork(&id);
+        }
         // saves kept when the game was removed with its build go back into the new one
         let game = self.lib.find(&id).cloned().filter(|_| ok);
         match game.map(|g| kept_saves::restore(&g, &self.saves_root())) {

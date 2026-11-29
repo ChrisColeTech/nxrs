@@ -8,7 +8,14 @@ pub const LOAD_FAILED: &str = "Library could not be loaded";
 pub const SAVE_FAILED: &str = "Could not save library";
 pub const NO_MAIN: &str = "This folder does not contain exefs/main or main.";
 pub const NOT_CARD: &str = "{} is not a card image (no XCI header).";
-pub const NOT_SOURCE: &str = "Select an indexed NUP, a standard application NSP, a card image (XCI), an NRO, or an extracted ExeFS folder.";
+pub const NOT_CART: &str =
+    "{} is not a 3DS card image (no NCSD header, or partition 0 is not the game's executable).";
+pub const NOT_CIA: &str =
+    "{} is not a game .cia (no CIA header, or it holds no executable content).";
+pub const NOT_CXI: &str = "{} is not a 3DS executable (no NCCH header where .cxi/.app keeps it).";
+pub const NOT_GAME_CIA: &str = "{} is an update or add-on .cia, not a game.";
+pub const NOT_SOURCE: &str = "Select an indexed NUP, a standard application NSP, a card image (XCI), an NRO, a 3DS dump (.3ds .cia .cxi .app, encrypted or decrypted), or an extracted ExeFS folder.";
+pub const NO_CARD: &str = "Card art: nxrs-build could not read {}'s icon and title: {}";
 pub const NO_EXECUTABLE: &str = "The executable does not exist.";
 pub const INCOMPLETE_BUILD: &str =
     "A native build needs its executable, matching code module, and _data folder together.";
@@ -50,7 +57,7 @@ pub const GAMES: &str = "{} game{}";
 pub const SHOWN_OF: &str = "{} / {} games";
 pub const RESULT: &str = "{} of {} games shown";
 pub const FILTERS_ACTIVE: &str = "{} active filters — Ctrl+F to edit or clear";
-pub const ABOUT: &str = "Build and launch your own game dumps from one library.\nNo games, keys, or firmware are included.\n\nEngine: nxrs (MIT) — see legal/ in the release.\n\nNative controller input is supported. Vibration and some Switch 2 audio/video features remain incomplete.\n\nWebsite: https://nxrs.app";
+pub const ABOUT: &str = "Build and launch your own game dumps from one library.\nNo games or firmware are included. Switch titles need your own keys; encrypted 3DS dumps are read with the engine's built-in keys.\n\nEngine: nxrs (MIT) — see legal/ in the release.\n\nNative controller input is supported. Vibration and some Switch 2 audio/video features remain incomplete.\n\nWebsite: https://nxrs.app";
 /// About's own verbs (the footer's leading ghost buttons) and the pages they open in the browser.
 pub const WEBSITE: &str = "Website";
 pub const WEBSITE_URL: &str = "https://nxrs.app";
@@ -63,7 +70,10 @@ pub const CHOOSE_ARTWORK: &str = "Choose artwork in Properties";
 pub const ARTWORK_ERROR: &str = "Cannot load artwork: ";
 pub const PICK_GAME: &str = "Add game";
 pub const PICK_FOLDER: &str = "Add extracted game folder";
-pub const GAME_FILTER: (&str, &[&str]) = ("Game packages", &["nup", "nsp", "xci", "nro"]);
+pub const GAME_FILTER: (&str, &[&str]) = (
+    "Game packages",
+    &["nup", "nsp", "xci", "nro", "3ds", "cia", "cxi", "app"],
+);
 
 /// The keys (`installKeys`).
 pub const PICK_KEYS: &str = "Install Nintendo keys";

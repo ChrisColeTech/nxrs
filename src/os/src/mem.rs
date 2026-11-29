@@ -668,16 +668,18 @@ impl Memory {
                 hi = r.0.base;
             }
         }
-        // the address space ends at 2^39: beyond it nothing is mapped (Inaccessible, as Horizon reports)
-        if a >= rmem::ADDRESS_LIMIT {
+        // the address space ends at 2^39 (a 32-bit process's below 4 GiB): beyond it nothing is mapped (Inaccessible,
+        // as Horizon reports)
+        let limit = self.space.address_limit();
+        if a >= limit {
             return MemoryInfo {
-                addr: rmem::ADDRESS_LIMIT,
-                size: 0u64.wrapping_sub(rmem::ADDRESS_LIMIT),
+                addr: limit,
+                size: 0u64.wrapping_sub(limit),
                 state: 0x10,
                 ..Default::default()
             };
         }
-        hi = hi.min(rmem::ADDRESS_LIMIT);
+        hi = hi.min(limit);
         MemoryInfo {
             addr: lo,
             size: hi - lo,
@@ -698,7 +700,7 @@ impl Memory {
             6 | 21 => self.fig.pool,
             7 | 22 => used,
             12 => self.space.aslr.base,
-            13 => rmem::ADDRESS_LIMIT - self.space.aslr.base,
+            13 => self.space.address_limit() - self.space.aslr.base,
             14 => self.space.stack.base,
             15 => self.space.stack.size,
             16 => self.fig.sys_resource,

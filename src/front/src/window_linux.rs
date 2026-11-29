@@ -346,7 +346,15 @@ const VK_F5: u32 = 0x74;
 const VK_F6: u32 = 0x75;
 const VK_F7: u32 = 0x76;
 const VK_F8: u32 = 0x77;
+const VK_F9: u32 = 0x78;
 const VK_F11: u32 = 0x7A;
+
+/// Shift is held (Shift+F9 steps the 3DS layout back)
+static SHIFT: AtomicBool = AtomicBool::new(false);
+
+/// The 3DS layout changed: one window here (the present loop reads the layout each frame; `split` is out of the
+/// cycle on Linux), so nothing to open or close.
+pub fn screens_changed() {}
 
 /// A key from the window: the hotkeys on their press (never on auto-repeat), the rest into player 1's keyboard.
 fn key(vk: u32, down: bool, repeat: bool, alt: bool) {
@@ -359,10 +367,12 @@ fn key(vk: u32, down: bool, repeat: bool, alt: bool) {
         }
         return;
     }
-    let hot = [
-        VK_ESCAPE, VK_F1, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F11,
-    ]
-    .contains(&vk);
+    // F9 (3DS titles): the screen layout
+    let hot = (vk == VK_F9 && crate::ds::screens::enabled())
+        || [
+            VK_ESCAPE, VK_F1, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F11,
+        ]
+        .contains(&vk);
     if hot && down {
         if repeat {
             return;
@@ -388,6 +398,10 @@ fn key(vk: u32, down: bool, repeat: bool, alt: bool) {
             VK_F6 => nxos::cheats::panel_open(),
             VK_F7 => crate::rec::toggle(),
             VK_F8 => crate::capture::full_res(),
+            VK_F9 => {
+                let back = SHIFT.load(Ordering::Acquire);
+                crate::ds::screens::cycle(if back { -1 } else { 1 }, if back { "Shift+F9" } else { "F9" });
+            }
             _ => {}
         }
         return;
@@ -538,7 +552,10 @@ impl ApplicationHandler for App {
                 mouse_capture();
                 nxgfx::vk::present::window_resized();
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                SHIFT.store(self.mods.shift_key(), Ordering::Release);
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(k) = event.physical_key {
                     key(

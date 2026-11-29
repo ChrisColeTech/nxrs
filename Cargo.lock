@@ -478,6 +478,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "cia3ds"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64",
+ "sha2",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -931,6 +940,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "front3ds"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "front",
+ "gpu3ds",
+ "os",
+ "os3ds",
+ "png",
+ "runtime3ds",
+ "translator3ds",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1026,6 +1050,15 @@ dependencies = [
  "log",
  "presser",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "gpu3ds"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "naga",
+ "png",
 ]
 
 [[package]]
@@ -1366,6 +1399,7 @@ dependencies = [
  "num-traits",
  "once_cell",
  "petgraph",
+ "pp-rs",
  "rustc-hash",
  "spirv",
  "thiserror 2.0.21",
@@ -1471,6 +1505,7 @@ dependencies = [
  "sha2",
  "shaders",
  "translator",
+ "translator3ds",
  "unicode-normalization",
  "windows-sys 0.61.2",
 ]
@@ -1827,6 +1862,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "os3ds"
+version = "0.1.0"
+dependencies = [
+ "gpu3ds",
+ "os",
+ "png",
+ "runtime3ds",
+ "sha2",
+ "translator3ds",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1938,6 +1986,15 @@ dependencies = [
  "pin-project-lite",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pp-rs"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb458bb7f6e250e6eb79d5026badc10a3ebb8f9a15d1fff0f13d17c71f4d6dee"
+dependencies = [
+ "unicode-xid",
 ]
 
 [[package]]
@@ -2069,6 +2126,15 @@ dependencies = [
  "libc",
  "lz4_flex",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "runtime3ds"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "translator3ds",
  "windows-sys 0.61.2",
 ]
 
@@ -2599,6 +2665,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "translator3ds"
+version = "0.1.0"
+dependencies = [
+ "cia3ds",
+ "libc",
+ "sha2",
+ "translator",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2653,6 +2729,12 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "unicode-xid"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "utf8parse"
