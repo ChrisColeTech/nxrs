@@ -89,6 +89,21 @@ likely a node queued twice) is recorded, not fixed (seen once in four runs, on t
 | `20261128-221112-moon3ds-r3` | 0 | + C-44 | no faults; UDS re-initialized ~2900 times (host refused); the bed waits (A does nothing); killed |
 | `20261128-221843-moon3ds-r4` | 0 | + hosting | 162/162, **up from the bed, walking, the TV**; gap ledger clean; 28.2 FPS (5% low 23, min 17) over [60, 400] s |
 | `20261128-222801-moon3ds-r5` | 0 | same | the same; X pressed while the TV text was up opened nothing |
+| `20261128-223726-moon3ds-w5f-faults` | 0 | + gameplay-harness `3b30769` (W5f) merged, `--faults` | 174/174, **29.6 FPS** (5% low 25.5, min 19) over [60, 400] s; every route check on route; route references taken from it |
+| `20261128-224735-moon3ds-menu` | 0 | same | 181/181, 29.9 FPS (5% low 26.1); this time LDown~3 walked out of the room: Kukui in the living room ("Hey there, Sub!"), Mom ("I still remember seeing you battle the Indigo Gym Leaders..."), Kukui "Let's get a move on to the next town over, cousin! Time for you to meet the island kahuna" (546 s); walk_1 0.194 and room_3 0.245 from the references, on route |
+
+### The merged W5f engine (lead's check, `20261128-223726-moon3ds-w5f-faults`)
+
+- The opening still draws: Aether Paradise (220 s), the Pokémon Moon logo in the dome (261 s), the house at night,
+  Lillie in the moonlit field, the room, the bed, walking, the TV. FPS up from 28.2 (r4) to 29.6 over the same window.
+- D31: Gladion at 220 s is still a flat dark-gray figure, as in every run since MOON4 (also before W5f), so it is
+  not a transient stand-in. Worker lines in the 20 s before it: 25 at 202.85 s (pipelines of vertex program
+  `afc6364e559cd987`, 292 words: "builds on the worker; CPU vertices meanwhile"), 210.93 s and one at 216.97 s
+  (`pipeline 105e25f05bc4623b`, the same program); none in the last 2 s. 302 such lines in the run, 153 of them in
+  240-260 s.
+- Fault captures (11): black frames at presents 1, 6, 3872, 4229, 4572, 4671, 5947, 7961, 9880 (scene fades:
+  boot, before the professor, around the name entry, the cutscene cuts) and two gap-triggered captures (boss:U
+  0x0030 at boot, the bad-word title at 143.6 s). No red lines.
 
 Nothing else of mine ran alongside; other waves' games may have shared GPU 0 (W5f Sonic).
 
@@ -104,6 +119,11 @@ Nothing else of mine ran alongside; other waves' games may have shared GPU 0 (W5
 
 ### Unproven / next
 
-- D32: no save yet. The title saves nothing after the first-boot settings (`save/main` is written only at 1.3 s);
-  saving needs the X menu, not reached in these runs (see the final section).
-- C-43 (intermittent stall), C-42/D31 (GPU wave).
+- **D32 not reached.** Moon wrote nothing to its save after the boot's format (`save/main` 441,856 bytes at
+  1.3 s in every run, no later FS write; "Your settings have been saved" adds none). Through the room, the living
+  room and Kukui's "next town" line there is no autosave, and the scenario never had X pressed outside text, so
+  no save menu was seen. `moon3ds-saved` needs the first point where the title saves (a save prompt or the X
+  menu further on, past Iki Town); then copy that run's `save/` to `build/saves/moon3ds/` and boot with
+  `save = "build/saves/moon3ds"`. Owner: the next Moon wave.
+- C-43 (intermittent stall, seen once), C-42/D31 (next 3DS GPU wave).
+- No translator3ds file was touched (A32-W1 owns `discover.rs` and `codegen/arm.rs`); `src/gpu3ds` untouched.

@@ -487,6 +487,10 @@ about = "3DS (.cia): boot, the first-boot language choice, the professor, the na
 # first letter). The opening's cutscene runs to the player's room (~354 s) and the player asleep on
 # the bed (~396 s), which waits for the stick: A does nothing there. LDown gets up (first control),
 # the stick walks the room, A at the TV reads it ("They are showing a movie on TV."). GPU 0.
+# Where the stick leaves the player varies a little between runs: in some runs LDown~3 walks out
+# of the room and Mom and Kukui's scene in the living room starts (~492-546 s, "Let's get a move
+# on to the next town over, cousin!"). X was only ever pressed during text (nothing opened); Moon writes no save here
+# (save/main only at boot), so the saved-boot scenario (D32) waits for the first save point.
 seconds = 760
 window = [60, 400]
 fps = 30
@@ -503,8 +507,8 @@ steps = ["wait 10", "shot boot", "wait 15", "shot language", "wait 20", "shot la
          "press LDown~1.5 ; 2", "shot walk 1", "press LLeft~1.5 ; 2", "shot walk 2",
          "press LUp~1.5 ; 2", "shot walk 3", "press A ; 3 * 5", "shot room 3",
          "press LDown~3 ; 3", "shot walk 4", "press A ; 3 * 5", "shot room 4", "threads", "gaps",
-         "press A ; 2 * 5", "shot room 5", "press X ; 3", "shot menu", "press Down ; 2", "shot menu a",
-         "press A ; 3", "shot menu b", "press B ; 2 * 3", "shot end"]
+         "press A ; 2 * 3", "press B ; 2 * 2", "press LRight~1 ; 2", "shot room 5", "press X ; 3", "shot house 1",
+         "press A ; 3 * 4", "shot house 2", "press A ; 3 * 4", "shot house 3", "press A ; 6", "shot end"]
 
 [moon3ds.checks]
 # 3DS-MOON3 references (sheets read): the first-boot language choice and its confirmation
