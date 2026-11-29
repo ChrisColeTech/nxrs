@@ -164,7 +164,7 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
     for (name, kind, defined) in &bound.natives {
         let at = if *defined { loaded.symbols.get(name).copied() } else { slots.get(name).copied() };
         if let Some(address) = at {
-            hosts.push(run::HostEntry { name: name.clone(), address, call: hle32::native(name, *kind) });
+            hosts.push(run::HostEntry { name: name.clone(), address, call: hle32::helper_call(name, *kind) });
         }
     }
     for name in &bound.unimpl {
@@ -182,7 +182,7 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
         hosts.push(run::HostEntry { name: "nvnBootstrapLoader".into(), address, call });
     }
     eprintln!(
-        "[a32] host calls: {} bound ({} taking over a definition, {} through aliasing), {} memcpy-family, {} UNIMPL stubs",
+        "[a32] host calls: {} bound ({} taking over a definition, {} through aliasing), {} run-time helpers (memcpy family, division), {} UNIMPL stubs",
         bound.binds.len(),
         bound.binds.iter().filter(|b| b.how == hle32::How::TakeOver).count(),
         bound.binds.iter().filter(|b| b.aliased).count(),
@@ -294,7 +294,7 @@ struct Bound {
     index: hle32::Index,
     binds: Vec<hle32::Bind>,
     /// (name, kind, a module defines it)
-    natives: Vec<(String, hle32::Native, bool)>,
+    natives: Vec<(String, hle32::Helper, bool)>,
     unimpl: Vec<String>,
 }
 
@@ -319,10 +319,10 @@ fn bind_names(dir: &Path, files: &[(String, u32, Vec<u8>)], raw_names: &[String]
     defined.extend(raw_names.iter().cloned());
     let (mut binds, mut unimpl) = hle32::plan(&index, &defined, &imports);
     let mut natives = vec![];
-    for (name, kind) in hle32::NATIVES {
+    for (name, kind) in hle32::helpers() {
         let d = defined.iter().any(|n| n == name);
-        if d || imports.iter().any(|i| i.0 == *name) {
-            natives.push((name.to_string(), *kind, d));
+        if d || imports.iter().any(|i| i.0 == name) {
+            natives.push((name.to_string(), kind, d));
         }
     }
     binds.retain(|b| !natives.iter().any(|n| n.0 == b.name32));
