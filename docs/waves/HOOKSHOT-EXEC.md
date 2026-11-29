@@ -361,3 +361,53 @@ title, grid, race, items, lap 2.
 
 The FPS gain is larger than the pool sync's ~0.6 ms alone explains. Part of it is load and part the run, so it is
 indicative only.
+
+### 4.4 The lead's flag: OoT standing 57.9 / 49.3 after WB-CHUNKS against 59.0 / 54.0 before
+
+The pools lines over the standing window [80, 160] s of the two runs:
+
+- **Faults:** wakes by a store are 0.01-0.04 a frame in both runs, and by a host write 0.00 in both.
+- **Chunks:** with WB-CHUNKS, 1.6-1.8 chunks are opened and closed a frame and none for landings. The ~2,950 chunks
+  (146 MB) the GPU lands into stay open, scanned ~250 MB a frame where the whole 503 MB of write-back pools were before.
+- **Completion thread's pool lock:** 0.5-1.8 ms a frame against 0.9-5.4 before.
+- **Frames:** frames with prep over 8 ms fell from 810 to 342.
+
+The extra long frames (over 20 ms: 103 -> 195) are frames of **15.7 ms GPU time** on average (8.4 before), with
+replay 8.2 and prep 7.9 in them, both lower than before. Nothing WB-CHUNKS does is GPU work: it changes page
+protection and which pages are scanned, not what is uploaded or drawn.
+
+Another session's emulator (`kyty_emulator`) ran at 3-4 CPU cores through that window. `nvidia-smi` lists it on GPU 0,
+not OoT's GPU 1, so it does not explain GPU time directly. What lengthened those frames' GPU time is not settled.
+The next OoT runs (OOT-TAAU) are read for it. If it repeats under a quiet machine, it becomes a row.
+
+### 5. MKW decode-ahead (`texahead`, `NXGFX_TEX_AHEAD`)
+
+**Built.**
+- At an ASTC texture's lazy registration (`image` `reg_tex`), its upload's CPU part is queued to two worker threads
+  (`vk/texahead.rs`, `image::ahead_decode`): the storage's page hashes first, then the storage read and laid out,
+  then each level's ASTC -> BC7 pack lookup.
+- At the texture's first use, `Gpu::take_ahead` (in `tex_view_uncached`, under the images' lock, before
+  `prepare_image`) hands the result to the upload only when the image is the shape decoded (memory, description,
+  layers, levels, BC7 choice) and its storage still hashes as before the read. Otherwise the upload reads the storage
+  as before.
+- Bounded: 256 queued at most and 256 MB of results kept (the oldest go). A line `textures decoded ahead` rides on the
+  uploads line.
+- Test: `decode_in_tests::a_texture_decoded_ahead_fits_its_image_only_while_unchanged`.
+
+**Run** `20261128-205717-hx-mkw-ahead` (`mkw --faults`, GPU 0, Mario Bros. Circuit, 3/3 on route, sheets read):
+
+| | `191923` base | `195501` v2b | `204219` wbc | **`205717` ahead** |
+|---|---|---|---|---|
+| FPS / 5 % low | 52.7 / 35.9 | 51.4 / 37.0 | 58.5 / 51.3 | **58.8 / 53.0** |
+| frames over 25 ms | 185 / 3,958 | 257 / 3,859 | 134 / 4,380 | **117 / 4,412** |
+| upload ms per new image | 0.75 | 0.40 | 0.25 | **0.20** |
+
+- Over the run: 10,756 registrations queued, 1,689 taken by a first use, **0 refused** (no stale result reached an
+  upload), 8,942 dropped (queue full at the loads, or aged out unused). The workers spent 21-214 ms per 600 frames.
+- Faults: the same four `flash-white` captures as the WB-CHUNKS run. They are the opening's clouds and the menu's
+  item-box burst, content that stays at the next present. Plus the boot red line and stand-in.
+- Load: kyty_emulator 1.6-2 cores; one rustc at 301 s.
+
+**Reading.** The stage moved (upload per new image 0.25 -> 0.20 ms) and no refusal or picture fault came with it.
+Upload-led hitches remain in about 40 % of the frames over 25 ms. Most registrations are dropped: the queue fills at
+loads with textures never drawn. Prioritising registrations made during the race is the next lever if M1 needs it.
