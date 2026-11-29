@@ -192,14 +192,20 @@ pub fn system_frame(name: &str) -> bool {
         .any(|s| l.starts_with(s))
 }
 
-/// An owner's name from a stack: its first `n` frames outside the system DLLs.
+/// An owner's name from a stack: its first `n` frames outside the system DLLs, and when those are all another
+/// module's (a driver's), the first two frames of this one's after them (the call into the driver).
 pub fn owner_of(frames: &[u64], n: usize) -> String {
-    let names: Vec<String> = frames
+    let all: Vec<String> = frames
         .iter()
         .map(|&f| frame_name(f))
         .filter(|s| !system_frame(s))
-        .take(n)
         .collect();
+    let own = frame_name(owner_of as *const () as usize as u64);
+    let own_mod = own.split('+').next().unwrap_or("").to_string();
+    let mut names: Vec<String> = all.iter().take(n).cloned().collect();
+    if !names.iter().any(|s| s.starts_with(&own_mod)) {
+        names.extend(all.iter().skip(n).filter(|s| s.starts_with(&own_mod)).take(2).cloned());
+    }
     if names.is_empty() {
         "(system only)".into()
     } else {

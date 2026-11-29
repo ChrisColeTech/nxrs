@@ -73,8 +73,23 @@ pub fn start() {
                 if let Some(l) = probe_device_local() {
                     crate::vklog!("{l}");
                 }
+                // (MEM3) between lines, private bytes every 250 ms: a new high 512 MB over the last one logged gets the
+                // memory line there (the allocator's blocks by name at a peak a line every `secs` misses)
+                #[cfg(windows)]
+                let mut high = win::charged();
                 loop {
-                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    let t = std::time::Instant::now();
+                    while t.elapsed().as_secs() < secs {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        #[cfg(windows)]
+                        {
+                            let p = win::charged();
+                            if p > high + (512 << 20) {
+                                high = p;
+                                crate::vklog!("memory census, a new high: {}", super::perf::memory_line());
+                            }
+                        }
+                    }
                     crate::vklog!("{}", line());
                 }
             });
@@ -286,7 +301,7 @@ mod win {
     }
 
     /// Committed bytes of the process charged to it (`PrivateUsage`).
-    fn charged() -> u64 {
+    pub(super) fn charged() -> u64 {
         use windows_sys::Win32::System::ProcessStatus::{
             GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
         };

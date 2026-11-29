@@ -93,7 +93,7 @@ impl Drop for PoolSnapshot {
     }
 }
 
-fn free_desc_buffer(dev: &ash::Device, db: DescBuf) {
+pub(crate) fn free_desc_buffer(dev: &ash::Device, db: DescBuf) {
     unsafe {
         super::lost::ring::note_free(3, db.addr, db.size, vk::Handle::as_raw(db.buf), 0);
         dev.unmap_memory(db.mem);

@@ -131,7 +131,7 @@ impl Gpu {
             physical_device: d.pdev,
             debug_settings: Default::default(),
             buffer_device_address: d.caps.bda,
-            allocation_sizes: Default::default(),
+            allocation_sizes: gpu_allocator::AllocationSizes::new(device_block_mb() << 20, 64 << 20),
         })
         .map_err(|e| format!("allocator: {e}"))?;
         let layout = layout::Layout::new(&d)?;
@@ -275,6 +275,18 @@ impl Gpu {
     pub fn timestamp_period(&self) -> f32 {
         self.d.caps.timestamp_period
     }
+}
+
+/// The allocator's device-local block size in MB: `NXGFX_VK_BLOCK_MB` (4-256, default 64; the allocator's own default
+/// was 256). MEM3: this driver charges every device-local byte allocated to the process's private bytes, and a block
+/// goes back only when every allocation in it is freed; Ocarina of Time's house held 11.4 GB of blocks for 9.2 GB
+/// allocated (textures of one scene freed among another's).
+fn device_block_mb() -> u64 {
+    std::env::var("NXGFX_VK_BLOCK_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(64)
+        .clamp(4, 256)
 }
 
 /// Bytes of host-visible (system) memory this layer's buffers hold, and allocations refused over the cap.
