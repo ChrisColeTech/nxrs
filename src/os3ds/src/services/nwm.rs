@@ -140,7 +140,11 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
                 process.memory.write32(buffer + 4, BEACON_REPLY_HEADER_SIZE);
                 process.memory.write32(buffer + 8, 0);
             }
-            host.say("nwm::UDS: beacon scan -> no networks in range".to_string());
+            // Moon scans about once a second in the field: said once
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                host.say("nwm::UDS: beacon scan -> no networks in range".to_string());
+            }
             Reply::new(vec![R_OK, descriptor, buffer], 2)
         }
         other => {
