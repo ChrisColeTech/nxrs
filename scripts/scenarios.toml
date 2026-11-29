@@ -503,8 +503,8 @@ steps = ["wait 10", "shot boot", "wait 15", "shot language", "wait 20", "shot la
          "press LDown~1.5 ; 2", "shot walk 1", "press LLeft~1.5 ; 2", "shot walk 2",
          "press LUp~1.5 ; 2", "shot walk 3", "press A ; 3 * 5", "shot room 3",
          "press LDown~3 ; 3", "shot walk 4", "press A ; 3 * 5", "shot room 4", "threads", "gaps",
-         "press A ; 2 * 4", "shot room 5", "press X ; 3", "shot menu", "press A ; 3", "shot menu a",
-         "press A ; 3", "shot menu b", "press A ; 3", "shot menu c", "press B ; 2 * 3", "shot end"]
+         "press A ; 2 * 5", "shot room 5", "press X ; 3", "shot menu", "press Down ; 2", "shot menu a",
+         "press A ; 3", "shot menu b", "press B ; 2 * 3", "shot end"]
 
 [moon3ds.checks]
 # 3DS-MOON3 references (sheets read): the first-boot language choice and its confirmation
@@ -514,6 +514,10 @@ confirm = "'Selected language: English' with Begin game / Select language, 'Woul
 opening_1 = "Professor Kukui holding a Poké Ball in a framed panel on the top screen, 'Such mysterious creatures!' below; bottom screen black"
 name_entry = "'Your name?' on the top screen over a sea-blue backdrop; the on-screen keyboard (QWERTY, Delete, Space) on the bottom screen"
 after_name = "Kukui with Rockruff in the framed panel, the player's portrait at the right, 'Can't wait to see you in person then, cousin!'"
+# 3DS-MOON5 references (sheets read, `20261128-223726-moon3ds-w5f-faults`; the same in r4/r5): first gameplay
+opening_8 = "the player asleep face down on the yellow checked bed in their room, desk and globe behind, Meowth at the rug's edge; bottom screen black"
+walk_1 = "the player standing in the room beside the bed (up on the stick), Meowth on the blue rug; the bottom screen gray striped"
+room_3 = "the player facing the TV (green screen, Pikachu doll on the drawers), 'They are showing a movie on TV.'"
 
 [smoke]
 title = "Super Mario Bros Wonders"

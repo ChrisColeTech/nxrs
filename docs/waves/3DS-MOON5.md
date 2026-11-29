@@ -48,4 +48,62 @@ over [60, 400] s in the 3D opening). Sonic is not run here; `src/gpu3ds` is not 
 
 ## Outcome
 
-(pending)
+Moon now plays from boot through the language choice, the professor, the name typed by touch (one letter
+per tap), the whole 3D opening, and into **first controllable gameplay**: the player wakes on the bed in their
+room (~396 s), gets up on the stick, walks the room and reads the TV ("They are showing a movie on TV." / "The scene
+is showing four boys walking down a set of railroad tracks..." / "But it's time you get going!"). The field's
+local-wireless loop runs quietly and the guest no longer runs out of TLS.
+
+### Built
+
+| item | change | why it fixes the cause |
+|---|---|---|
+| D29 / C-40 | `hle::write_section_header`: the PAD and touch sections' ticks at 0x0/0x8 change only when the ring wraps to entry 0 | they are `index_reset_ticks` (Azahar `hid.h`); a tick that changed every sample made the SDK re-read samples it had read, the press edge among them. The harness was not at fault (0.15 s = ~9 samples; the hardware samples at ~234 Hz) |
+| D30 / C-41 | `services/nwm.rs`, `Service::Uds`: nwm::UDS as a console with no peers | initialize (real status event), status "not connected", empty beacon scans, the probe parameter kept, hosting alone (the only node), DestroyNetwork (WrongStatus when not hosting); joining/bind/data refused with gap lines |
+| D30 / C-39 | `fs::ncch_title_missing`: an NCCH archive of another title answers NotFound `0xC8804478` with a gap line naming it | no NAND or system titles are staged, so the bad-word list's title is missing as on a console without it; "invalid archive" is not what FS says. The GPL stand-in list Azahar ships was not copied |
+| C-44 (new) | `runtime3ds::create_thread`: TLS slots lowest-free, freed at ExitThread, zeroed on reuse | one slot per thread index ran past the 511-slot region once the field's wireless retries had started ~500 threads; later threads' IPC read zero (command 0, session 0, millions of guest faults) |
+| scenario | `moon3ds` (760 s): the opening, the bed, LDown to get up, walking, A at the TV, X | first gameplay; route checks below |
+
+Diagnosis kept apart: C-43 (one run stalled after the name, thread 6 spinning in a list walk at `0x25efd4`,
+likely a node queued twice) is recorded, not fixed (seen once in four runs, on the GPU shared with the Chrome wave).
+
+### Tests
+
+- os3ds `hle::tests::the_hid_ring_ticks_change_only_when_entry_0_is_written` (new): no reset tick before the wrap,
+  each sample's x/y and valid flag, the new reset tick and its previous at the wrap. The old code wrote a tick per
+  sample, which this asserts against.
+- os3ds `tests/devices.rs::the_hid_script_lands_in_successive_ring_entries`: failed after the fix on its
+  "previous tick" assertion, which encoded the per-sample tick; now asserts the reset tick stays.
+- os3ds `services::nwm::tests::a_console_with_no_peers_initializes_scans_nothing_and_hosts_alone` (new).
+- os3ds `tests/fs_paths.rs::a_missing_system_title_is_not_found` (new; before: `0xC8804476`).
+- runtime3ds `tls_tests::tls_slots_are_reused_after_a_thread_exits` (new; 600 threads come and go in slot 3).
+- `cargo test --release -p os3ds -p runtime3ds -p gpu3ds -p front3ds`: all pass (also after merging
+  gameplay-harness `3b30769`); `py -m unittest scripts.test_play`: OK. No Switch crate changed.
+
+### Runs (this worktree's `build\play\`)
+
+| run | GPU | engine | result |
+|---|---|---|---|
+| `20261128-215040-moon3ds-d29` | 1 | D29 | "Sub" typed (one letter per tap); then C-43's stall after the name (killed at 409 s) |
+| `20261128-215820-moon3ds-r2` | 0 | + C-39, C-41 (refusing host) | 159/159, the room and the bed at 354/396 s; from 317 s C-44's TLS faults; 26.9 FPS [60, 400] s |
+| `20261128-221112-moon3ds-r3` | 0 | + C-44 | no faults; UDS re-initialized ~2900 times (host refused); the bed waits (A does nothing); killed |
+| `20261128-221843-moon3ds-r4` | 0 | + hosting | 162/162, **up from the bed, walking, the TV**; gap ledger clean; 28.2 FPS (5% low 23, min 17) over [60, 400] s |
+| `20261128-222801-moon3ds-r5` | 0 | same | the same; X pressed while the TV text was up opened nothing |
+
+Nothing else of mine ran alongside; other waves' games may have shared GPU 0 (W5f Sonic).
+
+### Sheets read
+
+- r4/r5 sheet-1: language choice, confirm, "Your settings have been saved", Kukui with the Poké Ball, "Your
+  name?" with the keyboard, "Sub" typed, "So, you go by Sub?" Yes/No, Kukui with Rockruff and the portrait.
+- sheet-2: Aether Paradise (Gladion drawn flat dark gray: C-42/D31), the moon through the dome, the house at night,
+  the moonlit field, the player's room by day (TV, Pikachu doll), the player asleep on the bed with Meowth
+  (396-459 s: A does not wake him), then standing in the room (463 s, the bottom screen now the gray striped field
+  screen), walking to the TV (466-470 s).
+- sheet-3: the TV text boxes; r5's X during the text did nothing.
+
+### Unproven / next
+
+- D32: no save yet. The title saves nothing after the first-boot settings (`save/main` is written only at 1.3 s);
+  saving needs the X menu, not reached in these runs (see the final section).
+- C-43 (intermittent stall), C-42/D31 (GPU wave).
