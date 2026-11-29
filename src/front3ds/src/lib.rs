@@ -165,6 +165,7 @@ fn write_hints(running: &Running, data: &Path) -> Result<usize, String> {
     let text = runtime3ds::prof::merge_hints(
         &std::fs::read_to_string(&path).unwrap_or_default(),
         &std::fs::read_to_string(&run).unwrap_or_default(),
+        |address| runtime3ds::prof::is_hint(&running.process.memory, address),
     );
     let _ = std::fs::remove_file(&run);
     std::fs::write(&path, &text).map_err(|e| e.to_string())?;

@@ -353,7 +353,10 @@ impl Process3ds {
 
     /// notes an interpreter block start; says whether it was the first time
     pub fn note_interp(&self, address: u32) -> bool {
-        self.recorder.hint(address);
+        // D27: only a start in the exe's code is a hint for the next build
+        if prof::is_hint(&self.memory, address) {
+            self.recorder.hint(address);
+        }
         let mut log = self.interp_starts.lock().unwrap();
         for (known, count) in log.iter_mut() {
             if *known == address {
