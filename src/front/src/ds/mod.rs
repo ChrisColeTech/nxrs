@@ -2,3 +2,4 @@
 //! the built title is a 3DS title; the Switch path never uses it.
 
 pub mod layout;
+pub mod screens;

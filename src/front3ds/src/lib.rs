@@ -59,6 +59,9 @@ pub unsafe extern "C" fn nxfront3ds_main(argc: i32, argv: *const *const core::ff
     nxfront::setup(&args);
     // the window is GDI-presented from gpu3ds' read-back: no Switch graphics device (3DS-W5d)
     nxfront::NO_SWITCH_GRAPHICS.store(true, std::sync::atomic::Ordering::Release);
+    // the screen layout (ds_layout) from the ini, F9 and the F1 page's Screens (before the window opens: a
+    // title kept in split opens with its screen window)
+    nxfront::ds::screens::enable();
     nxfront::start();
     match boot() {
         Ok(stop) => nxfront::quit(&format!("the title stopped: {stop}")),

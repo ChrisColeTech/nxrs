@@ -18,6 +18,8 @@ pub mod lsfg;
 pub mod metrics;
 pub mod rec;
 #[cfg(windows)]
+pub mod screen_window;
+#[cfg(windows)]
 pub mod window;
 #[cfg(target_os = "linux")]
 #[path = "window_linux.rs"]

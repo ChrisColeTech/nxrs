@@ -4,7 +4,9 @@
 //! state (FPS limit, recording, frame generation).
 //!
 //! Keys: F1 help and controls, F3 screenshot (captures\), F4 FPS limit 60 / unlimited, F5 diagnostic dump, F7 record
-//! video, F8 full-resolution capture, F11 fullscreen, Esc quit. A held key's auto-repeat never repeats these.
+//! video, F8 full-resolution capture, F9 / Shift+F9 the screen layout (3DS titles), F11 fullscreen (the window in
+//! front), Esc quit. A held key's auto-repeat never repeats these. A 3DS title in `split` has a second window, the
+//! screen window (`screen_window`), served by this thread's message loop and this procedure's key handling.
 
 use crate::keys;
 use crate::WideZ;
@@ -28,6 +30,9 @@ static STATE: Mutex<[String; 3]> = Mutex::new([String::new(), String::new(), Str
 
 pub const WM_APP_TITLE: u32 = WM_APP + 1;
 pub const WM_APP_FULLSCREEN: u32 = WM_APP + 2;
+/// the 3DS layout changed: open or close the screen window (on this thread, one message loop); WM_APP + 3 is
+/// graphics' WM_APP_PICTURE
+pub const WM_APP_SCREENS: u32 = WM_APP + 4;
 
 /// The default client area's box (the largest 16:9 in three quarters of the work area), the client size nxrs set
 /// last (None once the player sized the window), and the game's picture size (graphics' `WM_APP_PICTURE`).
@@ -146,13 +151,25 @@ pub fn set_fullscreen(on: bool) {
     if h.is_null() || FULLSCREEN.load(Ordering::Acquire) == on {
         return;
     }
-    unsafe {
+    unsafe { borderless(h, on, &PLACEMENT) };
+    FULLSCREEN.store(on, Ordering::Release);
+    crate::flog!("window: {}", if on { "fullscreen" } else { "windowed" });
+    if !on {
+        // back at the size nxrs chose (a fullscreen start, or a picture named while fullscreen): fitted now
+        fit_to_picture(h);
+    }
+}
+
+/// A window borderless over its own monitor (`on`), or back to its frame and the placement kept in
+/// `placement`: the game window and the 3DS screen window each have their own.
+pub(crate) unsafe fn borderless(h: HWND, on: bool, placement: &Mutex<Option<WINDOWPLACEMENT>>) {
+    {
         let st = GetWindowLongW(h, GWL_STYLE) as u32;
         if on {
             let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
             wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
             GetWindowPlacement(h, &mut wp);
-            *PLACEMENT.lock().unwrap() = Some(wp);
+            *placement.lock().unwrap() = Some(wp);
             let r = monitor_rect(h);
             SetWindowLongW(h, GWL_STYLE, (st & !WS_OVERLAPPEDWINDOW) as i32);
             SetWindowPos(
@@ -166,7 +183,7 @@ pub fn set_fullscreen(on: bool) {
             );
         } else {
             SetWindowLongW(h, GWL_STYLE, (st | WS_OVERLAPPEDWINDOW) as i32);
-            if let Some(wp) = PLACEMENT.lock().unwrap().take() {
+            if let Some(wp) = placement.lock().unwrap().take() {
                 SetWindowPlacement(h, &wp);
             }
             SetWindowPos(
@@ -180,20 +197,32 @@ pub fn set_fullscreen(on: bool) {
             );
         }
     }
-    FULLSCREEN.store(on, Ordering::Release);
-    crate::flog!("window: {}", if on { "fullscreen" } else { "windowed" });
-    if !on {
-        // back at the size nxrs chose (a fullscreen start, or a picture named while fullscreen): fitted now
-        fit_to_picture(h);
-    }
 }
 
 pub fn fullscreen() -> bool {
     FULLSCREEN.load(Ordering::Acquire)
 }
 
-/// F11 / Alt+Enter: the player's choice is kept in the ini, so the next start opens the same way.
+/// The game's windows: the game window and, for a 3DS title in `split`, the bottom screen's window.
+pub fn is_game_window(h: HWND) -> bool {
+    !h.is_null() && (h == hwnd() || h == crate::screen_window::hwnd())
+}
+
+/// The 3DS layout changed (`ds::screens`): the window thread opens or closes the screen window.
+pub fn screens_changed() {
+    let h = hwnd();
+    if !h.is_null() {
+        unsafe { PostMessageW(h, WM_APP_SCREENS, 0, 0) };
+    }
+}
+
+/// F11 / Alt+Enter: the window in front goes fullscreen or back; the player's choice is kept in the
+/// ini, so the next start opens the same way.
 fn toggle_fullscreen() {
+    if crate::screen_window::in_front() {
+        crate::screen_window::toggle_fullscreen();
+        return;
+    }
     let on = !fullscreen();
     set_fullscreen(on);
     nxconfig::set("fullscreen", if on { "1" } else { "0" });
@@ -229,9 +258,9 @@ pub fn mouse_capture() {
     keys::MOUSE_DY.store(0, Ordering::Relaxed);
 }
 
+/// The game is in front: the foreground window is the game window or the 3DS screen window.
 pub fn focused() -> bool {
-    let h = hwnd();
-    !h.is_null() && unsafe { GetForegroundWindow() } == h && !HELP_OPEN.load(Ordering::Acquire)
+    is_game_window(unsafe { GetForegroundWindow() }) && !HELP_OPEN.load(Ordering::Acquire)
 }
 
 /// From the front-end loop: player 1's keyboard and mouse, and the focus.
@@ -400,7 +429,9 @@ pub fn diag_dump() {
     let _ = std::fs::write(dir.join("threads.txt"), s);
 }
 
-unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+/// The game window's procedure; the 3DS screen window sends its keys and focus messages here too, so one
+/// key handler serves both.
+pub(crate) unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
@@ -492,7 +523,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             return 0;
         }
         WM_MOVE | WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP => {
-            if m == WM_KILLFOCUS {
+            // the focus going to the other game window (the 3DS screen window, or back) keeps the held keys
+            if m == WM_KILLFOCUS && !is_game_window(w as HWND) {
                 keys::HELD.store(0, Ordering::Release);
             }
             mouse_capture();
@@ -520,6 +552,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             set_fullscreen(w != 0);
             return 0;
         }
+        WM_APP_SCREENS => {
+            crate::screen_window::sync(h);
+            return 0;
+        }
         nxgfx::vk::present::WM_APP_PICTURE => {
             *PICTURE.lock().unwrap() = (w as i32, l as i32);
             fit_to_picture(h);
@@ -539,11 +575,14 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                     return DefWindowProcW(h, m, w, l); // Alt+F4
                 }
             }
-            let hot = [
-                VK_ESCAPE, VK_F1, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F11,
-            ]
-            .iter()
-            .any(|&k| k as u32 == vk);
+            // F9 (3DS titles): the screen layout
+            let screens = vk == VK_F9 as u32 && crate::ds::screens::enabled();
+            let hot = screens
+                || [
+                    VK_ESCAPE, VK_F1, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F11,
+                ]
+                .iter()
+                .any(|&k| k as u32 == vk);
             if hot {
                 if repeat {
                     return 0;
@@ -564,7 +603,15 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                         }
                     }
                     VK_F11 => toggle_fullscreen(),
-                    VK_F1 => crate::help::show(h),
+                    // over the game window, also when F1 was pressed in the 3DS screen window
+                    VK_F1 => crate::help::show(hwnd()),
+                    VK_F9 => {
+                        let back = GetKeyState(VK_SHIFT as i32) < 0;
+                        crate::ds::screens::cycle(
+                            if back { -1 } else { 1 },
+                            if back { "Shift+F9" } else { "F9" },
+                        );
+                    }
                     VK_F3 => {
                         std::thread::spawn(crate::capture::screenshot);
                     }
@@ -718,6 +765,10 @@ pub fn open(title: &str) {
             }
             crate::lsfg::launch_app();
             mouse_capture();
+            // a 3DS title started in `split`: the screen window opens from this thread's loop
+            if crate::ds::screens::enabled() {
+                screens_changed();
+            }
             let _ = tx.send(());
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

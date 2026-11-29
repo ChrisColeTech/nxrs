@@ -40,6 +40,92 @@ impl Arrangement {
     }
 }
 
+/// The player's screen layout (`ds_layout`): one of the four arrangements in the game window, or
+/// `split`: the top screen in the game window and the bottom screen in a window of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Layout {
+    #[default]
+    Stacked,
+    Side,
+    Top,
+    Bottom,
+    Split,
+}
+
+/// The windows a layout presents into: the game window, and the screen window when split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Main,
+    Screen,
+}
+
+impl Layout {
+    /// the F9 cycle's order
+    pub const ALL: [Layout; 5] = [Layout::Stacked, Layout::Side, Layout::Top, Layout::Bottom, Layout::Split];
+
+    /// the ini value (`ds_layout = stacked | side | top | bottom | split`)
+    pub fn parse(value: &str) -> Option<Layout> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "split" => Some(Layout::Split),
+            v => Arrangement::parse(v).map(Layout::from),
+        }
+    }
+
+    /// the ini value
+    pub fn name(self) -> &'static str {
+        match self {
+            Layout::Stacked => "stacked",
+            Layout::Side => "side",
+            Layout::Top => "top",
+            Layout::Bottom => "bottom",
+            Layout::Split => "split",
+        }
+    }
+
+    /// what the F1 page shows
+    pub fn label(self) -> &'static str {
+        match self {
+            Layout::Stacked => "Stacked",
+            Layout::Side => "Side by side",
+            Layout::Top => "Top screen only",
+            Layout::Bottom => "Bottom screen only",
+            Layout::Split => "Bottom screen in its own window",
+        }
+    }
+
+    /// the next layout of the F9 cycle (`step` 1) or the one before (-1); `split` is skipped
+    /// where no second window can be made
+    pub fn step(self, step: i32, split: bool) -> Layout {
+        let all: Vec<Layout> = Layout::ALL.into_iter().filter(|l| split || *l != Layout::Split).collect();
+        let at = all.iter().position(|l| *l == self).unwrap_or(0) as i32;
+        all[(at + step).rem_euclid(all.len() as i32) as usize]
+    }
+}
+
+impl From<Arrangement> for Layout {
+    fn from(a: Arrangement) -> Layout {
+        match a {
+            Arrangement::Stacked => Layout::Stacked,
+            Arrangement::SideBySide => Layout::Side,
+            Arrangement::TopOnly => Layout::Top,
+            Arrangement::BottomOnly => Layout::Bottom,
+        }
+    }
+}
+
+/// The surfaces of a layout and the arrangement each shows: `split` is the game window with the
+/// top screen and the screen window with the bottom one; every other layout is the game window
+/// alone. Geometry, composition and the touch mapping stay per surface.
+pub fn windows(layout: Layout) -> Vec<(Surface, Arrangement)> {
+    match layout {
+        Layout::Stacked => vec![(Surface::Main, Arrangement::Stacked)],
+        Layout::Side => vec![(Surface::Main, Arrangement::SideBySide)],
+        Layout::Top => vec![(Surface::Main, Arrangement::TopOnly)],
+        Layout::Bottom => vec![(Surface::Main, Arrangement::BottomOnly)],
+        Layout::Split => vec![(Surface::Main, Arrangement::TopOnly), (Surface::Screen, Arrangement::BottomOnly)],
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -116,6 +202,36 @@ mod tests {
         assert_eq!(bottom.unwrap().x, 400.0);
         assert_eq!(viewports(Arrangement::TopOnly, 400, 240)[1], None);
         assert_eq!(Arrangement::parse("side"), Some(Arrangement::SideBySide));
+    }
+
+    #[test]
+    fn layouts_parse_and_cycle_with_split_only_where_it_exists() {
+        for l in Layout::ALL {
+            assert_eq!(Layout::parse(l.name()), Some(l));
+        }
+        assert_eq!(Layout::parse(" Side-by-side "), Some(Layout::Side));
+        assert_eq!(Layout::parse("left"), None);
+        assert_eq!(Layout::default(), Layout::Stacked);
+        assert_eq!(Layout::Stacked.step(1, true), Layout::Side);
+        assert_eq!(Layout::Bottom.step(1, true), Layout::Split);
+        assert_eq!(Layout::Split.step(1, true), Layout::Stacked);
+        assert_eq!(Layout::Stacked.step(-1, true), Layout::Split, "Shift+F9 goes back");
+        assert_eq!(Layout::Bottom.step(1, false), Layout::Stacked, "no second window: split skipped");
+        assert_eq!(Layout::Stacked.step(-1, false), Layout::Bottom);
+    }
+
+    #[test]
+    fn split_is_two_surfaces_the_rest_one() {
+        assert_eq!(
+            windows(Layout::Split),
+            vec![(Surface::Main, Arrangement::TopOnly), (Surface::Screen, Arrangement::BottomOnly)]
+        );
+        for l in [Layout::Stacked, Layout::Side, Layout::Top, Layout::Bottom] {
+            let w = windows(l);
+            assert_eq!(w.len(), 1);
+            assert_eq!(w[0].0, Surface::Main);
+            assert_eq!(Layout::from(w[0].1), l);
+        }
     }
 
     #[test]

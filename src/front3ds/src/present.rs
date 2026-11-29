@@ -5,7 +5,7 @@
 //! window. The title's rendering stays on its `NXGFX_GPU` device; the window's GPU gets no device.
 
 use crate::{pad, Running};
-use nxfront::ds::layout::{self, Arrangement};
+use nxfront::ds::layout::{self, Arrangement, Surface};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,18 @@ const POLL: Duration = Duration::from_millis(4);
 /// a frame is drawn again this often without a swap (a resized window, a title that stopped)
 const REDRAW: Duration = Duration::from_millis(100);
 
-/// the screen arrangement (stacked: the console's own shape)
-pub const ARRANGEMENT: Arrangement = Arrangement::Stacked;
+/// the arrangement of the fault captures and `fullres`: stacked whatever the player's layout, so
+/// the harness's route references do not change with it (docs/36 R15)
+pub const CAPTURE: Arrangement = Arrangement::Stacked;
+
+/// the window a surface is presented into (null when it is not open)
+#[cfg(windows)]
+fn surface_hwnd(s: Surface) -> windows_sys::Win32::Foundation::HWND {
+    match s {
+        Surface::Main => nxfront::window::hwnd(),
+        Surface::Screen => nxfront::screen_window::hwnd(),
+    }
+}
 
 /// a touch the control pipe holds until the given time
 pub static PIPE_TOUCH: Mutex<Option<((u16, u16), Instant)>> = Mutex::new(None);
@@ -99,16 +109,22 @@ fn run(running: &'static Running) {
         let swapped = swaps != last_swaps;
         if swapped || last_draw.elapsed() >= REDRAW {
             let [top, bottom] = running.screens();
-            let (w, h) = layout::Arrangement::canvas(ARRANGEMENT);
-            let canvas = layout::compose(ARRANGEMENT, top.as_deref(), bottom.as_deref(), w, h);
             if swapped {
                 last_swaps = swaps;
                 let n = nxos::nvn::note_external_present();
                 frame_row(n, t0, last_present.map(|t| t.elapsed()));
                 last_present = Some(Instant::now());
-                faults.present(n, &canvas, w, h);
+                if faults.dir.is_some() {
+                    let (w, h) = CAPTURE.canvas();
+                    faults.present(n, &layout::compose(CAPTURE, top.as_deref(), bottom.as_deref(), w, h), w, h);
+                }
             }
-            blit(&canvas, w, h);
+            // each surface of the layout gets its composition of the same frame, in this one pass
+            for (surface, arrangement) in layout::windows(nxfront::ds::screens::current()) {
+                let (w, h) = arrangement.canvas();
+                let canvas = layout::compose(arrangement, top.as_deref(), bottom.as_deref(), w, h);
+                blit(surface, &canvas, w, h);
+            }
             last_draw = Instant::now();
         }
         std::thread::sleep(POLL);
@@ -144,7 +160,9 @@ fn input(running: &Running) {
             None => None,
         }
     };
-    let touch = pipe.or_else(mouse_touch);
+    let mouse = mouse_touch();
+    touch_log(mouse);
+    let touch = pipe.or(mouse.map(|(at, _)| at));
     let mut script = running.host.input.lock().unwrap();
     let now = &mut script.now;
     if (now.buttons, now.cx, now.cy, now.touch) != (buttons, cx, cy, touch) {
@@ -155,42 +173,70 @@ fn input(running: &Running) {
     }
 }
 
+/// one log line when a mouse touch starts, naming the window it came from (the split screen
+/// window's touches are the ones W6b shows reaching the HID pad state)
+fn touch_log(mouse: Option<((u16, u16), Surface)>) {
+    static DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let down = mouse.is_some();
+    if DOWN.swap(down, std::sync::atomic::Ordering::AcqRel) != down {
+        if let Some(((x, y), surface)) = mouse {
+            let from = if surface == Surface::Screen { "the screen window" } else { "the game window" };
+            nxfront::flog!("3ds touch: down at {x},{y} from {from}");
+        }
+    }
+}
+
+/// the left button held over a game window's bottom screen: the touch and the window it is in.
+/// Whichever game window is under the cursor counts, so the click that brings the screen window to
+/// the front is a touch too.
 #[cfg(windows)]
-fn mouse_touch() -> Option<(u16, u16)> {
+fn mouse_touch() -> Option<((u16, u16), Surface)> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, WindowFromPoint};
     if !nxfront::window::focused() {
         return None;
     }
-    let hwnd = nxfront::window::hwnd();
-    // SAFETY: plain Win32 queries on the front end's own window
+    // SAFETY: plain Win32 queries on the front end's own windows
     unsafe {
         if GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 == 0 {
             return None;
         }
-        let mut p = POINT { x: 0, y: 0 };
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if GetCursorPos(&mut p) == 0 || ScreenToClient(hwnd, &mut p) == 0 || GetClientRect(hwnd, &mut r) == 0 {
+        let mut cursor = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut cursor) == 0 {
             return None;
         }
-        pad::touch_at(ARRANGEMENT, r.right.max(1) as u32, r.bottom.max(1) as u32, p.x, p.y)
+        let under = WindowFromPoint(cursor);
+        for (surface, arrangement) in layout::windows(nxfront::ds::screens::current()) {
+            let hwnd = surface_hwnd(surface);
+            if hwnd.is_null() || hwnd != under {
+                continue;
+            }
+            let mut p = cursor;
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if ScreenToClient(hwnd, &mut p) == 0 || GetClientRect(hwnd, &mut r) == 0 {
+                return None;
+            }
+            return pad::touch_at(arrangement, r.right.max(1) as u32, r.bottom.max(1) as u32, p.x, p.y)
+                .map(|at| (at, surface));
+        }
+        None
     }
 }
 
 #[cfg(not(windows))]
-fn mouse_touch() -> Option<(u16, u16)> {
+fn mouse_touch() -> Option<((u16, u16), Surface)> {
     None
 }
 
-/// the canvas (`w` x `h` RGBA), scaled to fit the client area and centred, black around it
+/// the canvas (`w` x `h` RGBA), scaled to fit the surface's client area and centred, black around it
 #[cfg(windows)]
-fn blit(canvas: &[u8], w: u32, h: u32) {
+fn blit(surface: Surface, canvas: &[u8], w: u32, h: u32) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
-    let hwnd = nxfront::window::hwnd();
+    let hwnd = surface_hwnd(surface);
     if hwnd.is_null() {
         return;
     }
@@ -236,7 +282,7 @@ fn blit(canvas: &[u8], w: u32, h: u32) {
 }
 
 #[cfg(not(windows))]
-fn blit(_canvas: &[u8], _w: u32, _h: u32) {}
+fn blit(_surface: Surface, _canvas: &[u8], _w: u32, _h: u32) {}
 
 #[cfg(test)]
 mod tests {

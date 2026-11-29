@@ -5,6 +5,7 @@
 //!
 //! - `fullres [path]`: both LCDs at their own resolution, stacked (400x480), as a PNG, now;
 //! - `touch <x> <y> [seconds]`: a press on the bottom screen (320x240), held that long (0.1);
+//! - `layout [name]`: the screen layout (stacked, side, top, bottom, split), set or shown;
 //! - `threads`: every guest thread's pc and wait; `gfx`: gpu3ds' counters, the LCD set-up and its
 //!   gaps; `gaps`: the gap ledgers of the services, the kernel and the GPU.
 
@@ -40,6 +41,9 @@ pub fn register() {
             Err(e) => e,
         }
     });
+    register("layout", "[stacked|side|top|bottom|split]: the screen layout, set (kept in the ini) or shown", |a| {
+        layout_command(a)
+    });
     register("threads", ": every guest thread's pc and wait", |_| match running() {
         Some(r) => threads(r),
         None => "the title is not running".into(),
@@ -63,12 +67,25 @@ pub fn parse_touch(a: &[&str]) -> Result<(u16, u16, f64), String> {
     Ok((x, y, seconds))
 }
 
+/// `layout [name]`: the layout set through `ds::screens` (logged `ctl: screens <name>`), or shown
+pub fn layout_command(a: &[&str]) -> String {
+    use nxfront::ds::{layout::Layout, screens};
+    let Some(name) = a.first() else { return format!("screens {}", screens::current().name()) };
+    match Layout::parse(name) {
+        Some(l) => match screens::set(l, "ctl") {
+            Ok(l) => format!("screens {}", l.name()),
+            Err(e) => e,
+        },
+        None => "usage: layout <stacked|side|top|bottom|split>".into(),
+    }
+}
+
 /// both screens stacked at 400x480, written to `path`; the log line names the present it shows
 /// (play_events reads `3ds screenshot: present N (WxH) written to <path>`)
 fn fullres(r: &Running, path: &Path) -> Result<(), String> {
     let [top, bottom] = r.screens();
-    let (w, h) = present::ARRANGEMENT.canvas();
-    let rgba = layout::compose(present::ARRANGEMENT, top.as_deref(), bottom.as_deref(), w, h);
+    let (w, h) = present::CAPTURE.canvas();
+    let rgba = layout::compose(present::CAPTURE, top.as_deref(), bottom.as_deref(), w, h);
     write_png(path, w, h, &rgba)?;
     flog!("{}", screenshot_line(nxos::nvn::presents(), w, h, path));
     Ok(())
