@@ -1001,6 +1001,183 @@ fn a32_census(
     Ok(())
 }
 
+/// `nxrs-build a32-build <input> --out <dir>` (development, A32-W5): a 32-bit program's modules at their a32 layout
+/// places, each module's Switch32 C under `<dir>\gen\<module>`, compiled with the normal toolchain at the flag set
+/// the translator3ds C is written for (`cc::GEN3DS_FLAGS`, objects kept under their content key in
+/// `<dir>\obj\<module>`) and linked as `<dir>\<module>.dll`; the ExeFS staged in `<dir>\exefs` and the module list in
+/// `<dir>\a32.tsv` (name, base, library) for the headless runner `nxos-boot32 <dir>`.
+pub fn a32_build(input: &Path, update: &UpdateChoice, keys: Option<PathBuf>, out_dir: &Path, cc_hint: Option<&str>, jobs: usize) -> Result<()> {
+    let clang = cc::find_clang(cc_hint)?;
+    // the link runs in the object folder: every path absolute
+    let out_dir = &std::path::absolute(out_dir)?;
+    let game = package::open_game(input, &OpenOptions { keys, update: update.clone() })?;
+    let files = &game.exefs.files;
+    let mut nsos = BTreeMap::new();
+    for (name, raw) in files {
+        if let Ok(n) = translator::loader::Nso::parse(raw) {
+            nsos.insert(name.clone(), n);
+        }
+    }
+    let layout = translator::loader::layout::layout_a32(&|n: &str| nsos.get(n).filter(|m| m.is_a32()).map(|m| m.size))
+        .map_err(|e| anyhow!(e))?;
+    if layout.is_empty() {
+        bail!("{}: no 32-bit modules", input.display());
+    }
+    let exefs = out_dir.join("exefs");
+    std::fs::create_dir_all(&exefs)?;
+    for m in layout.iter().map(|m| m.name.as_str()).chain(["main.npdm"]) {
+        if let Some(raw) = files.get(m) {
+            crate::write_if_changed(&exefs.join(m), raw)?;
+        }
+    }
+    let mut table = String::new();
+    for m in &layout {
+        let nso = &nsos[&m.name];
+        let base = m.base as u32;
+        let t = Instant::now();
+        let program = translator3ds::switch32::program(nso, base).map_err(|e| anyhow!("{}: {e}", m.name))?;
+        let analysis = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+        let units = [translator3ds::codegen::Unit { module: None, program: &program, analysis: &analysis }];
+        let generated = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+        let gen = out_dir.join("gen").join(&m.name);
+        std::fs::create_dir_all(&gen)?;
+        let mut bytes = 0usize;
+        for (name, text) in &generated {
+            bytes += text.len();
+            crate::write_if_changed(&gen.join(name), text.as_bytes())?;
+        }
+        println!(
+            "{} at {base:#010x}: {} functions, {} files, {} MB of C ({:.1}s)",
+            m.name,
+            analysis.functions.len(),
+            generated.len(),
+            bytes >> 20,
+            t.elapsed().as_secs_f64()
+        );
+        let obj = out_dir.join("obj").join(&m.name);
+        std::fs::create_dir_all(&obj)?;
+        let t = Instant::now();
+        let units: Vec<cc::Unit> = units3ds(&clang, &gen, &obj)?
+            .into_iter()
+            .filter(|u| u.src.file_name().is_some_and(|n| n != "nxrs_main3ds.c"))
+            .collect();
+        let rep = cc::compile(&clang, &units, &out_dir.join("_build"), jobs.max(1), &|line: &str| {
+            if line.trim().starts_with("compiled ") && !line.contains("/0") {
+                println!("  {}", line.trim());
+            }
+        })?;
+        cc::remove_stale_objects(&obj, &units);
+        let dll = out_dir.join(format!("{}.dll", m.name));
+        let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
+        cc::link_code_dll(&clang, &objs, &obj, &dll)?;
+        println!(
+            "  {}: {} of {} units compiled, the rest reused; linked ({:.1}s)",
+            dll.display(),
+            rep.compiled,
+            rep.units,
+            t.elapsed().as_secs_f64()
+        );
+        table.push_str(&format!("{}\t{:#x}\t{}.dll\n", m.name, m.base, m.name));
+    }
+    crate::write_if_changed(&out_dir.join("a32.tsv"), table.as_bytes())?;
+    println!("a32.tsv: {} modules; run nxos-boot32 {}", layout.len(), out_dir.display());
+    Ok(())
+}
+
+/// `nxrs-build a32-build --fixture --out <dir>` (development, A32-W5): the host's end-to-end fixture
+/// (`a32fixture.c`, a freestanding ARMv8-A A32 program) compiled for ARM with the same clang, linked at the code
+/// region's base (ld.lld, one segment), its image and symbols taken out (llvm-objcopy, llvm-nm), then translated
+/// with translator3ds (Switch32, seeds = its functions) and compiled into `<dir>\fixture.dll` as a game module is.
+/// `<dir>\a32.tsv` names it as a raw image: no NSO, no relocations.
+pub fn a32_fixture(out_dir: &Path, cc_hint: Option<&str>, jobs: usize) -> Result<()> {
+    let clang = cc::find_clang(cc_hint)?;
+    let out_dir = &std::path::absolute(out_dir)?;
+    let base: u32 = translator::loader::layout::a32::CODE_BASE as u32;
+    let tool = |name: &str| clang.path.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let run = |cmd: &mut std::process::Command| -> Result<Vec<u8>> {
+        let o = cmd.output().with_context(|| format!("{:?}", cmd.get_program()))?;
+        if !o.status.success() {
+            bail!("{:?} failed:\n{}{}", cmd.get_program(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+        Ok(o.stdout)
+    };
+    let arm = out_dir.join("arm");
+    std::fs::create_dir_all(&arm)?;
+    let src = arm.join("fixture.c");
+    crate::write_if_changed(&src, include_str!("a32fixture.c").as_bytes())?;
+    let (obj, elf, bin) = (arm.join("fixture.o"), arm.join("fixture.elf"), arm.join("fixture.bin"));
+    run(std::process::Command::new(&clang.path)
+        .args(["--target=armv8a-none-eabi", "-marm", "-mfloat-abi=soft", "-O1", "-ffreestanding", "-fno-builtin", "-fno-pic"])
+        .args(["-fno-exceptions", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj))?;
+    run(std::process::Command::new(tool("ld.lld"))
+        .args(["-N", "-static", "--no-pie", "-e", "_ZN2nn4init5StartEjjPFvvES2_"])
+        .arg(format!("-Ttext={base:#x}"))
+        .arg(&obj)
+        .arg("-o")
+        .arg(&elf))?;
+    run(std::process::Command::new(tool("llvm-objcopy")).args(["-O", "binary"]).arg(&elf).arg(&bin))?;
+    let nm = String::from_utf8_lossy(&run(std::process::Command::new(tool("llvm-nm")).arg(&elf))?).into_owned();
+    let mut functions = vec![];
+    let mut symbols = String::new();
+    let mut end = 0u32;
+    for l in nm.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let [addr, kind, name] = f[..] else { continue };
+        let Ok(a) = u32::from_str_radix(addr, 16) else { continue };
+        if name == "_end" {
+            end = a;
+        }
+        if kind.eq_ignore_ascii_case("t") {
+            functions.push(a);
+        }
+        symbols.push_str(&format!("{a:#x}\t{name}\n"));
+    }
+    let mut image = std::fs::read(&bin)?;
+    if end < base + image.len() as u32 {
+        bail!("{}: no _end symbol past the image", elf.display());
+    }
+    image.resize(((end - base) as usize).next_multiple_of(0x1000), 0);
+    let exefs = out_dir.join("exefs");
+    std::fs::create_dir_all(&exefs)?;
+    crate::write_if_changed(&exefs.join("fixture"), &image)?;
+    crate::write_if_changed(&out_dir.join("fixture.sym"), symbols.as_bytes())?;
+    let program = translator3ds::discover::Program {
+        text: translator3ds::image::Segment { base, bytes: image },
+        seeds: functions.iter().map(|&a| (a, translator3ds::discover::Source::Export)).collect(),
+        slots: None,
+    };
+    let analysis = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
+    let units = [translator3ds::codegen::Unit { module: None, program: &program, analysis: &analysis }];
+    let generated = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+    let gen = out_dir.join("gen").join("fixture");
+    std::fs::create_dir_all(&gen)?;
+    for (name, text) in &generated {
+        crate::write_if_changed(&gen.join(name), text.as_bytes())?;
+    }
+    let obj_dir = out_dir.join("obj").join("fixture");
+    std::fs::create_dir_all(&obj_dir)?;
+    let units: Vec<cc::Unit> = units3ds(&clang, &gen, &obj_dir)?
+        .into_iter()
+        .filter(|u| u.src.file_name().is_some_and(|n| n != "nxrs_main3ds.c"))
+        .collect();
+    cc::compile(&clang, &units, &out_dir.join("_build"), jobs.max(1), &|_| {})?;
+    let dll = out_dir.join("fixture.dll");
+    cc::link_code_dll(&clang, &units.iter().map(|u| u.obj.clone()).collect::<Vec<_>>(), &obj_dir, &dll)?;
+    crate::write_if_changed(&out_dir.join("a32.tsv"), format!("fixture\t{base:#x}\tfixture.dll\traw\n").as_bytes())?;
+    println!(
+        "fixture: {} functions ({} found), {} bytes at {base:#x}; {}; run nxos-boot32 {}",
+        functions.len(),
+        analysis.functions.len(),
+        end - base,
+        dll.display(),
+        out_dir.display()
+    );
+    Ok(())
+}
+
 /// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
 /// `prod.keys`, and a 3DS title is always decrypted with the keys compiled into the engine.
 fn builtin_3ds_keys() -> Result<translator3ds::cia3ds::KeyBag> {
@@ -1946,6 +2123,32 @@ mod tests {
             h.update(format!("{hash} {n}\n"));
         }
         format!("{:x}", h.finalize())
+    }
+
+    /// A32-W5 (opt-in: it needs clang and the release `nxos-boot32` beside the test binary's target folder): the
+    /// host's fixture (`a32fixture.c`) is compiled for ARM, translated, compiled into fixture.dll and booted headless;
+    /// every check it makes passes (GetInfo, SetHeapSize, QueryMemory, TLS, the counter, CreateThread/StartThread,
+    /// ArbitrateLock/Unlock under contention, the condition variable, WaitForAddress/SignalToAddress and its
+    /// timeout, events, WaitSynchronization on a thread's end, the exclusive monitor) and nn::init::Start returns 0.
+    /// `cargo build --release -p os --bin nxos-boot32; cargo test --release -p nxrs-cli a32_fixture -- --ignored`
+    #[test]
+    #[ignore]
+    fn a32_fixture_boots_and_passes_every_check() {
+        // target\release: the boot tool is there, the fixture goes beside it
+        let release = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_path_buf();
+        let dir = release.join("a32-fixture");
+        a32_fixture(&dir, None, 4).expect("the fixture builds");
+        let exe = release.join("nxos-boot32.exe");
+        let out = std::process::Command::new(&exe).arg(&dir).args(["--seconds", "30"]).output().expect("nxos-boot32 runs");
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        let trace = std::fs::read_to_string(dir.join("trace.log")).unwrap_or_default();
+        assert!(log.contains("main thread: nn::init::Start returned r0 0x0"), "{log}");
+        assert!(trace.contains("fixture: all checks passed"), "{trace}");
+        assert!(!trace.contains("FAIL") && !trace.contains("UNKNOWN"), "{trace}");
+        for svc in ["0x1a ArbitrateLock", "0x1b ArbitrateUnlock", "0x1c WaitProcessWideKeyAtomic", "0x34 WaitForAddress"] {
+            assert!(log.contains(svc), "{svc} ran: {log}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A32-W1 (opt-in, heavy): the 3DS titles' generated C is unchanged. For each library title named in

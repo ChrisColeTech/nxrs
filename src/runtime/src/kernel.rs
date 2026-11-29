@@ -856,6 +856,20 @@ impl Kernel {
     }
 }
 
+/// What runs a guest thread's entry in place of `boundary::call_guest`: a 32-bit process's run loop (A32-W5,
+/// `a32::run`). It gets the thread's `Cpu` as start-up filled it (x0 the argument, x1 the main thread's handle, sp, the
+/// TLS address in tpidrro), the entry and whether it is the main thread, and returns when the thread has ended.
+pub type GuestRunner = fn(&mut Cpu, u64, bool);
+
+static GUEST_RUNNER: OnceLock<GuestRunner> = OnceLock::new();
+
+/// Installs the guest runner (once, before any guest thread starts); the 64-bit path never sets one.
+pub fn set_guest_runner(f: GuestRunner) {
+    if GUEST_RUNNER.set(f).is_err() {
+        crate::rt::fatal("kernel: a guest runner is installed twice");
+    }
+}
+
 fn thread_main(slot: usize) {
     crate::boundary::guard("a guest thread's host thread", || thread_body(slot));
 }
@@ -904,6 +918,15 @@ fn thread_body(slot: usize) {
         c.sp = sp;
         c.tpidrro = tls;
         c.thread = slot as *mut _;
+        if let Some(run) = GUEST_RUNNER.get() {
+            // a 32-bit process: its own run loop has the thread until the thread ends
+            run(c, entry, main);
+            CPU.set(core::ptr::null_mut());
+            crate::profile::remove(handle);
+            sched().thread_exit(handle);
+            k.host_finished(slot);
+            return;
+        }
         match crate::boundary::call_guest(c, entry) {
             crate::boundary::GuestCall::Returned => {
                 if main {
