@@ -133,6 +133,22 @@ fn map_copy(memory: &Memory, mapping: Mapping) -> Result<(), String> {
     Ok(())
 }
 
+/// LoadCRO's crop to the fixed size: the tail past the fix goes back to the title and only what
+/// the module keeps stays mapped. On the hardware the buffer and the module are one memory (the
+/// mapping aliases it, Azahar `MapBackingMemoryToBase`), so the tail the title gets back holds
+/// what rebase and link wrote there: .data's relocated image, which the title then copies to its
+/// .data buffer. `map_copy` makes them two memories, so the tail is written back to the buffer
+/// first (3DS-MOON4, C-37: SequencePlayer's .data image sits past its fix at 0x29000, its handler
+/// table came out of the buffer unrelocated, and handler 0x5d was a jump to 0)
+pub fn crop(memory: &Memory, mapping: Mapping, fixed: u32) -> Result<Mapping, String> {
+    let mut tail = vec![0u8; mapping.size.saturating_sub(fixed) as usize];
+    memory.read_bytes(mapping.address.wrapping_add(fixed), &mut tail);
+    memory.write_bytes(mapping.buffer.wrapping_add(fixed), &tail);
+    memory.unmap(mapping.address, mapping.size)?;
+    memory.map(mapping.address, fixed, Perm::R, State::AliasCode, Kind::Exe)?;
+    Ok(Mapping { size: fixed, ..mapping })
+}
+
 /// copies the mapped bytes back into the buffer and unmaps
 fn unmap_copy(memory: &Memory, mapping: Mapping) -> Result<(), String> {
     let mut bytes = vec![0u8; mapping.size as usize];
@@ -293,13 +309,8 @@ fn load(host: &Host, process: &Process3ds, g: &Privileged, ro: &mut RoState, a: 
     let fixed = module.fix(a.fix_level);
     let mut kept = mapping;
     if fixed < a.size {
-        // the tail past the fix goes back to the title: map only what the module keeps (the
-        // backing keeps its bytes across the remap; the buffer's tail was never touched)
-        let shrink = memory
-            .unmap(a.address, a.size)
-            .and_then(|()| memory.map(a.address, fixed, Perm::R, State::AliasCode, Kind::Exe));
-        match shrink {
-            Ok(()) => kept.size = fixed,
+        match crop(memory, mapping, fixed) {
+            Ok(cropped) => kept = cropped,
             Err(why) => host.gap(format!("ldr:ro: could not crop {:#x} to {fixed:#x}: {why}", a.address)),
         }
         memory.populate(a.address, kept.size);
@@ -365,4 +376,32 @@ fn unload(host: &Host, process: &Process3ds, g: &Privileged, ro: &mut RoState, a
     }
     host.say(format!("ldr:ro: CRO {name:?} unloaded from {address:#x}"));
     Ok(vec![])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the fix's tail goes back to the title with what was written into the module there (C-37:
+    /// SequencePlayer's .data image at 0x2b4dc, past its fix at 0x29000, relocated in the module;
+    /// the title copies .data out of its buffer). Before 3DS-MOON4 the buffer kept the file's
+    /// zeros: Moon's handler table[0x5d] at 0x803ff88 read 0 and the opening jumped to 0
+    #[test]
+    fn the_cropped_tail_goes_back_to_the_buffer_with_the_modules_bytes() {
+        let memory = Memory::new().unwrap();
+        let (buffer, address, size) = (0x0800_0000u32, 0x0060_0000u32, 0x3000u32);
+        memory.map(buffer, size, Perm::Rw, State::Private, Kind::Heap).unwrap();
+        memory.write_bytes(buffer + 0x2654, &0u32.to_le_bytes());
+        memory.write_bytes(buffer + 0x0100, &0x1111_1111u32.to_le_bytes());
+        let mapping = Mapping { address, buffer, size };
+        map_copy(&memory, mapping).unwrap();
+        // what the internal relocation writes into .data's image in the module (Moon's slot)
+        memory.load_bytes(address + 0x2654, &0x006C_25FCu32.to_le_bytes());
+        let kept = crop(&memory, mapping, 0x2000).unwrap();
+        assert_eq!(kept.size, 0x2000);
+        assert_eq!(memory.read32(buffer + 0x2654), 0x006C_25FC, "the tail holds the relocated word");
+        assert_eq!(memory.query(address).size, 0x2000, "the module keeps only its fixed part");
+        assert_eq!(memory.query(address + 0x2000).state, State::Free, "the tail is unmapped");
+        assert_eq!(memory.read32(address + 0x100), 0x1111_1111, "the kept part is the module's");
+    }
 }

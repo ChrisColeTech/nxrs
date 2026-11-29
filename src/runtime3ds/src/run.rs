@@ -241,6 +241,9 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
                     r[13],
                     words(r[13], 12)
                 ));
+                for line in interp::ring_lines() {
+                    process.say(line);
+                }
             }
             if probe() && PROBE_ENTRY.fetch_add(1, Ordering::Relaxed) < 3 {
                 process.say(format!(
