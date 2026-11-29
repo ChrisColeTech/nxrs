@@ -157,13 +157,19 @@ pub fn line() -> String {
         }
         let mut l = c.line(t0.elapsed().as_secs_f64() * 1e3);
         if super::vmstacks::on() {
-            let by = win::by_stack(&c.other_all);
+            let by = win::by_stack(&c.other_all, 4);
             let parts: Vec<String> = by
                 .iter()
                 .take(16)
                 .map(|(o, n, b)| format!("{} MB x{n}: {o}", b >> 20))
                 .collect();
             l.push_str(&format!("; other private by commit stack: {}", parts.join(" | ")));
+            let heap: Vec<String> = win::by_stack(&c.heap_all, 8)
+                .iter()
+                .take(12)
+                .map(|(o, n, b)| format!("{} MB x{n}: {o}", b >> 20))
+                .collect();
+            l.push_str(&format!("; process heap by commit stack: {}", heap.join(" | ")));
         }
         l
     }
@@ -182,6 +188,8 @@ pub struct Census {
     pub other_top: Vec<(u64, u64)>,
     /// every private allocation with no owner, largest first
     pub other_all: Vec<(u64, u64)>,
+    /// the process heap's allocations (segments and large blocks)
+    pub heap_all: Vec<(u64, u64)>,
     /// the allocations with no owner by committed size: (size class in MB, a power of two; count; bytes)
     pub other_sizes: Vec<(u64, u64, u64)>,
     /// the Vulkan allocator's blocks, all heaps (set by `line`; device-local blocks have no address here)
@@ -356,7 +364,7 @@ mod win {
 
     /// The allocations `other` (base, bytes) grouped by the stack of the newest commit recorded inside each
     /// (`vmstacks`): (owner, allocations, bytes), largest first; "(no stack)" for those with none.
-    pub fn by_stack(other: &[(u64, u64)]) -> Vec<(String, u64, u64)> {
+    pub fn by_stack(other: &[(u64, u64)], frames: usize) -> Vec<(String, u64, u64)> {
         let mut newest: HashMap<u64, Vec<u64>> = HashMap::new();
         for (base, _, frames) in super::super::vmstacks::entries() {
             if let Some(m) = query(base) {
@@ -368,7 +376,7 @@ mod win {
         let mut by: HashMap<String, (u64, u64)> = HashMap::new();
         for &(al, b) in other {
             let o = match newest.get(&al) {
-                Some(f) => super::super::vmstacks::owner_of(f, 4),
+                Some(f) => super::super::vmstacks::owner_of(f, frames),
                 None => "(no stack)".to_string(),
             };
             let e = by.entry(o).or_default();
@@ -436,11 +444,13 @@ mod win {
             .collect();
         let (mut vkb, mut hm, mut ho, mut stacks, mut other) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let mut other_top: Vec<(u64, u64)> = Vec::new();
+        let mut heap_all: Vec<(u64, u64)> = Vec::new();
         for (al, b) in by_alloc {
             if block_alloc.contains(&al) {
                 vkb += b;
             } else if heap_main.contains(&al) {
                 hm += b;
+                heap_all.push((al, b));
             } else if heap_other.contains(&al) {
                 ho += b;
             } else if guarded.contains(&al) {
@@ -471,6 +481,7 @@ mod win {
             owners,
             other_top,
             other_all,
+            heap_all,
             other_sizes,
             vk_reserved: 0,
             image,

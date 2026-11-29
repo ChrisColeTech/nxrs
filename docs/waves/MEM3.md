@@ -81,7 +81,16 @@ are the allocator's device-local blocks; the 4-16 MB and ~1 GB ones are host-vis
   allocations, the 32 MB class). Ours outside the heaps are small (video decode's NV12 frames, the loader, the
   dispatch table, `guest_bytes` copies: < 400 MB together).
   A standalone probe: creating the device (with or without descriptor buffers), a command pool and a first submit
-  commit 30 MB, not 1 GB; so the driver's ~1 GB allocations come later (the next stack run names their caller).
+  commit 30 MB, not 1 GB; so the driver's ~1 GB allocations come later.
+- **The three ~1 GB allocations are the driver's pipeline heap.** With the caller frames added
+  (`055637-m3-diag-stacks-saved`, symbolized with the relinked DLL's PDB), each is committed inside `nvoglv64.dll`
+  under our pipeline and shader creation: `pipe::gpl_part` -> `vkCreateGraphicsPipelines`, `shader::Library::build`
+  -> `vkCreateShaderModule`, and the GPU deswizzle's compute pipeline (`deswizzle_gpu::record`). They are three
+  reservations of ~1 GB the driver commits as pipelines accumulate: the probe made 6,000 small compute pipelines and
+  saw one reservation grow by ~25-50 KB a pipeline, in increments; OoT's prewarm logs +511 MB for 1,225 pipelines
+  (~0.4 MB each). Loading OoT's 382 MB pipeline cache into `vkCreatePipelineCache` costs ~100 MB, not these. So the
+  ~3 GB is the driver's memory for the pipelines and GPL parts the game's shaders need: not removable here without
+  holding fewer pipelines (a design item: parts no longer needed once every variant is optimized).
 - **The 4-8 MB class (373 allocations, 1.5 GB)**: the submissions' descriptor-buffer chunks
   (`tables::desc_buffer`, 4 MB of host-visible device memory each, one `vkAllocateMemory` each). Pooled submissions
   are never freed and `trim_free` gave back staging and scratch but not these, so every submission the forest load's
@@ -118,6 +127,18 @@ are the allocator's device-local blocks; the 4-16 MB and ~1 GB ones are host-vis
 4. Diagnostics: `vmstacks.rs` (`NXGFX_MEM_STACKS=1`), the census's new-high memory lines, and the spares' counts in the
    memory line (kept / made new).
 
+Tried and taken out (code removed, not committed):
+
+- **Idle trim of recycled texture-pool snapshot buffers** (`tables.rs`: snapshot buffers back more than 300 presents
+  freed down to 16; `oot-saved`'s load leaves 157 of 10 MB for the run). Memory moved (OoT steady ~22.6 GB, peak at
+  the burst 22.7 GB), but the buffers were made again at the scene's later bursts (made new: 64 by 54 s before, 128 by
+  122 s and 256 by 422 s after) and the frame time went 17.4 -> 21.9 ms standing: `060914-m3-v4-oot` 44.6 / 20.1,
+  `062500-m3-v4-saved` 44.9 / 18.0 against `m3-v3-saved`'s 57.9 / 50.1; without it (`063143-m3-v5-saved`) 58.2 / 49.5.
+- **Dedicated memory for images of 8 MB and up** (`image.rs`): the allocator's slack at the end of the walk went
+  1,892 -> 950 MB, but private bytes did not move (25.4 vs 25.7 GB at the end, 22.8 vs 23.4 GB standing): the census's
+  8-16 MB class grew by ~230 allocations (+2.5 GB) as the 32-64 MB class shrank by as much, and each small device
+  allocation carries the driver's own overhead (the probe: a 4 MB allocation charges 5.9 MB). Nothing visible moved.
+
 ### 5. Runs after the changes
 
 | run (`build/play/`) | build | memory: peak / steady / window | FPS window (mean / 5 % low) | route, pictures |
@@ -129,6 +150,18 @@ are the allocator's device-local blocks; the 4-16 MB and ~1 GB ones are host-vis
 | `051418-m3-v1-mkwstill` | v1, stack hook on | - | - | **access violation at 106 s** (see below) |
 | `051723-m3-v1b-mkwstill` | v1, hook off | 17,382 / - / 16,463 -> 16,467 | 53.3 / 44.6 | completed |
 | **`053240-m3-v2-mkwstill`** | changes 1-3 | **17,335** / - / 16,996 -> 16,995 | 54.3 / 45.5 | completed; both sheets read, pictures right |
+
+`oot-saved` was not run on the base build before the relink (slip: the baseline has `oot` only); the reference is
+HOOKSHOT-EXEC's `20261128-215200-hx-mem2-saved` (base `8ddd802`): peak 28,684 MB. After changes 1-3:
+`20261129-060208-m3-v3-saved`: completed 70/70, window [80, 155] 22,743 -> 23,054 MB, peak **25,383 MB** (the walk,
+180-200 s), FPS 57.9 / 50.1; the diagnostic run `055637-m3-diag-stacks-saved` (hook on) 58.4 / 50.5. MKW alone
+`055118-m3-v3-mkwstill-alone`: 55.7 / 48.9, window 16,877 -> 16,749 MB, peak 17,220.
+
+MKW FPS: base 57.2 / 53.0, v2 54.3 / 45.5 (with OoT's start beside it, as the base run), v3 alone 55.7 / 48.9. The
+replay thread's stages in the window are at or under the base's in v3 (replay 9.91 vs 10.15 ms a frame, pool sync
+2.56 vs 2.65, descriptors 13.6 vs 13.3, GPU 4.46 vs 4.54); the spares' counts show no churn (made new over the whole
+run: staging 179, scratch 63, descriptor chunks 35). The frame time difference (17.9 vs 17.4 ms) is the game's frame
+step (held vsyncs), not a stage these changes touch; a quiet-machine A/B by the lead decides.
 
 OoT house (v2, 104.7 s): private 22,614 MB (base 26,808); blocks 9,069 for 8,488 allocated (base 11,437 / 9,315);
 scratch 4 = 256 MB (base 18 = 1,152); staging 32 = 256 MB. The burst's peak is now 23.8 GB at 57.4 s (base 29.5);
