@@ -489,7 +489,16 @@ impl Discovery<'_> {
 
     fn decode(&self, address: u32, mode: Mode) -> Option<(Instruction, u32)> {
         match mode {
-            Mode::Arm => Some((arm::decode(self.text.read32(address)?, address), 4)),
+            Mode::Arm => {
+                let word = self.text.read32(address)?;
+                let mut instruction = arm::decode(word, address);
+                // Switch32 (A32-W2): the media space (bits 27:25 011, bit 4 set: sdiv/udiv, the bitfields, smmul,
+                // usad8, ...) holds no load, so its bits 15:12 of 1111 are no `ldr pc` ending the block
+                if self.target == Target::Switch32 && word >> 28 != 0xF && word & 0x0E00_0010 == 0x0600_0010 {
+                    instruction.flow = Flow::Other;
+                }
+                Some((instruction, 4))
+            }
             Mode::Thumb => {
                 let halfword = self.text.read16(address)?;
                 Some(thumb::decode(halfword, self.text.read16(address + 2), address))

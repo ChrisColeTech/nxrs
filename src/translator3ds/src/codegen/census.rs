@@ -196,6 +196,10 @@ fn vfp_class(op: u32, double: bool, transfer: bool) -> &'static str {
             (0b1000, _) => 1 << 22,
             _ => 1 << 22 | 1 << 5,
         };
+        // vcvt.f64.f32 (coprocessor 10) writes a double
+        if !double && (opc2, top) == (0b0111, true) && op & (1 << 22) != 0 {
+            return "vfp d16-d31";
+        }
     }
     if double && op & doubles != 0 {
         return "vfp d16-d31";
