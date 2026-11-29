@@ -105,7 +105,8 @@ hold the detail.
 | D29 | Moon: each touch on the name keyboard types its letter three times (C-40) | seen | open | next Moon wave |
 | D30 | Moon: `nwm::UDS` (local wireless) not registered at ~309 s (C-41); the bad-word list archive `0x2345678A` not served (C-39, not blocking) | seen (gap lines) | open | next Moon wave |
 | D31 | Moon: one figure drawn as a flat gray silhouette in the opening (C-42, one shot at 220 s) | seen (lead saw it in the sheet) | open | next 3DS GPU wave |
-| D32 | Moon's Game Freak logo and title show only on a boot with a saved game; the harness's fresh save never reaches them | seen | open: needs a scenario that saves first, then reboots | next Moon wave |
+| D32 | Moon's Game Freak logo and title show only on a boot with a saved game; the harness's fresh save never reaches them | seen | open: needs a scenario that saves first, then reboots | 3DS-MOON5 running |
+| D33 | `sonic3ds` OFF-ROUTE after the MOON4 merge: Sonic's title now shows at 8 s (was ~22 s), its attract-mode Green Hill demo is running by the fixed 22 s Start press, later shots land in the demo | seen (lead's regression run `20261128-213943-lead-moon4-check`, sheet read; no physical pad input in the log) | open: scenario timing, not an engine fault; W6b's "stray DualSense" off-route was likely the same demo | 3DS-W5f running |
 | D17 | `.cia` kinds unproven on real files: seed crypto, New 3DS slots, title-key CBC, ECDSA-signed | suspected (fixtures only) | open: no such dumps here | 3DS-CIAFIX |
 | D18 | Service gaps the titles survive: AppletUtility 0x4/0x7 (no applet manager), `cecd:u`, fs archive 0x2345678A | seen (gap lines) | open, low | 3DS-W5b |
 | D19 | gpu3ds not built: shadowed lighting, gas, procedural / cube / shadow textures | suspected | parked until a title hits one | 3DS-W5c |
