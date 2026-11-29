@@ -410,6 +410,26 @@ Cites `A/...` are into that clone.
   open issues (`gh api`). It is a very large, fast-moving, many-contributor project.
 - **Licence**: GPL-2.0-only (`gh api`, README "License"). Its rules require third-party code as submodules and
   verbatim upstream notices on adapted files (`A/AGENTS.md:5, 8`).
+- **Shaders: its own recompiler, no shadPS4 code** [V]:
+  - **No shadPS4 code.** None of its 40 submodules is shadPS4's recompiler. The only shadPS4-hosted one is
+    `ext-LibAtrac9` (MIT, audio); `ext-ffmpeg-core` comes from KytyPS5 (`A/.gitmodules`). No shader source names
+    shadPS4.
+  - **Its own C++ recompiler, about 85k lines** (wc): RdnaDecoder 8.7k, ControlFlow 7.1k, Translation 12.4k, IR
+    6.1k, Optimization 22.2k (SSA, SRT walker, resource planning), SpirvBackend 28.2k.
+  - **Hand-written SPIR-V.** The backend emits SPIR-V itself from Khronos's `spirv.hpp` headers
+    (`SpirvBackend/include/SpirvBackend/SpirvModule.hpp:12`), with no builder library like sirit. SPIRV-Tools
+    and glslang are submodules, for validation and optimisation.
+  - **GCN goes through RDNA.** GCN is decoded by `GcnInstructionDecoder.cpp`, which maps GCN opcodes to RDNA ones
+    through `GcnOpcodeTables.hpp`, then follows the same path.
+  - **How semantics are settled** (`A/docs/dev/REVERSE_ENGINEERING.md:7-19`): sources ranked console
+    measurement, then the library's own code, then other implementations (KytyPS5, shadPS4, fpPS4, …; "PS4
+    sources may differ"), then title call sites.
+  - **A hardware oracle for instructions** (`A/docs/dev/HW_ORACLE.md`): `tools/hw-oracle` runs raw RDNA
+    assembly on a local AMD GPU (ROCm on Linux, the AMD driver's HIP runtime on Windows) and pins the measured
+    results as tests. The shader debt notes cite such runs on gfx1032-gfx1036 cards (`A/docs/dev/debt/shader.md`).
+  - **What this means for psxrs.** A clean GCN/RDNA → SPIR-V translator is feasible without shadPS4's code; this
+    one is 85k lines and growing. The oracle method needs an AMD GPU, and this machine has two RTX 5090s, so psxrs
+    would need an AMD card for it, or rely on documentation and the references.
 - **What it does not do**: extract or decrypt packages. It needs a decrypted ELF and its modules
   (`A/docs/user/USAGE.md:43-46`), which is why pkg-to-anyps5 exists.
 
