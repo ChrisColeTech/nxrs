@@ -335,6 +335,17 @@ impl<F> AfterUse<F> {
 }
 
 #[cfg(test)]
+mod sync_lag_tests {
+    #[test]
+    fn syncs_are_counted_by_none_one_or_more_presents_queued() {
+        assert_eq!(super::lag_bucket(0), 0);
+        assert_eq!(super::lag_bucket(1), 1);
+        assert_eq!(super::lag_bucket(2), 2);
+        assert_eq!(super::lag_bucket(9), 2);
+    }
+}
+
+#[cfg(test)]
 mod after_use_tests {
     use super::AfterUse;
 
@@ -2023,6 +2034,20 @@ fn aq_max_presents() -> u64 {
     })
 }
 static AQ_PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// (docs/38 H-10, diagnosis) Pool syncs by how many of the game's presents were queued behind them, not yet
+/// replayed: 0, 1, 2 or more. A sync reads guest memory at replay time; with presents queued, the game has already
+/// gone on to later frames, and only its own fences keep it from rewriting what this submission reads.
+pub static SYNC_LAG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts a pool sync by the presents queued ahead of the replay thread now (`SYNC_LAG`).
+pub fn note_sync_lag() {
+    SYNC_LAG[lag_bucket(AQ_PRESENTS.load(Ordering::Acquire))].fetch_add(1, Ordering::Relaxed);
+}
+
+fn lag_bucket(queued: u64) -> usize {
+    queued.min(2) as usize
+}
 
 /// Before a submit or present is queued: waits while the replay thread is that far behind (the game's thread, inside
 /// the OS's blocking hook). Without it a game that does not wait for its frames ran ahead with copies of its records.

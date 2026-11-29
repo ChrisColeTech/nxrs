@@ -578,6 +578,14 @@ pub fn frame(frame: u64) {
             super::present::take_present_call_ns() as f64 / 1e6 / df,
             if super::present::present_thread_on() { "present" } else { "replay" }
         );
+        let lag: Vec<u64> = super::queue::SYNC_LAG
+            .iter()
+            .map(|c| c.swap(0, Ordering::Relaxed))
+            .collect();
+        crate::vklog!(
+            "pool syncs up to frame {frame} by the game's presents queued behind them: {} with none, {} with one, {} with two or more (docs/38 H-10)",
+            lag[0], lag[1], lag[2]
+        );
         crate::vklog!(
             "kept views up to frame {frame}: {:.0} found, {:.0} looked up again a frame (NXGFX_VIEW_FAST)",
             super::viewfast::HITS.swap(0, Ordering::Relaxed) as f64 / df,
