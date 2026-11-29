@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -37,10 +37,46 @@ struct Ent {
 
 struct Pack {
     dir: PathBuf,
-    data: File,
+    /// the pack, shared by the readers and the writer thread: every access is positional (`read_at` / `write_at`), so
+    /// none of them holds `PACK_` while the disk works (HOOKSHOT-EXEC: Mario Kart World's translation lanes read
+    /// streamed textures' levels one at a time under this lock, behind the writer's appends)
+    data: std::sync::Arc<File>,
     map: HashMap<u64, Ent>,
+    /// the end of the pack's data: the next write's offset (reserved under the lock before the write)
     end: u64,
     max: u64,
+}
+
+/// Fills `buf` from `f` at `off` (positional: the file's cursor is neither used nor needed).
+fn read_at(f: &File, mut off: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(f, buf, off)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(f, buf, off)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        off += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+/// Writes all of `buf` to `f` at `off` (positional).
+fn write_at(f: &File, mut off: u64, mut buf: &[u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(f, buf, off)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(f, buf, off)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        off += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
 }
 
 static PACK_: Mutex<Option<Pack>> = Mutex::new(None);
@@ -137,7 +173,7 @@ fn open(dir: &Path) -> std::io::Result<Pack> {
     );
     Ok(Pack {
         dir: dir.to_path_buf(),
-        data,
+        data: std::sync::Arc::new(data),
         map,
         end,
         max,
@@ -170,19 +206,25 @@ pub fn close() {
 
 /// The cached BC7 blocks of `k` (`size` bytes), if the pack holds them.
 pub fn get(k: Key, size: usize) -> Option<Vec<u8>> {
-    let mut g = PACK_.lock().unwrap();
-    let p = g.as_mut()?;
-    let Some(e) = p
-        .map
-        .get(&k.0)
-        .copied()
-        .filter(|e| e.hi == k.1 && e.size as usize == size)
-    else {
-        MISSES.fetch_add(1, Ordering::Relaxed);
-        return None;
+    // the entry and the file under the lock; the read without it (other readers and the writer go on meanwhile)
+    let (e, f) = {
+        let g = PACK_.lock().unwrap();
+        let p = g.as_ref()?;
+        let Some(e) = p
+            .map
+            .get(&k.0)
+            .copied()
+            .filter(|e| e.hi == k.1 && e.size as usize == size)
+        else {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        (e, p.data.clone())
     };
+    let t0 = std::time::Instant::now();
     let mut out = vec![0u8; size];
-    let ok = p.data.seek(SeekFrom::Start(e.off)).is_ok() && p.data.read_exact(&mut out).is_ok();
+    let ok = read_at(&f, e.off, &mut out).is_ok();
+    READ_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if !ok {
         MISSES.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -191,19 +233,29 @@ pub fn get(k: Key, size: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Time spent reading hits from the pack (ns, since start).
+pub static READ_NS: AtomicU64 = AtomicU64::new(0);
+
 /// True when the pack is open (a miss is then worth reading back and putting).
 pub fn active() -> bool {
     PACK_.lock().unwrap().is_some()
 }
 
 fn write_one(k: Key, data: &[u8]) {
-    let mut g = PACK_.lock().unwrap();
-    let Some(p) = g.as_mut() else { return };
-    if p.map.contains_key(&k.0) || p.end + data.len() as u64 > p.max {
-        return;
-    }
-    let off = p.end;
-    if p.data.seek(SeekFrom::Start(off)).is_err() || p.data.write_all(data).is_err() {
+    // (only this thread writes) the offset reserved and the file taken under the lock; the blocks written without
+    // it; the entry made visible under it again, after its blocks are in the pack, so a reader never reads a level
+    // being written
+    let (off, f, dir) = {
+        let mut g = PACK_.lock().unwrap();
+        let Some(p) = g.as_mut() else { return };
+        if p.map.contains_key(&k.0) || p.end + data.len() as u64 > p.max {
+            return;
+        }
+        let off = p.end;
+        p.end = off + data.len() as u64;
+        (off, p.data.clone(), p.dir.clone())
+    };
+    if write_at(&f, off, data).is_err() {
         return;
     }
     let mut rec = [0u8; 32];
@@ -212,23 +264,26 @@ fn write_one(k: Key, data: &[u8]) {
     rec[16..24].copy_from_slice(&off.to_le_bytes());
     rec[24..32]
         .copy_from_slice(&((data.len() as u64) | (ENCODER & 0xffff_ffff) << 32).to_le_bytes());
+    // (a failed index write leaves the reserved blocks as a hole: never listed, never read)
     let ok = OpenOptions::new()
         .append(true)
-        .open(p.dir.join(INDEX))
+        .open(dir.join(INDEX))
         .and_then(|mut f| f.write_all(&rec))
         .is_ok();
-    if ok {
-        p.map.insert(
-            k.0,
-            Ent {
-                hi: k.1,
-                off,
-                size: data.len() as u32,
-            },
-        );
-        p.end = off + data.len() as u64;
-        PUTS.fetch_add(1, Ordering::Relaxed);
+    if !ok {
+        return;
     }
+    let mut g = PACK_.lock().unwrap();
+    let Some(p) = g.as_mut().filter(|p| p.dir == dir) else { return };
+    p.map.insert(
+        k.0,
+        Ent {
+            hi: k.1,
+            off,
+            size: data.len() as u32,
+        },
+    );
+    PUTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Queues `data` (the BC7 blocks of `k`) for the pack, written on the cache's own thread.
@@ -281,8 +336,53 @@ pub fn stats() -> (u64, u64, u64) {
 mod tests {
     use super::*;
 
+    /// The pack is one per process: its tests take turns.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn readers_and_the_writer_share_the_pack() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("nxgfx-astc-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_dir(&dir);
+        let level = |i: u32| -> (Key, Vec<u8>) {
+            let blocks: Vec<u8> = (0..4096u32).map(|j| (j * 7 + i) as u8).collect();
+            let bc7: Vec<u8> = (0..65536u32).map(|j| (j ^ i) as u8).collect();
+            (key(&blocks, 256, 256, 1, 4, 4, false), bc7)
+        };
+        let (k0, d0) = level(0);
+        put(k0, d0.clone());
+        flush();
+        // readers of one level while the writer appends others: every read is that level's bytes
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        assert_eq!(get(k0, 65536).as_deref(), Some(&d0[..]));
+                    }
+                });
+            }
+            for i in 1..20 {
+                let (k, d) = level(i);
+                put(k, d);
+            }
+        });
+        flush();
+        for i in 0..20 {
+            let (k, d) = level(i);
+            assert_eq!(get(k, 65536).as_deref(), Some(&d[..]), "level {i}");
+        }
+        close();
+        set_dir(&dir);
+        let (k, d) = level(19);
+        assert_eq!(get(k, 65536).as_deref(), Some(&d[..]), "after a reopen");
+        close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pack_round_trips_and_survives_a_reopen() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("nxgfx-astc-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         set_dir(&dir);
