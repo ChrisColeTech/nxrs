@@ -773,7 +773,18 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
   game) on the owner's dump to cross-check W1's counts? This study did not run it.
 - **Q7.** Web stays disabled for PS4 titles, shown in the Play/Build chooser with its reason. Is that agreed?
 - **Q9. Answered (owner, 2026-11-29): a clean implementation**, with rps5e, PS4Recomp and shadPS4 as references.
-  Still open: is PS5 a planned second target (rps5e as its reference), or PS4 only for now?
+  "Start with PS5" held only for the fork, where PS5 would have come working. In a clean implementation neither
+  console comes for free. **Still open: which console first?** The CPU, runtime, kernel and libc layers are shared
+  either way. Only the GPU, shader and console-specific libraries differ.
+
+  | | PS5 first | PS4 first |
+  |---|---|---|
+  | Reference | rps5e: Rust, runs on Windows, every layer present, AAA titles playable | PS4Recomp (Go/C/ObjC, macOS) and shadPS4 (C++), many titles playable |
+  | GPU / shaders | AGC on PM4, RDNA2 (wave32 and wave64, more instructions) | GNM on PM4, GCN gfx7 (wave64), simpler |
+  | Load | heavier titles (GTA V about 37 fps on rps5e) | lighter titles |
+  | Dumps | harder to make (a PS5 on exploitable firmware) | easier |
+
+  The owner's dumps decide it in practice: which console's decrypted titles does the owner have?
 - **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
 
 ## 10. What was verified and what was inferred
