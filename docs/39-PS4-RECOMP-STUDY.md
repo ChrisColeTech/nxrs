@@ -1233,3 +1233,161 @@ code rarely issues raw syscalls beyond #67's census. No build of ours and no bui
   Reading in place avoids copies.
 - **Machine rules carried over from nxrs**: GPU 1 for test runs, one heavy run at a time, kill by PID, no
   throwaway builds of games. They are not yet written for psxrs.
+
+## 12. Concrete plan: psxrs project structure and the files of the first slices (2026-11-29)
+
+Until this section the plan named crates and slices but no files (owner: "is this a concrete plan?"). This section
+gives the repository layout, the rules taken from nxrs's architecture and style guide, and the file list of P1 and
+P2. Later slices get their file lists in their own wave docs, as nxrs's do (docs/31 §3.4).
+
+### 12.1 Rules taken from nxrs (`docs/ARCHITECTURE-AND-STYLE-GUIDE.md`)
+
+nxrs applies its strict code rules only to the launcher, because the engine predates them (§2, lines 39-56).
+psxrs is new code, so **every psxrs crate follows them from the first commit**:
+
+| nxrs rule (ARCH guide §2) | In psxrs |
+|---|---|
+| 200 lines per source file, 250 per test file, counted wrapped at 100 columns | every crate. A check test (`crates/build/tests/style.rs`) fails over the limit. Long data tables (opcode tables, the keys) are split by concern; still over the limit, they go in a file listed in `docs/01`'s exemptions table, with its reason (owner to confirm the exemption mechanism) |
+| `rustfmt` max_width 100; `cargo clippy --all-targets -- -D warnings` | workspace `rustfmt.toml` and CI |
+| no `unwrap`/`expect`/`panic!`/`todo!` in production; tests may (`clippy.toml` allow-*-in-tests) | workspace `clippy.toml` the same; `[workspace.lints.clippy]` `unwrap_used`, `expect_used`, `panic`, `todo` = deny |
+| `unsafe` only in `services/platform`, each block with a `// SAFETY:` line | per crate, `unsafe` lives only in that crate's `platform/` module (Win32, memory, the CPU bridge), each block with `// SAFETY:`. `undocumented_unsafe_blocks` = deny |
+| no `utils`/`helpers`/`misc`/`common` modules; snake_case file names | the same |
+| words and sizes in `constants/` | every crate has `constants/` (magic numbers, offsets, sizes, limits, user-facing sentences) |
+| no fake features, no stubs | an unimplemented PS function fails by name (as AnyPS5's `NotImplemented`, §2.11); nothing returns a made-up success |
+| no per-file copyright, SPDX or "ported from" headers; credits in README + `LICENSES/` | the same, plus `PROVENANCE.tsv` for files ported from nxrs (path, nxrs path, nxrs commit) |
+| a failure the user sees says why | errors name the file, offset and field (as pkg-to-anyps5's do, §2.10) |
+| layers `constants` → `model` (pure) → `services` (I/O) → `flows` → `ui` → `cli` | the same order inside each crate that has those concerns: formats are pure functions on byte slices (`model`/`formats`), file and OS access are `services`, commands are `flows` |
+| editing: Edit/Write one file at a time; no scripts that write files; `cargo fmt` the only bulk rewrite (AGENTS.md) | the same, in psxrs's AGENTS.md |
+| tests seconds-fast; heavy runs opt-in | synthetic byte fixtures built in test code; real-game checks opt-in through an environment variable naming the dump (`PSXRS_DUMP_PS4`, `PSXRS_DUMP_PS5`) |
+
+Dependency direction (one-way, as in nxrs's launcher layers): `build` → `package`, `front`; `front` → `config`;
+`package` → std plus `serde_json` (param.json) and later `aes`/`rsa`/`sha2`/`hmac`/`flate2` (P4); nothing depends
+on `build`. Later: `runtime` → `loader` → `package`; `os` → `runtime`; `gpu` → `os`, `shader`.
+
+### 12.2 Repository layout (created in P1)
+
+```text
+D:\Projects\psxrs\
+  Cargo.toml                 workspace: members, edition 2024, [workspace.lints], [profile.release] debug = 1
+  rustfmt.toml               max_width = 100
+  clippy.toml                allow-unwrap/expect/panic-in-tests
+  AGENTS.md                  the short rules (12.1), commands, machine rules (GPU 1, kill by PID, one heavy run)
+  README.md                  what psxrs is, build, use, Credits table
+  LICENSE                    the owner's choice (§11)
+  LICENSES/                  third-party notices (none in P1)
+  PROVENANCE.tsv             files ported from nxrs: psxrs path, nxrs path, nxrs commit
+  .github/workflows/ci.yml   fmt --check, clippy -D warnings, test (Windows; Linux later)
+  docs/
+    01-ARCHITECTURE-AND-STYLE-GUIDE.md   12.1 in full, the crate table, exemptions table
+    02-PLAN.md                           §0, §2.10-2.12 package design, §6.2 steps, this section, from this study
+    03-LAUNCHER-CONTRACT.md              psxrs-build's verbs and lines (contract v2 shape), written at X10
+    04-DELEGATION-PROTOCOL.md            nxrs docs/31 adapted
+    05-LEDGER.md                         slices and their state
+    waves/                               one doc per slice (P1.md, P2.md, …)
+  crates/
+    package/                 psxrs-package (lib): consoles' containers and metadata → Game
+    front/                   psxrs-front (lib): window, log, ini (ported from nxrs front, split, decoupled)
+    config/                  psxrs-config (lib): the per-game ini
+    build/                   psxrs-build (bin + lib): the CLI, later compile/link
+```
+
+### 12.3 P1 file list (open a game of either console and show it)
+
+**crates/package** (no I/O outside `services/`):
+
+| File | Holds | Lines (target) |
+|---|---|---|
+| `Cargo.toml` | name `psxrs-package`, deps `serde_json` | — |
+| `src/lib.rs` | module list, `pub use` of `probe`, `Game`, `Console`, `Error` | <30 |
+| `src/constants/mod.rs` | re-exports | <20 |
+| `src/constants/magic.rs` | `\x7FCNT`, `\x7FFIH`, SELF magics `4F153D1D`/`5414F5EE`, ELF, PSF `\0PSF` | <40 |
+| `src/constants/cnt_ids.rs` | entry ids (0x200 names, 0x1000 param.sfo, 0x1200 icon0.png, 0x2000 param.json, …) and well-known names (`K/src/fih.rs` table) | <80 |
+| `src/constants/limits.rs` | entry-count and size limits checked before allocating | <30 |
+| `src/model/mod.rs` | re-exports | <20 |
+| `src/model/game.rs` | `Game { console, title_id, title, version, content_id, icon_png, source, layout }`, `Console { Ps4, Ps5 }`, `SourceKind { Pkg4, Pkg5, Folder }` | <80 |
+| `src/model/error.rs` | `Error` with the file, offset and field; `Display` says why | <80 |
+| `src/formats/mod.rs` | re-exports | <20 |
+| `src/formats/bytes.rs` | checked big- and little-endian reads on slices | <60 |
+| `src/formats/cnt.rs` | CNT header and entry table → entries, names, plaintext flag (shared by PS4 `.pkg` and PS5's embedded CNT) | <180 |
+| `src/formats/fih.rs` | FIH header: retail byte 0x05, CNT offset 0x58, PFS fields (for P2) | <80 |
+| `src/formats/sfo.rs` | `param.sfo` (PSF) → TITLE, TITLE_ID, APP_VER, CATEGORY, CONTENT_ID | <150 |
+| `src/formats/param_json.rs` | `param.json` → titleId, localized title, contentVersion, contentId | <120 |
+| `src/formats/folder.rs` | folder layout rules: plain `/app0` tree, or the dump tool's `app0` + `source` + `sce_sys` (§2.10), found by files present | <120 |
+| `src/services/mod.rs` | re-exports | <20 |
+| `src/services/source.rs` | positional reads from a file (`read_exact_at`), length | <80 |
+| `src/services/probe.rs` | `probe(path) -> Result<Game>`: sniff magic or folder, dispatch to formats, read only the bytes needed | <150 |
+| `tests/cnt_tests.rs`, `tests/sfo_tests.rs`, `tests/param_json_tests.rs`, `tests/folder_tests.rs`, `tests/probe_tests.rs` | synthetic byte fixtures built in code; refusals (retail byte, bad magic, truncated table, unsafe name) | <250 each |
+| `tests/real_dumps.rs` | opt-in: `PSXRS_DUMP_PS4`/`PSXRS_DUMP_PS5` paths → expected title ids `CUSA03235`, `PPSA38500` | <100 |
+
+**crates/front** (ported from nxrs `src/front`, split to 200 lines, nxos/nxgfx/nxrt hooks replaced):
+- **What is ported for P1**: the Win32 window and message loop, DPI handling, title and icon, F11/Alt+Enter
+  fullscreen and Escape/close, and the log file. That is from nxrs `src/front/src/window.rs` (819 lines, 35
+  references to `nxos`) and `lib.rs` (667 lines, 39 `nxos`/`nxgfx`/`nxrt` references) (wc and grep).
+- **What is not ported in P1**: input (comes with X8), the control pipe, metrics, capture, help, rec, lsfg.
+- **The nxos coupling is cut** by a `FrontHost` trait the front calls (focus, keys, quit).
+
+| File | Holds | Lines |
+|---|---|---|
+| `src/lib.rs` | `run(Game, host)`, module list | <60 |
+| `src/constants/{mod,window}.rs` | class name, default size, title format | <60 |
+| `src/model/host.rs` | `FrontHost` trait | <40 |
+| `src/services/platform/window.rs` | `RegisterClassW`/`CreateWindowExW`, DPI, the only `unsafe` (SAFETY lines) | <200 |
+| `src/services/platform/message_loop.rs` | the loop and window procedure, key and size messages to `FrontHost` | <200 |
+| `src/services/platform/fullscreen.rs` | F11/Alt+Enter, monitor rect | <150 |
+| `src/services/icon.rs` | PNG (`png` crate) → the window icon and a centred picture (GDI blit for P1; Vulkan present arrives at X6) | <150 |
+| `src/services/log.rs` | `run.log` beside the game's data folder | <100 |
+| `tests/front_tests.rs` | title formatting, host calls (no window in default tests); opt-in window test | <250 |
+
+**crates/config**:
+- `src/lib.rs`, `src/ini.rs`: the ini reader and writer. nxrs's `src/config` is 943 lines (wc) and carries
+  Switch settings, so psxrs rewrites it small (<200 lines a file) rather than porting it.
+- `tests/ini_tests.rs`.
+- In P1 it holds only the window size and fullscreen flag.
+
+**crates/build** (`psxrs-build`):
+
+| File | Holds | Lines |
+|---|---|---|
+| `src/main.rs` | attach console, run `cli` | <20 |
+| `src/cli/mod.rs` | verbs: `info <source>` (prints console, id, title, version, content id), `show <source>` (opens the front window with the icon), `contract` | <150 |
+| `src/cli/out.rs` | the line formats and exit codes (0 ok, 1 failed, 2 bad arguments), as nxrs's contract | <100 |
+| `src/constants/words.rs` | every printed sentence | <80 |
+| `tests/cli_tests.rs` | runs the binary on synthetic packages and folders | <250 |
+| `tests/style.rs` | the 200/250-line check over the workspace and the exemption list | <120 |
+
+**Docs written in P1**:
+- `AGENTS.md`, `docs/01`, `docs/02` (from this study), `docs/04`, `docs/05`, `docs/waves/P1.md`.
+- `PROVENANCE.tsv` with the front rows.
+
+**P1 done when**:
+- `psxrs-build info` prints the right console, id, title and version for the owner's three inputs (§2.10).
+- `psxrs-build show` opens the window with each icon (PrintWindow captures).
+- `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` and `tests/style.rs` are green.
+
+### 12.4 P2 file list (PS5 package contents, checked against the extracted folder)
+
+Added to `crates/package`. Each is a pure format module plus its test file, with the folder oracle of §2.10:
+
+| File | Holds | Reference |
+|---|---|---|
+| `src/formats/pfs/mod.rs`, `superblock.rs`, `inode.rs`, `dirent.rs`, `blocks.rs` | the outer PFS: superblock, the four inode layouts, direct and indirect blocks, dirents (split so each <200) | `K/src/pfs.rs` |
+| `src/formats/naps.rs`, `src/formats/naps_cblock.rs` | header and counts, file-offset table, the two CblockInfo placements | `K/src/naps.rs` |
+| `src/formats/inner/mod.rs`, `blocks.rs`, `tree.rs` | inner image: block walk, tail superblock search, flat inodes, directory tree | `K/src/inner.rs` |
+| `src/formats/kraken/mod.rs`, `lz.rs`, `huffman.rs`, `bits.rs` | Kraken: memcpy and Huffman entropy (tANS, RLE and recursive in P3) | `K/src/kraken.rs`, rps5e `ps5pkg/src/kraken.rs` |
+| `src/formats/selfelf.rs` | SELF → ELF unwrap, both magics, encrypted/compressed refused | `K/src/selfelf.rs` |
+| `src/services/package_tree.rs` | open a package, list files, read a file range (no extraction) | — |
+| `crates/build/src/cli/list.rs` | `psxrs-build info --list <source>` | — |
+| tests | per module, synthetic; `tests/real_dumps.rs` gains the GTA VI list and the `source\eboot.bin` SHA-256 comparison | — |
+
+P3 (the rest of Kraken, parallel decode, read in place) and P4 (`src/formats/pkg4/{keys,dk3,ekpfs,xts,pfsc}.rs`,
+keys as constants, §2.12) get their file lists in their wave docs.
+
+### 12.5 What this section still does not settle
+
+- psxrs's licence (needed for `LICENSE`).
+- The exemption mechanism for data tables over 200 lines.
+- Whether `show` stays a `psxrs-build` verb or becomes the per-game exe's job at X4-X6.
+- Whether the front's window code ports cleanly once split. Its 819-line `window.rs` and its 35 `nxos`
+  references are the work of P1.
+
+The repository is not created by this study.
