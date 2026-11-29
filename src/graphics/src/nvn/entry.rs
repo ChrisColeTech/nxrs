@@ -125,8 +125,233 @@ impl Ret for super::types::NVNseparateSamplerHandle {
     }
 }
 
+// ---- 32-bit callers (A32-W8): the same entries on AAPCS32 with the VFP variant (AAPCS-VFP)
+
+/// A 32-bit caller's state: r0-r15 and the VFP bank (s0-s31, then d16-d31), as raw pointers because an entry may
+/// run guest code on the same thread meanwhile (a command memory callback): its arguments are read before the call,
+/// its result written after it.
+pub type HostFn32 = unsafe fn(r: *mut [u32; 16], vfp: *mut [u32; 64]);
+
+#[derive(Clone, Copy)]
+pub struct Entry32 {
+    pub name: &'static str,
+    pub f: HostFn32,
+}
+
+/// Reads AAPCS32 arguments in order: 4-byte values from r0-r3 then the stack; an 8-byte value from an even register
+/// pair, else an 8-aligned stack slot (never split: the registers left are given up); floats from s0-s15, a single
+/// back-filling a hole, and once one goes to the stack every later float does (AAPCS-VFP); one stack in 4-byte steps
+/// for both kinds. An aggregate result over 4 bytes takes r0 as its hidden pointer.
+pub struct Args32 {
+    r: [u32; 4],
+    s: [u32; 16],
+    ncrn: usize,
+    nsaa: u32,
+    s_used: u16,
+    vfp_stack: bool,
+    /// the hidden result pointer (r0 when the result is returned in memory)
+    pub hidden: u32,
+}
+
+impl Args32 {
+    /// # Safety
+    /// `r` and `vfp` are the calling thread's registers; sp (r13) is its stack at the call.
+    pub unsafe fn new(r: *const [u32; 16], vfp: *const [u32; 64], hidden: bool) -> Self {
+        let (r, v) = (&*r, &*vfp);
+        let mut a = Args32 {
+            r: [r[0], r[1], r[2], r[3]],
+            s: [0; 16],
+            ncrn: 0,
+            nsaa: r[13],
+            s_used: 0,
+            vfp_stack: false,
+            hidden: 0,
+        };
+        a.s.copy_from_slice(&v[..16]);
+        if hidden {
+            a.hidden = a.r[0];
+            a.ncrn = 1;
+        }
+        a
+    }
+    unsafe fn stack32(&mut self) -> u32 {
+        let v = (self.nsaa as u64 as *const u32).read_unaligned();
+        self.nsaa += 4;
+        v
+    }
+    /// A 4-byte argument (an integer up to 32 bits, a pointer, `size_t`, `ptrdiff_t`).
+    /// # Safety
+    /// Stack arguments are read from the guest stack.
+    pub unsafe fn word(&mut self) -> u32 {
+        if self.ncrn < 4 {
+            self.ncrn += 1;
+            self.r[self.ncrn - 1]
+        } else {
+            self.stack32()
+        }
+    }
+    /// An 8-byte argument (u64 / i64, an 8-byte handle).
+    /// # Safety
+    /// Stack arguments are read from the guest stack.
+    pub unsafe fn dword(&mut self) -> u64 {
+        self.ncrn = (self.ncrn + 1) & !1;
+        if self.ncrn <= 2 {
+            let v = self.r[self.ncrn] as u64 | (self.r[self.ncrn + 1] as u64) << 32;
+            self.ncrn += 2;
+            return v;
+        }
+        self.ncrn = 4;
+        self.nsaa = (self.nsaa + 7) & !7;
+        let lo = self.stack32() as u64;
+        lo | (self.stack32() as u64) << 32
+    }
+    /// A float argument.
+    /// # Safety
+    /// Stack arguments are read from the guest stack.
+    pub unsafe fn single(&mut self) -> f32 {
+        if !self.vfp_stack {
+            if let Some(i) = (0..16).find(|i| self.s_used & 1 << i == 0) {
+                self.s_used |= 1 << i;
+                return f32::from_bits(self.s[i]);
+            }
+            self.vfp_stack = true;
+        }
+        f32::from_bits(self.stack32())
+    }
+}
+
+/// An argument of an entry point, read from a 32-bit caller (`Args32`).
+pub trait Arg32: Sized {
+    /// # Safety
+    /// Stack arguments are read from the guest stack.
+    unsafe fn take32(a: &mut Args32) -> Self;
+}
+macro_rules! word_arg {
+    ($($t:ty => $via:ty),*) => {$(
+        impl Arg32 for $t {
+            unsafe fn take32(a: &mut Args32) -> Self { a.word() as $via as $t }
+        }
+    )*};
+}
+// sign-extended from the 32-bit value for the signed ones (ptrdiff_t is 32 bits here)
+word_arg!(u8 => u32, i8 => i32, u16 => u32, i16 => i32, u32 => u32, i32 => i32, usize => u32, isize => i32);
+impl Arg32 for u64 {
+    unsafe fn take32(a: &mut Args32) -> Self {
+        a.dword()
+    }
+}
+impl Arg32 for i64 {
+    unsafe fn take32(a: &mut Args32) -> Self {
+        a.dword() as i64
+    }
+}
+impl<T> Arg32 for *const T {
+    unsafe fn take32(a: &mut Args32) -> Self {
+        a.word() as usize as *const T
+    }
+}
+impl<T> Arg32 for *mut T {
+    unsafe fn take32(a: &mut Args32) -> Self {
+        a.word() as usize as *mut T
+    }
+}
+impl Arg32 for f32 {
+    unsafe fn take32(a: &mut Args32) -> Self {
+        a.single()
+    }
+}
+impl Arg32 for super::types::NVNseparateTextureHandle {
+    unsafe fn take32(a: &mut Args32) -> Self {
+        Self { value: a.dword() }
+    }
+}
+impl Arg32 for super::types::NVNseparateSamplerHandle {
+    unsafe fn take32(a: &mut Args32) -> Self {
+        Self { value: a.dword() }
+    }
+}
+
+/// A result written back to a 32-bit caller: r0, r0:r1, s0, or through the hidden pointer (`HIDDEN`).
+pub trait Ret32 {
+    /// Returned in memory: the caller passed its address in r0.
+    const HIDDEN: bool = false;
+    /// # Safety
+    /// `r` / `vfp` are the caller's registers; `hidden` the result's address when `HIDDEN`.
+    unsafe fn put32(self, r: *mut [u32; 16], vfp: *mut [u32; 64], hidden: u32);
+}
+impl Ret32 for () {
+    unsafe fn put32(self, _r: *mut [u32; 16], _v: *mut [u32; 64], _h: u32) {}
+}
+macro_rules! word_ret {
+    ($($t:ty => $via:ty),*) => {$(
+        impl Ret32 for $t {
+            unsafe fn put32(self, r: *mut [u32; 16], _v: *mut [u32; 64], _h: u32) { (*r)[0] = self as $via as u32; }
+        }
+    )*};
+}
+word_ret!(u8 => u8, i8 => i32, u16 => u16, i16 => i32, u32 => u32, i32 => i32, isize => i32);
+/// A value that must fit the guest's 32 bits (a size, an address): one that does not is said, not cut silently.
+fn narrow(v: u64, what: &str) -> u32 {
+    if v >> 32 != 0 {
+        crate::log::red_once(&format!(
+            "NVN on a 32-bit caller: a {what} result {v:#x} does not fit 32 bits"
+        ));
+    }
+    v as u32
+}
+impl Ret32 for usize {
+    unsafe fn put32(self, r: *mut [u32; 16], _v: *mut [u32; 64], _h: u32) {
+        (*r)[0] = narrow(self as u64, "size");
+    }
+}
+impl Ret32 for u64 {
+    unsafe fn put32(self, r: *mut [u32; 16], _v: *mut [u32; 64], _h: u32) {
+        (*r)[0] = self as u32;
+        (*r)[1] = (self >> 32) as u32;
+    }
+}
+impl Ret32 for i64 {
+    unsafe fn put32(self, r: *mut [u32; 16], v: *mut [u32; 64], h: u32) {
+        (self as u64).put32(r, v, h)
+    }
+}
+impl<T> Ret32 for *const T {
+    unsafe fn put32(self, r: *mut [u32; 16], _v: *mut [u32; 64], _h: u32) {
+        (*r)[0] = narrow(self as u64, "pointer");
+    }
+}
+impl<T> Ret32 for *mut T {
+    unsafe fn put32(self, r: *mut [u32; 16], _v: *mut [u32; 64], _h: u32) {
+        (*r)[0] = narrow(self as u64, "pointer");
+    }
+}
+impl Ret32 for f32 {
+    unsafe fn put32(self, _r: *mut [u32; 16], v: *mut [u32; 64], _h: u32) {
+        (*v)[0] = self.to_bits();
+    }
+}
+impl Ret32 for super::types::NVNseparateTextureHandle {
+    const HIDDEN: bool = true;
+    unsafe fn put32(self, _r: *mut [u32; 16], _v: *mut [u32; 64], h: u32) {
+        (h as u64 as *mut u64).write_unaligned(self.value);
+    }
+}
+impl Ret32 for super::types::NVNseparateSamplerHandle {
+    const HIDDEN: bool = true;
+    unsafe fn put32(self, _r: *mut [u32; 16], _v: *mut [u32; 64], h: u32) {
+        (h as u64 as *mut u64).write_unaligned(self.value);
+    }
+}
+
+/// The result type of an `nvn_fns!` entry (`()` when it has none).
+macro_rules! nvn_ret_ty {
+    () => { () };
+    ($t:ty) => { $t };
+}
+pub(crate) use nvn_ret_ty;
+
 /// Defines entry points: each `fn nvnX(args) -> R { body }` becomes `pub unsafe fn nvnX` plus a bridge wrapper listed
-/// by the module's `entries()`.
+/// by the module's `entries()`, and a 32-bit caller's wrapper listed by `entries32()`.
 macro_rules! nvn_fns {
     ($( $(#[$m:meta])* fn $name:ident ( $($a:ident : $t:ty),* $(,)? ) $(-> $r:ty)? $body:block )*) => {
         $(
@@ -148,6 +373,23 @@ macro_rules! nvn_fns {
                         $crate::nvn::entry::Ret::put(r, c);
                     }
                     v.push($crate::nvn::entry::Entry { name: stringify!($name), f: w });
+                }
+            )*
+        }
+        #[allow(unused_variables, unused_mut, non_snake_case)]
+        pub(crate) fn entries32(v: &mut Vec<$crate::nvn::entry::Entry32>) {
+            $(
+                {
+                    #[allow(non_snake_case, unused_mut, unused_variables)]
+                    unsafe fn w(r: *mut [u32; 16], vfp: *mut [u32; 64]) {
+                        type R = $crate::nvn::entry::nvn_ret_ty!($($r)?);
+                        let mut a = $crate::nvn::entry::Args32::new(r, vfp, <R as $crate::nvn::entry::Ret32>::HIDDEN);
+                        $( let $a = <$t as $crate::nvn::entry::Arg32>::take32(&mut a); )*
+                        let hidden = a.hidden;
+                        let res: R = $name($($a),*);
+                        $crate::nvn::entry::Ret32::put32(res, r, vfp, hidden);
+                    }
+                    v.push($crate::nvn::entry::Entry32 { name: stringify!($name), f: w });
                 }
             )*
         }
@@ -187,6 +429,43 @@ pub fn procs() -> &'static [Entry] {
         }
         v
     })
+}
+
+/// The same entry points for a 32-bit (AArch32) caller, by name: the macro's AAPCS32 wrappers, with `abi32`'s own for
+/// the entries whose C types the Rust signature does not say (pointer-bearing structs, pointers kept as u64).
+pub fn procs32() -> &'static [Entry32] {
+    static P: OnceLock<Vec<Entry32>> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut v = Vec::new();
+        super::device::entries32(&mut v);
+        super::pool::entries32(&mut v);
+        super::tex::entries32(&mut v);
+        super::prog::entries32(&mut v);
+        super::sync::entries32(&mut v);
+        super::queue::entries32(&mut v);
+        super::cmd::entries32(&mut v);
+        super::cmd2::entries32(&mut v);
+        super::cmd2::hints::entries32(&mut v);
+        super::state::entries32(&mut v);
+        super::window::entries32(&mut v);
+        super::nops::entries32(&mut v);
+        super::query::entries32(&mut v);
+        super::prog2::entries32(&mut v);
+        super::dlss::entries32(&mut v);
+        super::devbuf::entries32(&mut v);
+        let own = super::abi32::entries();
+        v.retain(|e| !own.iter().any(|o| o.name == e.name));
+        v.extend(own);
+        v.sort_by_key(|e| e.name);
+        v
+    })
+}
+
+pub fn find32(name: &str) -> Option<HostFn32> {
+    let p = procs32();
+    p.binary_search_by_key(&name, |e| e.name)
+        .ok()
+        .map(|i| p[i].f)
 }
 
 pub fn find(name: &str) -> Option<HostFn> {

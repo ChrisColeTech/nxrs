@@ -43,6 +43,24 @@ impl CodeMap {
         found
     }
 
+    /// Undoes `take_over` (true) or does it again (false) for the function starting at `address`: a host function
+    /// that wraps the guest's own (`run::call_current` of a taken-over address) runs the original meanwhile.
+    pub fn set_original(&self, address: u32, original: bool) {
+        for &o in &self.origins {
+            // SAFETY: as `take_over`; the flag and start are single words the generated code reads as they are
+            unsafe {
+                let o = &*(o as *const Origins);
+                let functions = core::slice::from_raw_parts(o.functions, o.count as usize);
+                for (i, f) in functions.iter().enumerate() {
+                    if f.start == address {
+                        *o.starts.add(i) = if original { address } else { NO_START };
+                        *o.stale.add(i) = (!original) as u8;
+                    }
+                }
+            }
+        }
+    }
+
     /// The function to run at `address` (bit 0 for Thumb).
     pub fn get(&self, address: u32) -> Option<Code> {
         self.entries.get(&address).copied()
@@ -80,6 +98,42 @@ impl CodeMap {
             self.origins.push(sym("recomp_origins")? as usize);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::a32::abi::Origin;
+
+    /// take_over sets a function's start to NO_START and its flag; set_original undoes it and does it again (a host
+    /// function wrapping the guest's own definition runs the original meanwhile).
+    #[test]
+    fn take_over_and_the_original() {
+        let functions = [Origin { first: 0, count: 1, start: 0x1000 }, Origin { first: 1, count: 1, start: 0x2000 }];
+        let mut stale = [0u8; 2];
+        let mut starts = [0x1000u32, 0x2000];
+        let o = Box::leak(Box::new(Origins {
+            count: 2,
+            piece_count: 0,
+            pieces: core::ptr::null(),
+            functions: functions.as_ptr(),
+            runs: core::ptr::null(),
+            owners: core::ptr::null(),
+            stale: stale.as_mut_ptr(),
+            starts: starts.as_mut_ptr(),
+        }));
+        let map = CodeMap { origins: vec![o as *const Origins as usize], ..Default::default() };
+        assert!(map.take_over(0x2000));
+        assert!(!map.take_over(0x3000));
+        // SAFETY: the arrays above, read after the map's writes
+        let read = |s: &[u8; 2], t: &[u32; 2]| unsafe { (core::ptr::read_volatile(&s[1]), core::ptr::read_volatile(&t[1])) };
+        assert_eq!(read(&stale, &starts), (1, NO_START));
+        map.set_original(0x2000, true);
+        assert_eq!(read(&stale, &starts), (0, 0x2000));
+        map.set_original(0x2000, false);
+        assert_eq!(read(&stale, &starts), (1, NO_START));
+        assert_eq!((stale[0], starts[0]), (0, 0x1000), "the other function untouched");
     }
 }
 

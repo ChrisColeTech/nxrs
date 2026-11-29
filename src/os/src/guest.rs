@@ -143,7 +143,25 @@ pub unsafe fn call(c: *mut Cpu, addr: u64, args: &[u64]) -> Option<u64> {
         // a 32-bit thread: the A32 loop runs the call (arguments as words; r0 the result, r1 in x1)
         // the SVCs it makes go through this `Cpu`: the host function's registers are kept around it
         let (saved, pc) = ((*c).x, (*c).pc);
-        let words: Vec<u32> = args.iter().map(|&a| a as u32).collect();
+        // a 64-bit host function's address (a thread entry, a callback) goes as its 32-bit token, which the A32
+        // loop enters as that function; any other value must fit 32 bits
+        let window = nxrt::hostfn::HOSTFN_BASE..nxrt::hostfn::HOSTFN_BASE + nxrt::hostfn::HOSTFN_SIZE;
+        let words: Vec<u32> = args
+            .iter()
+            .map(|&a| {
+                if window.contains(&a) {
+                    crate::hle32::token(a)
+                } else {
+                    if a >> 32 != 0 {
+                        crate::log_once!(
+                            format!("a32 wide arg {addr:#x}"),
+                            "[RED] a guest call to {addr:#x} on a 32-bit thread with an argument {a:#x} over 32 bits"
+                        );
+                    }
+                    a as u32
+                }
+            })
+            .collect();
         let r = nxrt::a32::run::call_current(addr as u32, &words);
         (*c).x = saved;
         (*c).pc = pc;

@@ -4,6 +4,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod boot;
+pub mod boot32;
 pub mod cheats;
 pub mod clock;
 #[cfg(target_os = "linux")]

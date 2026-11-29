@@ -121,9 +121,42 @@ pub fn call_current(addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     }
     // SAFETY: the thread's own state; the host function that calls holds no reference into it (Frame32)
     let t = unsafe { &mut *t };
-    match t.call(addr, args) {
+    let p = process();
+    let a = addr & !1;
+    let ended = if p.hosts.contains_key(&addr) && !(HOSTFN_BASE..HOSTFN_END).contains(&(a as u64)) {
+        // a host function calling the guest's own definition of a name it takes over (os's audren wraps the SDK's
+        // renderer calls): the original runs, as a 64-bit guest call of the symbol does
+        original(p, a, true);
+        t.original = addr;
+        let e = t.call(addr, args);
+        t.original = 0;
+        original(p, a, false);
+        e
+    } else {
+        t.call(addr, args)
+    };
+    match ended {
         Ended::Returned => Some((t.s.ctx.r[0], t.s.ctx.r[1])),
         _ => None,
+    }
+}
+
+/// Lets the taken-over function at `a` run its own code while any host call needs it (counted per address); other
+/// threads' direct calls into it run the original meanwhile too (the generated code's flag is per function).
+fn original(p: &Process32, a: u32, on: bool) {
+    static RUNNING: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+    let mut g = RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = g.get_or_insert_with(HashMap::new).entry(a).or_insert(0);
+    if on {
+        *n += 1;
+        if *n == 1 {
+            p.code.set_original(a, true);
+        }
+    } else {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            p.code.set_original(a, false);
+        }
     }
 }
 
@@ -335,6 +368,8 @@ pub struct Thread32 {
     /// why the thread stops (the first fault, an unknown SVC, an INTERPRET or Undefined instruction)
     stop: Option<String>,
     exited: bool,
+    /// a taken-over function whose original the next entry runs (`call_current` from its host function)
+    original: u32,
 }
 
 /// How a `call` ended.
@@ -373,6 +408,7 @@ impl Thread32 {
             handle: 0,
             stop: None,
             exited: false,
+            original: 0,
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -394,6 +430,8 @@ impl Thread32 {
 
     fn stop_with(&mut self, why: String) {
         if self.stop.is_none() {
+            // in the run's log too (the trace keeps only its first lines)
+            eprintln!("[a32] [RED] thread {:#x} stops: {why}", self.handle);
             note(&format!("[t{:x}] STOP {why}", self.handle));
             trace().stops.push(format!("thread {:#x}: {why}", self.handle));
             self.stop = Some(why);
@@ -445,14 +483,23 @@ impl Thread32 {
             if pc == SENTINEL {
                 return Ended::Returned;
             }
-            if let Some(name) = p.returns.get(&pc) {
+            let own = pc == self.original && self.original != 0;
+            if own {
+                // the host's call of the original: its code, once (a later entry is the host's again)
+                self.original = 0;
+            }
+            if let Some(name) = p.returns.get(&pc).filter(|_| !own) {
                 // a function the host took over: it unwound to here at its start, with lr its caller's
                 note(&format!("[t{:x}] takeover {name} ({pc:#010x}): returns at once", self.handle));
                 return_to_lr(ctx);
                 continue;
             }
-            if let Some(h) = p.hosts.get(&pc) {
+            if let Some(h) = p.hosts.get(&pc).filter(|_| !own) {
                 self.host_call(p, h);
+                continue;
+            }
+            if let Some(at) = host64_at(pc) {
+                self.host64(at);
                 continue;
             }
             let Some(code) = lookup(p, pc) else {
@@ -502,6 +549,67 @@ impl Thread32 {
         if self.stop.is_some() || self.exited {
             return;
         }
+        self.s.ctx.r[14] = lr;
+        return_to_lr(&mut self.s.ctx);
+    }
+}
+
+/// The os layer's map from a 32-bit token to the host value it stands for (`hle32::untoken`).
+static TOKEN_HOST: OnceLock<fn(u32) -> Option<u64>> = OnceLock::new();
+
+/// Sets the token map: a token that stands for a 64-bit host function's address (`hostfn`) is entered as that
+/// function (a thread entry or callback the os layer handed the guest: audren's render thread).
+pub fn set_token_resolver(f: fn(u32) -> Option<u64>) {
+    let _ = TOKEN_HOST.set(f);
+}
+
+/// The 64-bit host function a token at `pc` stands for.
+fn host64_at(pc: u32) -> Option<u64> {
+    if pc < TOKENS {
+        return None;
+    }
+    TOKEN_HOST.get().and_then(|f| f(pc)).filter(|&a| crate::hostfn::lookup(a).is_some())
+}
+
+impl Thread32 {
+    /// Runs the 64-bit host function at `at` where the guest entered its token: r0-r3 and four stack words as
+    /// x0-x7, x0 back as r0:r1, then returns to lr (as `host_call`).
+    fn host64(&mut self, at: u64) {
+        let Some(f) = crate::hostfn::lookup(at) else { return };
+        let (lr, sp) = (self.s.ctx.r[14], self.s.ctx.r[13]);
+        let r = self.s.ctx.r;
+        // SAFETY: this thread's own kernel state; the stack words only when mapped
+        let c = unsafe { &mut *self.cpu };
+        let saved = (c.x, c.pc);
+        for i in 0..8 {
+            c.x[i] = if i < 4 {
+                r[i] as u64
+            } else if mapped(sp + 4 * (i as u32 - 4), 4, false) {
+                // SAFETY: a mapped identity page
+                unsafe { ((sp + 4 * (i as u32 - 4)) as u64 as *const u32).read_unaligned() as u64 }
+            } else {
+                0
+            };
+        }
+        c.x[30] = lr as u64;
+        c.pc = at;
+        let name = crate::hostfn::name_of(at).unwrap_or_default();
+        let sc = crate::kernel::sched();
+        let cp = c as *mut Cpu;
+        crate::boundary::guard(&name, || {
+            sc.host_enter();
+            // SAFETY: a host function on its thread's own state
+            unsafe { f(cp) };
+            sc.host_leave();
+        });
+        let x0 = c.x[0];
+        c.x = saved.0;
+        c.pc = saved.1;
+        if self.stop.is_some() || self.exited {
+            return;
+        }
+        self.s.ctx.r[0] = x0 as u32;
+        self.s.ctx.r[1] = (x0 >> 32) as u32;
         self.s.ctx.r[14] = lr;
         return_to_lr(&mut self.s.ctx);
     }
@@ -602,6 +710,9 @@ pub fn run_thread(cpu: &mut Cpu, entry: u64, main: bool) {
         Ended::Stopped(why) => format!("stopped: {why}"),
     };
     note(&format!("[t{:x}] thread ends: {why}", t.handle));
+    if !matches!(ended, Ended::Exited) {
+        eprintln!("[a32] thread {:#x} ends: {why}", t.handle);
+    }
     CURRENT.set(core::ptr::null_mut());
     if main {
         finish(why);

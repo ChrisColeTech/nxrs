@@ -523,6 +523,22 @@ opening_8 = "the player asleep face down on the yellow checked bed in their room
 walk_1 = "the player standing in the room beside the bed (up on the stick), Meowth on the blue rug; the bottom screen gray striped"
 room_3 = "the player facing the TV (green screen, Pikachu doll on the drawers), 'They are showing a movie on TV.'"
 
+[nsmbu]
+title = "New Super Mario Bros U Deluxe"
+about = "a 32-bit (AArch32) title (A32-W8): the title screen (up by ~10 s), L+R past it, A through what follows"
+# the title's attract demo (airships, the world map flight) starts ~40 s in when nothing is pressed
+seconds = 100
+window = [40, 95]
+fps = 60
+steps = ["wait 15", "shot title", "press L+R ; 6", "shot after start", "press A ; 4 * 3", "shot menu 1",
+         "press A ; 4 * 3", "shot menu 2", "press A ; 4 * 3", "shot menu 3", "wait 20", "shot later",
+         "wait 20", "shot end"]
+
+[nsmbu.checks]
+# A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)
+title = "the title screen: the New Super Mario Bros. U Deluxe logo, 'Press L + R to start', Toadette, Toad, Luigi and Mario on the flower field"
+after_start = "the file select: Play New Super Luigi U, Story Mode with three NEW! files, Play with Mii (Challenges, Boost Rush, Coin Battle), Title Screen, Hints, Videos"
+
 [smoke]
 title = "Super Mario Bros Wonders"
 about = "any title (use --exe): boot, two pictures"
