@@ -338,6 +338,13 @@ struct Rel {
     n_restored: u64,
     /// made again for a bound use (no stand-in)
     n_bound: u64,
+    /// (MEM7) the frame a draw last bound each released ID before its release (absent: never bound)
+    was_bound: std::collections::HashMap<i32, u64>,
+    /// (MEM7) bound comebacks of IDs a draw had bound before their release, the time their remakes took in all
+    /// (ns) and the worst
+    n_bound_before: u64,
+    bound_ns: u64,
+    bound_worst_ns: u64,
 }
 static REL: Mutex<Option<Rel>> = Mutex::new(None);
 
@@ -439,21 +446,47 @@ pub fn released(id: i32) -> bool {
 /// the stand-in at every such use, 6,988 times (`20261129-165607-m6-release-oot`): the marks see pool-indexed reads
 /// only. Whether it was made.
 pub fn bound_use(g: &super::Gpu, id: i32) -> bool {
-    let e = {
+    let (e, before) = {
         let mut r = REL.lock().unwrap();
         let Some(r) = r.as_mut() else { return false };
         let e = r.released.remove(&id);
+        let before = r.was_bound.remove(&id);
         if e.is_some() {
             r.n_bound += 1;
+            r.n_bound_before += before.is_some() as u64;
             r.last_read.insert(id, super::present::frames());
         }
-        e
+        (e, before)
     };
     let Some((t, v, serial)) = e else { return false };
     if g.tables.tex_at(id).map(|e| e.0) != Some(serial) {
         return false;
     }
+    let t0 = std::time::Instant::now();
     g.remake_unread(id, &t, v);
+    let ns = t0.elapsed().as_nanos() as u64;
+    {
+        let mut r = REL.lock().unwrap();
+        if let Some(r) = r.as_mut() {
+            r.bound_ns += ns;
+            r.bound_worst_ns = r.bound_worst_ns.max(ns);
+        }
+    }
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+        let f = super::present::frames();
+        crate::vklog!(
+            "pool release: ID {id} (ser{serial}, {}x{} fmt {:#x}) bound again at frame {f}: made again in {:.2} ms ({})",
+            t.d.width,
+            t.d.height,
+            t.d.format,
+            ns as f64 / 1e6,
+            match before {
+                Some(b) => format!("a draw last bound it at frame {b} before its release"),
+                None => "no draw had bound it before its release".to_string(),
+            }
+        );
+    }
     !g.tables.placeholder_at(id)
 }
 
@@ -516,20 +549,29 @@ fn release_period(g: &super::Gpu, read: &[u64]) -> String {
             bytes += b;
             for (id, v) in ids {
                 r.released.insert(id, (t, v, serial));
+                if let Some(b) = bound_at(id) {
+                    r.was_bound.insert(id, b);
+                }
             }
         }
     }
+    r.was_bound.retain(|id, _| r.released.contains_key(id));
     r.n_released += n;
     r.bytes_released += bytes;
     format!(
-        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now; read again through the pool {} (a frame's stand-in each), made again for a bound use {}, restored at a load {}",
+        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now ({} of them bound by a draw before); read again through the pool {} (a frame's stand-in each), made again for a bound use {} ({} bound by a draw before their release; remade in {:.1} ms in all, worst {:.2} ms), restored at a load {}{}",
         bytes >> 20,
         r.n_released,
         r.bytes_released >> 20,
         r.released.len(),
+        r.was_bound.len(),
         r.n_reread,
         r.n_bound,
-        r.n_restored
+        r.n_bound_before,
+        r.bound_ns as f64 / 1e6,
+        r.bound_worst_ns as f64 / 1e6,
+        r.n_restored,
+        super::arena::line()
     )
 }
 
