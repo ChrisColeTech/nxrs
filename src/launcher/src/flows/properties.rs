@@ -10,6 +10,8 @@ use crate::model::game_update::GameUpdate;
 use crate::model::names::output_name_for;
 use crate::model::path_text::{absolute, display, from_native, native};
 use crate::services::artwork_decode;
+use crate::services::ini_file;
+use crate::services::source_card::is_3ds;
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropertiesDraft {
     pub game: Game,
@@ -24,6 +26,8 @@ pub struct PropertiesDraft {
     pub workers: i64,
     pub button_layout: String,
     pub screen_mode: String,
+    /// a 3DS title's screen layout (its INI's `ds_layout`); empty for other games
+    pub ds_layout: String,
     pub cover: String,
     pub background: String,
     pub dlc: Vec<String>,
@@ -51,6 +55,11 @@ impl PropertiesDraft {
             workers: game.workers,
             button_layout: game.button_layout.clone(),
             screen_mode: game.screen_mode.clone(),
+            ds_layout: if is_3ds(&game.source) && !adding {
+                ini_file::read_ds_layout(&game.ini_path())
+            } else {
+                String::new()
+            },
             cover: game.cover.clone(),
             background: game.background.clone(),
             dlc: game.dlc.clone(),

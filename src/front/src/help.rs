@@ -1,5 +1,6 @@
 //! F1: the help and controls page, over the game: four options changed with the arrows, Enter or a
-//! click (right stick from the mouse or I J K L, mouse direction, mouse sensitivity 10%..500%, smooth audio slowdown),
+//! click (right stick from the mouse or I J K L, mouse direction, mouse sensitivity 10%..500%, smooth audio slowdown;
+//! a 3DS title has a fifth, Screens, and F9 in the hotkey table),
 //! saved into the ini, and the keyboard and hotkey tables. Esc, F1 or Backspace goes back; the game reads no pads
 //! meanwhile and a fullscreen game is windowed while it is open.
 
@@ -22,20 +23,37 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 #[cfg(windows)]
 const W: i32 = 760;
 #[cfg(windows)]
-const H: i32 = 620;
-#[cfg(windows)]
 const ROW: i32 = 46;
 #[cfg(windows)]
 const LIST_Y: i32 = 84;
-const NOPT: usize = 4;
 #[cfg(windows)]
 static SEL: AtomicUsize = AtomicUsize::new(0);
 
-const NAMES: [&str; NOPT] = [
+/// The page's height: 620 (a 3DS title's fifth option and F9 row add theirs).
+#[cfg(windows)]
+fn page_h() -> i32 {
+    if crate::ds::screens::enabled() {
+        620 + ROW + 28
+    } else {
+        620
+    }
+}
+
+/// The options: the four of every game, and "Screens" for a 3DS title.
+fn nopt() -> usize {
+    if crate::ds::screens::enabled() {
+        5
+    } else {
+        4
+    }
+}
+
+const NAMES: [&str; 5] = [
     "Right stick",
     "Mouse direction",
     "Mouse sensitivity",
     "Smooth audio slowdown",
+    "Screens",
 ];
 const INVERSION: [&str; 4] = [
     "Normal",
@@ -63,6 +81,17 @@ const FKEYS: [(&str, &str); 9] = [
     ("F11", "Fullscreen"),
     ("Esc", "Quit the game"),
 ];
+/// A 3DS title's extra hotkey row (before F11)
+const F9: (&str, &str) = ("F9", "Screens (Shift+F9: back)");
+
+/// The hotkey table: F9 only for a 3DS title.
+fn fkeys() -> Vec<(&'static str, &'static str)> {
+    let mut v = FKEYS.to_vec();
+    if crate::ds::screens::enabled() {
+        v.insert(v.len() - 2, F9);
+    }
+    v
+}
 
 fn value(i: usize) -> String {
     match i {
@@ -81,12 +110,13 @@ fn value(i: usize) -> String {
                 if p < 500 { "  >" } else { "" }
             )
         }
-        _ => if nxconfig::flag("audio_slowdown") {
+        3 => if nxconfig::flag("audio_slowdown") {
             "On"
         } else {
             "Off"
         }
         .into(),
+        _ => format!("<  {}  >", crate::ds::screens::current().label()),
     }
 }
 
@@ -114,7 +144,7 @@ fn change(i: usize, dir: i32) {
             };
             nxconfig::set("mouse_sensitivity", &format!("{:.2}", n as f32 / 100.0));
         }
-        _ => nxconfig::set(
+        3 => nxconfig::set(
             "audio_slowdown",
             if nxconfig::flag("audio_slowdown") {
                 "0"
@@ -122,6 +152,7 @@ fn change(i: usize, dir: i32) {
                 "1"
             },
         ),
+        _ => crate::ds::screens::cycle(if dir < 0 { -1 } else { 1 }, "F1"),
     }
     crate::window::mouse_capture();
 }
@@ -187,7 +218,8 @@ unsafe fn paint(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(h, &mut ps);
     let dc = CreateCompatibleDC(wdc);
-    let bm = CreateCompatibleBitmap(wdc, W, H);
+    let ph = page_h();
+    let bm = CreateCompatibleBitmap(wdc, W, ph);
     let obm = SelectObject(dc, bm as _);
     SetBkMode(dc, TRANSPARENT as i32);
     let (fh, fb, fs) = (font(30, 400), font(21, 400), font(17, 400));
@@ -198,10 +230,10 @@ unsafe fn paint(h: HWND) {
         rgb(8, 175, 200),
         rgb(205, 205, 205),
     );
-    rect(dc, 0, 0, W, H, bg);
+    rect(dc, 0, 0, W, ph, bg);
     text(dc, fh, "Controls", 40, 18, 500, 48, DT_LEFT, fg);
     rect(dc, 20, 66, W - 40, 1, fg);
-    for (i, n) in NAMES.iter().enumerate() {
+    for (i, n) in NAMES.iter().take(nopt()).enumerate() {
         let y = LIST_Y + i as i32 * ROW;
         if i > 0 {
             rect(dc, 40, y, W - 80, 1, sep);
@@ -215,7 +247,7 @@ unsafe fn paint(h: HWND) {
     SelectObject(dc, GetStockObject(NULL_BRUSH));
     RoundRect(dc, 38, y - 1, W - 38, y + ROW + 2, 10, 10);
     DeleteObject(pen as _);
-    let ky = LIST_Y + NOPT as i32 * ROW + 22;
+    let ky = LIST_Y + nopt() as i32 * ROW + 22;
     text(dc, fs, "KEYBOARD", 64, ky, 300, 24, DT_LEFT, dim);
     text(dc, fs, "KEYS", 410, ky, 300, 24, DT_LEFT, dim);
     for (i, (a, b)) in KEYS.iter().enumerate() {
@@ -223,24 +255,24 @@ unsafe fn paint(h: HWND) {
         text(dc, fs, a, 64, y, 120, 28, DT_LEFT, fg);
         text(dc, fs, b, 170, y, 220, 28, DT_LEFT, accent);
     }
-    for (i, (a, b)) in FKEYS.iter().enumerate() {
+    for (i, (a, b)) in fkeys().iter().enumerate() {
         let y = ky + 28 + i as i32 * 28;
         text(dc, fs, a, 410, y, 50, 28, DT_LEFT, accent);
         text(dc, fs, b, 460, y, 260, 28, DT_LEFT, fg);
     }
-    rect(dc, 30, H - 60, W - 60, 1, fg);
+    rect(dc, 30, ph - 60, W - 60, 1, fg);
     text(
         dc,
         fs,
         "Arrows / Enter or a click: change    Esc or F1: back to the game",
         40,
-        H - 46,
+        ph - 46,
         W - 80,
         32,
         DT_LEFT,
         dim,
     );
-    BitBlt(wdc, 0, 0, W, H, dc, 0, 0, SRCCOPY);
+    BitBlt(wdc, 0, 0, W, ph, dc, 0, 0, SRCCOPY);
     for f in [fh, fb, fs] {
         DeleteObject(f as _);
     }
@@ -268,7 +300,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             if k == VK_UP || k == b'W' as u16 {
                 SEL.store(sel.saturating_sub(1), Ordering::Relaxed);
             } else if k == VK_DOWN || k == b'S' as u16 {
-                SEL.store((sel + 1).min(NOPT - 1), Ordering::Relaxed);
+                SEL.store((sel + 1).min(nopt() - 1), Ordering::Relaxed);
             } else if k == VK_LEFT || k == b'A' as u16 {
                 change(sel, -1);
             } else if k == VK_RIGHT
@@ -287,7 +319,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             let (x, y) = ((l & 0xffff) as i16 as i32, (l >> 16 & 0xffff) as i16 as i32);
             let i = (y - LIST_Y) / ROW;
-            if y >= LIST_Y && (0..NOPT as i32).contains(&i) && x >= 38 && x < W - 38 {
+            if y >= LIST_Y && (0..nopt() as i32).contains(&i) && x >= 38 && x < W - 38 {
                 let i = i as usize;
                 if i != SEL.load(Ordering::Relaxed) {
                     SEL.store(i, Ordering::Relaxed);
@@ -296,7 +328,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 if m != WM_MOUSEMOVE {
                     change(
                         i,
-                        if m == WM_RBUTTONDOWN || (i == 2 && x < W / 2) {
+                        if m == WM_RBUTTONDOWN || ((i == 2 || i == 4) && x < W / 2) {
                             -1
                         } else {
                             1
@@ -304,7 +336,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     );
                     InvalidateRect(h, std::ptr::null(), 0);
                 }
-            } else if m == WM_LBUTTONDOWN && y > H - 60 {
+            } else if m == WM_LBUTTONDOWN && y > page_h() - 60 {
                 DestroyWindow(h);
             }
             return 0;
@@ -344,7 +376,7 @@ pub fn show(parent: HWND) {
             left: 0,
             top: 0,
             right: W,
-            bottom: H,
+            bottom: page_h(),
         };
         AdjustWindowRect(&mut r, WS_CAPTION | WS_SYSMENU, 0);
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
@@ -409,12 +441,12 @@ pub fn show() {
             table.push_str(&format!("    {a:<14} {b}\n"));
         }
         table.push_str("\nHotkeys\n");
-        for (a, b) in FKEYS {
+        for (a, b) in fkeys() {
             table.push_str(&format!("    {a:<14} {b}\n"));
         }
         table.push_str("\nNow: ");
         table.push_str(
-            &(0..NOPT)
+            &(0..nopt())
                 .map(|i| {
                     format!(
                         "{} {}",
@@ -428,14 +460,23 @@ pub fn show() {
         match nxos::desk::tool() {
             Some("zenity") => {
                 let sens: Vec<String> = (1..=50).map(|i| format!("{}%", i * 10)).collect();
-                let out = std::process::Command::new("zenity")
-                    .args(["--forms", "--title", "nxrs - Controls", "--text", &table, "--separator", "|"])
+                // a 3DS title's layouts (split is out of the cycle here: no second window on Linux)
+                use crate::ds::layout::Layout;
+                let layouts: Vec<Layout> = Layout::ALL
+                    .into_iter()
+                    .filter(|l| crate::ds::screens::SPLIT || *l != Layout::Split)
+                    .collect();
+                let labels = layouts.iter().map(|l| l.label()).collect::<Vec<_>>().join("|");
+                let mut cmd = std::process::Command::new("zenity");
+                cmd.args(["--forms", "--title", "nxrs - Controls", "--text", &table, "--separator", "|"])
                     .args(["--add-combo", NAMES[0], "--combo-values", "I J K L keys|Mouse"])
                     .args(["--add-combo", NAMES[1], "--combo-values", &INVERSION.join("|")])
                     .args(["--add-combo", NAMES[2], "--combo-values", &sens.join("|")])
-                    .args(["--add-combo", NAMES[3], "--combo-values", "Off|On"])
-                    .stdin(std::process::Stdio::null())
-                    .output();
+                    .args(["--add-combo", NAMES[3], "--combo-values", "Off|On"]);
+                if nopt() == 5 {
+                    cmd.args(["--add-combo", NAMES[4], "--combo-values", &labels]);
+                }
+                let out = cmd.stdin(std::process::Stdio::null()).output();
                 if let Some(o) = out.ok().filter(|o| o.status.success()) {
                     let s = String::from_utf8_lossy(&o.stdout);
                     let v: Vec<&str> = s.trim_end_matches('\n').split('|').map(str::trim).collect();
@@ -450,6 +491,11 @@ pub fn show() {
                     }
                     if let Some(x) = v.get(3).filter(|x| !x.is_empty()) {
                         nxconfig::set("audio_slowdown", if *x == "On" { "1" } else { "0" });
+                    }
+                    if let Some(l) = v.get(4).and_then(|x| layouts.iter().find(|l| l.label() == *x)) {
+                        if *l != crate::ds::screens::current() {
+                            let _ = crate::ds::screens::set(*l, "F1");
+                        }
                     }
                 }
             }

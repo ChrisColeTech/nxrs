@@ -29,6 +29,12 @@ pub const SECTIONS: &[Section] = &[
         opts: &[
             o!("docked", "1", "1 = TV mode: the game draws for a television (Switch: up to 1920x1080; Switch 2: up to 2560x1440 and more),\n;   0 = handheld mode: the console's own screen (Switch 1280x720, Switch 2 1920x1080), softer on a monitor"),
             o!("fullscreen", "1", "1 = start in fullscreen (F11 or Alt+Enter switches while playing; the choice is kept here)"),
+            o!("ds_layout", "stacked", "3DS titles only: the two screens. stacked = top over bottom, side = side by side, top / bottom = one screen,
+;   split = the top screen here and the bottom screen in a window of its own (F9 cycles, Shift+F9 back; closing
+;   the bottom screen's window puts the screens back together). Applies live"),
+            o!("ds_screen_window", "", "3DS titles only: where the bottom screen's window was (x y width height, desktop pixels; kept when it
+;   is moved; a place on a monitor that is gone is not used)"),
+            o!("ds_screen_fullscreen", "0", "3DS titles only: 1 = the bottom screen's window is fullscreen on its monitor (F11 there switches)"),
             o!("language", "1", "Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish,\n;   6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK),\n;   13 French (Canada), 14 Spanish (Latin America)"),
             o!("keyboard_text", "Player", "The text the on-screen keyboard answers when the game asks for one (a name...)"),
             o!("error_notice", "1", "1 = when the game shows an error (its error screen on the console) a message box shows it beside the game
@@ -230,6 +236,12 @@ pub fn normalise(key: &str, v: &str) -> Option<String> {
             format!("{x:.2}")
         }
         "mouse_invert" => (int(v) & 3).to_string(),
+        "ds_layout" => match v.to_ascii_lowercase().as_str() {
+            "side-by-side" => "side".into(),
+            l @ ("stacked" | "side" | "top" | "bottom" | "split") => l.into(),
+            _ => "stacked".into(),
+        },
+        "ds_screen_fullscreen" => (int(v) != 0).then_some("1").unwrap_or("0").into(),
         "recording_fps" => int(v).clamp(15, 60).to_string(),
         "stick_deadzone" => int(v).clamp(0, 30).to_string(),
         "key_map" => v.to_ascii_lowercase(),
@@ -309,6 +321,11 @@ mod tests {
         assert_eq!(normalise("key_map", " Space:B Z:none ").unwrap(), "space:b z:none");
         assert_eq!(find("stick_deadzone").unwrap().default, "10");
         assert_eq!(find("key_map").unwrap().default, "");
+        assert_eq!(normalise("ds_layout", " Split ").unwrap(), "split");
+        assert_eq!(normalise("ds_layout", "side-by-side").unwrap(), "side");
+        assert_eq!(normalise("ds_layout", "diagonal").unwrap(), "stacked");
+        assert_eq!(normalise("ds_screen_fullscreen", "2").unwrap(), "1");
+        assert_eq!(find("ds_layout").unwrap().default, "stacked");
         assert!(normalise("vsync", "1").is_none());
         assert_eq!(canonical("idioma"), "language");
     }

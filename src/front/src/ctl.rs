@@ -199,11 +199,27 @@ fn register() {
                 crate::capture::captures_dir().join(format!("ctl_{}.png", nxos::nvn::presents()))
             }
         };
-        if crate::capture::screenshot_to(&p) {
-            format!("{}", p.display())
-        } else {
-            "failed".into()
+        if !crate::capture::screenshot_to(&p) {
+            return "failed".into();
         }
+        // a 3DS title in split: the bottom screen's window beside it, `<name>-screen.png`
+        #[cfg(windows)]
+        if crate::ds::screens::split() {
+            let screen = p.with_file_name(format!(
+                "{}-screen.png",
+                p.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()
+            ));
+            match crate::capture::grab_print_of(crate::screen_window::hwnd())
+                .map(|f| crate::capture::write_png(&screen, &f).map(|_| (f.w, f.h)))
+            {
+                Some(Ok((w, h))) => {
+                    crate::flog!("screenshot: {} ({w}x{h}, the screen window)", screen.display());
+                    return format!("{}\n{}", p.display(), screen.display());
+                }
+                _ => crate::flog!("[RED] screenshot: the screen window could not be captured"),
+            }
+        }
+        format!("{}", p.display())
     });
     register(
         "fullres",

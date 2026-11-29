@@ -91,7 +91,12 @@ fn grab_screen(h: HWND) -> Option<Frame> {
 /// The window through PrintWindow (PW_CLIENTONLY | PW_RENDERFULLCONTENT).
 #[cfg(windows)]
 pub fn grab_print() -> Option<Frame> {
-    let h = crate::window::hwnd();
+    grab_print_of(crate::window::hwnd())
+}
+
+/// A window of the game (the game window, the 3DS screen window) through PrintWindow.
+#[cfg(windows)]
+pub fn grab_print_of(h: HWND) -> Option<Frame> {
     if h.is_null() {
         return None;
     }

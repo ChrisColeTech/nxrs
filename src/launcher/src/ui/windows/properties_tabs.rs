@@ -4,6 +4,7 @@
 use crate::constants::{words_library as l, words_settings as w};
 use crate::flows::App;
 use crate::flows::properties::PropertiesDraft;
+use crate::model::ini_text::DS_LAYOUTS;
 use crate::ui::widgets::field::{self, Browse};
 use crate::ui::widgets::page::{group, readout, row, rule};
 use crate::ui::widgets::rail::Icon;
@@ -115,6 +116,18 @@ pub fn runtime(ui: &mut Ui, app: &App, d: &mut PropertiesDraft) {
     row(ui, "Controller layout", LAYOUT_TIP, |ui| {
         select::select(ui, "Controller layout", &mut d.button_layout, &layouts);
     });
+    // 3DS titles: the screen layout (written into the game's INI on Apply)
+    if !d.ds_layout.is_empty() {
+        let screens: Vec<(&str, String)> = w::SCREENS
+            .iter()
+            .zip(DS_LAYOUTS)
+            .map(|(word, value)| (*word, value.to_string()))
+            .collect();
+        let screens = select::words(&screens);
+        row(ui, w::SCREENS_ROW, w::SCREENS_TIP, |ui| {
+            select::select(ui, w::SCREENS_ROW, &mut d.ds_layout, &screens);
+        });
+    }
     row(ui, "Graphics backend", "", |ui| readout(ui, w::VULKAN));
     let ini = d.game.ini_path();
     row(ui, "Settings file", w::RUNTIME_NOTE, |ui| {
