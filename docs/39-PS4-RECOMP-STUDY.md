@@ -411,6 +411,34 @@ one vertical slice, decoding through SPIR-V, for one real vertex/pixel shader pa
 and check it against the C++ oracle below. Then extrapolate per opcode and per pass. Until then, 3-4 waves is a guess
 [I].
 
+**The first slice**: the 4-instruction compute shader PS4Recomp already uses as its C-API smoke test
+(`P/3rdparty/gcn-recompiler/tools/c_smoke.c:10-13`):
+
+```text
+v_lshlrev_b32  v1, 2, v0                       ; VOP2: offset = thread id * 4
+buffer_store_dword v0, v1, s[0:3], 0 offen     ; MUBUF: buffer[offset] = thread id (V# in user SGPRs 0-3)
+s_endpgm                                       ; SOPP
+```
+
+- **Why this one:** no vertex fetch, no exports or interpolation, no textures, a single block. It still runs
+  through every layer:
+  - the decoder for three encodings (SOPP, VOP2, MUBUF);
+  - translation into IR;
+  - the arena IR core;
+  - SSA, constant propagation and resource discovery (the V# read from user data);
+  - a SPIR-V compute entry with one storage buffer.
+- **Done when:**
+  - it is `spirv-val` clean;
+  - it matches the C++ oracle's IR;
+  - dispatched on Vulkan over 64 threads, the buffer reads 0..63.
+
+**Slice 2**: a full-screen copy, the first thing a title draws (splash or flip blit). The vertex shader makes
+positions from the vertex id (`v_` ALU plus `exp pos0`). The pixel shader samples one texture (`image_sample`, a
+T# and S# from user data, `exp mrt0`). This adds exports, interpolation, image resources and the graphics
+entry points. Writing the pair by hand needs no game. Once W4 runs a title, its real first shaders replace them.
+
+Timing both slices gives the per-encoding and per-pass rates to scale by.
+
 **How to verify a port**: build the C++ extract once as an opt-in oracle, as the dynarmic oracle is
 (`src/oracle`). Feed both the same shader binaries and registers taken from the title, and compare their IR dumps
 and SPIR-V (structurally, or by running both through `spirv-val` and a render). Every pass then has a reference.
