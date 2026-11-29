@@ -16,8 +16,9 @@ there, with its source, status and owner wave. The Switch work is a separate ses
   `cd src/launcher; cargo build --release`.
 - **docs/32 is edited by two sessions in the same tree.** Before committing it, `git diff` the file and stage only
   your own hunks.
-- Leftover folders that Windows wouldn't delete (worktrees already removed from git; safe to delete by hand):
-  `RecompLauncherEngine-3DS-W5`, `-3DS-E2E`, `-3DS-MOON4` (and other removed worktrees that report "Permission denied").
+- Worktrees and branches were cleaned at handoff: only `main`, `gameplay-harness` (and MOON5's while it ran)
+  remain; the merged `ci-fix` remote branch is deleted. When `git worktree remove` reports "Permission denied", the
+  folder is left empty: `rmdir` it after checking it holds no junction.
 
 ## Where things stand
 
