@@ -26,10 +26,22 @@ pub mod image;
 pub mod natives;
 pub mod overrides;
 pub mod rom;
+pub mod switch32;
 #[cfg(test)]
 mod testfix;
 mod thumb;
 pub mod title;
+
+/// which ARM a program is for (A32-W1, AARCH32-PLAN §7): every 3DS path is `Ctr` and behaves exactly as before;
+/// what a 32-bit Switch program needs on top is behind `Switch32`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Target {
+    /// the 3DS's ARM11 (ARMv6K, ARM and Thumb)
+    #[default]
+    Ctr,
+    /// a 32-bit Switch program: ARMv8-A AArch32, A32 code from clang (NSMBU Deluxe)
+    Switch32,
+}
 
 /// the 3DS crypto crate the engine hook reads encrypted dumps through (the CLI loads key
 /// files with it too, so `nxrs-cli` needs no direct dependency)

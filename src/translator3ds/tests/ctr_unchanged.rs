@@ -123,3 +123,19 @@ fn three_ds_discovery_and_c_are_those_of_the_base_commit() {
     // pinned at 0b99de3 (before Target::Switch32); a 3DS change that moves this is the 3DS session's to re-pin
     assert_eq!(hash, "d79b3512d1a134c971b20dde011c126da9d9f24851d23897011daa70ebe38749");
 }
+
+/// the guard can see the flag: the first two fixtures are the patterns Switch32 reads differently
+#[test]
+fn the_switch32_patterns_in_the_fixtures_change_discovery_under_the_flag() {
+    for program in &fixtures()[..2] {
+        let (ctr, switch) = (
+            discover::analyze_for(program, translator3ds::Target::Ctr),
+            discover::analyze_for(program, translator3ds::Target::Switch32),
+        );
+        let shape = |a: &discover::Analysis| {
+            a.functions.iter().map(|(e, f)| (*e, f.instructions.clone(), f.labels.clone())).collect::<Vec<_>>()
+        };
+        assert_ne!(shape(&ctr), shape(&switch));
+        assert_eq!(shape(&ctr), shape(&discover::analyze(program)));
+    }
+}
