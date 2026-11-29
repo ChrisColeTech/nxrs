@@ -566,6 +566,8 @@ pub struct Host {
     pub gpu: std::sync::OnceLock<Arc<gpu3ds::Gpu>>,
     /// the DSP behind dsp::DSP (3DS-W5: the HLE audio firmware and its frame clock)
     pub dsp: Arc<crate::services::dsp::DspHost>,
+    /// 3DS-W5f: the GX thread's queue (`start_gx`); without it GX commands run on the caller
+    gx: Mutex<Option<std::sync::mpsc::Sender<crate::services::gsp::GxBatch>>>,
 }
 impl Host {
     pub fn new(data_dir: impl AsRef<Path>, script: Vec<InputStep>) -> Arc<Host> {
@@ -603,7 +605,54 @@ impl Host {
             romfs_image: Mutex::new(None),
             gpu: std::sync::OnceLock::new(),
             dsp: Arc::default(),
+            gx: Mutex::new(None),
         })
+    }
+
+    /// hands GX commands to the GX thread; gives them back when there is none
+    pub fn gx_send(&self, batch: crate::services::gsp::GxBatch) -> Result<(), crate::services::gsp::GxBatch> {
+        match self.gx.lock().unwrap().as_ref() {
+            Some(tx) => tx.send(batch).map_err(|e| e.0),
+            None => Err(batch),
+        }
+    }
+
+    /// 3DS-W5f (D4): the GX thread. GX commands run on it in order, beside the guest threads,
+    /// and each command's interrupts are pushed when it is done (`gsp::run_async`), as the GPU
+    /// runs beside the CPU on the hardware. `GSP3DS_GX_SYNC=1` keeps them on the calling guest
+    /// thread.
+    pub fn start_gx(self: &Arc<Self>) {
+        if std::env::var("GSP3DS_GX_SYNC").is_ok_and(|v| v == "1") {
+            self.say("gsp: GX commands run on the calling guest thread (GSP3DS_GX_SYNC=1)".into());
+            return;
+        }
+        let mut gx = self.gx.lock().unwrap();
+        if gx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<crate::services::gsp::GxBatch>();
+        let host = Arc::clone(self);
+        let spawned = std::thread::Builder::new().name("os3ds-gx".into()).spawn(move || loop {
+            let batch = rx.recv_timeout(std::time::Duration::from_millis(100));
+            if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = batch {
+                break;
+            }
+            let process = host.process.load(Ordering::Acquire);
+            if process == 0 {
+                continue;
+            }
+            // safe: the harness keeps the process alive until start() joins every thread
+            let process = unsafe { &*(process as *const Process3ds) };
+            if process.stopped() {
+                break;
+            }
+            if let Ok(batch) = batch {
+                crate::services::gsp::run_async(&host, process, &batch);
+            }
+        });
+        if spawned.is_ok() {
+            *gx = Some(tx);
+        }
     }
 
     pub fn say(&self, line: String) {
@@ -751,6 +800,7 @@ impl Host {
         if self.input_running.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.start_gx();
         let host = Arc::clone(self);
         std::thread::Builder::new()
             .name("os3ds-frame".into())
