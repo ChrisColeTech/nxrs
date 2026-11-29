@@ -1426,6 +1426,8 @@ impl Library {
         let words = fixed.as_ref().map_or(words, |(w, _)| &w[..]);
         let r = reflect(words)?;
         let (w, res, pool, c1) = remap(words, &r, json)?;
+        // (MEM5, diagnostic) the texture-pool IDs it reads marked in a bitmap (`poolreads`; NXGFX_POOL_READS=1)
+        let w = if pool { super::poolreads::module(&w).unwrap_or(w) } else { w };
         // a vertex shader's outputs written once at the end (`spvfix`; NXGFX_LATE_OUTPUTS=0: as translated)
         let w = if r.stage == 0
             && r.mesh == 0
