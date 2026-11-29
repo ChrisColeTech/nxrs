@@ -27,8 +27,8 @@ set aside. They are kept as the record, and this table says what holds now:
 | Owner's inputs | Senran Kagura `.pkg` (PS4 fake package [I]); GTA VI folder and `.pkg` (PS5) (§9) | — |
 
 Open: Q4 (data in place or copied), Q5 (gameplay title), Q6 (running reference tools), Q7 (Web disabled), Q8
-(naming), Q10 (why psxrs over AnyPS5, and the relink model), Q11 (embedding the PS4 fake-package keysets), and the
-gaps in §11.
+(naming), Q10 (why psxrs over AnyPS5, and the relink model), and the gaps in §11. Q11 is answered: the two PS4
+fake-package RSA keys are ported as source constants (§2.12).
 
 ## 1. Summary
 
@@ -568,7 +568,7 @@ The RSA-2048 private keys are constants in `Q/src/core/crypto/keys.h:7-304`.
   entitlement label) and the output layout are known. Delta patches and how an update overlays the base at run
   time are still open.
 - **The keys are a decision for the owner (Q11)**: the two RSA keys above. They are public constants of fake
-  packages, not console or retail keys, and rps5e and shadPS4 embed them. psxrs needs them to read the Senran Kagura package at all (P4).
+  packages, not console or retail keys, and rps5e and shadPS4 embed them. psxrs needs them to read the Senran Kagura package at all (P4). **Answered (Q11): ported as source constants.**
 - **No §0 decision moves.** The emulator half is an older shadPS4, so it changes no choice of reference for the
   CPU, libraries, GNM or shaders (AnyPS5, rps5e and current shadPS4 stay).
 - **Bugs to avoid, from its issues**: unbounded inode and dirent loops over a 64 KiB block (#40), Np decryption
@@ -1148,8 +1148,14 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
   licence), and should psxrs follow AnyPS5's relink-to-PE model (recommended) rather than a loader at run time?
 - **Q11.** Reading PS4 fake packages needs two public RSA-2048 keys: PkgDerivedKey3 (DK3) and FakeKeyset
   (EKPFS) (§2.12; `Q/src/core/crypto/keys.h`; a third, DebugRif, is not used for packages). They are fake-package constants, not console or retail keys, and rps5e and
-  shadPS4 embed them. Does psxrs embed them, or read them from a user-supplied file as nxrs does with
-  `prod.keys`?
+  shadPS4 embed them. **Answered (owner, 2026-11-29): psxrs ports the two keys as constants in its source, as
+  shadPS4 does.** No key file is shipped or read, and nothing is decrypted ahead of time to be stored.
+  - **Where**: the PS4 package module (`pkg4`, §2.10).
+  - **What**: the RSA-2048 components as `const` byte arrays: modulus, public and private exponent, primes,
+    CRT exponents, coefficient. DebugRif is left out because it is unused.
+  - **Decryption**: run when a package is opened.
+  - **Licence fact**: the values are numbers, but `keys.h` as a file is GPL-2.0-or-later shadPS4 code. Writing
+    the constants in our own Rust layout, rather than copying the file, follows the clean-implementation rule.
 - **Q8.** Naming: the crates as `*ps4` inside nxrs, and "PS4" in the launcher's words?
 
 ## 10. What was verified and what was inferred
@@ -1194,7 +1200,7 @@ code rarely issues raw syscalls beyond #67's census. No build of ours and no bui
 
 **Formats and data**
 - ~~The PS4 fake-package PFS decryption (P4) has no format study yet.~~ **Closed by §2.12** (shadPS4Plus: the
-  whole key and decryption chain). Still open: whether psxrs embeds the fake-package keysets (Q11).
+  whole key and decryption chain). The keys are ported as source constants (Q11, answered).
 - **PS4 and PS5 updates (patches) and DLC.** Narrowed by §2.12: PS4 classification (PATCH flags → update,
   `CATEGORY ac` → DLC by entitlement label) and the output layout are known. Still open: delta patches, how an
   update overlays the base at run time, and PS5 updates and DLC (pkg-to-anyps5 supports neither). The launcher's
