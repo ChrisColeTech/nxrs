@@ -25,6 +25,29 @@ unsafe fn csb<'a>(b: *const NVNsamplerBuilder) -> &'a samp_par {
     &(*(b as *const samp_builder_t)).p
 }
 
+/// (MEM4, nxnative's `tex_bytes_elsewhere`) A texture whose texels live only in its image: block-linear, not a buffer
+/// texture, in a pool the CPU cannot reach. Its storage's bytes are never its texels here, so its address does not
+/// make the pool reachable through raw global memory.
+fn texels_elsewhere(pool_flags: u32, tgt: i32, tex_flags_: u32) -> bool {
+    pool_flags & mem_flags::CPU_NO_ACCESS != 0
+        && tgt != target::BUFFER
+        && tex_flags_ & (tex_flags::LINEAR | tex_flags::LINEAR_RENDER_TARGET) == 0
+}
+
+#[cfg(test)]
+mod texels_elsewhere_tests {
+    /// MEM4: only a block-linear, non-buffer texture in CPU_NO_ACCESS storage keeps its address from the pool table.
+    #[test]
+    fn only_block_linear_gpu_only_textures_are_elsewhere() {
+        use super::{mem_flags, target, tex_flags};
+        assert!(super::texels_elsewhere(mem_flags::CPU_NO_ACCESS, target::T2D, 0));
+        assert!(!super::texels_elsewhere(mem_flags::CPU_UNCACHED, target::T2D, 0), "CPU-visible pool");
+        assert!(!super::texels_elsewhere(mem_flags::CPU_NO_ACCESS, target::BUFFER, 0), "buffer texture");
+        assert!(!super::texels_elsewhere(mem_flags::CPU_NO_ACCESS, target::T2D, tex_flags::LINEAR), "linear");
+        assert!(!super::texels_elsewhere(mem_flags::CPU_NO_ACCESS, target::T2D, tex_flags::LINEAR_RENDER_TARGET));
+    }
+}
+
 fn view_offset(d: &TexDesc, layer_size: u64, w: Option<&view_t>) -> isize {
     let Some(w) = w else { return 0 };
     let mut off = if w.bits & VW_LEVELS != 0 {
@@ -167,7 +190,19 @@ nvn_fns! {
     fn nvnTextureGetStorageSize(t: *const NVNtexture) -> i32 { ctx(t).l.size as i32 }
     fn nvnTextureGetMemoryPool(t: *const NVNtexture) -> *mut NVNmemoryPool { ctx(t).pool as *mut NVNmemoryPool }
     fn nvnTextureGetMemoryOffset(t: *const NVNtexture) -> isize { ctx(t).off as isize }
-    fn nvnTextureGetTextureAddress(t: *const NVNtexture) -> u64 { let o = ctx(t); if o.pool.is_null() { 0 } else { (*o.pool).mem as u64 + o.off as u64 } }
+    fn nvnTextureGetTextureAddress(t: *const NVNtexture) -> u64 {
+        let o = ctx(t);
+        if o.pool.is_null() {
+            return 0;
+        }
+        let a = (*o.pool).mem as u64 + o.off as u64;
+        // (MEM4) a GPU address given out, unless the texture's texels live only in its image (block-linear, not a
+        // buffer texture, in storage the CPU cannot reach): a pointer to its bytes finds nothing the GPU wrote there
+        if !texels_elsewhere((*o.pool).flags, o.d.target as i32, o.d.flags as u32) {
+            crate::vk::gmem::addressed(a, o.l.size.max(1));
+        }
+        a
+    }
     fn nvnTextureGetZCullStorageSize(t: *const NVNtexture) -> usize { layout::zcull_size(&ctx(t).d) as usize }
     /// Storage class: NVN's compression class of the texture's memory; every texture here is class 0 (none), as the
     /// host decides its own placement.

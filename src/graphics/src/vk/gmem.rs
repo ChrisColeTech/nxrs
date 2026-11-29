@@ -183,6 +183,63 @@ fn walk_skip_on() -> bool {
 /// Pools given a buffer only to be listed in the table (`bindings`).
 static BACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// (MEM4, nxnative's `mtl_pool_addressed`) Guest ranges the game was given a GPU address in: a pool's buffer address
+/// (`nvnMemoryPoolGetBufferAddress`, not a shader-code pool's own), a buffer made in a pool (`nvnBufferInitialize`), a
+/// texture's address (`nvnTextureGetTextureAddress`) unless its texels live only in its image. A pointer a shader loads
+/// from memory can only be one the game made from such an address, so a pool with none in it is never reached through
+/// the table: `bindings` gives a buffer only to pools that meet one. Every pool used to get one (OOT-FIX): Ocarina of
+/// Time's texture-only pools were mirrored in device memory for nothing (the textures upload from guest memory).
+/// Sorted, disjoint, merged when touching.
+static ADDRESSED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+pub static ADDRESSED_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `NXGFX_GMEM_ADDRESSED=0`: every pool is given a buffer for the table, as before MEM4.
+fn addressed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_GMEM_ADDRESSED").as_deref() != Ok("0"))
+}
+
+/// [lo, hi) added to the sorted, disjoint ranges `v` (merged with any it overlaps or touches); whether `v` changed.
+fn add_range(v: &mut Vec<(u64, u64)>, lo: u64, hi: u64) -> bool {
+    if hi <= lo {
+        return false;
+    }
+    let i = v.partition_point(|r| r.1 < lo);
+    if v.get(i).is_some_and(|r| r.0 <= lo && hi <= r.1) {
+        return false;
+    }
+    let mut j = i;
+    let (mut a, mut b) = (lo, hi);
+    while j < v.len() && v[j].0 <= hi {
+        a = a.min(v[j].0);
+        b = b.max(v[j].1);
+        j += 1;
+    }
+    v.splice(i..j, [(a, b)]);
+    true
+}
+
+/// Whether any of the ranges `v` meets [lo, hi).
+fn meets(v: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    let i = v.partition_point(|r| r.1 <= lo);
+    v.get(i).is_some_and(|r| r.0 < hi)
+}
+
+/// The game was given a GPU address in [a, a + n) (the NVN address getters above).
+pub fn addressed(a: u64, n: u64) {
+    if a == 0 {
+        return;
+    }
+    if add_range(&mut ADDRESSED.lock().unwrap(), a, a + n.max(1)) {
+        // the next table walks the pools again
+        super::mem::POOL_GEN.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn is_addressed(lo: u64, hi: u64) -> bool {
+    meets(&ADDRESSED.lock().unwrap(), lo, hi)
+}
+
 /// Pools (by identity) given their buffer only to be in the table and backed in granules: their granules are bound
 /// where the guest's memory is committed and where the CPU writes (`table_only`), not whole.
 static TABLE_ONLY: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
@@ -298,11 +355,35 @@ pub(crate) fn bindings(g: &Gpu, sub: &mut Sub) -> Option<Bindings> {
                         );
                     }
                 }
+                // (MEM4) only pools the game was given an address in (`ADDRESSED`): no pointer can reach the others
+                let (mut skipped, mut skipped_bytes) = (0u64, 0u64);
+                let addressed = |p: &super::mem::Pool| {
+                    !addressed_on() || p.flags & crate::nvn::types::mem_flags::PHYSICAL != 0 || is_addressed(p.base, p.base + p.size)
+                };
+                for p in m.by_base.values().filter(|p| {
+                    p.buf.is_none() && p.size != 0 && p.size <= max && p.placement != super::mem::Placement::CpuOnly
+                }) {
+                    if !addressed(p) {
+                        skipped += 1;
+                        skipped_bytes += p.size;
+                    }
+                }
+                if skipped != 0 {
+                    ADDRESSED_SKIPPED.store(skipped_bytes, Ordering::Relaxed);
+                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::vklog!(
+                            "raw global memory: {skipped} pools ({} MB) the game was given no address in stay out of the pool table (no pointer reaches them; NXGFX_GMEM_ADDRESSED=0 lists them)",
+                            skipped_bytes >> 20
+                        );
+                    }
+                }
                 for p in m.by_base.values_mut().filter(|p| {
                     p.buf.is_none()
                         && p.size != 0
                         && p.size <= max
                         && p.placement != super::mem::Placement::CpuOnly
+                        && addressed(p)
                 }) {
                     if budget == 0 {
                         // pools left for the next tables
@@ -1210,6 +1291,28 @@ pub mod probe {
             assert_eq!(record_index(0x1000, 0x1000, 0, 4), None);
             assert_eq!(record_index(0x1000, 0x1000, 64, 0), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod addressed_tests {
+    /// MEM4: addressed ranges merge when they overlap or touch, a range already covered changes nothing, and a pool
+    /// meets them only by overlap (a pool ending where a range starts does not).
+    #[test]
+    fn addressed_ranges_merge_and_pools_meet_them_by_overlap() {
+        let mut v = Vec::new();
+        assert!(super::add_range(&mut v, 0x2000, 0x3000));
+        assert!(super::add_range(&mut v, 0x8000, 0x9000));
+        assert!(!super::add_range(&mut v, 0x2400, 0x2800), "covered");
+        assert!(super::add_range(&mut v, 0x3000, 0x4000), "touching: merged");
+        assert_eq!(v, vec![(0x2000, 0x4000), (0x8000, 0x9000)]);
+        assert!(super::add_range(&mut v, 0x3800, 0x8800), "bridging both");
+        assert_eq!(v, vec![(0x2000, 0x9000)]);
+        assert!(!super::add_range(&mut v, 0x5000, 0x5000), "empty");
+        assert!(super::meets(&v, 0x8fff, 0xa000));
+        assert!(!super::meets(&v, 0x9000, 0xa000), "starts where the range ends");
+        assert!(!super::meets(&v, 0x1000, 0x2000), "ends where the range starts");
+        assert!(!super::meets(&[], 0, u64::MAX));
     }
 }
 
