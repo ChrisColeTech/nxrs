@@ -140,7 +140,17 @@ pub fn line() -> String {
         if let Some(g) = super::Gpu::try_get() {
             c.vk_reserved = g.alloc.lock().unwrap().generate_report().total_reserved_bytes;
         }
-        c.line(t0.elapsed().as_secs_f64() * 1e3)
+        let mut l = c.line(t0.elapsed().as_secs_f64() * 1e3);
+        if super::vmstacks::on() {
+            let by = win::by_stack(&c.other_all);
+            let parts: Vec<String> = by
+                .iter()
+                .take(16)
+                .map(|(o, n, b)| format!("{} MB x{n}: {o}", b >> 20))
+                .collect();
+            l.push_str(&format!("; other private by commit stack: {}", parts.join(" | ")));
+        }
+        l
     }
     #[cfg(not(windows))]
     {
@@ -155,6 +165,8 @@ pub struct Census {
     pub owners: Vec<(String, u64)>,
     /// the largest private allocations with no owner: (allocation base, committed bytes)
     pub other_top: Vec<(u64, u64)>,
+    /// every private allocation with no owner, largest first
+    pub other_all: Vec<(u64, u64)>,
     /// the allocations with no owner by committed size: (size class in MB, a power of two; count; bytes)
     pub other_sizes: Vec<(u64, u64, u64)>,
     /// the Vulkan allocator's blocks, all heaps (set by `line`; device-local blocks have no address here)
@@ -327,6 +339,32 @@ mod win {
         total
     }
 
+    /// The allocations `other` (base, bytes) grouped by the stack of the newest commit recorded inside each
+    /// (`vmstacks`): (owner, allocations, bytes), largest first; "(no stack)" for those with none.
+    pub fn by_stack(other: &[(u64, u64)]) -> Vec<(String, u64, u64)> {
+        let mut newest: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (base, _, frames) in super::super::vmstacks::entries() {
+            if let Some(m) = query(base) {
+                if m.State == MEM_COMMIT {
+                    newest.insert(m.AllocationBase as u64, frames);
+                }
+            }
+        }
+        let mut by: HashMap<String, (u64, u64)> = HashMap::new();
+        for &(al, b) in other {
+            let o = match newest.get(&al) {
+                Some(f) => super::super::vmstacks::owner_of(f, 4),
+                None => "(no stack)".to_string(),
+            };
+            let e = by.entry(o).or_default();
+            e.0 += 1;
+            e.1 += b;
+        }
+        let mut v: Vec<(String, u64, u64)> = by.into_iter().map(|(o, (n, b))| (o, n, b)).collect();
+        v.sort_by(|x, y| y.2.cmp(&x.2));
+        v
+    }
+
     pub fn take(guest: &[(&'static str, u64, u64)], blocks: &[usize]) -> Census {
         let t0 = std::time::Instant::now();
         let (heap_main, heap_other) = heap_bases();
@@ -406,6 +444,7 @@ mod win {
         }
         let other_sizes: Vec<(u64, u64, u64)> = classes.into_iter().rev().map(|(c, (n, b))| (c, n, b)).collect();
         other_top.sort_by(|x, y| y.1.cmp(&x.1));
+        let other_all = other_top.clone();
         other_top.truncate(6);
         owners.push(("vulkan host-visible blocks".into(), vkb));
         owners.push(("process heap".into(), hm));
@@ -416,6 +455,7 @@ mod win {
         Census {
             owners,
             other_top,
+            other_all,
             other_sizes,
             vk_reserved: 0,
             image,

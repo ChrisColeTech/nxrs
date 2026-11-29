@@ -54,6 +54,7 @@ pub mod upscale;
 pub mod upskip;
 pub mod uptrace;
 pub mod viewfast;
+pub mod vmstacks;
 pub mod wbdiff;
 pub mod xfb;
 
@@ -121,6 +122,8 @@ impl Gpu {
     }
 
     fn create() -> Result<Gpu, String> {
+        // (diagnostic, NXGFX_MEM_STACKS=1) before the device: the driver's own commits keep their stacks
+        vmstacks::install();
         let d = device::Device::new()?;
         let alloc = Allocator::new(&AllocatorCreateDesc {
             instance: d.instance.clone(),
