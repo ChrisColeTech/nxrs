@@ -131,7 +131,7 @@ pass), then waiting at lane joins (`par::run`) 2.08 ms.
 | `184902-hx-v1-walk` | H-02 + H-03 | 37.6 / 27.7 | 1,801 | 9.41 / 7.51 | 0.61 ms (present call 0.11 on the present thread) | not sampled |
 | `185417-hx-v1b-walk` | H-02 + H-03 | 38.0 / 27.0 | 1,825 | 10.36 / 7.59 | 0.50 ms | kyty 1 core, clang 2-3 cores at 60-160 s |
 | `185844-hx-diag-vf0-walk` (diagnostic) | `NXGFX_VIEW_FAST=0` | 39.9 / 27.0 | 1,314 | 9.74 / 8.67 | 0.65 ms | nxrs-build 2.5 cores at 200-220 s |
-| `190144-hx-diag-pt0-walk` (diagnostic) | `NXGFX_PRESENT_THREAD=0` | 43.8 / 29.9 | 1,022 | 10.27 / 8.10 | 0.56 ms | rustc up to 8 cores at 160-225 s |
+| `190312-hx-diag-pt0-walk` (diagnostic) | `NXGFX_PRESENT_THREAD=0` | 43.8 / 29.9 | 1,022 | 10.27 / 8.10 | 0.56 ms | rustc up to 8 cores at 160-225 s |
 | **`190807-hx-v1-saved`** (`--faults`) | H-02 + H-03 | **59.0 / 54.0** [80, 155] | 694 | frame 16.95 ms, replay 6.79, prep 5.84, GPU 8.40 | 0.09 ms present call on the present thread | kyty 1 core |
 
 All completed, 5/5 on route; every sheet read (title, Load list, load black, Link standing in his house, the walks, the
