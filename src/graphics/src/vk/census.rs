@@ -81,13 +81,14 @@ fn guest_ranges() -> Vec<(&'static str, u64, u64)> {
         return Vec::new();
     };
     let s = k.space;
+    // the regions inside aslr first: a byte goes to the first region holding it
     [
         ("modules", s.modules),
-        ("aslr", s.aslr),
         ("stack", s.stack),
         ("heap", s.heap),
         ("alias", s.alias),
         ("kernel", s.kernel),
+        ("aslr (other)", s.aslr),
     ]
     .iter()
     .map(|(n, r)| (*n, r.base, r.end()))
@@ -237,6 +238,44 @@ mod win {
         }
     }
 
+    /// Bytes of [lo, hi) in the guest's regions, each byte added to the first region of `guest` holding it.
+    pub(super) fn claim_guest(guest: &[(&'static str, u64, u64)], lo: u64, hi: u64, sums: &mut [u64]) -> u64 {
+        let mut claimed: Vec<(u64, u64)> = Vec::new();
+        let mut total = 0;
+        for (i, (_, glo, ghi)) in guest.iter().enumerate() {
+            let (s, e) = (lo.max(*glo), hi.min(*ghi));
+            if e <= s {
+                continue;
+            }
+            // [s, e) less what earlier regions took
+            let mut pieces = vec![(s, e)];
+            for &(cs, ce) in &claimed {
+                pieces = pieces
+                    .into_iter()
+                    .flat_map(|(ps, pe)| {
+                        let mut out = Vec::new();
+                        if cs >= pe || ce <= ps {
+                            out.push((ps, pe));
+                        } else {
+                            if ps < cs {
+                                out.push((ps, cs));
+                            }
+                            if ce < pe {
+                                out.push((ce, pe));
+                            }
+                        }
+                        out
+                    })
+                    .collect();
+            }
+            let n: u64 = pieces.iter().map(|p| p.1 - p.0).sum();
+            sums[i] += n;
+            total += n;
+            claimed.push((s, e));
+        }
+        total
+    }
+
     pub fn take(guest: &[(&'static str, u64, u64)], blocks: &[usize]) -> Census {
         let t0 = std::time::Instant::now();
         let (heap_main, heap_other) = heap_bases();
@@ -274,16 +313,10 @@ mod win {
                     if m.Protect & PAGE_GUARD != 0 {
                         guarded.insert(m.AllocationBase as u64);
                     }
-                    // the guest's regions are split exactly at their bounds (a region may hold several allocations)
-                    let mut left = size;
-                    for (i, (_, lo, hi)) in guest.iter().enumerate() {
-                        let s = base.max(*lo);
-                        let e = (base + size).min(*hi);
-                        if e > s {
-                            guest_sums[i] += e - s;
-                            left -= e - s;
-                        }
-                    }
+                    // the guest's regions are split exactly at their bounds (a region may hold several allocations);
+                    // they may nest (Horizon's aslr region holds the heap, alias and stack), so each byte goes to
+                    // the first region of `guest` holding it
+                    let left = size - claim_guest(guest, base, base + size, &mut guest_sums);
                     if left > 0 {
                         *by_alloc.entry(m.AllocationBase as u64).or_insert(0) += left;
                     }
@@ -339,6 +372,19 @@ mod tests {
     };
 
     const MB: u64 = 1 << 20;
+
+    /// Nested guest regions count each byte once, for the first region that holds it.
+    #[test]
+    fn nested_guest_regions_count_each_byte_once() {
+        let g = [("heap", 100, 200), ("alias", 300, 400), ("aslr (other)", 0, 1000)];
+        let mut s = [0u64; 3];
+        // a piece over the heap's end, the gap, and the alias
+        assert_eq!(super::win::claim_guest(&g, 150, 350, &mut s), 200);
+        assert_eq!(s, [50, 50, 100]);
+        // a piece partly outside every region
+        assert_eq!(super::win::claim_guest(&g, 900, 1100, &mut s), 100);
+        assert_eq!(s, [50, 50, 200]);
+    }
 
     /// Every owner is found where it is: a region given as the guest's, a block noted as Vulkan's, a large heap block,
     /// and a plain VirtualAlloc left as "other"; and the private regions found add up to the private bytes charged.
