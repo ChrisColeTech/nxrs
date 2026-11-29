@@ -74,6 +74,7 @@ hold the detail.
 | W12 | Anime Girls web FPS ~52 of 60 (game main thread ~3x slower as wasm) | seen (W8b–W8e) | open: re-measure after W10e's mimalloc | queued |
 | W13 | Native/Web dialog says "runs in Chrome" | owner ("in chrome isn't important") | open | queued (small web fixes) |
 | W14 | The browser's data cache empties on every rebuild (data.json version churn) | seen | open | queued (small web fixes) |
+| W17 | Graphics test `vk::counters::tests::idle_time_between_a_frames_submissions_is_left_out` failed once in a full run (expects idle in a 1 ms window after a 7 ms spin), passed 3/3 alone | seen (once, busy machine) | open: flaky timing test | - |
 | W15 | Launcher test `input::touch_tests::touch_press_latch_and_release` failed once, passed 5/5 on rerun | seen (once) | open: flaky | queued (small web fixes) |
 | W16 | Pad bridge: Bluetooth DualSense not supported (USB Sony only) | seen | open | not started |
 
@@ -90,7 +91,7 @@ hold the detail.
 | D7 | Sonic: Green Hill loading card washes to ~85% white | seen (W5b run41) | fixed, not verified: not reproduced since W5c; likely the transfer overrun of D2 | 3DS-W5c |
 | D8 | Sonic: near ground looks thin in some shots | seen (W5c sheets) | fixed: the same culling fault as D3; the near grass draws (`175630`) | 3DS-W5d merged |
 | D9 | Sonic library entry titled from the file ("Sonic Generations (USA) Decrypted"), no art | seen (launcher capture) | open: CIAFIX titles/art new entries; this one corrects on its next rebuild or re-add | 3DS-CIAFIX |
-| D10 | Split top/bottom screens into separate windows (owner asked for a hotkey) | owner | designed (F9, `ds_layout`, popup on the web); not built | 3DS-SPLIT merged; W6b, W7b |
+| D10 | Split top/bottom screens into separate windows (owner asked for a hotkey) | owner | native built, not verified by owner: F9 / Shift+F9 cycle stacked → side → top → bottom → split, F1 "Screens", ctl `layout`, launcher Properties "Screens" row (3DS only); split = owned bottom-screen window (touch, held keys across windows, own F11, placement kept, close re-merges). Lead read the split and side captures (`3DS-W6b` evidence). Not shown: two monitors (one here), Linux (not compiled), a real F9 keypress. Owner tries: F9 in Sonic 3DS. Web: W7b | 3DS-SPLIT, 3DS-W6b merged; W7b |
 | D11 | 3DS exe creates an idle Switch Vulkan device on `NXGFX_GPU` | seen (3DS-RUN) | fixed: front3ds sets `nxfront::NO_SWITCH_GRAPHICS` (no Switch path sets it; Switch lib tests green) | 3DS-W5d merged |
 | D12 | Moon: boot loops in a string formatter on an unmapped pointer (C-26) | seen (`build/play/20261128-163355-moon3ds`) | fixed: the Thumb interpreter swapped register fields in ALU and immediate load/store (putc stored at the character's value); 88/88 steps, 0 interpreted blocks, 0 guest faults (`20261128-184504-moon3ds`); golden tests | 3DS-MOON2 merged |
 | D13 | Hinted function starts stay interpreted after a hints rebuild (C-21; Moon and Sonic) | seen | fixed: starts keep the Thumb bit; a hint inside a gap-scan junk function starts its own function | 3DS-MOON2 merged |
