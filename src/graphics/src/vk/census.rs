@@ -68,11 +68,47 @@ pub fn start() {
         }
         let _ = std::thread::Builder::new()
             .name("vk mem census".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(secs));
-                crate::vklog!("{}", line());
+            .spawn(move || {
+                #[cfg(windows)]
+                if let Some(l) = probe_device_local() {
+                    crate::vklog!("{l}");
+                }
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    crate::vklog!("{}", line());
+                }
             });
     });
+}
+
+/// Whether device-local memory is charged to this process's private bytes on this driver, measured once: 256 MB of a
+/// device-local, not host-visible type allocated and freed, the private bytes and the census's private regions read
+/// around it.
+#[cfg(windows)]
+fn probe_device_local() -> Option<String> {
+    use ash::vk;
+    let g = super::Gpu::try_get()?;
+    let mp = &g.d.mem_props;
+    let ty = (0..mp.memory_type_count).find(|&i| {
+        let f = mp.memory_types[i as usize].property_flags;
+        f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) && !f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+    })?;
+    const N: u64 = 256 << 20;
+    let before = win::take(&[], &[]);
+    let ai = vk::MemoryAllocateInfo::default().allocation_size(N).memory_type_index(ty);
+    let m = unsafe { g.dev().allocate_memory(&ai, None) }.ok()?;
+    let after = win::take(&[], &[]);
+    unsafe { g.dev().free_memory(m, None) };
+    let freed = win::take(&[], &[]);
+    let d = |a: u64, b: u64| (a as i64 - b as i64) >> 20;
+    Some(format!(
+        "memory census probe: a {} MB device-local allocation (type {ty}) moved private bytes by {} MB and private regions by {} MB; freed, by {} / {} MB",
+        N >> 20,
+        d(after.charged, before.charged),
+        d(after.private_found(), before.private_found()),
+        d(freed.charged, after.charged),
+        d(freed.private_found(), after.private_found()),
+    ))
 }
 
 /// The guest window's regions (empty before the process starts, and in tests).
@@ -100,7 +136,10 @@ pub fn line() -> String {
     #[cfg(windows)]
     {
         let t0 = std::time::Instant::now();
-        let c = win::take(&guest_ranges(), &block_bases());
+        let mut c = win::take(&guest_ranges(), &block_bases());
+        if let Some(g) = super::Gpu::try_get() {
+            c.vk_reserved = g.alloc.lock().unwrap().generate_report().total_reserved_bytes;
+        }
         c.line(t0.elapsed().as_secs_f64() * 1e3)
     }
     #[cfg(not(windows))]
@@ -116,6 +155,10 @@ pub struct Census {
     pub owners: Vec<(String, u64)>,
     /// the largest private allocations with no owner: (allocation base, committed bytes)
     pub other_top: Vec<(u64, u64)>,
+    /// the allocations with no owner by committed size: (size class in MB, a power of two; count; bytes)
+    pub other_sizes: Vec<(u64, u64, u64)>,
+    /// the Vulkan allocator's blocks, all heaps (set by `line`; device-local blocks have no address here)
+    pub vk_reserved: u64,
     pub image: u64,
     pub mapped: u64,
     /// the process's private bytes (its commit charge)
@@ -146,13 +189,21 @@ impl Census {
             .map(|(a, b)| format!("{a:#x} {}", mb(*b)))
             .collect();
         let found = self.private_found();
+        let sizes: Vec<String> = self
+            .other_sizes
+            .iter()
+            .map(|(c, n, b)| format!("{c}+ MB x{n} = {}", mb(*b)))
+            .collect();
         format!(
-            "memory census (MB): private regions {} of {} charged ({} charged with no region here); by owner: {}; largest other: {}; not private: images {}, mapped views {}; {:.1} ms ({:.1} heap walk)",
+            "memory census (MB): private regions {} of {} charged ({} charged with no region here); by owner: {}; largest other: {}; other by size: {}; the Vulkan allocator's blocks {} ({} of them device-local, not mapped here); not private: images {}, mapped views {}; {:.1} ms ({:.1} heap walk)",
             mb(found),
             mb(self.charged),
             (self.charged as i64 - found as i64) >> 20,
             owners.join(", "),
             top.join(", "),
+            sizes.join(", "),
+            mb(self.vk_reserved),
+            mb(self.vk_reserved.saturating_sub(self.owner("vulkan host-visible blocks"))),
             mb(self.image),
             mb(self.mapped),
             ms,
@@ -346,6 +397,14 @@ mod win {
                 other_top.push((al, b));
             }
         }
+        let mut classes: std::collections::BTreeMap<u64, (u64, u64)> = Default::default();
+        for &(_, b) in &other_top {
+            let mb = (b >> 20).max(1);
+            let e = classes.entry(1 << (63 - mb.leading_zeros())).or_default();
+            e.0 += 1;
+            e.1 += b;
+        }
+        let other_sizes: Vec<(u64, u64, u64)> = classes.into_iter().rev().map(|(c, (n, b))| (c, n, b)).collect();
         other_top.sort_by(|x, y| y.1.cmp(&x.1));
         other_top.truncate(6);
         owners.push(("vulkan host-visible blocks".into(), vkb));
@@ -357,6 +416,8 @@ mod win {
         Census {
             owners,
             other_top,
+            other_sizes,
+            vk_reserved: 0,
             image,
             mapped,
             charged: charged(),
