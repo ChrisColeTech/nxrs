@@ -486,6 +486,46 @@ fn display_transfer_detiles_and_converts() {
     assert_eq!(&copied[16..], &[2; 16]);
 }
 
+/// the crop flag (Pokémon Moon: a 256-wide target into a 240-wide screen) reads input lines of
+/// the input width and keeps the first output-width pixels of each; with a flip the output
+/// lands shifted by (in - out) x (out height - 1) pixels (Azahar `SwBlitter::DisplayTransfer`)
+#[test]
+fn a_cropping_transfer_strides_by_the_input_width() {
+    let guest = Flat::new(BASE, 0x1_0000);
+    // tiled RGBA8 16x16 input: every texel's red = its x, green = its y
+    let (in_w, in_h, out_w) = (16u32, 16u32, 8u32);
+    for y in 0..in_h {
+        for x in 0..in_w {
+            let morton = (0..3).fold(0, |m, b| m | ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1));
+            let index = (y & !7) * in_w + (x & !7) * 8 + morton;
+            guest.write(BASE + index * 4, &[0xFF, 0, y as u8, x as u8]);
+        }
+    }
+    let t = |flags: u32, output: u32| transfer::DisplayTransfer {
+        input: BASE,
+        output,
+        input_dims: in_w | (in_h << 16),
+        output_dims: out_w | (in_h << 16),
+        flags,
+    };
+    // crop, RGBA8 -> RGBA8, tiled -> linear
+    transfer::display_transfer(&guest, &t(4, BASE + 0x2000));
+    for (x, y) in [(0, 0), (7, 0), (3, 9), (7, 15)] {
+        let mut px = [0u8; 4];
+        guest.read(BASE + 0x2000 + (y * out_w + x) * 4, &mut px);
+        assert_eq!((px[3], px[2]), (x as u8, y as u8), "output ({x}, {y}) is input ({x}, {y})");
+    }
+    // crop + flip: the skew of (16 - 8) x 15 pixels, rows flipped
+    let flipped = t(5, BASE + 0x4000);
+    assert_eq!(flipped.output_address(), BASE + 0x4000 + 8 * 15 * 4);
+    assert_eq!(t(4, BASE).output_address(), BASE, "crop alone keeps the address");
+    assert_eq!(t(1, BASE).output_address(), BASE, "flip alone keeps the address");
+    transfer::display_transfer(&guest, &flipped);
+    let mut px = [0u8; 4];
+    guest.read(flipped.output_address() + (15 * out_w + 2) * 4, &mut px);
+    assert_eq!((px[3], px[2]), (2, 0), "the last output row is input row 0");
+}
+
 #[test]
 fn a_downscaling_transfer_writes_only_the_scaled_size() {
     // 16x16 RGBA8 tiled -> 2x2 downscale, the output size register 16x16 (the pre-scale size):

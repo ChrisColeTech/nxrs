@@ -56,7 +56,23 @@ impl DisplayTransfer {
             2 => (2, 2),
             _ => (1, 1),
         };
-        (self.output, self.output.saturating_add((w / sx) * (h / sy) * lcd_bpp(self.output_format())))
+        let start = self.output_address();
+        (start, start.saturating_add((w / sx) * (h / sy) * lcd_bpp(self.output_format())))
+    }
+
+    /// where the output's first byte lands. The crop flag never changes how the input is read
+    /// (every line is `input width` long; the output takes its first `output width` pixels), but
+    /// with a vertical flip the hardware shifts the output by (input width - output width) x
+    /// (output height - 1) pixels, which titles rely on (Azahar `SwBlitter::DisplayTransfer`)
+    pub fn output_address(&self) -> u32 {
+        let (in_w, _) = dims(self.input_dims);
+        let (out_w, out_h) = dims(self.output_dims);
+        if self.flip() && self.crop() {
+            let skew = in_w.saturating_sub(out_w) * out_h.saturating_sub(1) * lcd_bpp(self.output_format());
+            self.output.wrapping_add(skew)
+        } else {
+            self.output
+        }
     }
 }
 
@@ -123,12 +139,12 @@ pub fn display_transfer(guest: &dyn Guest, t: &DisplayTransfer) -> String {
         3 => by_output!(3),
         _ => by_output!(4),
     }
-    guest.write(t.output, &output);
+    guest.write(t.output_address(), &output);
     format!(
         "display transfer {:#x} {in_w}x{in_h} fmt {} -> {:#x} {out_w}x{out_h} fmt {} (flags {:#x})",
         t.input,
         t.input_format(),
-        t.output,
+        t.output_address(),
         t.output_format(),
         t.flags
     )
@@ -150,8 +166,10 @@ fn pixels<const I: u32, const O: u32>(s: &Shape, input: &[u8], output: &mut [u8]
     let t = s.t;
     let (in_bpp, out_bpp) = (lcd_bpp(I) as usize, lcd_bpp(O) as usize);
     let (out_w, out_h, scale_x, scale_y) = (s.out_w, s.out_h, s.scale_x, s.scale_y);
-    // the visible output: the crop flag uses the output width as the input line length
-    let line = if t.crop() { out_w * scale_x } else { s.in_w };
+    // every input line is the input width long, crop or not (Azahar `SwBlitter::DisplayTransfer`:
+    // the tiled stride is `input_width`); 3DS-MOON3: reading `output width` lines sheared
+    // Pokémon Moon's 256-wide targets into 240-wide screens
+    let line = s.in_w;
     let tiled_in = !t.input_linear() && !t.dont_swizzle();
     let tiled_out = t.input_linear() && !t.dont_swizzle();
     let flip = t.flip();

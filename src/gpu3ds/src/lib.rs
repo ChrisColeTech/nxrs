@@ -389,6 +389,8 @@ struct Inner {
     profile: Profile,
     /// the profile the last `profile_since_last` line started from
     profile_said: Profile,
+    /// display transfer shapes already noted (input dims, output dims, flags, output address)
+    transfer_shapes: std::collections::HashSet<(u32, u32, u32, u32)>,
 }
 
 pub struct Gpu {
@@ -465,6 +467,7 @@ impl Gpu {
             copies: 0,
             profile: Profile::default(),
             profile_said: Profile::default(),
+            transfer_shapes: Default::default(),
         };
         if let Some(gap) = gap {
             inner.gap(gap);
@@ -542,6 +545,22 @@ impl Gpu {
         let mut inner = self.inner.lock().unwrap();
         let began = std::time::Instant::now();
         let ((is, ie), (os, oe)) = (t.input_range(), t.output_range());
+        // 3DS-MOON3: each new transfer shape (sizes, flags, the output address) is noted once
+        if inner.transfer_shapes.insert((t.input_dims, t.output_dims, t.flags, t.output)) {
+            let line = format!(
+                "display transfer shape: {:#x} {}x{} fmt {} -> {:#x} {}x{} fmt {} (flags {:#x})",
+                t.input,
+                t.input_dims & 0xFFFF,
+                t.input_dims >> 16,
+                t.input_format(),
+                t.output,
+                t.output_dims & 0xFFFF,
+                t.output_dims >> 16,
+                t.output_format(),
+                t.flags
+            );
+            inner.note(line);
+        }
         // 3DS-W5e: a transfer out of a resident target runs on the GPU (no read-back, no CPU loop)
         if inner.vk.as_mut().is_some_and(|vk| vk.display_transfer_on_gpu(guest, t)) {
             inner.transfers += 1;

@@ -662,7 +662,7 @@ impl Vk {
         self.sync_read(guest, os, oe, WHY_WRITE);
         match unsafe { self.copy_on_gpu(key, &params) } {
             Ok(bytes) => {
-                guest.write(t.output, &bytes);
+                guest.write(t.output_address(), &bytes);
                 self.table.written(os, oe);
                 self.profile.gpu_transfers += 1;
                 true
