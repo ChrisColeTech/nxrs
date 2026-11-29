@@ -274,8 +274,9 @@ const PROGRAMS: &[u32] = &[
     // 0x3C vld1.32 {d0, d1}, [r0]!; vld2.16 {d2, d3}, [r1]; vld1.32 {d4[1]}, [r2]; vld1.8 {d5[]}, [r2];
     //      vst1.64 {d0, d1}, [r3]; vst2.16 {d2, d3}, [r4]!; bx lr
     0xF4200A8D, 0xF421284F, 0xF4A2488F, 0xF4A25C0F, 0xF4030ACF, 0xF404284D, BX_LR,
-    // 0x58 vadd.f32 d0, d1, d2; vmul.f32 d3, d4, d5; vrsqrte.f32 d6, d7; vrecpe.f32 d8, d9; bx lr
-    0xF2010D02, 0xF3043D15, 0xF3BB6587, 0xF3BB8509, BX_LR,
+    // 0x58 vadd.f32 d0, d1, d2; vmul.f32 d3, d4, d5; vrsqrte.f32 d6, d7; vrecpe.f32 d8, d9;
+    //      vrsqrts.f32 d10, d11, d12; bx lr
+    0xF2010D02, 0xF3043D15, 0xF3BB6587, 0xF3BB8509, 0xF22BAF1C, BX_LR,
 ];
 
 const ENTRIES: &[u32] = &[0x00, 0x18, 0x3C, 0x58];
@@ -420,7 +421,10 @@ int main(void) {
     set_d(1, 0x3F80000000000001ull); set_d(2, 0x3380000000000000ull);
     set_d(4, 0x400000007F800000ull); set_d(5, 0x4040000000000000ull);
     set_d(7, 0x408000003F800000ull); set_d(9, 0x0000000040000000ull);
+    set_d(11, 0x3F800000DF800000ull); set_d(12, 0x3F8000005F800000ull);
     run(f_00100058, 0x00100058u);
+    /* (3 + 2^128) / 2 = 2^127: 3 - x*y overflows a float, its half doesn't (the oracle found inf); (3 - 1) / 2 */
+    check("vrsqrts.f32 near overflow", d_of(10), 0x3F8000007F000000ull);
     /* a denormal flushed (+0); 1 + 2^-24 rounds to nearest (even), not up */
     check("vadd.f32", d_of(0), 0x3F80000000000000ull);
     /* inf * 0 is the default NaN; 2 * 3 */

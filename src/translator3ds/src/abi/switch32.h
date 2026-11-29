@@ -639,7 +639,8 @@ static ALWAYS_INLINE uint32_t s32n_f32(int op, uint32_t a, uint32_t b, uint32_t 
     default: /* S32N_FRSQRTS */
         if (nan) return 0x7FC00000u;
         if ((isinf(x) && y == 0.0f) || (x == 0.0f && isinf(y))) return 0x3FC00000u;
-        return s32n_fout(fmaf(-x, y, 3.0f) * 0.5f);
+        /* (3 - x*y) / 2 in double: as floats 3 - x*y can overflow where its half doesn't (the oracle found it) */
+        return s32n_fout((float)(fma(-(double)x, (double)y, 3.0) * 0.5));
     }
 }
 
