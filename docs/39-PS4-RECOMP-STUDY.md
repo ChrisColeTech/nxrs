@@ -182,8 +182,15 @@ No FPS table exists. The FPS above come from issues [V]. `docs/render-performanc
   - **shadPS4's shader recompiler**, which is C++ with a C API (PS4Recomp's `3rdparty/gcn-recompiler`); and
   - **PS4Recomp's C runtime files** (the HLE modules), less so, since they are written around its macOS bridge.
 
-  The licence only matters for those two, or for a line-by-line port. A close translation of GPL code into another
-  language is generally still a derivative work. Writing our own Rust after reading theirs is not affected.
+  The licence only matters for those two. There is one other case, a line-by-line port. Copyright covers the code
+  someone wrote, not the facts it contains.
+  - **Facts, free to use:** what a PS4 function must do and return, struct layouts, register offsets, packet
+    formats, constants, the order things must happen in.
+  - **A line-by-line port:** their functions, structure and order rewritten in Rust syntax, like translating a
+    book. This keeps their expression and is generally still covered.
+  - **Writing our own:** learn the facts from their code, then write Rust shaped by our crates. This is not
+    covered.
+  - **Working rule:** read theirs to learn what the PS4 does; don't transcribe a file function by function.
 - **What using their code would require** (GPL-2 terms; not legal advice): any binary we distribute that contains it
   (a game's `<name>_code.dll` statically links the engine library, so that DLL and the engine library) must be
   offered with its complete corresponding source under GPL-2 terms, with the licence text and notices kept. MIT code
