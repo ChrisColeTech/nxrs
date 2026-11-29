@@ -139,6 +139,18 @@ fn plan_report(dir: &Path) -> Result<String, String> {
     for u in &b.unimpl {
         out.push_str(&format!("  {u}\n"));
     }
+    let members: Vec<String> = b
+        .binds
+        .iter()
+        .filter_map(|x| {
+            let q = nxos::mangle::parse(&x.name32).ok()?.name;
+            hle32::is_member(&x.name32, &q).then_some(q)
+        })
+        .collect();
+    out.push_str(&format!("\nmember functions (an implicit this in r0): {}\n", members.len()));
+    for m in &members {
+        out.push_str(&format!("  {m}\n"));
+    }
     let mut names: Vec<&str> = b.binds.iter().map(|x| x.name32.as_str()).collect();
     names.sort_unstable();
     out.push_str(&format!("\nbound names: {}\n", names.len()));

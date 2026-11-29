@@ -430,6 +430,8 @@ impl Thread32 {
 
     fn stop_with(&mut self, why: String) {
         if self.stop.is_none() {
+            // in the run's log too (the trace keeps only its first lines)
+            eprintln!("[a32] [RED] thread {:#x} stops: {why}", self.handle);
             note(&format!("[t{:x}] STOP {why}", self.handle));
             trace().stops.push(format!("thread {:#x}: {why}", self.handle));
             self.stop = Some(why);
@@ -496,6 +498,10 @@ impl Thread32 {
                 self.host_call(p, h);
                 continue;
             }
+            if let Some(at) = host64_at(pc) {
+                self.host64(at);
+                continue;
+            }
             let Some(code) = lookup(p, pc) else {
                 let lr = ctx.r[14];
                 self.stop_with(format!("no code at {} (lr {})", named(pc), named(lr)));
@@ -543,6 +549,67 @@ impl Thread32 {
         if self.stop.is_some() || self.exited {
             return;
         }
+        self.s.ctx.r[14] = lr;
+        return_to_lr(&mut self.s.ctx);
+    }
+}
+
+/// The os layer's map from a 32-bit token to the host value it stands for (`hle32::untoken`).
+static TOKEN_HOST: OnceLock<fn(u32) -> Option<u64>> = OnceLock::new();
+
+/// Sets the token map: a token that stands for a 64-bit host function's address (`hostfn`) is entered as that
+/// function (a thread entry or callback the os layer handed the guest: audren's render thread).
+pub fn set_token_resolver(f: fn(u32) -> Option<u64>) {
+    let _ = TOKEN_HOST.set(f);
+}
+
+/// The 64-bit host function a token at `pc` stands for.
+fn host64_at(pc: u32) -> Option<u64> {
+    if pc < TOKENS {
+        return None;
+    }
+    TOKEN_HOST.get().and_then(|f| f(pc)).filter(|&a| crate::hostfn::lookup(a).is_some())
+}
+
+impl Thread32 {
+    /// Runs the 64-bit host function at `at` where the guest entered its token: r0-r3 and four stack words as
+    /// x0-x7, x0 back as r0:r1, then returns to lr (as `host_call`).
+    fn host64(&mut self, at: u64) {
+        let Some(f) = crate::hostfn::lookup(at) else { return };
+        let (lr, sp) = (self.s.ctx.r[14], self.s.ctx.r[13]);
+        let r = self.s.ctx.r;
+        // SAFETY: this thread's own kernel state; the stack words only when mapped
+        let c = unsafe { &mut *self.cpu };
+        let saved = (c.x, c.pc);
+        for i in 0..8 {
+            c.x[i] = if i < 4 {
+                r[i] as u64
+            } else if mapped(sp + 4 * (i as u32 - 4), 4, false) {
+                // SAFETY: a mapped identity page
+                unsafe { ((sp + 4 * (i as u32 - 4)) as u64 as *const u32).read_unaligned() as u64 }
+            } else {
+                0
+            };
+        }
+        c.x[30] = lr as u64;
+        c.pc = at;
+        let name = crate::hostfn::name_of(at).unwrap_or_default();
+        let sc = crate::kernel::sched();
+        let cp = c as *mut Cpu;
+        crate::boundary::guard(&name, || {
+            sc.host_enter();
+            // SAFETY: a host function on its thread's own state
+            unsafe { f(cp) };
+            sc.host_leave();
+        });
+        let x0 = c.x[0];
+        c.x = saved.0;
+        c.pc = saved.1;
+        if self.stop.is_some() || self.exited {
+            return;
+        }
+        self.s.ctx.r[0] = x0 as u32;
+        self.s.ctx.r[1] = (x0 >> 32) as u32;
         self.s.ctx.r[14] = lr;
         return_to_lr(&mut self.s.ctx);
     }
@@ -643,6 +710,9 @@ pub fn run_thread(cpu: &mut Cpu, entry: u64, main: bool) {
         Ended::Stopped(why) => format!("stopped: {why}"),
     };
     note(&format!("[t{:x}] thread ends: {why}", t.handle));
+    if !matches!(ended, Ended::Exited) {
+        eprintln!("[a32] thread {:#x} ends: {why}", t.handle);
+    }
     CURRENT.set(core::ptr::null_mut());
     if main {
         finish(why);

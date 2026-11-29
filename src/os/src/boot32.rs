@@ -314,6 +314,7 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
         writable.push((m.base as u64 + m.image.data.0, m.size as u64 - m.image.data.0));
     }
     run::set_trace_file(&l.trace).map_err(|e| format!("{}: {e}", l.trace.display()))?;
+    run::set_token_resolver(hle32::untoken);
     let missed = run::install(code, &readable, &writable, boot, hosts);
     if !missed.is_empty() {
         crate::log!("a32: takeovers with no generated function at their address: {}", missed.join(" "));

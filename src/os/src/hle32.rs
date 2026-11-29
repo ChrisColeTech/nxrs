@@ -39,6 +39,9 @@ pub enum Class {
     Dword,
     /// An aggregate of `words` words (8-aligned when `align8`): may split between r3 and the stack.
     Agg { words: u8, align8: bool },
+    /// A handle of `words` pointers (4 bytes each here, 8 there): laid out as a 4-aligned aggregate, each word its
+    /// own 64-bit word there (AudioRendererHandle {impl, context}).
+    Ptrs { words: u8 },
     Float,
     Double,
 }
@@ -48,7 +51,8 @@ pub enum Class {
 const STRUCTS: &[(&str, u32, u32, bool)] = &[
     ("nn::fs::FileHandle", 4, 8, true),
     ("nn::fs::DirectoryHandle", 4, 8, true),
-    ("nn::audio::AudioRendererHandle", 4, 8, true),
+    // two pointers (the 64-bit audren reads 16 bytes; the 32-bit SDK writes 8: A32-W8)
+    ("nn::audio::AudioRendererHandle", 8, 16, true),
     ("nn::ncm::SystemDataId", 8, 8, false),
     ("nn::ncm::ApplicationId", 8, 8, false),
     ("nn::ncm::ProgramId", 8, 8, false),
@@ -99,6 +103,7 @@ pub fn class(t: &Ty) -> Result<Class, String> {
         },
         Ty::Named(n) => match known(n) {
             Some((4, _, _)) | None => Class::Word { signed: false },
+            Some((s32, s64, true)) if s64 == 2 * s32 => Class::Ptrs { words: (s32 / 4) as u8 },
             Some((8, _, _)) if n != "nn::settings::LanguageCode" => Class::Dword,
             Some((size, _, _)) => Class::Agg { words: (size / 4) as u8, align8: size >= 16 },
         },
@@ -130,7 +135,8 @@ pub fn layout32(classes: &[Class], hidden: bool) -> Vec<Vec<Src>> {
         v
     }
     for c in classes {
-        let w = match *c {
+        let c = *c;
+        let w = match c {
             Class::Word { .. } => {
                 if ncrn < 4 {
                     ncrn += 1;
@@ -149,7 +155,8 @@ pub fn layout32(classes: &[Class], hidden: bool) -> Vec<Vec<Src>> {
                     stack(2, 8, &mut nsaa)
                 }
             }
-            Class::Agg { words, align8 } => {
+            Class::Agg { words, .. } | Class::Ptrs { words } => {
+                let align8 = matches!(c, Class::Agg { align8: true, .. });
                 if align8 {
                     ncrn += ncrn & 1;
                 }
@@ -213,6 +220,7 @@ pub fn layout64(classes: &[Class]) -> Vec<Place> {
         .map(|c| {
             let regs = match c {
                 Class::Agg { words, .. } if *words > 2 => 2,
+                Class::Ptrs { words } => *words,
                 _ => 1,
             };
             match c {
@@ -376,6 +384,51 @@ pub trait Guest32 {
     }
 }
 
+/// Static member functions among the names taken over (no `this`): names or, ending in `::` or a prefix of a name,
+/// whole classes of them (the clocks are static, `std::chrono` style).
+const STATIC_MEMBERS: &[&str] = &[
+    "nn::settings::LanguageCode::Make",
+    "nn::time::StandardUserSystemClock::",
+    "nn::time::StandardSteadyClock::",
+    "nn::time::StandardNetworkSystemClock::",
+    "nn::time::AdjustableUserSystemClock::",
+    "nn::time::AdjustableNetworkSystemClock::",
+    "nn::time::ClockSnapshot::CreateWith",
+    "nn::ssl::BuiltInManager::",
+];
+
+/// Whether a mangled function is a non-static member (A32-W8): a const or volatile member (`_ZNK`, `_ZNV`), a
+/// constructor or destructor, or a function nested in a class, which the SDK names in CamelCase while its namespaces
+/// are lower case (`nn::audio::server::AudioRenderSystem::Update`, not `nn::fs::MountRom`). The mangled name has no
+/// mark for a member that is neither, so the SDK's naming decides; its static members are listed.
+pub fn is_member(mangled: &str, qualified: &str) -> bool {
+    if mangled.starts_with("_ZNK") || mangled.starts_with("_ZNV") {
+        return true;
+    }
+    if !mangled.starts_with("_ZN") || STATIC_MEMBERS.iter().any(|s| qualified.starts_with(s)) {
+        return false;
+    }
+    // the scope: everything before the last `::` outside template arguments
+    let (mut depth, mut cut) = (0i32, None);
+    let b = qualified.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            b'<' => depth += 1,
+            b'>' => depth -= 1,
+            b':' if depth == 0 && b.get(i + 1) == Some(&b':') => cut = Some(i),
+            _ => {}
+        }
+    }
+    let Some(cut) = cut else { return false };
+    let last = &qualified[cut + 2..];
+    if last.starts_with("{ctor}") || last.starts_with("{dtor}") {
+        return true;
+    }
+    qualified[..cut]
+        .split("::")
+        .any(|part| part.as_bytes().first().is_some_and(|c| c.is_ascii_uppercase()))
+}
+
 /// The 8-byte output slots a call has room for (12).
 pub const SLOT_BYTES: u32 = 8 * 12;
 
@@ -437,11 +490,17 @@ impl Adapter {
         if !name32.starts_with("_Z") {
             return plain(None);
         }
-        let (s32, s64) = match (mangle::parse(name32), mangle::parse(name64)) {
+        let (mut s32, mut s64) = match (mangle::parse(name32), mangle::parse(name64)) {
             (Ok(a), Ok(b)) if a.params.len() == b.params.len() => (a, b),
             (Err(e), _) | (_, Err(e)) => return plain(Some(format!("signature: {e}"))),
             _ => return plain(Some("the two names' parameter counts differ".into())),
         };
+        // a member function's implicit `this` comes first (r0 here, x0 there); the mangled name does not list it
+        if is_member(name32, &s32.name) {
+            let this = || mangle::Ty::Ptr(Box::new(mangle::Ty::Builtin("v".into())));
+            s32.params.insert(0, this());
+            s64.params.insert(0, this());
+        }
         let mut classes = vec![];
         for t in &s32.params {
             match class(t) {
@@ -513,6 +572,8 @@ impl Adapter {
                 Class::Word { signed: false } | Class::Float => vec![w[0] as u64],
                 Class::Dword | Class::Double => vec![w[0] as u64 | (w[1] as u64) << 32],
                 Class::Agg { .. } => w.chunks(2).map(|c| c[0] as u64 | (*c.get(1).unwrap_or(&0) as u64) << 32).collect(),
+                // each pointer its own word there (a token's host value when it is one)
+                Class::Ptrs { .. } => w.iter().map(|&x| untoken(x).unwrap_or(x as u64)).collect(),
             };
             if p.pointer {
                 if let Some(h) = untoken(vals[0] as u32) {
@@ -1166,6 +1227,65 @@ mod tests {
         assert_eq!(mem.r32(0x8000_1000), 0x10, "4 bytes written back");
         assert_eq!(mem.r32(0x8000_1004), 0xAAAA_AAAA, "not 8");
         assert_eq!((r[0], r[1]), (0, 0));
+    }
+
+    static SEVEN: Mutex<[u64; 8]> = Mutex::new([0; 8]);
+    unsafe fn seven(c: *mut Cpu) {
+        let c = &*c;
+        SEVEN.lock().unwrap().copy_from_slice(&c.x[..8]);
+    }
+
+    /// A member function's implicit `this` (A32-W8): AudioRenderSystem::Update(this, out, n, perf, n, in, n) takes
+    /// r0-r3 and three stack words (before, the last was lost: the SDK answered InvalidUpdateInfo); a free function,
+    /// a static clock, and LanguageCode::Make have none.
+    #[test]
+    fn members_take_this_first() {
+        let name = "_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvjS3_jPKvj";
+        let q = |n: &str| mangle::parse(n).unwrap().name;
+        assert!(is_member(name, &q(name)));
+        assert!(is_member("_ZNK2nn3mii8Database8GetCountEi", &q("_ZNK2nn3mii8Database8GetCountEi")));
+        for free in ["_ZN2nn2fs8MountRomEPKcPvj", "_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE"] {
+            assert!(!is_member(free, &q(free)), "{free}");
+        }
+        assert!(!is_member("_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", "nn::settings::LanguageCode::Make"));
+        let (a, _) = Adapter::new(name, "_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm");
+        let mem = Mem(RefCell::new(HashMap::new()));
+        let mut r = [0u32; 16];
+        r[..4].copy_from_slice(&[0x10, 0x20, 0x30, 0x40]);
+        r[13] = 0x4000_0000;
+        for (i, v) in [0x50u32, 0x60, 0x70].iter().enumerate() {
+            mem.w32(0x4000_0000 + 4 * i as u32, *v);
+        }
+        let mut vfp = [0u32; 64];
+        let mut cpu = Cpu::new_boxed();
+        unsafe { a.call(seven, 0, &mut r, &mut vfp, &mut cpu, &mem) };
+        assert_eq!(*SEVEN.lock().unwrap(), [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0]);
+    }
+
+    static PAIR: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+    unsafe fn close_renderer(c: *mut Cpu) {
+        *PAIR.lock().unwrap() = ((*c).x[0], (*c).x[1], (*c).x[2]);
+    }
+
+    /// AudioRendererHandle {impl, context} by value (A32-W8): 8 bytes here in r0:r1, each pointer its own x register
+    /// there (the 64-bit audren reads 16 bytes); an output pointer to one needs no slot (the same pointers, the SDK's
+    /// own layout).
+    #[test]
+    fn audio_renderer_handles_are_pointer_pairs() {
+        let name = "_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE";
+        let (a, why) = Adapter::new(name, name);
+        assert!(why.is_none());
+        let mem = Mem(RefCell::new(HashMap::new()));
+        let mut r = [0u32; 16];
+        r[0] = 0x8100_0000;
+        r[1] = 0x8200_0000;
+        let mut vfp = [0u32; 64];
+        let mut cpu = Cpu::new_boxed();
+        unsafe { a.call(close_renderer, 0, &mut r, &mut vfp, &mut cpu, &mem) };
+        assert_eq!(*PAIR.lock().unwrap(), (0x8100_0000, 0x8200_0000, 0));
+        let open = "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvj";
+        let open64 = "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm";
+        assert_eq!(Adapter::new(open, open64).0.fixes(), 0, "the handle's pointer goes as it is");
     }
 
     /// Guest memory the host function can address (below 4 GiB, as the a32 space's identity memory).

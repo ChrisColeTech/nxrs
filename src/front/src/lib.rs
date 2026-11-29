@@ -232,6 +232,13 @@ pub fn quit(why: &str) -> ! {
                     }
                 }
                 nxos::log::report_gaps("exit");
+                // a 32-bit program: what its boot reached, its threads' stops, SVC and host-call counts
+                if !nxrt::a32::run::host_calls().is_empty() {
+                    let s = nxos::boot32::summary("32-bit program at exit", None, nxos::log::secs());
+                    for l in s.lines() {
+                        nxos::log::line(l);
+                    }
+                }
                 ctl::cleanup();
             },
             EXIT_DRAIN,

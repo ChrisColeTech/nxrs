@@ -288,14 +288,31 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
     let Some(need) = crate::guest::call(c, sdk(WORK_SIZE), &[p]) else {
         return;
     };
+    let a32 = nxrt::a32::run::on_a32_thread();
     if size < need {
-        // the local renderer's own storage, beyond the service budget the game allocated
-        let layout =
-            std::alloc::Layout::from_size_align(need as usize, WORK_PAGE as usize).unwrap();
-        let owned = std::alloc::alloc_zeroed(layout) as u64;
-        crate::log!("audren: the host backs the local renderer's work buffer {owned:#x}+{need:#x}");
-        work = owned;
-        size = need;
+        // the local renderer's own storage, beyond the service budget the game allocated (a 32-bit program's in its
+        // own heap: the SDK's renderer addresses it in 32 bits)
+        let owned = if a32 {
+            // none: the game's own buffer stays, and the SDK's open says what it lacks
+            let p = crate::hle::sym("aligned_alloc")
+                .and_then(|f| crate::guest::call(c, f, &[WORK_PAGE, need]))
+                .unwrap_or(0);
+            if p == 0 {
+                crate::log!("[RED] audren: no guest memory for the local renderer's work buffer ({need:#x})");
+            } else {
+                crate::guest::zero(p, need);
+            }
+            p
+        } else {
+            let layout =
+                std::alloc::Layout::from_size_align(need as usize, WORK_PAGE as usize).unwrap();
+            std::alloc::alloc_zeroed(layout) as u64
+        };
+        if owned != 0 {
+            crate::log!("audren: the host backs the local renderer's work buffer {owned:#x}+{need:#x}");
+            work = owned;
+            size = need;
+        }
     }
     IN_OPEN.store(true, Ordering::Relaxed);
     let r = if with_event {
@@ -321,7 +338,12 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
     }
     let ar: &'static Ar = Box::leak(Box::new(Ar {
         idx,
-        handle: [r64(handle), r64(handle + 8)],
+        // {impl, context}: two pointers, 4 bytes each in a 32-bit SDK
+        handle: if a32 {
+            [r32(handle) as u64, r32(handle + 4) as u64]
+        } else {
+            [r64(handle), r64(handle + 8)]
+        },
         sys: AtomicU64::new(0),
         open: AtomicBool::new(true),
         thread: AtomicU64::new(0),
@@ -986,7 +1008,20 @@ fn impl_sys_off() -> u64 {
     static OFF: OnceLock<u64> = OnceLock::new();
     *OFF.get_or_init(|| {
         let mut off = 0x60;
-        if let Some(f) = crate::hle::sym(IMPL_EXEC) {
+        let a32 = nxrt::a32::run::on_a32_thread();
+        if let Some(f) = crate::hle::sym(IMPL_EXEC).filter(|_| a32) {
+            // a 32-bit SDK (A32): `add r0, r0, #imm` (a rotated 8-bit immediate) before the first `b`
+            for i in 0..16 {
+                let w = r32(f + 4 * i);
+                if w & 0x0fff_f000 == 0x0280_0000 {
+                    off = (w & 0xff).rotate_right(2 * ((w >> 8) & 0xf)) as u64;
+                    break;
+                }
+                if w & 0x0f00_0000 == 0x0a00_0000 {
+                    break;
+                }
+            }
+        } else if let Some(f) = crate::hle::sym(IMPL_EXEC) {
             for i in 0..16 {
                 let w = r32(f + 4 * i);
                 if w & 0xffc0_03e0 == 0x9100_0000 {
@@ -1080,11 +1115,24 @@ unsafe fn sys_update(c: *mut Cpu) {
             .store(a.renders.load(Ordering::Relaxed), Ordering::Relaxed);
         a.updated.store(true, Ordering::Relaxed);
         if let Some(r) = res {
+            if r as u32 != 0 {
+                crate::log_once!(
+                    format!("audren update {r:#x}"),
+                    "[RED] audren: renderer {}: the SDK's AudioRenderSystem::Update answered {r:#x}",
+                    a.idx
+                );
+            }
             (*c).x[0] = r;
         }
         return;
     }
     if let Some(r) = crate::guest::call(c, sdk(SYS_UPDATE), &args) {
+        if r as u32 != 0 {
+            crate::log_once!(
+                format!("audren update {r:#x}"),
+                "[RED] audren: the SDK's AudioRenderSystem::Update of a renderer this host does not know ({sys:#x}) answered {r:#x}"
+            );
+        }
         (*c).x[0] = r;
     }
 }
