@@ -306,6 +306,92 @@ differ from our goal:
 it starts with PS5 working and adds PS4. A psxrs built from scratch would need everything above written for each
 console.
 
+### 2.10 pkg-to-anyps5: PS5 debug packages to a game folder [V unless marked]
+
+Cloned into `D:\Projects\pkg-to-anyps5` (24 commits, 2026-10-08 to 2026-10-12, v0.2.5). Read only; nothing built
+or run. Cites `K/...` are into that clone. To be reimplemented in psxrs (owner, 2026-11-29).
+
+- **What it does**: it extracts a PS5 debug package (`\x7FFIH`), or an already-extracted game folder, into the
+  layout the AnyPS5 relinker takes as input (`K/README.md:1-13`):
+
+  ```text
+  source/                      every executable, SELF unwrapped to plain ELF (eboot.bin, sce_module/*.prx, other .prx)
+  app0/                        every other file at its package path
+  app0/sce_sys/                param.json, icons, PlayGo tables from the CNT container
+  ```
+
+  The owner's `E:\Games\PS5\Grand Theft Auto VI PPSA38500 v01.002.001` folder has this shape (`app0`, `source` with
+  a plain-ELF `eboot.bin`). It was very probably made by this tool [I].
+- **Licence and origin**: GPL-3.0-or-later. The NAPS and inner-image formats and the Kraken decoder "follow PS5PCEM
+  (`src/pkg/`), which in turn follows LibProsperoPKG. Both are GPL-3.0, and the Kraken decoder here is a port"
+  (`K/README.md:186-193`). It is pure Rust with no dependencies (`K/Cargo.toml`). Size: 6.4k lines including tests.
+  The format code is `fih.rs` 236, `pfs.rs` 403, `naps.rs` 300, `inner.rs` 467, `kraken.rs` 1,266 and `selfelf.rs`
+  216. The CLI and progress display are `main.rs` 1,083 and `status.rs` 1,687.
+- **Measured by its author**: a 93 GB package (172 files, 134 GiB unpacked, 450,700 Kraken blocks) extracted fully
+  in 10 min 39 s at 4 jobs, peak memory 345 MiB. A 2.4 GB Unity package took about 7 s (`K/README.md:144-153`).
+
+**The format, layer by layer** (what psxrs must read):
+
+| Layer | What it is | Where |
+|---|---|---|
+| FIH header (`\x7FFIH`, little-endian, 0x100 bytes) | 0x05 signed byte: 0x00 debug/fake, 0x80 retail (refused). 0x06 format version. 0x10 PFS offset, 0x18 PFS size, 0x20 outer superblock offset, 0x58 CNT offset | `K/src/fih.rs:9-66` |
+| CNT container (`\x7FCNT`, **big-endian**) | entry count at 16, table offset at 24, body offset and size at 0x20 and 0x28, content ID at 0x40..0x64. 0x20-byte entries {id, name offset, flags1 (bit 31 = encrypted), offset, size}. Names come from entry id 0x200, else a fixed id table (0x1200 icon0.png, 0x2000 param.json, 0x1001 playgo-chunk.dat, 0x0400 license.dat, …). Encrypted entries (licences) are skipped. Names are checked to stay inside `sce_sys/` | `fih.rs:68-225` |
+| Outer PFS | superblock: version 1 or 2, magic 20130315, mode at 0x1C (signed 0x1, 64-bit 0x2, encrypted 0x4), block size at 0x20, inode count at 0x30, inode blocks at 0x40, inode table block at 0xD8, seed at 0x370. Readable only if unencrypted or the seed is `PPRPLAIN-NOAUTH!`. Four inode layouts (signed 0x2C8 or 0x310 with a 32-byte hash before each pointer; plain 0xA8 or 0x100). 12 direct and 5 indirect levels. Dirents of kind 2 (file) and 3 (dir). It holds two files: `pfs_image.dat` and `naps_pkg_layout.dat` | `K/src/pfs.rs:1-250` |
+| `naps_pkg_layout.dat` | a 16-byte packed header (file count, compression type, key, shuffle, 256 KiB-block and 64 KiB outer-block counts, CblockInfo count); then outer digests (8 B each), shuffle patterns (8 B), file-offset entries (6 B: 5-byte offset + kind; kind 0x40 = mount size or a sparse region), u2c entries (10 B), then 9-byte CblockInfo records (run base, offset mod, first-chunk compressed length − 1, KDE predictor (bit 2 = Kraken), shuffle index, 256 KiB start). **The CblockInfo table's start differs between packages** (padded to 16 or not): both are tried, and only the placement whose blocks cover the image exactly is kept. Two that both fit is an error | `K/src/naps.rs:1-170`, `K/src/inner.rs:85-104` |
+| `pfs_image.dat` (inner image) | logical bytes in 256 KiB blocks, each stored, Kraken-compressed or sparse. The inner superblock, flat inodes (0xA8) and directories sit **after the last file**, found by decoding the tail and matching a superblock to the NAPS mount size. Only flat mode 0x10 is read | `K/src/inner.rs:1-6, 26-32, 347-` |
+| Kraken (Oodle newLZ) | header-stripped 256 KiB blocks of one or two 128 KiB chunks; codec flags and the first chunk's compressed length come from CblockInfo. **Only memcpy and Huffman (2- and 4-way) entropy are implemented**; tANS (1), RLE (3) and recursive (5) are reported, not guessed. About 55 MB/s per file per thread | `K/src/kraken.rs:1-9, 49-`, `K/README.md:155-166` |
+| SELF → ELF | 32-byte header, 0x20-byte entries, then the ELF header and program headers. Each blocked entry (properties bits 20..31 = program header index) is copied to its program header offset. Section headers are dropped. Encrypted or compressed segments are refused | `K/src/selfelf.rs:1-110` |
+| Folder input | executables unwrapped into `source/`, the rest copied into `app0/`. Links followed with loop checks. Writes go to a partial folder and are renamed when complete | `K/README.md:97-117` |
+
+**Safety rules it keeps, worth keeping**: every inconsistency is an error; no partial or guessed file; paths that
+leave the output (`..`, absolute) are refused; sizes from headers are checked before anything is allocated
+(`K/README.md:135-142`).
+
+**What it does not cover**: PS4 packages. A bare `\x7FCNT` package is refused as "PS4 style" (`fih.rs:34-36`). A
+PS4 fake package's PFS is encrypted with fake-package keys, which rps5e reads (`R/crates/ps5pkg/src/lib.rs:24-27`,
+`crypto.rs`) [I: details not read]. It also lacks three Kraken entropy types and inner layouts other than flat 0x10.
+
+**AnyPS5, which this tool feeds** (`gh api`, README only; not cloned) [V]: "Tool for automatic PS5 executables
+porting to Linux and Windows… Includes a relinker that converts executable to the target system's native format
+and implementations of system prx libraries suitable for dynamic linking. No emulation or separate runtime
+process." It is C++, GPL-2.0, created 2026-08-03, pushed 2026-11-29, with about 63k stars, an RDNA2 shader
+recompiler to SPIR-V, and SDL input. **It is the closest thing to the nxrs/psxrs product shape** (one native
+executable per game) found so far, and it has not been studied yet.
+
+### How psxrs reimplements it (plan detail)
+
+A console-neutral `crates/package` (the slice-1 `probe` lives here) with one module per layer.
+
+**Shared by both consoles**:
+- `cnt`: the big-endian entry table. PS4 `.pkg` files are bare CNT; PS5 packages embed one at FIH 0x58.
+- `pfs`: superblock, the four inode layouts, direct and indirect blocks, dirents. PS4 and PS5 PFS share the magic
+  and versions 1 and 2 [I for PS4].
+- `selfelf`: both SELF magics.
+
+**PS5 only**:
+- `fih`.
+- `naps`, including the two-placement rule.
+- `inner`: the tail superblock search.
+- `kraken`: memcpy and Huffman first, then **tANS, RLE and recursive**, which its tests leave out and real
+  packages may use.
+
+**PS4 only**: `pkg4`, the fake-key PFS decryption (from rps5e's design and public format documentation).
+
+**Read in place, not extracted**: the runtime's VFS serves `/app0` straight from the package (rps5e does this,
+`R/README.md:36`). Extraction (`psxrs-build extract`) is optional, for tools and for the folder layout.
+
+**Steps**:
+
+| Slice | Builds | Verified by |
+|---|---|---|
+| P1 (slice 1, §6.2) | `cnt` + FIH header + folder probe: title, id, version, icon for all three owner inputs | `info` on each; window capture |
+| P2 | `pfs` (outer) + `naps` + `inner` with stored and sparse blocks + `kraken` (memcpy, Huffman) + `selfelf`: `psxrs-build info --list` lists every file of the GTA VI package, and `eboot.bin` is unwrapped | **The owner's extracted GTA VI folder is the oracle.** The list's names and sizes must equal the folder's, and the unwrapped `eboot.bin` must equal `source\eboot.bin` byte for byte (SHA-256) |
+| P3 | the rest of Kraken (tANS, RLE, recursive), parallel decode, the read-in-place VFS backend | every file of the GTA VI package decoded and hash-equal to the folder's copy; throughput measured against the 55 MB/s per thread reference |
+| P4 | `pkg4`: the PS4 fake-package PFS | the Senran Kagura package lists its files and its `eboot.bin` unwraps to an ELF; retail refused by name |
+
+P2 needs only the owner's two GTA VI inputs and no game run. Its oracle is exact, because the folder is very
+probably this tool's output from the same package [I]. If the hashes differ, check that first.
+
 ## 3. Our stack: what a PS4 target reuses and what it must add
 
 ### 3.1 How the 3DS and the 32-bit Switch were added [V]
@@ -707,8 +793,9 @@ After these, both reach the same next milestone: X4, the rewritten game running 
   readable fake package.
 - **Also verified by**: a window capture (PrintWindow) of each, and unit tests on synthetic PKG, SFO and JSON
   bytes. Visible first, as the owner's builds are.
-- **Slice 2**: the fake-key PFS (the inner image) read in place, the file tree listed, `eboot.bin` and
-  `sce_module` taken out. After that, X2 (the census) runs on it.
+- **Slice 2 onwards**: the package slices P2-P4 of §2.10. P2 covers the PS5 package's PFS, NAPS, inner image,
+  Kraken and SELF unwrap, checked against the owner's extracted GTA VI folder. P4 covers the PS4 fake-package PFS.
+  After that, X2 (the census) runs on both consoles' executables.
 
 X3 can run beside X1-X2 because it needs no game. Its timing replaces the shader guess in §5.2.
 
