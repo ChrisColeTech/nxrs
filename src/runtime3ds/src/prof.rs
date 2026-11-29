@@ -76,10 +76,19 @@ impl Recorder {
     }
 }
 
+/// whether an interpreter start can seed the next build: inside the exe's own code (its text or
+/// rodata, mapped `State::Code`). 3DS-MOON4 (D27): C-37's walk from address 0 put 65 starts of
+/// unmapped low memory (`0x0`, `0x4000`, ...) into Moon's file; a CRO's code (`AliasCode`) sits
+/// where each load puts it, and the build seeds the exe only (`hints::apply_hints`)
+pub fn is_hint(memory: &crate::mem::Memory, address: u32) -> bool {
+    memory.query(address & !1).state == crate::mem::State::Code
+}
+
 /// one hints file from an earlier file and this run's: the union of their address lines, except
 /// that an even line from the earlier file goes when this run has its odd (Thumb) twin; files
-/// written before 3DS-MOON2 lost bit 0, and their ARM reading of Thumb code must not stay a seed
-pub fn merge_hints(earlier: &str, run: &str) -> String {
+/// written before 3DS-MOON2 lost bit 0, and their ARM reading of Thumb code must not stay a seed.
+/// Lines `keep` refuses go too (D27: an earlier file's garbage starts, `is_hint`)
+pub fn merge_hints(earlier: &str, run: &str, keep: impl Fn(u32) -> bool) -> String {
     let parse = |text: &str| -> BTreeSet<u32> {
         text.lines()
             .map(str::trim)
@@ -91,7 +100,7 @@ pub fn merge_hints(earlier: &str, run: &str) -> String {
     let mut all: BTreeSet<u32> =
         parse(earlier).into_iter().filter(|&a| a & 1 != 0 || !run.contains(&(a | 1))).collect();
     all.extend(run.iter().copied());
-    all.iter().map(|a| format!("0x{a:08X}\n")).collect()
+    all.iter().filter(|&&a| keep(a)).map(|a| format!("0x{a:08X}\n")).collect()
 }
 
 /// the per-thread handle the run loop hands the interpreter
@@ -149,7 +158,26 @@ mod tests {
     fn merging_drops_an_even_line_with_a_thumb_twin() {
         let earlier = "0x00103E84\n0x0051085C\n0x00200001\n";
         let run = "0x00103E85\n0x00300000\n";
-        assert_eq!(merge_hints(earlier, run), "0x00103E85\n0x00200001\n0x00300000\n0x0051085C\n");
-        assert_eq!(merge_hints("", ""), "");
+        let all = |_: u32| true;
+        assert_eq!(merge_hints(earlier, run, all), "0x00103E85\n0x00200001\n0x00300000\n0x0051085C\n");
+        assert_eq!(merge_hints("", "", all), "");
+    }
+
+    /// D27: only starts in the exe's code are hints; an earlier file's garbage lines (C-37's walk
+    /// through unmapped low memory) and a CRO's placed code drop out at the next merge
+    #[test]
+    fn only_starts_in_the_exes_code_are_hints() {
+        use crate::mem::{Kind, Memory, Perm, State};
+        let memory = Memory::new().unwrap();
+        memory.map(0x0010_0000, 0x10_0000, Perm::R, State::Code, Kind::Exe).unwrap();
+        memory.map(0x0020_0000, 0x1000, Perm::Rw, State::Private, Kind::Exe).unwrap();
+        memory.map(0x006B_2000, 0x3000, Perm::R, State::AliasCode, Kind::Exe).unwrap();
+        let keep = |a: u32| is_hint(&memory, a);
+        assert!(keep(0x0010_3E85) && keep(0x0051_085C & 0x001F_FFFF));
+        assert!(!keep(0x0000_0000) && !keep(0x0000_4000), "unmapped low memory");
+        assert!(!keep(0x0020_0010), "the exe's data");
+        assert!(!keep(0x006B_2458), "a CRO's code");
+        let earlier = "0x00000000\n0x00004000\n0x00061490\n0x00103E85\n";
+        assert_eq!(merge_hints(earlier, "0x006B23B0\n0x00110000\n", keep), "0x00103E85\n0x00110000\n");
     }
 }

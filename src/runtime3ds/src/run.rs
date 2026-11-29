@@ -222,15 +222,28 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
                 let words = |at: u32, n: u32| -> String {
                     (0..n).map(|i| format!("{:#x}", m.read32(at.wrapping_add(4 * i)))).collect::<Vec<_>>().join(" ")
                 };
+                let r = &state.ctx.r;
                 process.say(format!(
-                    "null jump to {:#x} from lr {:#x}: r0 {object:#x} [{}] -> vtable {vtable:#x} [{}]; r1 {:#x} [{}]",
-                    state.ctx.r[15],
-                    state.ctx.r[14],
-                    words(object, 8),
+                    "null jump to {:#x} from lr {:#x}: r0 {object:#x} [{}] -> vtable {vtable:#x} [{}]; r1 {:#x} [{}]; \
+                     r4 {:#x} [{}]; r5 {:#x} r6 {:#x} r7 {:#x} r8 {:#x} sp {:#x} [{}]",
+                    r[15],
+                    r[14],
+                    words(object, 12),
                     words(vtable, 6),
-                    state.ctx.r[1],
-                    words(state.ctx.r[1], 12)
+                    r[1],
+                    words(r[1], 12),
+                    r[4],
+                    words(r[4], 12),
+                    r[5],
+                    r[6],
+                    r[7],
+                    r[8],
+                    r[13],
+                    words(r[13], 12)
                 ));
+                for line in interp::ring_lines() {
+                    process.say(line);
+                }
             }
             if probe() && PROBE_ENTRY.fetch_add(1, Ordering::Relaxed) < 3 {
                 process.say(format!(

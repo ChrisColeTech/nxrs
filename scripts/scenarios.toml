@@ -468,21 +468,29 @@ about = "3DS (.cia): boot, the first-boot language choice (English, Begin game, 
 # 3DS-MOON. Moon loads its code as CROs (ldr:ro). 3DS-MOON3: a fresh save boots straight into the
 # language choice (LangSelect.cro, before any logo); A takes English, A again "Begin game", the
 # settings are saved and the opening's CROs load (AppDemo, SeqEditor, SequencePlayer, Object) at
-# ~68 s; A advances the text after that. Plus is the 3DS Start. GPU 1.
+# ~68 s; A advances the text after that. Plus is the 3DS Start. GPU 1. 3DS-MOON4: past C-37 the
+# professor's introduction (~105 s) leads to the name entry (~145 s); the touches type "SUN" on
+# the bottom-screen keyboard (window x - 40, y - 240) and the enter key confirms it.
 seconds = 420
 window = [60, 400]
 fps = 30
 steps = ["wait 10", "shot boot", "wait 15", "shot language", "wait 20", "shot language later", "shot window whole window",
          "threads", "gfx", "gaps", "press Plus ; 6", "shot after start", "press A ; 6", "shot confirm",
          "press A ; 6", "shot saved", "press A ; 4 * 10", "shot opening 1", "gaps",
-         "press A ; 4 * 10", "shot opening 2", "press A ; 4 * 10", "shot opening 3",
-         "press A ; 4 * 10", "shot opening 4", "threads", "gfx", "press A ; 4 * 10", "shot opening 5",
-         "press A ; 4 * 10", "shot opening 6", "gaps", "wait 10", "shot end"]
+         "press A ; 4 * 10", "wait 3", "shot name entry",
+         "touch 68 145 0.15 ; 1", "touch 159 110 0.15 ; 1", "touch 140 180 0.15 ; 1", "shot name typed",
+         "touch 259 110 0.15 ; 4", "shot name confirm", "press A ; 4 * 5", "shot after name",
+         "press A ; 4 * 10", "shot opening 3", "threads", "gfx", "press A ; 4 * 10", "shot opening 4",
+         "press A ; 4 * 10", "shot opening 5", "gaps", "wait 10", "shot end"]
 
 [moon3ds.checks]
 # 3DS-MOON3 references (sheets read): the first-boot language choice and its confirmation
 language = "the language choice: Pikachu on a float at the beach, 'Play the game in' English / Español / Français / Deutsch, the help text on the bottom screen"
 confirm = "'Selected language: English' with Begin game / Select language, 'Would you like to start the game with this language?' below"
+# 3DS-MOON4 references (sheets read, `20261128-212855-moon3ds`): past C-37, the professor and the name entry
+opening_1 = "Professor Kukui holding a Poké Ball in a framed panel on the top screen, 'Such mysterious creatures!' below; bottom screen black"
+name_entry = "'Your name?' on the top screen over a sea-blue backdrop; the on-screen keyboard (QWERTY, Delete, Space) on the bottom screen"
+after_name = "Kukui with Rockruff in the framed panel, the player's portrait at the right, 'Can't wait to see you in person then, cousin!'"
 
 [smoke]
 title = "Super Mario Bros Wonders"

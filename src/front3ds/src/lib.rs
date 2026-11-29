@@ -156,6 +156,9 @@ struct FeedState {
     faults: u64,
     /// the interpreter count the hints file was last written at
     hinted: u64,
+    /// the file was merged once this run (D27: so an earlier file's garbage starts go even when
+    /// this run interprets nothing)
+    hints_merged: bool,
 }
 
 /// `<data>\discovered.tsv`: this run's interpreter starts and the file's earlier lines, one set
@@ -165,6 +168,7 @@ fn write_hints(running: &Running, data: &Path) -> Result<usize, String> {
     let text = runtime3ds::prof::merge_hints(
         &std::fs::read_to_string(&path).unwrap_or_default(),
         &std::fs::read_to_string(&run).unwrap_or_default(),
+        |address| runtime3ds::prof::is_hint(&running.process.memory, address),
     );
     let _ = std::fs::remove_file(&run);
     std::fs::write(&path, &text).map_err(|e| e.to_string())?;
@@ -215,8 +219,9 @@ fn feed_once(running: &Running, state: &mut FeedState) {
     // the code the interpreter had to run starts functions in the next build (nxrs-build reads
     // `<data>\discovered.tsv`), as the developer harness wrote it; earlier runs' hints are kept
     let interpreted = running.process.interp_total();
-    if interpreted != state.hinted {
+    if interpreted != state.hinted || !state.hints_merged {
         state.hinted = interpreted;
+        state.hints_merged = true;
         match write_hints(running, &nxfront::game().data) {
             Ok(n) => flog!("3ds: {n} interpreted code starts kept in discovered.tsv for the next build"),
             Err(e) => flog!("[RED] 3ds: discovered.tsv: {e}"),

@@ -225,10 +225,53 @@ pub fn run_block(
     ran
 }
 
+/// 3DS-MOON4 diagnostics: RUNTIME3DS_RING=1 keeps each thread's last interpreted instructions
+/// (pc, r0-r4, sp, lr), which the run loop prints at a jump below the exe (`ring_lines`)
+const RING_SIZE: usize = 96;
+
+thread_local! {
+    static RING: std::cell::RefCell<([[u32; 8]; RING_SIZE], usize)> =
+        const { std::cell::RefCell::new(([[0; 8]; RING_SIZE], 0)) };
+}
+
+fn ring_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUNTIME3DS_RING").is_some())
+}
+
+/// this thread's ring, oldest first, one line each
+pub fn ring_lines() -> Vec<String> {
+    if !ring_on() {
+        return Vec::new();
+    }
+    RING.with(|ring| {
+        let ring = ring.borrow();
+        let first = ring.1.saturating_sub(RING_SIZE);
+        (first..ring.1)
+            .map(|i| {
+                let e = ring.0[i % RING_SIZE];
+                format!(
+                    "ring {:#x}: r0 {:x} r1 {:x} r2 {:x} r3 {:x} r4 {:x} sp {:x} lr {:x}",
+                    e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]
+                )
+            })
+            .collect()
+    })
+}
+
 /// 3DS-W5b diagnostics: RUNTIME3DS_TRACE=<hex lo>-<hex hi> prints (stderr, bounded) each
 /// interpreted instruction in that range with r0-r8 and the flags
 fn trace(ctx: &Context, address: u32) {
     use std::sync::atomic::{AtomicU32, Ordering};
+    if ring_on() {
+        RING.with(|ring| {
+            let mut ring = ring.borrow_mut();
+            let r = &ctx.r;
+            let at = ring.1 % RING_SIZE;
+            ring.0[at] = [address, r[0], r[1], r[2], r[3], r[4], r[13], r[14]];
+            ring.1 += 1;
+        });
+    }
     static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
     static LINES: AtomicU32 = AtomicU32::new(0);
     let range = *RANGE.get_or_init(|| {
@@ -365,6 +408,33 @@ mod tests {
         assert_eq!(ctx.r[15], 0x0010_0004);
         assert_eq!((ctx.r[1], ctx.r[2], ctx.r[3]), (0x1111_1111, 0x2222_2222, 0x3333_3333));
         assert_eq!(ctx.r[0], 0x0020_000C);
+    }
+
+    /// BLX (register) calls: Moon's SeqEditor `blx r3` (E12FFF33) at 0x6b2454 ran as nothing in
+    /// the interpreter (3DS-MOON4): no link, no jump. BX (E12FFF1E) and a not-taken BLX stay right
+    #[test]
+    fn blx_register_links_and_jumps() {
+        let mem = crate::mem::Memory::new().unwrap();
+        mem.map(0x0010_0000, 0x1000, crate::mem::Perm::R, crate::mem::State::Code, crate::mem::Kind::Exe)
+            .unwrap();
+        let mut log = NoLog;
+        let mut sink = |_: &mut Context, _: u32| {};
+        let mut run = |opcode: u32, r3: u32, z: u8| {
+            mem.load_bytes(0x0010_0454, &opcode.to_le_bytes());
+            let mut ctx = boxed_context();
+            ctx.r[3] = r3;
+            ctx.r[14] = 0x0010_0438;
+            ctx.z = z;
+            let stepped = step(&mut ctx, &mem, 0x0010_0454, &mut log, &mut sink);
+            (stepped, ctx.r[15], ctx.r[14], ctx.thumb)
+        };
+        // blx r3 to ARM code and to Thumb code
+        assert_eq!(run(0xE12F_FF33, 0x006C_F3EC, 0), (Step::Taken, 0x006C_F3EC, 0x0010_0458, 0));
+        assert_eq!(run(0xE12F_FF33, 0x0030_0001, 0), (Step::Taken, 0x0030_0000, 0x0010_0458, 1));
+        // bx lr does not link
+        assert_eq!(run(0xE12F_FF1E, 0, 0), (Step::Taken, 0x0010_0438, 0x0010_0438, 0));
+        // blxne r3 with Z set: the next instruction, lr untouched
+        assert_eq!(run(0x112F_FF33, 0x006C_F3EC, 1), (Step::Next, 0x0010_0458, 0x0010_0438, 0));
     }
 
     pub(crate) fn boxed_context() -> Box<Context> {

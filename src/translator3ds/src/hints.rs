@@ -180,6 +180,12 @@ mod tests {
         )];
         let mut analyses = vec![discover::analyze(&programs[0].1)];
         assert_eq!(apply_hints(&[0x0010_0000], &mut programs, &mut analyses), 0);
+        // D27: starts outside the exe's text (Moon's file held C-37's walk: 0x0, 0x4000, ...,
+        // 0x61490, and past the end) seed nothing and leave the program's seeds as they were
+        let seeds = programs[0].1.seeds.len();
+        let garbage = [0x0000_0000, 0x0000_4000, 0x0006_1490, 0x0010_0010, 0x006B_2458];
+        assert_eq!(apply_hints(&garbage, &mut programs, &mut analyses), 0);
+        assert_eq!(programs[0].1.seeds.len(), seeds);
     }
 
     /// C-21 (Moon's 0x51085C): a gap-scan func that starts in data and runs on into real code holds the
