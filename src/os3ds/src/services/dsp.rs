@@ -56,7 +56,7 @@ impl Bus for GuestBus<'_> {
         let virt = if dsp_ram.contains(&address) {
             Some(address)
         } else {
-            crate::services::gsp::phys_to_virt(address)
+            crate::services::gsp::phys_to_virt(self.0, address)
         };
         match virt {
             Some(v) => {

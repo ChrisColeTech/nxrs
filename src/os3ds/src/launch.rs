@@ -46,13 +46,39 @@ pub fn memory_mode(exheader: &[u8]) -> (u32, u32, u32) {
     }
 }
 
+/// the kernel version an exheader's ARM11 kernel capabilities declare (the descriptor with
+/// prefix 0b1111110 at 0x370..0x3F0: major in bits 15:8, minor in 7:0; 3dbrew `NCCH/Extended
+/// Header`), 0 if none
+pub fn kernel_version(exheader: &[u8]) -> u32 {
+    (0..28)
+        .filter_map(|i| exheader.get(0x370 + 4 * i..0x374 + 4 * i))
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()))
+        .find(|d| d & 0xFE00_0000 == 0xFC00_0000)
+        .map_or(0, |d| d & 0xFFFF)
+}
+
+/// where a title's LINEAR window lives: titles built for kernel 2.44 (system 8.0) or later see
+/// FCRAM at 0x30000000 and their SDK converts only that window to physical addresses; older
+/// ones at 0x14000000 (Azahar `Process::GetLinearHeapAreaAddress`). Pokémon Moon declares 2.50
+/// and writes its 0x14000000 virtual addresses into the GPU's registers unconverted (3DS-MOON3).
+pub fn linear_base(exheader: &[u8]) -> u32 {
+    if kernel_version(exheader) >= 0x22C {
+        runtime3ds::mem::LINEAR_NEW
+    } else {
+        runtime3ds::mem::LINEAR_OLD
+    }
+}
+
 /// the fixed regions of an application's address space and the config page words the SDK
 /// reads at start (3dbrew `Memory layout`, `Configuration Memory`), for the exheader's memory mode
+/// and kernel version
 pub fn map_regions(memory: &Memory, exheader: &[u8]) -> Result<(), String> {
     let (app_type, app_alloc, sys_alloc) = memory_mode(exheader);
+    let linear = linear_base(exheader);
+    memory.set_linear_base(linear);
     for (base, size, perm, state, kind) in [
         (0x0800_0000, app_alloc, Perm::Rw, State::Private, Kind::Heap),
-        (0x1400_0000, 0x0800_0000, Perm::Rw, State::Continuous, Kind::Linear),
+        (linear, runtime3ds::mem::LINEAR_SIZE, Perm::Rw, State::Continuous, Kind::Linear),
         (0x0FF0_0000, 0x0010_0000, Perm::Rw, State::Private, Kind::Stack),
         (0x1F00_0000, 0x0060_0000, Perm::Rw, State::Locked, Kind::Vram),
         (0x1EC0_0000, 0x0040_0000, Perm::Rw, State::Io, Kind::Mmio),
@@ -155,6 +181,37 @@ mod tests {
             let (_, app, sys) = memory_mode(&exheader);
             assert_eq!((app, app + sys + 0x0140_0000), (alloc, 0x0800_0000), "flag0 {flag0:#x}");
         }
+    }
+
+    #[test]
+    fn the_linear_window_follows_the_kernel_version() {
+        // Pokémon Moon: kernel 2.50 among its other descriptors; Sonic Generations: 2.30
+        let mut exheader = vec![0xFFu8; 0x400];
+        for (i, d) in [0xF0FA_9F4Eu32, 0xFF81_FF50, 0xFE00_0200, 0xFC00_0232].iter().enumerate() {
+            exheader[0x370 + 4 * i..0x374 + 4 * i].copy_from_slice(&d.to_le_bytes());
+        }
+        assert_eq!(kernel_version(&exheader), 0x232);
+        assert_eq!(linear_base(&exheader), 0x3000_0000);
+        let memory = Memory::new().unwrap();
+        map_regions(&memory, &exheader).unwrap();
+        assert_eq!(memory.linear_base(), 0x3000_0000);
+        assert_eq!(memory.query(0x3020_D780).state, State::Continuous, "LINEAR at 0x30000000");
+        assert_eq!(memory.query(0x1420_D780).state, State::Free, "nothing at the old window");
+        assert_eq!(memory.fcram_to_virt(0x2020_D780), Some(0x3020_D780));
+        // the GPU reads the title's texture bytes at the physical address its SDK computed
+        memory.write_bytes(0x3020_D780, &[1, 2, 3, 4]);
+        let mut texels = [0u8; 4];
+        gpu3ds::Guest::read(&crate::services::gsp::Phys(&memory), 0x2020_D780, &mut texels);
+        assert_eq!(texels, [1, 2, 3, 4]);
+        assert_eq!(crate::services::gsp::virt_to_phys(0x3020_D780), 0x2020_D780);
+
+        exheader[0x37C..0x380].copy_from_slice(&0xFC00_021Eu32.to_le_bytes());
+        assert_eq!(linear_base(&exheader), 0x1400_0000);
+        let memory = Memory::new().unwrap();
+        map_regions(&memory, &exheader).unwrap();
+        assert_eq!(memory.query(0x1400_0000).state, State::Continuous);
+        assert_eq!(memory.fcram_to_virt(0x20EE_5E80), Some(0x14EE_5E80));
+        assert_eq!(linear_base(&[0u8; 0x400]), 0x1400_0000, "no descriptor: the old window");
     }
 
     /// an NCCH at 0x4000 of a reader: RomFS at media unit 2 of it, IVFC with a 0x20 master hash
