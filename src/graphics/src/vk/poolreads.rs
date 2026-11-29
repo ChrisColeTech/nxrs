@@ -407,6 +407,28 @@ pub fn frame(g: &super::Gpu) {
     }
 }
 
+/// The frame each ID was last bound by a draw (a stage binding: `exec::tex_view`), by ID modulo its size.
+static BOUND: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>> = std::sync::OnceLock::new();
+const BOUND_N: usize = 1 << 18;
+
+/// A draw binds texture ID `id` (`exec::tex_view`, every lookup, kept views included): a use the marks do not see.
+/// Bound IDs are not released: a first release run without this let go textures a draw bound every frame through its
+/// stage set, and each came back at its next bind, 7,151 times (`20261129-170753-m6-release3-oot`: the walk at
+/// 43.8 FPS).
+#[inline]
+pub fn touch(id: i32) {
+    if !release_on() {
+        return;
+    }
+    let b = BOUND.get_or_init(|| (0..BOUND_N).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+    b[id as u32 as usize & (BOUND_N - 1)].store(super::present::frames() as u32, Ordering::Relaxed);
+}
+
+fn bound_at(id: i32) -> Option<u64> {
+    let f = BOUND.get()?[id as u32 as usize & (BOUND_N - 1)].load(Ordering::Relaxed);
+    (f != 0).then_some(f as u64)
+}
+
 /// Whether ID `id`'s image is one the release let go.
 pub fn released(id: i32) -> bool {
     release_on() && REL.lock().unwrap().as_ref().is_some_and(|r| r.released.contains_key(&id))
@@ -431,6 +453,21 @@ pub fn bound_use(g: &super::Gpu, id: i32) -> bool {
     if g.tables.tex_at(id).map(|e| e.0) != Some(serial) {
         return false;
     }
+    g.remake_unread(id, &t, v);
+    !g.tables.placeholder_at(id)
+}
+
+/// (MEM6) A bound slot that names the zero stand-in while its texture object's image is live (made again for another
+/// of its IDs, `bound_use` / `frame`, after the release scrubbed every slot naming it): pointed at that image again.
+/// `20261129-170753-m6-release3-oot` bound the stand-in at ID 707 twice that way ("whose image went (a placeholder:
+/// live)"). Whether it was.
+pub fn rebind_live(g: &super::Gpu, id: i32) -> bool {
+    if !release_on() {
+        return false;
+    }
+    let Some((serial, v)) = g.tables.tex_at(id) else { return false };
+    let t = g.images.lock().unwrap().by_serial.get(&serial).map(|im| im.tex);
+    let Some(t) = t else { return false };
     g.remake_unread(id, &t, v);
     !g.tables.placeholder_at(id)
 }
@@ -461,7 +498,8 @@ fn release_period(g: &super::Gpu, read: &[u64]) -> String {
         .into_iter()
         .filter(|(_, ids)| {
             ids.iter().all(|(id, _)| {
-                !r.released.contains_key(id) && idle(f, r.first_seen[id].1, r.last_read.get(id).copied(), lim)
+                let used = r.last_read.get(id).copied().max(bound_at(*id));
+                !r.released.contains_key(id) && idle(f, r.first_seen[id].1, used, lim)
             })
         })
         .collect();

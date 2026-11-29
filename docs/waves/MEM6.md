@@ -54,3 +54,16 @@ GPU's last use; at most 1,024 a period). Once a frame the host reads the mark co
 words are read and each one read is made again (`remake_unread`) for the next submission: the one-frame placeholder
 the owner accepted for re-reads. A load (≥ 256 waiting images made at once) brings every released image back, so a
 first use after a load never finds one gone. Each re-read is logged.
+
+The owner then said the marks' 1-3 FPS is acceptable, so step 2 ran:
+
+- `20261129-165607-m6-release-oot` (full `oot`, `--faults`, `NXGFX_POOL_RELEASE=1`; stopped by PID at ~260 s): the
+  release took live images from ~6,400 (5.4 GB) to 618 (1.8 GB) by 186 s, but **bound the zero stand-in 6,988
+  times**: textures a draw binds directly (a stage binding, which the CPU resolves; the marks see only pool-indexed
+  reads) were released too, and their next bind found the placeholder (`exec::tex_view_uncached`). Not a re-read
+  placeholder: a missing picture. Stopped.
+- Fixed (`5e348c0`): a bound use of a released ID makes the image again before that draw (`poolreads::bound_use`),
+  and counts as a read. A parallel segment off the gate's frontier gives up and is translated again in order, as for
+  an image not made yet. `20261129-170320-m6-release2-oot` (its harness exited at 247 s; the game was stopped by
+  PID): to 200 s, 1 stand-in in the log (the boot's known ID 0), released 6,294 images (4.6 GB) and made 967 again for
+  bound uses; pool re-reads 0.
