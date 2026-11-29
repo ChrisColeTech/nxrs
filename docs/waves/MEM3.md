@@ -174,10 +174,15 @@ slack includes the sparse tiles' 16 MB allocations, 107 of them, 1,712 MB.)
 | `045623-m3-base-oot` | base | **29,464** / **26,382** / 26,491 -> 28,138 | 55.9 / 44.3 | 6/6; baseline |
 | `051412-m3-v1-oot` | changes 1 (scratch), 2 (no spare list), 3, stack hook on | 25,572 / - / 23,817 -> 24,869 | 43.0 / 28.6 (hook + descriptor-chunk churn) | 6/6 |
 | **`053238-m3-v2-oot`** | changes 1-3 | **25,003** (23,796 at the burst, 57.4 s) / **22,955** / 24,412 -> 25,002 | **56.8 / 47.5** | 6/6; all 3 sheets read, pictures right |
+| `064332-m3-final-oot` | changes 1-4 | 27,524 (26,933 at the burst) / 24,810 / 26,149 -> 27,524 | 52.5 / 41.5 | 6/6; the burst kept 204 snapshot buffers (change 5 answers it) |
+| **`070206-m3-final2-oot`** | **changes 1-6 (final)** | **25,648** (at the burst, 58.5 s) / **23,588** / 24,774 -> 25,409 | 53.1 / 38.4 | 6/6; all 3 sheets read, pictures right (Link's walk takes another path than in the base run) |
+| `071753-m3-final3-oot` | final | 26,216 (burst, 57.5 s) / 23,362 (100-474 s) / - | - (stopped by PID at 474 s, on the lead's word; report regenerated) | sheet read (9 shots to `x1`): right; snapshot class 105 at the burst, then 93-94 |
 | `050015-m3-base-mkwstill` | library build of 11-28 | **18,762** / - / 18,372 -> 18,311 | 57.2 / 53.0 | grid on route |
 | `051418-m3-v1-mkwstill` | v1, stack hook on | - | - | **access violation at 106 s** (see below) |
 | `051723-m3-v1b-mkwstill` | v1, hook off | 17,382 / - / 16,463 -> 16,467 | 53.3 / 44.6 | completed |
 | **`053240-m3-v2-mkwstill`** | changes 1-3 | **17,335** / - / 16,996 -> 16,995 | 54.3 / 45.5 | completed; both sheets read, pictures right |
+| `064334-m3-final-mkwstill` | changes 1-4 | - | - | access violation at 28 s: the census's heap walk (change 6) |
+| **`070208-m3-final2-mkwstill`** | **final** | **17,345** / - / 17,178 -> 17,184 | 55.2 / 43.4 | completed; both sheets read: right, except `02-title` (139 s) black: a load between the opening and the menus (a 222 ms replay frame at 136.3 s; the base run was still in the opening's flyover then) |
 
 `oot-saved` was not run on the base build before the relink (slip: the baseline has `oot` only); the reference is
 HOOKSHOT-EXEC's `20261128-215200-hx-mem2-saved` (base `8ddd802`): peak 28,684 MB. After changes 1-3:
