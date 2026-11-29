@@ -219,12 +219,17 @@ pub fn run_slice(process: &Process3ds, state: &mut ThreadState, slice: i32) -> S
                 let m = &process.memory;
                 let object = state.ctx.r[0];
                 let vtable = m.read32(object);
-                let slots: Vec<String> = (0..6).map(|i| format!("{:#x}", m.read32(vtable.wrapping_add(4 * i)))).collect();
+                let words = |at: u32, n: u32| -> String {
+                    (0..n).map(|i| format!("{:#x}", m.read32(at.wrapping_add(4 * i)))).collect::<Vec<_>>().join(" ")
+                };
                 process.say(format!(
-                    "null jump to {:#x} from lr {:#x}: r0 {object:#x} -> vtable {vtable:#x} [{}]",
+                    "null jump to {:#x} from lr {:#x}: r0 {object:#x} [{}] -> vtable {vtable:#x} [{}]; r1 {:#x} [{}]",
                     state.ctx.r[15],
                     state.ctx.r[14],
-                    slots.join(" ")
+                    words(object, 8),
+                    words(vtable, 6),
+                    state.ctx.r[1],
+                    words(state.ctx.r[1], 12)
                 ));
             }
             if probe() && PROBE_ENTRY.fetch_add(1, Ordering::Relaxed) < 3 {
