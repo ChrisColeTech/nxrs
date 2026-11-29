@@ -394,11 +394,22 @@ Line counts of PS4Recomp's extract (`P/3rdparty/gcn-recompiler`, shadPS4 `32021e
 **About 47.5k lines to port** (44.4k recompiler + 3.1k amdgpu), about 7k of them mechanical tables. For scale,
 our own Maxwell → SPIR-V crate `src/shaders` is 25k lines of Rust (wc).
 
-**Effort [I]: about 3-4 waves**:
-1. Decoder, tables and amdgpu formats.
-2. Translate and IR core.
-3. Passes.
-4. The SPIR-V backend and integration.
+**Line counts are a weak estimate** (owner, 2026-11-29). What decides the effort is how the code maps to Rust and how
+many separate work units there are [V, grep over `src/shader_recompiler`]:
+- **The IR is a pointer graph.** Instructions are raw `Inst*` (about 500 uses) allocated from object pools
+  (`ObjectPool`, 18 uses), and blocks sit in `boost::intrusive` lists and sets (`frontend/control_flow_graph.h:25, 56`,
+  `structured_control_flow.cpp:26`). Rust cannot express that as written. The IR core becomes an arena with
+  indices, which is a redesign, not a translation, and every pass and the backend sit on top of it. This is the
+  real cost and risk.
+- **Countable, mostly mechanical units**: 532 GCN opcodes handled in `frontend/translate`, 430 IR opcodes
+  (`ir/opcodes.inc`, an X-macro table), 170 distinct SPIR-V builder calls in the backend (sirit → rspirv), and
+  115 templates. Each maps one to one and can be tested on its own.
+- **30 passes**, each self-contained once the IR is in place.
+
+**A real estimate needs a spike** (the first part of W5, or a probe beside W4): port the IR core onto an arena plus
+one vertical slice, decoding through SPIR-V, for one real vertex/pixel shader pair from the title. Measure the time
+and check it against the C++ oracle below. Then extrapolate per opcode and per pass. Until then, 3-4 waves is a guess
+[I].
 
 **How to verify a port**: build the C++ extract once as an opt-in oracle, as the dynarmic oracle is
 (`src/oracle`). Feed both the same shader binaries and registers taken from the title, and compare their IR dumps
