@@ -49,6 +49,7 @@ Rules (owner, 2026-11-28):
 | S3 | GPU reset with `NXGFX_UPLOAD_UNLOCKED=1` (off by default) | seen once (MKW-SPIKE) | parked | - |
 | S4 | MKW-SHRUB2 on other sparse titles (Shadow, Sonic) | suspected (regression risk) | parked: no run | - |
 | L1 | Launcher dialogs (footer buttons, icons, titles) | owner | fixed, not verified by owner | DIALOGS |
+| N1 | New Super Mario Bros. U Deluxe ([0100EA80032EA800][v131072][US]) builds wrong: only the main and sdk modules, 631 functions from 1 seed, 2.3 M traps, 0 relocations; its web build dies at 0.7 s ("the modules do not define _init_libc0"). Points at the package reader or the dump, not the web port | seen (WEB-W10d's build; handed over by the 3DS/web session 2026-11-28, was web row W11) | open, queued behind the owner's rows: a native build tells package reader from dump; never built natively | `docs/waves/WEB-W10d.md` |
 
 ## Web and 3DS issue list (2026-11-28): the 3DS/web lead's list, same rules as the Switch list above
 
@@ -70,7 +71,7 @@ hold the detail.
 | W8 | One texture as two colour targets: the higher slot's writes are lost | suspected | parked: nothing visible | WEB-W10d |
 | W9 | 2D-array views of 3D textures fail to create | seen (log) | parked: harmless while only render targets | WEB-W10d |
 | W10 | Storage aliasing in graphics stages unhandled (compute only) | suspected | parked | WEB-W10d |
-| W11 | NSMBU Deluxe web build dies at 0.7 s (`the modules do not define _init_libc0`): only main/sdk modules, 631 functions, 0 relocations | seen (W10d) | open: never built natively; a native build tells the package reader from the dump | queued (native check) |
+| W11 | NSMBU Deluxe web build dies at 0.7 s (`the modules do not define _init_libc0`): only main/sdk modules, 631 functions, 0 relocations | seen (W10d) | handed to the Switch list 2026-11-28: the build is wrong before anything web-specific (package reader or dump); never built natively. Not a web-track item | Switch session |
 | W12 | Anime Girls web FPS ~52 of 60 (game main thread ~3x slower as wasm) | seen (W8b–W8e) | open: re-measure after W10e's mimalloc | queued |
 | W13 | Native/Web dialog says "runs in Chrome" | owner ("in chrome isn't important") | open | queued (small web fixes) |
 | W14 | The browser's data cache empties on every rebuild (data.json version churn) | seen | open | queued (small web fixes) |
