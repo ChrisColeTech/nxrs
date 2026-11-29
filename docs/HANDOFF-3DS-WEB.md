@@ -25,7 +25,7 @@ there, with its source, status and owner wave. The Switch work is a separate ses
 | Title | Path | State |
 |---|---|---|
 | Sonic Generations (3DS) | native exe, `play.py sonic3ds` | logos, title, menu, Green Hill drawn (sky, sea, enemies), scripted run with lives intact, **55.6 / 43 FPS of 60** on GPU 0 (`build/play/20261128-222553-final-route`) |
-| Pokémon Moon (.cia) | native exe, `play.py moon3ds` | decrypts (built-in keys, docs/37), builds, language choice, name entry, Kukui, 3D opening cutscene; ~26–30 FPS of 30; MOON5 was taking it to first movement (see its wave doc / D29–D35) |
+| Pokémon Moon (.cia) | native exe, `play.py moon3ds` | decrypts (built-in keys, docs/37), builds, language choice, name entry, the 3D opening, then **first gameplay**: up from the bed, the room, the TV, Kukui and Mom; **29.6–29.9 FPS of 30** (`build/play/20261128-224735-moon3ds-menu`). Open: D31 (gray Gladion), D32 (no save yet, so no logo/title scenario), D36, D37 |
 | Mario Kart 8 Deluxe (web) | Chrome, launcher Play | title → Single Player → race, H.264 movies via WebCodecs, 0 WebGPU errors to 300 s, **~34–37 FPS of 60** (native 59.9); device loss twice (W18) |
 | Anime Girls (web) | Chrome | 59.2 FPS (W12) |
 
@@ -62,8 +62,8 @@ there, with its source, status and owner wave. The Switch work is a separate ses
 
 ## Next waves (in order; start them)
 
-1. **Moon** (after MOON5): its remaining rows (D29–D32, D35), first controllable movement, the saved-game scenario
-   for the logo/title (D32), D31 with a `--faults` run.
+1. **Moon**: past the living room toward the first real save point (D32: then a `moon3ds-saved` scenario for the
+   logo/title), D31 (gray Gladion), D36, D37.
 2. **Web MK8D** (W6, W18): a quiet 300 s FPS run of the merged build and a chain-trace run; diagnose the device loss
    (W18); then Chrome's GPU process time and the largest command buffer's translation.
 3. **Sonic** (D4): texture copy + downscale chain on the GPU, toward 60.
