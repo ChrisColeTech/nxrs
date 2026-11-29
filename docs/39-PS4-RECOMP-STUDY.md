@@ -20,16 +20,17 @@ set aside. They are kept as the record, and this table says what holds now:
 |---|---|---|
 | Inside nxrs or separate | **A separate project, psxrs**, porting pieces from nxrs (§6.2) | §1's first recommendation, §6.1 layout, §7 PS4-W0..W7 waves (nxrs-internal) |
 | Fork or clean | **A clean implementation**; rps5e, AnyPS5, PS4Recomp, shadPS4 and pkg-to-anyps5 are references (§6.2) | §6.2 "Option B" (fork) |
-| CPU path | Native x86-64 with build-time rewriting, **relinked into a Windows PE as AnyPS5 does** (§2.11), with rps5e's run-time pieces | §5.1's "image.bin mapped at run time" mechanics |
+| CPU path | **Recommended, decided by L0's numbers (§5.3)**: one pipeline with two outputs, as nxrs. An **x86-64 → C lifter** with nxrs's techniques is the backend for PS4 (native and web) and PS5 web. **Run in place** (relinked PE, the AnyPS5 model) is a native fast path where L0 or a title's FPS demands it (PS5 native likely) | §5's one-line dismissal of C; "run in place for both consoles" (§2.11 "What it means", earlier §0); §5.1's run-time image mechanics |
+| Web target | **Feasible for PS4** by nxrs's evidence (memory64, workers, I/O worker, WebGPU ring, naga WGSL, run-time shaders through the launcher); blocked for fiber titles until wasm stack switching, and for GS/tessellation until lowered. **PS5 web: light titles only** (16 GiB cap) (§5.3.3) | Q7 "Web disabled" |
 | Consoles | **Both from day one**; PS4 first for the GPU, PS5 alongside where it costs little (§6.2, Q9) | "PS5 as a second target" |
 | Shaders | Our own GCN/RDNA → SPIR-V with a per-generation decoder into one IR, AnyPS5's design (§2.11) | §5.2's link-or-port of shadPS4's recompiler (kept as sizing data) |
-| First slices | P1-P4 package slices (§2.10; P4, the PS4 fake package, follows shadPS4Plus's chain in §2.12), then X2-X10 (§6.2) | — |
+| First slices | P1-P4 package slices (§2.10; P4, the PS4 fake package, follows shadPS4Plus's chain in §2.12), then X2-X10 (§6.2), with the lifter lane L0-L5 beside X1-X3 (§5.3.5) | — |
 | Owner's inputs | Senran Kagura `.pkg` (PS4 fake package [I]); GTA VI folder and `.pkg` (PS5) (§9) | — |
 | Project rules and files | nxrs's architecture and style rules on every psxrs crate from the first commit; layout and P1/P2 file lists (§12) | — |
 | Licence, tables, `show`, window | MIT; large tables as data files, keys split per file; `show` a developer verb only; a **new** window module (§12.5) | §12.3's first "ported front" plan |
 
-Open: Q4 (data in place or copied), Q5 (gameplay title), Q6 (running reference tools), Q7 (Web disabled), Q8
-(naming), Q10 (why psxrs over AnyPS5, and the relink model), and the gaps in §11. Q11 is answered: the two PS4
+Open: Q4 (data in place or copied), Q5 (gameplay title), Q6 (running reference tools), Q7 (reopened by §5.3: Web
+is feasible for PS4), Q8 (naming), Q12 (accept the C-lift-first recommendation and L0's decision rule), Q10 (why psxrs over AnyPS5, and the relink model), and the gaps in §11. Q11 is answered: the two PS4
 fake-package RSA keys are ported as source constants (§2.12).
 
 ## 1. Summary
@@ -671,7 +672,9 @@ The RSA-2048 private keys are constants in `Q/src/core/crypto/keys.h:7-304`.
 | Web (wasm) | possible in principle | impossible: wasm cannot run x86 code |
 | Is it "recompiled"? | yes | the code is rewritten ahead of time and loaded as a prebuilt image, with no JIT or interpreter at run time. It is not translated (owner question Q1) |
 
-**Recommendation: R2.** The web is out of reach for the PS4 anyway (§4 G7). R1 costs months for a slower result. R2
+**Superseded by §5.3** (the C and wasm path, studied with evidence: the web *is* reachable for PS4, and C-lift
+is the recommended first backend). Original text: **Recommendation: R2.** The web is out of reach for the PS4
+anyway (§4 G7). R1 costs months for a slower result. R2
 also keeps the project's "no JIT" line: the patched image is produced by `nxrs-build`, stored in the build, mapped
 RX at start, and never written again [I].
 
@@ -801,6 +804,180 @@ language, not the licence.
 
 **Where it lives does not change**: either way it is one crate (`gpups4`'s shader module, or `src/shadersps4`) inside
 nxrs. Reusing shadPS4's code is a decision about one component, not a reason for a separate project.
+
+### 5.3 C and wasm path (full study, 2026-11-29)
+
+§5 set the C path aside in one line ("slower; buys only the web; out of reach"). That was argued from assumptions.
+This section checks it against evidence: nxrs's own web target, PS4Recomp's C backend, other static
+recompilers, and our ARM64 → C translator.
+
+#### 5.3.1 What nxrs's web target already solved (Switch: ARM64 → C → wasm, in Chrome)
+
+All [V] from `docs/35-WEB-TARGET-PLAN.md` (cited as 35:line) and the ledger `docs/32-REMAINING-WORK-PLAN.md`
+(32:line):
+
+| Problem | How nxrs solved it | Evidence |
+|---|---|---|
+| Pipeline | Same translator C, a second compile lane: emcc with `-sMEMORY64=1 -pthread -msimd128`, wasm exceptions for setjmp/longjmp; Rust crates (runtime, os, graphics replay) built for wasm64 with nightly + build-std and linked by emcc | 35:68-77, 127-131, 23-26 |
+| Code size and compile | Anime Girls: 316,912 functions, 414 MiB wasm64. Chrome streams and compiles it in 1.2 s (lazy) and instantiates in 87 ms. Later 410 MiB after wasm-opt; Beach Bounce 103.8 MiB (gzip 25.2) | 35:90-92, 49, 59 |
+| Guest memory larger than a 32-bit wasm memory | **Memory64**, one shared linear memory with a 16 GiB maximum in Chrome. A **compact guest layout**: modules translated at a low base (`WEB_FIRST_BASE`, 7.25-8 GiB) so guest address = linear address (`rt_guest_off` 0, no translation in ~225 raw pointer reads); the guest window claimed from the heap's break; commit and protection in a software page table | 35:30-31, 50, 92-94 |
+| Per-title fit | Anime Girls needs a ~7.3 GiB window (wasm64 required, fits 16 GiB). MK8D's 3.03 GB heap needed the compact map's heap region split. Renderer private memory 10.6 GB for Anime Girls | 35:94, 51, 50 |
+| No faults or write watch on the web | Lazy heap off; GPU pool sync compares pages only when a draw binds them (86 ms a frame → cheap) | 35:32, 46 |
+| Threads | guest threads are Emscripten pthreads (workers); 31-40 engine threads; host stacks shrunk (32 → 4 MiB) to fit beside the guest window. **A hot/cold module split does not work with pthreads**: each thread instantiates the placeholders (~140 MiB each), the renderer reached 16.6 GB | 35:33, 49, 50 |
+| Fibers | refused until wasm stack switching | 35:34, 142-144 |
+| Data | an I/O worker serves file reads through shared-memory slots and futex waits, HTTP range fetches and an OPFS block store. A boot set is recorded natively and prefetched. Game data is cut into 64 KiB raw-deflate extents. Warm launch fetches 0 bytes | 35:39, 49; `src/cli/src/webzip.rs:1-12` |
+| GPU | the Vulkan replay is kept. A **Vulkan device implemented on WebGPU** turns command buffers into ring packets, and a JS GPU worker owns the WebGPU device and an OffscreenCanvas. Async pipeline creation; many WebGPU gaps were lowered one by one (BC block rounding, format shadows, depth read-only, 256-byte storage alignment, comparison-sampler twins) | 35:43-44, 51-55, 62 |
+| Shaders | Maxwell → SPIR-V → **WGSL through naga** with rewrites (combined samplers split, base-instance uniform, `diagnostic(off, derivative_uniformity)`, …): used set 114/114. Packs from a recorded run. **Run-time shaders**: the browser cannot run the translator, so a shader the library lacks is POSTed to the launcher's server, which runs `nxrs-build shader-xlate` and answers with SPIR-V | 35:45, 95, 50; `docs/LAUNCHER_CONTRACT.md:218-232` |
+| Audio, input, video | an AudioWorklet ring (0 underruns), a keyboard/gamepad input block, pad rumble and lights through the launcher's pad bridge, H.264 through WebCodecs in a media worker | 35:41-42, 54, 64 |
+| FP | default FPCR bit-identical; FZ and rounding modes take software paths; relaxed-SIMD FMA where bit-identical | 35:36, 97, 60 |
+| **FPS** | **Anime Girls beach 59.2 FPS** (W10f, alone; native ~60). **MK8D menus 59-60, race 36.8 mean** (native 59.9), CPU-bound in one serial chain per frame (lanes' replay, translation of the frame's submission, Chrome's GPU process 7-9.6 ms) | 35:56-57; 32:70, 78 |
+| Lifted code speed in wasm | microbenchmark of the generator's shapes, native clang -O1 vs emcc -O2 wasm64: register and memory traffic 1.37 vs 1.80 ns (1.3x), calls 1.07x, **memory64 vs memory32 4%**. Real per-thread CPU: the busiest renderer thread ~10.9 ms a frame vs native's 5.7 ms all-work (**~1.9x**); the frame was ~40% waiting, not slow code | 35:63 |
+
+**What this means for PS4 and PS5**: everything above the CPU translator carries over in design:
+- the memory model, threads as workers, the I/O worker and OPFS, the audio and input blocks;
+- the GPU ring with its Vulkan-on-WebGPU executor;
+- SPIR-V → WGSL with naga;
+- run-time shader translation served by the launcher.
+
+GCN shaders are known only at run time, exactly like Ren'Py's. The pieces that are new are the x86-64 → C lifter
+and the PS GPU's own WebGPU gaps (§5.3.4).
+
+#### 5.3.2 x86-64 → C lifting done right
+
+**PS4Recomp's C backend at `63510f6` (2026-10-08), why it was slow** [V, read]:
+- **Every guest register lives in the context struct**: `ctx->rax`, …, flags as separate bytes `ctx->cf/zf/sf/of`
+  (`P/pkg/runtime/core/recomp_context.h:60-80` at 63510f6). Each function is `void fn_0x…(GuestContext
+  *__restrict__ ctx)` (`P/pkg/emitter/c_emitter.go:511-525` at 63510f6). Values reach the C optimiser only as
+  memory, and every call passes `ctx`, so they are stored and reloaded around every call [I: the usual effect of
+  that shape].
+- **Flags are written eagerly**: `set_flags_add_u64` writes four flag bytes per arithmetic instruction
+  (`recomp_context.h:184-196`). Liveness is per block only: "Conservatively assume flags are live at block
+  boundary" (`P/pkg/disasm/cfg.go:937-960` at 63510f6), so every block's last flag write stays.
+- **`ctx->rip` is stored at every block** (`c_emitter.go:590-596`).
+- **A `_setjmp` at entry to every function that has an unwind frame** (`c_emitter.go:537-551`), which is costly
+  on every call.
+- **Calls push the return address to guest memory** and then make the C call (`P/pkg/lifter/lifter.go:364-390`
+  at 63510f6). Unknown targets go through `recomp_dispatch`.
+- **Compiled at `-O2`** (default; `P/pkg/cli/cli.go:479` at 63510f6) for `-mcpu=apple-m1`.
+- **The switch commit** says only "the assembly has accelerated dozens of times and the weight of silk has
+  decreased by 3 times" (`9f9a6ed`). Whether "accelerated" means run time or build time is not stated [V the
+  text; I the meaning]. Its size claim (3x smaller) fits the shape above.
+- **Conclusion**: the slowness is the **emitter's choices**: registers in memory, eager flags, a store per block,
+  setjmp per function. It is not inherent to C. nxrs's generator (below) makes the opposite choice on every one
+  [I: no x86 measurement exists yet; §5.3.5 plans one].
+
+**Other static recompilers** (READMEs read through `gh api`, 2026-11-29) [V]:
+
+| Project | Guest → output | Licence / state | Technique that matters here |
+|---|---|---|---|
+| **N64Recomp** | MIPS → C | MIT, active | literal per-instruction C into `ctx->rN`; `jal` → C call; tail jumps → calls; `jr` jump tables → switch; `jalr` → `LOOKUP_FUNC(ctx->r25)(rdram, ctx)`. "significantly faster than interpreters or dynamic recompilation" (README:2, 16-25) |
+| **XenonRecomp** | PowerPC (Xbox 360) → C++ | MIT, active | the CPU state is an argument to every function, with a base pointer (README:13). **Register locals**: count, condition, non-argument and non-volatile registers "can be safely converted into local variables… the most improvements… executable size decreases by around 20 MB… frame times are reduced by several milliseconds" (README:57-69). Indirect calls through a "perfect hash table" placed after the image (README:29-31). Jump tables detected statically into real switches (README:33-39). VMX → x86 intrinsics, SIMDe for ARM64 (README:23). No exceptions (README:49) |
+| **remill** | **x86, amd64 (incl. AVX/AVX-512)**, AArch64, SPARC → LLVM bitcode | Apache-2.0, active | instruction semantics as LLVM IR over a state structure (README:7). A library: the lifting of single instructions, not whole-program recovery |
+| **McSema** | x86, amd64, … → LLVM bitcode (on remill) | AGPL-3.0, **archived 2022** | whole-program lifting to bitcode; no longer maintained |
+| **rev.ng** | many ISAs incl. x86-64 → LLVM IR, decompiler to C | GPL-2.0 (QEMU-based), active | uses QEMU's per-ISA translators to reach LLVM IR (README:5, 25-27); analysis-oriented |
+| **nxrs** (ours) / mkw-recomp | ARM64 → C | MIT | below |
+| **PS4Recomp** | **x86-64** → C (until 2026-10-19), then → ARM64 asm | GPL-2.0 | above |
+
+**Of these, only remill, McSema, rev.ng and PS4Recomp lift x86.** None is a game-speed x86 → C recompiler with
+published game frame rates [V, the READMEs make no such claim]. The game-speed static recompilers (N64Recomp,
+XenonRecomp, nxrs) are all non-x86 guests, but their techniques do not depend on the guest ISA.
+
+**Techniques, and what nxrs already has** (`src/translator`) [V]:
+
+| Technique | x86 need | nxrs today | psxrs takes |
+|---|---|---|---|
+| **Registers in C locals** | 16 GPRs | "the most used guest registers of a function live in C locals, synced with the Cpu at calls, SVCs, traps, returns and tail exits" (`src/translator/src/xlate/regs.rs:1-2`; `LOCALS = 6`, callee-saved set :20-24) | the same plan, with SysV callee-saved `rbx, rbp, r12-r15` kept in locals **across** calls (XenonRecomp's ABI assumption; guest `push`/`pop` still write the guest stack, so the guest unwinder sees them [I]) |
+| **Lazy flags / dead-flag elimination** | CF, ZF, SF, OF (PF, AF rare) from ALU ops | "Function-local NZCV: a generated function keeps its flags in a local `Flags F` and writes c->nzcv only where it leaves" (`xlate/flags.rs:1-2`); flags kept as a kind plus operands and materialised by the kind at use (`fnz_{k}(&F)`, :77-85) | the same lazy record (op kind, operands, result), materialised per condition. Function-wide liveness, not per block |
+| **Indirect branches** | `jmp [table]`, `call reg/mem`, `ret` to unknown | symbolic jump-table solver over the function to a fixpoint (`xlate/jumptables.rs:1-6`); O(1) dispatch table, one `u32` slot per 4-byte instruction over the code span, read-only, lock-free (`src/runtime/src/dispatch.rs:1-8`) | the solver's method on x86 table shapes (PS4Recomp's `jumptable.go`, 860 lines, is the reference). x86 instructions are not 4-byte aligned, so dispatch needs a slot per byte of code or a hash table of function starts (XenonRecomp's perfect hash) [I] |
+| **Calls** | `call rel32` | lifted calls are C calls | `call` → a C call plus the guest return address pushed (the guest unwinder and `ret`-based tricks need it); `ret` → C return, checked against the pushed address (a mismatch goes to dispatch) [I] |
+| **Exceptions, setjmp** | guest C++ EH, setjmp/longjmp | functions with a C++ landing pad (or a setjmp caller) are built resumable: every instruction a label, a runtime resume table (README "Additions", `rt_sj_owner`) | the same. Setjmp only where an LSDA or setjmp exists, not on every function (PS4Recomp's cost) |
+| **SIMD** | SSE1-4.2, SSSE3, AVX(1) 256-bit, F16C; SSE4a on Jaguar; AVX2 on PS5 | "FP / AdvSIMD / crypto / CRC32 as portable C" (`src/translator/README.md`, Modules table); `simd.h` with `__wasm__` branches (35:22) | portable C vector code compiled by clang to SSE/AVX natively and to **wasm SIMD128** on the web: a 256-bit op becomes two 128-bit ops (Jaguar itself executes AVX as two 128-bit halves [I]). Relaxed-SIMD FMA where bit-identical (35:60) |
+| **x87, MXCSR, rounding** | x87 in some engines; MXCSR rounding and DAZ/FTZ | FPCR paths: FZ and rounding software paths on wasm (35:36) | MXCSR modes → the same fast/slow split; x87 as PS4Recomp's `recomp_x87.c` helpers |
+| **Memory** | 64-bit guest pointers | native: guest address = host address (`src/runtime/src/mem.rs:1`); web: guest address = linear address (35:30), `RT_HOST(a)` (`src/translator/runtime/cpu.h:95`) | the same. Native: a reserved PS layout; web: a compact layout in memory64 |
+| **Build** | 1.7-1.8 M reachable instructions a title (#67, #70) | chunking, an object cache, clang `-O1 -fno-vectorize -fno-slp-vectorize` ("measured: fewer instructions than either compiler's defaults", `src/cli/src/cc.rs:50-67`) | the same lane and flags, to measure first |
+
+**What lifted C achieves next to native**:
+- **No x86 → C game measurement exists** in any source read [V, none found].
+- **The nearest evidence**: nxrs's lifted ARM64 C runs Switch titles at their goals natively (MK8D 59.9 FPS race,
+  32:70), and on the web its game threads cost ~1.9x native CPU per frame (35:63).
+- **For PS4 the guest is weak**: eight Jaguar cores at 1.6 GHz against this machine's Core Ultra 9 285K. A
+  2-3x overhead from lifted code would still leave the host well ahead of the console [I: no benchmark run].
+- **For PS5 the guest is a Zen 2 at about 3.5 GHz**, so the margin is much thinner [I].
+
+#### 5.3.3 Wasm specifics for PS4 and PS5
+
+| Item | Finding |
+|---|---|
+| Memory64 in Chrome | in use by nxrs: Chrome 158 instantiates a shared 64-bit memory with a **16 GiB maximum**; memory64 costs ~4% against memory32 on the generator's shapes [V 35:92, 63]. Safari has no 64-bit wasm [V 35:79-80] |
+| Guest address space | the PS4 layout spans up to `0xFC_0000_0000`, but a title commits far less. PS4 games get about 5 GB of the 8 GB (PS4 Pro +1 GB) [I, general knowledge]. Direct and flexible memory are allocated by the kernel the HLE implements, so a compact layout can place them low, as nxrs does [I]. **PS5 titles get about 12.5 GB of 16 GB** [I]: with the engine, GPU pool mirrors (nxrs: 626-706 MB, 35:46, 99) and stacks, **heavy PS5 titles exceed 16 GiB**. Light PS5 titles may fit |
+| Tab memory | nxrs's Anime Girls renderer: 10.6 GB private (35:50). A PS4 title with ~5 GB guest is in the same range [I] |
+| Data | range fetch plus OPFS as nxrs (35:39). PS4 PFSC blocks are already zlib-compressed (§2.12), so they could be served as extents without re-compression [I]. GTA VI's 541 GB is not a web case |
+| Threads | pthreads as workers, as nxrs (35:33). PS4 titles run many threads; nxrs runs ~40 |
+| Fibers | **libSceFiber is a real PS4 library** (PS4Recomp has `libSceFiber`, 1.2k lines; shadPS4 `core/libraries/fiber`). Naughty Dog's engine is known to use fibers [I]. nxrs refuses fibers on the web until wasm stack switching (35:34, 142-144). **A blocker for fiber titles on the web** until then |
+| AVX on SIMD128 | 256-bit ops split into two 128-bit ops; no 256-bit wasm SIMD exists [I, the SIMD128 proposal is 128-bit by definition] |
+| Shaders | GCN/RDNA → SPIR-V (§2.11's design) → **WGSL through naga**, as nxrs does for Maxwell's SPIR-V (`src/shaders/src/wgsl.rs`, 1,389 lines, 35:45). Run-time shaders through the launcher's `shader-xlate` route (`docs/LAUNCHER_CONTRACT.md:218-232`). Tint (Chrome's own) is an alternative [I, not checked] |
+| WebGPU gaps a PS GPU hits | no geometry, tessellation or mesh stages (35:153-154). GCN uses ES/GS/HS/LS hardware stages, so these need compute lowerings (AnyPS5 already lowers some through mesh paths, `A/docs/dev/ARCHITECTURE.md:160` [V]). **Wave64**: GCN is wave64-only, and WebGPU's subgroups (where present) are usually 32 lanes on NVIDIA, so wave64 ops need emulation. AnyPS5 already runs "a wave64 program on a 32-lane host subgroup" (`A/docs/dev/debt/shader.md`, Vertex entry merged wave info) [V]. 64-bit atomics and some formats are further gaps [I] |
+
+**What blocks first, with the numbers we have**:
+1. **PS5**: the 16 GiB memory cap for heavy titles (about 12.5 GB of guest plus engine overhead).
+2. **PS4 fiber titles**: no stack switching.
+3. **Both**: geometry and tessellation stages, which have no WebGPU equivalent.
+4. **Both**: CPU cost on the web. The guest's ~1.9x (nxrs) on top of the lift's own overhead, unmeasured for
+   x86.
+
+**Not blocking**: code size and compile time (PS4 titles reach 16-32k functions, #67 and #70, against nxrs's
+317k for Anime Girls); data streaming; threads; audio and input; shader delivery.
+
+#### 5.3.4 Re-decision
+
+| | **Native** | **Web** |
+|---|---|---|
+| **PS4** | run in place (AnyPS5 model): native speed. **C-lift**: one pipeline with the web, nxrs's proven shape; cost unmeasured, margin large (weak guest) | **C-lift only**; feasible by every evidence above, except fiber titles and GS/tessellation-heavy titles until lowered |
+| **PS5** | run in place: the speed margin matters here | C-lift; light titles only; heavy titles exceed 16 GiB |
+
+**Recommendation (changes §0's CPU row)**:
+1. **One psxrs pipeline with two outputs, as nxrs has.** Everything above the CPU is shared: packages, loader,
+   HLE (Rust, built for native and wasm64 as nxrs's `os` is), GPU and shaders.
+2. **The CPU translation is the x86-64 → C lifter** (nxrs's techniques, §5.3.2) for **PS4 on both targets** and
+   for **PS5 on the web**. One backend, compiled by clang natively and by emcc for the web.
+3. **Run in place (the AnyPS5 model) stays as a native fast path**, built only if a measurement says lifted C
+   misses a title's FPS goal natively. PS5 native is the likely case.
+4. **The HLE is written against an argument interface** (the guest's SysV registers read from the lifted `Cpu`,
+   as nxrs's `os` reads AArch64 or AArch32 arguments through one `Args` reader, A32-W7), so it serves either
+   backend [I].
+
+This replaces "run in place for both consoles" with "C-lift first, run in place where measured necessary". It is
+the nxrs shape. The decision is made **after L0's numbers**, not before.
+
+#### 5.3.5 Plan change: the lifter lane (L-waves), placed after P2 and beside X1-X3
+
+| Wave | Proves | Verified by |
+|---|---|---|
+| **L0 Measure** | lift a set of the owner's PS4 title's functions to C with registers in locals, lazy flags, symbolic tables and C calls. Senran Kagura's after P4; until then a synthetic x86 corpus of the same instruction mix (#70's opcode census). Run each natively against the same functions run in place, and as wasm in Chrome | ns per call and per instruction: lifted-C native ÷ in place, wasm ÷ native. **Decision rule**: lifted native within 2x of in place on the hot set → C-lift is PS4's single backend; worse → run in place for native, C-lift for the web only |
+| **L1 Integer core** | GPR, ALU, flags, branches, calls, jump tables, dispatch for every reachable instruction of one title (census 100%, as #67/#70 show is reachable) | lifter golden tests per opcode class (seconds); a differential oracle against native execution of the same x86 (this host *is* x86-64: the oracle is free) [I] |
+| **L2 SIMD and FP** | SSE/AVX/F16C/SSE4a in portable C, x87, MXCSR modes; the wasm SIMD128 lowering | per-opcode differential against the host CPU, native and wasm |
+| **L3 Exceptions and setjmp** | resumable functions for LSDA and setjmp callers | a C++ throw/catch fixture; the title's own landing pads |
+| **L4 Web lane** | emcc build of lifted C + the HLE crates for wasm64; compact PS layout; workers; I/O worker; shaders through naga to WGSL; the launcher's `shader-xlate` route | the title boots to its first frame in Chrome on GPU 1 (`play.py`-style sheets) |
+| **L5 Web gaps** | GS/tessellation compute lowerings, wave64 on 32-lane subgroups, fiber support when wasm stack switching is usable | per gap, a title scene that needs it |
+
+The X-steps of §6.2 stay. X4 ("headless boot to `main`") runs on whichever backend L0 picks.
+
+#### 5.3.6 What is verified and what is not
+
+- **[V]**:
+  - nxrs's web facts and numbers (docs/35 rows, docs/32 rows);
+  - PS4Recomp's C backend shape at `63510f6`;
+  - the READMEs of N64Recomp, XenonRecomp, remill, McSema and rev.ng;
+  - nxrs translator techniques (`regs.rs`, `flags.rs`, `jumptables.rs`, `dispatch.rs`, `cc.rs`);
+  - AnyPS5's wave64-on-32-lanes note.
+- **[I]**:
+  - every x86 performance estimate;
+  - PS4 and PS5 game memory budgets;
+  - Naughty Dog's fiber use;
+  - Tint as an alternative;
+  - the free differential oracle;
+  - PFSC served as extents.
+- **Nothing was built or run.** L0 is the measurement that turns the inferences into numbers.
 
 ## 6. Module inside nxrs, or a separate app "psxrs"
 
@@ -1145,6 +1322,13 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
   - **Scale**: in rps5e the GPU and shader crates are 293k of its 523k lines (56%; wc). That is the half a PS4 start
     covers least. It would carry a lot more if psxrs's shader IR, passes, SPIR-V backend and Vulkan layer take
     per-generation front ends (decoder and register tables) from day one.
+- **Q12 (§5.3).** Accept "one pipeline, two outputs":
+  - an x86-64 → C lifter is the backend for PS4 (native and web) and PS5 web;
+  - run in place is a native fast path where measured necessary;
+  - the final call is made by L0's rule (lifted native within 2x of in place on the hot set).
+
+  If accepted, Q7 changes from "Web disabled" to "Web for PS4, per-title gates for fibers, GS/tessellation and
+  PS5 memory".
 - **Q10.** AnyPS5 (§2.11) already relinks PS5 titles, and increasingly PS4 ones, into native Windows programs.
   psxrs is a clean reimplementation: is the reason our own stack (Rust, the nxrs front end, the launcher, our
   licence), and should psxrs follow AnyPS5's relink-to-PE model (recommended) rather than a loader at run time?
@@ -1221,12 +1405,25 @@ code rarely issues raw syscalls beyond #67's census. No build of ours and no bui
   titles, an MPL/commercial question), ATRAC9 (LibAtrac9, MIT), Opus and Vorbis.
 - **PS4 Pro / PS5 performance modes** (Neo mode, `sceKernelIsNeoMode`) and which mode psxrs reports. Not decided.
 
+**C lift and web (added with §5.3)**
+- **No x86 → C performance number exists yet**, ours or published. L0 is the measurement. Every C-lift speed
+  claim in this document is [I] until then.
+- **x86 dispatch**: instructions are not 4-byte aligned, so nxrs's one-`u32`-slot-per-4-bytes table does not
+  carry over as is. Choose a per-byte slot table or a hash of function starts (XenonRecomp's perfect hash).
+- **Fibers on the web** (libSceFiber) wait for wasm stack switching. No study of Chrome's current stack-switching
+  support was made.
+- **GS/HS/ES/LS stages and wave64 on WebGPU**: lowerings are needed. AnyPS5's mesh and 32-lane paths are the
+  reference.
+- **PS5 on the web** is capped by the 16 GiB memory64 maximum. Per-title memory budgets were not measured.
+- **The HLE argument interface** (one `Args` reader serving the lifted `Cpu` and run in place) is designed in
+  outline only.
+
 **Product**
 - **Launcher integration details**:
   - title IDs that are `CUSA…`/`PPSA…`, not 16 hex digits;
   - cards from `icon0.png`;
   - saves kept on Remove;
-  - Web shown as disabled;
+  - Web shown as disabled (reopened by §5.3: Web for PS4 if Q12 is accepted);
   - how `psxrs-build` is found (a second engine path).
 
   These are sketched in §6.2 X10, not specified.
