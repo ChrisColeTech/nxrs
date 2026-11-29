@@ -70,4 +70,85 @@ docs/38 §4. In short: a change that moves nothing visible is taken out.
 
 ## Log
 
-(filled as the work lands)
+### 1.0 Baseline (`build/play/20261128-183955-hx-base-walk`, base `a518bc4` code, OoT relinked with a PDB)
+
+`oot-saved-walk`, GPU 1, `NXGFX_POOL_LOG=1`, host profile of `vk replay` with stacks over [170, 230] s (76,693
+samples, 2,953 frames: 1 % of samples = 0.203 ms a frame). Completed, 5/5 on route; every sheet read (title, Load
+list, black load, Link in his house standing, the three walks, the door): pictures right.
+
+- report: [165, 233] **50.3 / 5 % low 31.3** (profiler on), peak 28,681 MB.
+- frames CSV [170, 230]: 1,272 draws a frame, replay 9.28 ms, prep 6.15 (pool sync 5.77), GPU 8.36; replay thread
+  busy 20.3-21.6 ms a frame (pipelining line).
+- The window was resized three times during the walk (swap chains 940x476 at 205 s, 3516x2093 at 218 s, 940x476 at
+  226 s): not this wave's doing; each remake shows in the present's profile share.
+
+**The `bind_sets` split (H-01 step 1):** `bind_sets` is 17.97 % = **3.65 ms a frame** on the replay thread alone.
+Inside it (shares of `bind_sets`):
+
+| part | share | ms a frame |
+|---|---|---|
+| `tex_view` (views, mostly its misses: images' lock, `prepare_image`, lookups) | 36.6 % | 1.34 |
+| contended locks (`lock_contended`; under `tex_view`, `materialize`, the pool images) | 27.8 % | 1.01 |
+| `materialize` / `materialize_all` / `prepare_pool_images` (lazy images made at a bound use, the pool's waiting images) | 14.8 / 10.0 / 11.1 % | ~0.9 together |
+| `QState::banks`, `resolve_cached`, `room_cached` (uniform and storage ranges) | 8.5 / 5.0 / 3.2 % | ~0.6 |
+| descriptor writes in the driver (`nvoglv64`), `set_key`, `store_version` | 2.7 / 0.6 / 0.5 % | ~0.14 |
+
+So the cost is in **resolving** what a set names (views, lazy images, the locks they take), not in writing and
+binding sets. A changed-writes-only push (H-01 step 2) would remove ~0.15 ms: **not done** (docs/38's disproof
+condition for H-01 holds). H-02 targets the largest part.
+
+Present: `present_now` 5.96 % (1.21 ms a frame) on the replay thread, of it `vkQueuePresentKHR` 0.55 ms; the harness's
+PNG writes at shots 0.3 ms; the swap chain remakes above.
+
+The replay thread's largest single cost is not translation but the pool sync: `begin_submit_ex` 27.8 % = 5.66 ms a
+frame (`watch::take` 1.15, the fence waits of `land_first` ~0.8, `prehash`/`page_hash` ~0.5, the rest the per-pool
+pass), then waiting at lane joins (`par::run`) 2.08 ms.
+
+### 1.1 Changes
+
+- **H-03** (`8d62f6f`, `NXGFX_PRESENT_THREAD`, default on): `submit_sub` hands a frame's single present to a `vk present`
+  thread, which calls `vkQueuePresentKHR` under the queue lock in hand-over order. The presented count and the
+  "remake the swap chain" flag are atomics, so the present thread never takes the presenter's lock (which
+  `present_image` holds across its acquire: a present waiting for that lock while the acquire waits for that present
+  would deadlock). The swap chain is remade (and the window closed) only after every handed present was made
+  (`drain_presents`). New `presents up to frame N` line: ms a frame inside `vkQueuePresentKHR` and on which thread.
+- **H-02** (`72d5dfc`, `NXGFX_VIEW_FAST`, default on): `vk/viewfast.rs`. Each translating thread keeps (ID, view
+  type, storage) -> view, used while the ID's `view_version` and the image's own generation hold. The generation
+  moves under the images' lock wherever an image is made or inserted, taken over, released, re-backed
+  (`replace_backing`), promoted, or found due for an upload (the five `needs_upload = true` sites), so a due image still
+  reaches `prepare_image`. Only the plain success of `tex_view_uncached` is kept: never a stand-in, a twin view
+  (copied once per submission) or a probe. The generation is read before the image is prepared, so a move during the
+  lookup leaves an older stamp. New `kept views` line.
+- **H-01 step 2: not done**: the split above puts the cost in resolving, not in set writes (0.15 ms).
+- Frame columns `images_new`, `images_reused` (for MKW-HITCH) and the H-10 counter (`34b58bc`, a `pool syncs ... by
+  the game's presents queued behind them` line).
+
+### 1.2 Runs (all `oot-saved-walk` / `oot-saved`, GPU 1; other sessions' load sampled every 10 s, `scratchpad/load-*.txt`)
+
+| run | build / switches | [window] FPS / 5 % low | draws a frame | replay / prep at 800-1,199 draws | present on the replay thread | other load |
+|---|---|---|---|---|---|---|
+| `183955-hx-base-walk` | base | 50.3 / 31.3 | 1,272 | 8.12 / 6.08 | 1.21 ms (`vkQueuePresentKHR` 0.55) | not sampled |
+| `184902-hx-v1-walk` | H-02 + H-03 | 37.6 / 27.7 | 1,801 | 9.41 / 7.51 | 0.61 ms (present call 0.11 on the present thread) | not sampled |
+| `185417-hx-v1b-walk` | H-02 + H-03 | 38.0 / 27.0 | 1,825 | 10.36 / 7.59 | 0.50 ms | kyty 1 core, clang 2-3 cores at 60-160 s |
+| `185844-hx-diag-vf0-walk` (diagnostic) | `NXGFX_VIEW_FAST=0` | 39.9 / 27.0 | 1,314 | 9.74 / 8.67 | 0.65 ms | nxrs-build 2.5 cores at 200-220 s |
+| `190144-hx-diag-pt0-walk` (diagnostic) | `NXGFX_PRESENT_THREAD=0` | 43.8 / 29.9 | 1,022 | 10.27 / 8.10 | 0.56 ms | rustc up to 8 cores at 160-225 s |
+| **`190807-hx-v1-saved`** (`--faults`) | H-02 + H-03 | **59.0 / 54.0** [80, 155] | 694 | frame 16.95 ms, replay 6.79, prep 5.84, GPU 8.40 | 0.09 ms present call on the present thread | kyty 1 core |
+
+All completed, 5/5 on route; every sheet read (title, Load list, load black, Link standing in his house, the walks, the
+door): pictures right in all. `--faults`: 8 captures, all `no-target` (the known empty pixel shader), 0 white or black
+flashes.
+
+**Reading.** Every run after the baseline was slower at matched draw counts, **with either change switched off as
+well** (the two diagnostic runs): prep (the pool sync, which neither change touches) rose from 6.1 to 7.5-8.7 ms in
+all of them. So the walk's FPS moved with the machine (other sessions' compilers and emulator) and the walk's draws
+(1,022-1,825 a frame), not with these changes. What each change did to the stage it targets:
+
+- H-03: the replay thread's present went from 0.55 ms in `vkQueuePresentKHR` to none. That call now costs 0.09-0.12 ms
+  on the present thread. The rest of `present_now` (1.21 -> 0.5-0.65 ms) is the swap chain remakes and screenshots.
+- H-02: about 63-69 % of view lookups hit the kept table (2,200-3,150 found, 1,100-1,400 looked up again a frame).
+  `tex_view` per draw: 0.97-1.00 us with it, 1.07-1.24 us without. A ~0.2-0.3 ms a frame cut, under this machine's
+  noise.
+
+Standing `oot-saved` is at target: 59.0 / 54.0 (OOT-FPS3's v3: 59.3 / 54.0). Walking is still bound by the pool sync
+(5.7-8 ms) and the lane joins (2-4 ms), which group 1 does not touch: that is H-07's ground (`watch::take` ~1.2 ms of it),
+and the joins are translation's.
