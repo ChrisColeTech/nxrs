@@ -10,6 +10,7 @@ mod arm;
 pub mod census;
 mod hoist;
 mod locals;
+pub mod neon;
 mod thumb;
 mod vfp;
 mod vfp8;

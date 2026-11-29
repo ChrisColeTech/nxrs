@@ -3,12 +3,12 @@
 //! exclusive family, barriers as fences, Horizon svcs, CP15 TPIDRURW/TPIDRURO/CNTFRQ, the MRRC counter, VMOV of a
 //! d16-d31 scalar, and everything the Switch has no coprocessor for as Undefined
 //! `body` and `unconditional` take the encodings they own and leave the rest (None) to arm.rs's shared lowering
-//! NEON (W4) goes to the interpreter, never dropped; the census counts it apart
+//! NEON and the crypto extension are neon.rs's (A32-W4); the census counts them apart
 
 use std::fmt::Write;
 
-use super::arm::{interpret, reg, unconditional as shared_unconditional};
-use super::{Scope, vfp, vfp8};
+use super::arm::{reg, unconditional as shared_unconditional};
+use super::{Scope, neon, vfp, vfp8};
 
 macro_rules! emit {
     ($out:expr, $($arg:tt)*) => {
@@ -21,11 +21,6 @@ macro_rules! emit {
 pub(super) fn undefined(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     emit!(out, "    UNDEFINED32({}, 0x{op:08X}u);", scope.at(a));
     false
-}
-
-/// a NEON instr, the interpreter's until W4 lowers them (never dropped)
-fn neon(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
-    interpret(out, scope, a, op)
 }
 
 /// the conditional space, what Switch32 lowers itself, None for the shared lowering
@@ -230,9 +225,9 @@ fn coprocessor(out: &mut String, scope: &Scope, a: u32, op: u32) -> Option<bool>
             }
             Some(true)
         }
-        // vdup and the 8/16-bit lane moves are NEON's (W4); the shared lowering would read them as vmov to a single
-        // (vmrs and vmsr are coprocessor 10's only)
-        (11, true) => Some(neon(out, scope, a, op)),
+        // vdup and the 8/16-bit lane moves are NEON's (neon.rs); the shared lowering would read them as vmov to a
+        // single (vmrs and vmsr are coprocessor 10's only)
+        (11, true) => Some(neon::transfer(out, scope, a, op)),
         (10, true) => None,
         (15, true) => Some(system_register(out, scope, a, op)),
         _ => Some(undefined(out, scope, a, op)),
@@ -276,9 +271,12 @@ pub(super) fn unconditional(out: &mut String, scope: &Scope, a: u32, op: u32) ->
     if op & 0xFD30_F000 == 0xF510_F000 || op & 0xFD70_F000 == 0xF450_F000 {
         return true;
     }
-    // NEON data processing and element/structure loads and stores
-    if op & 0xFE00_0000 == 0xF200_0000 || op & 0xFF10_0000 == 0xF400_0000 {
-        return neon(out, scope, a, op);
+    // NEON (and crypto) data processing, element/structure loads and stores (A32-W4)
+    if op & 0xFE00_0000 == 0xF200_0000 {
+        return neon::data_processing(out, scope, a, op);
+    }
+    if op & 0xFF10_0000 == 0xF400_0000 {
+        return neon::load_store(out, scope, a, op);
     }
     if op & 0xFF00_0E10 == 0xFE00_0A00 {
         if let Some(continues) = vfp8::armv8(out, scope, a, op) {

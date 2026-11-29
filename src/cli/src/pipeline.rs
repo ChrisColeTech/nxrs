@@ -942,6 +942,7 @@ fn a32_census(
     gen: Option<&Path>,
 ) -> Result<()> {
     use translator3ds::codegen::census;
+    let mut neon_words = BTreeMap::new();
     for (label, target) in [
         ("before (3DS lowering)", translator3ds::Target::Ctr),
         ("after (Switch32 lowering)", translator3ds::Target::Switch32),
@@ -975,10 +976,17 @@ fn a32_census(
                 if examples.is_empty() { String::new() } else { format!(" (e.g. {})", examples.join(" ")) }
             );
         }
+        if target == translator3ds::Target::Switch32 {
+            neon_words = c.neon_words;
+        }
     }
     let Some(gen) = gen else { return Ok(()) };
     let dir = gen.join(module);
     std::fs::create_dir_all(&dir).map_err(|e| anyhow!("{}: {e}", dir.display()))?;
+    // the NEON words the Switch32 lowering still interprets, w/ their sites (A32-W4's histogram)
+    let list: String = neon_words.iter().map(|(op, n)| format!("{op:08x}\t{n}\n")).collect();
+    let tsv = dir.join("neon-interpreted.tsv");
+    std::fs::write(&tsv, list).map_err(|e| anyhow!("{}: {e}", tsv.display()))?;
     let t = Instant::now();
     let units = [translator3ds::codegen::Unit { module: None, program, analysis }];
     let files = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);

@@ -24,10 +24,12 @@ pub struct Count {
 pub struct Census {
     pub classes: BTreeMap<&'static str, Count>,
     pub examples: BTreeMap<&'static str, Vec<(u32, u32)>>,
+    /// every NEON word left to the interpreter, w/ its number of sites (A32-W4's histogram)
+    pub neon_words: BTreeMap<u32, usize>,
 }
 
 /// the classes that are NEON or its crypto (W4's), apart from the rest in the totals
-pub const NEON: &[&str] = &["neon"];
+pub const NEON: &[&str] = &["neon", "crypto"];
 
 impl Census {
     /// sites left to the interpreter outside NEON
@@ -93,6 +95,9 @@ pub fn census(program: &Program, analysis: &Analysis, target: Target) -> Census 
                 if examples.len() < 8 {
                     examples.push((address, op));
                 }
+                if NEON.contains(&class) {
+                    *census.neon_words.entry(op).or_default() += 1;
+                }
             }
             if out.contains("UNDEFINED32(") {
                 count.undefined += 1;
@@ -128,7 +133,9 @@ pub fn class(op: u32) -> &'static str {
 }
 
 fn unconditional_class(op: u32) -> &'static str {
-    if op & 0xFE00_0000 == 0xF200_0000 || op & 0xFF10_0000 == 0xF400_0000 {
+    if super::neon::crypto(op) {
+        "crypto"
+    } else if op & 0xFE00_0000 == 0xF200_0000 || op & 0xFF10_0000 == 0xF400_0000 {
         "neon"
     } else if op & 0xFE00_0000 == 0xFA00_0000 {
         "base"
