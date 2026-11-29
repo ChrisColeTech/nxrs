@@ -49,7 +49,7 @@ Rules (owner, 2026-11-28):
 | S3 | GPU reset with `NXGFX_UPLOAD_UNLOCKED=1` (off by default) | seen once (MKW-SPIKE) | parked | - |
 | S4 | MKW-SHRUB2 on other sparse titles (Shadow, Sonic) | suspected (regression risk) | parked: no run | - |
 | L1 | Launcher dialogs (footer buttons, icons, titles) | owner | fixed, not verified by owner | DIALOGS |
-| N1 | New Super Mario Bros. U Deluxe ([0100EA80032EA800][v131072][US]) builds wrong: only the main and sdk modules, 631 functions from 1 seed, 2.3 M traps, 0 relocations; its web build dies at 0.7 s ("the modules do not define _init_libc0"). Points at the package reader or the dump, not the web port | seen (WEB-W10d's build; handed over by the 3DS/web session 2026-11-28, was web row W11) | open, queued behind the owner's rows: a native build tells package reader from dump; never built natively | `docs/waves/WEB-W10d.md` |
+| N1 | New Super Mario Bros. U Deluxe ([0100EA80032EA800][v131072][US]) builds wrong: only the main and sdk modules, 631 functions from 1 seed, 2.3 M traps, 0 relocations; its web build dies at 0.7 s ("the modules do not define _init_libc0"). Points at the package reader or the dump, not the web port | seen (WEB-W10d's build; handed over by the 3DS/web session 2026-11-28, was web row W11) | open, queued behind the owner's rows: a native build tells package reader from dump; never built natively. Lead (WEB-W10f, Gaps): MK8D built with `--no-update` (the 1.0 base program) fails the same way, and NSMBUD's entry is `[v131072]`, so the update may be missing or mis-applied; check that first | `docs/waves/WEB-W10d.md` |
 
 ## Web and 3DS issue list (2026-11-28): the 3DS/web lead's list, same rules as the Switch list above
 
