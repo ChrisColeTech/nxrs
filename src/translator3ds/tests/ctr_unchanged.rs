@@ -117,11 +117,14 @@ fn render(program: &Program) -> String {
 fn three_ds_discovery_and_c_are_those_of_the_base_commit() {
     let mut hash = Sha256::new();
     for program in fixtures() {
-        hash.update(render(&program));
+        // the generated set embeds recomp.h through include_str!, whose line endings follow the checkout (CRLF on a
+        // Windows checkout, LF on Linux): hash the text with LF endings so both give the same value
+        hash.update(render(&program).replace("\r\n", "\n"));
     }
     let hash = format!("{:x}", hash.finalize());
-    // pinned at 0b99de3 (before Target::Switch32); a 3DS change that moves this is the 3DS session's to re-pin
-    assert_eq!(hash, "d79b3512d1a134c971b20dde011c126da9d9f24851d23897011daa70ebe38749");
+    // pinned at 0b99de3 (before Target::Switch32), LF endings; a 3DS change that moves this is the 3DS session's to
+    // re-pin
+    assert_eq!(hash, "db88e0ce7b8be5be536a9d6168fb367bca76c35f8b48dab48aff3d4876c8fc87");
 }
 
 /// the guard can see the flag: the first two fixtures are the patterns Switch32 reads differently
