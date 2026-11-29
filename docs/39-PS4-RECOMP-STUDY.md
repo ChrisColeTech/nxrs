@@ -191,6 +191,12 @@ No FPS table exists. The FPS above come from issues [V]. `docs/render-performanc
   - **Writing our own:** learn the facts from their code, then write Rust shaped by our crates. This is not
     covered.
   - **Working rule:** read theirs to learn what the PS4 does; don't transcribe a file function by function.
+  - **A port would not fit our architecture anyway.** Their HLE functions read arguments out of a register-file
+    struct filled by their ARM64 bridge (`shim_X(GuestContext *ctx)`, §2.3). Ours would be direct `sysv64` calls.
+    Their guest pointers are offsets from `mem_base`; ours are identity addresses. Their I/O is Metal, AudioToolbox
+    and GameController; ours is Vulkan (`ash`), the WASAPI sink (`os::media`) and the HID/XInput layer
+    (`os::input`). Their files run to 15k lines (`ps4_gnm_draw.mm`). Every function would be rewritten around our
+    boundaries, so what carries over is the knowledge, not the code.
 - **What using their code would require** (GPL-2 terms; not legal advice): any binary we distribute that contains it
   (a game's `<name>_code.dll` statically links the engine library, so that DLL and the engine library) must be
   offered with its complete corresponding source under GPL-2 terms, with the licence text and notices kept. MIT code
