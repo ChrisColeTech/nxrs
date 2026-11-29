@@ -5,7 +5,8 @@
 use std::fmt::Write;
 
 use super::hoist::{read, write};
-use super::{Scope, call, jump, vfp, words};
+use super::{Scope, a32v8, call, jump, vfp, words};
+use crate::Target;
 
 macro_rules! emit {
     ($out:expr, $($arg:tt)*) => {
@@ -22,7 +23,7 @@ fn sign_extend_24(value: u32) -> u32 {
 }
 
 /// reads a reg, r15 being whatever addr the pipeline gives it
-fn reg(scope: &Scope, register: u32, pc: u32) -> String {
+pub(super) fn reg(scope: &Scope, register: u32, pc: u32) -> String {
     if register == 15 { scope.at(pc) } else { format!("ctx->r[{register}]") }
 }
 
@@ -30,6 +31,9 @@ fn reg(scope: &Scope, register: u32, pc: u32) -> String {
 pub fn lower(out: &mut String, scope: &Scope, address: u32, op: u32) -> bool {
     let condition = op >> 28;
     if condition == 0xF {
+        if scope.target == Target::Switch32 {
+            return a32v8::unconditional(out, scope, address, op);
+        }
         return unconditional(out, scope, address, op);
     }
     if condition == 0xE {
@@ -42,6 +46,12 @@ pub fn lower(out: &mut String, scope: &Scope, address: u32, op: u32) -> bool {
 }
 
 fn body(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
+    // what ARMv8 A32 adds or reads differently (A32-W2), the rest is shared
+    if scope.target == Target::Switch32 {
+        if let Some(continues) = a32v8::body(out, scope, a, op) {
+            return continues;
+        }
+    }
     match (op >> 25) & 7 {
         0b000 => register_space(out, scope, a, op),
         // msr w/ an immediate lives in the compare opcodes w/o s, and w/ no fields to write it's nop and the other hints
@@ -100,7 +110,7 @@ fn register_space(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         return match (op >> 21) & 7 {
             0b000 | 0b001 => multiply(out, scope, a, op),
             0b010 | 0b100..=0b111 => multiply_long(out, scope, a, op),
-            _ => interpret(out, scope, a, op),
+            _ => unpredictable(out, scope, a, op),
         };
     }
     if (op >> 23) & 3 == 0b10 && op & (1 << 20) == 0 {
@@ -116,10 +126,16 @@ fn register_space(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     data_processing(out, scope, a, op)
 }
 
-fn interpret(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
+pub(super) fn interpret(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     emit!(out, "    INTERPRET({}, 0x{op:08X}u);", scope.at(a));
     scope.interpreted.borrow_mut().push(a);
     true
+}
+
+/// a form no code means (UNPREDICTABLE, or one EL0 can't run): the 3DS's interpreter has its answer for it,
+/// ARMv8 (`Target::Switch32`) makes it Undefined, which CONSTRAINED UNPREDICTABLE allows (A32-W2)
+fn unpredictable(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
+    if scope.target == Target::Switch32 { a32v8::undefined(out, scope, a, op) } else { interpret(out, scope, a, op) }
 }
 
 /// mrs and msr on the cpsr
@@ -127,12 +143,12 @@ fn interpret(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
 /// a write to anything else (or the spsr) goes to the interpreter
 fn status_register(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     if op & (1 << 22) != 0 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     if op & (1 << 21) == 0 {
         let rd = (op >> 12) & 0xF;
         if rd == 15 {
-            return interpret(out, scope, a, op);
+            return unpredictable(out, scope, a, op);
         }
         emit!(
             out,
@@ -214,7 +230,7 @@ fn data_processing(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let compare = (8..=11).contains(&opcode);
     if set_flags && rd == 15 && !compare {
         // an exception return, also restores cpsr
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let register_shift = op & (1 << 25) == 0 && op & (1 << 4) != 0;
     let logical = matches!(opcode, 0 | 1 | 8 | 9 | 12..=15);
@@ -281,7 +297,7 @@ fn single_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let load = op & (1 << 20) != 0;
     let writeback = !pre || op & (1 << 21) != 0;
     if writeback && rn == 15 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let offset = if op & (1 << 25) != 0 {
         let m = reg(scope, op & 0xF, a + 8);
@@ -343,7 +359,7 @@ fn extra_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let kind = (op >> 5) & 3;
     let pair = kind >= 2 && !load;
     if (writeback && rn == 15) || (load && rd == 15) || (pair && (rd & 1 != 0 || rd == 14)) {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let offset = if op & (1 << 22) != 0 {
         format!("0x{:X}u", ((op >> 4) & 0xF0) | (op & 0xF))
@@ -412,7 +428,7 @@ fn block_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let list = op & 0xFFFF;
     // user bank forms, empty lists and r15 as base are rare enough to skip
     if op & (1 << 22) != 0 || list == 0 || rn == 15 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let span = list.count_ones() * 4;
     let (lowest, last) = match (up, pre) {
@@ -518,7 +534,7 @@ fn exclusive(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
 fn multiply(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let rd = (op >> 16) & 0xF;
     if rd == 15 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let product = format!("{} * {}", reg(scope, op & 0xF, a + 8), reg(scope, (op >> 8) & 0xF, a + 8));
     let sum = if op & (1 << 21) != 0 { format!(" + {}", reg(scope, (op >> 12) & 0xF, a + 8)) } else { String::new() };
@@ -532,7 +548,7 @@ fn multiply_long(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let hi = (op >> 16) & 0xF;
     let lo = (op >> 12) & 0xF;
     if hi == 15 || lo == 15 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let m = reg(scope, op & 0xF, a + 8);
     let s = reg(scope, (op >> 8) & 0xF, a + 8);
@@ -556,7 +572,7 @@ fn halfword_multiply(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let rn = (op >> 12) & 0xF;
     let kind = (op >> 21) & 3;
     if rd == 15 || (kind == 0b10 && rn == 15) {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let (x, y) = ((op >> 5) & 1, (op >> 6) & 1);
     let m = reg(scope, op & 0xF, a + 8);
@@ -585,7 +601,7 @@ fn halfword_multiply(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
 fn saturating(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let rd = (op >> 12) & 0xF;
     if rd == 15 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let m = reg(scope, op & 0xF, a + 8);
     let n = reg(scope, (op >> 16) & 0xF, a + 8);
@@ -602,7 +618,7 @@ fn saturating(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
 fn clz(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let rd = (op >> 12) & 0xF;
     if rd == 15 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     emit!(out, "    {{ uint32_t m = {}; ctx->r[{rd}] = m ? __builtin_clz(m) : 32; }}", reg(scope, op & 0xF, a + 8));
     true
@@ -639,7 +655,7 @@ fn media(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         0b01 => pack_saturate_extend(out, scope, a, op, op1, op2),
         0b10 => dual_multiply(out, scope, a, op, op1),
         _ if op1 == 0b11000 && op2 == 0 => usad8(out, scope, a, op),
-        _ => interpret(out, scope, a, op),
+        _ => unpredictable(out, scope, a, op),
     }
 }
 
@@ -647,7 +663,7 @@ fn media(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
 fn parallel(out: &mut String, scope: &Scope, a: u32, op: u32, op1: u32, op2: u32) -> bool {
     let rd = (op >> 12) & 0xF;
     if rd == 15 || op1 & 3 == 0 || matches!(op2, 5 | 6) {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let n = reg(scope, (op >> 16) & 0xF, a + 8);
     let m = reg(scope, op & 0xF, a + 8);
@@ -659,7 +675,7 @@ fn parallel(out: &mut String, scope: &Scope, a: u32, op: u32, op1: u32, op2: u32
 fn pack_saturate_extend(out: &mut String, scope: &Scope, a: u32, op: u32, op1: u32, op2: u32) -> bool {
     let rd = (op >> 12) & 0xF;
     if rd == 15 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let rn = (op >> 16) & 0xF;
     let n = reg(scope, rn, a + 8);
@@ -690,7 +706,7 @@ fn pack_saturate_extend(out: &mut String, scope: &Scope, a: u32, op: u32, op1: u
                 0b100 => (format!("({x} & 0x00FF00FFu)"), true),
                 0b110 => (format!("({x} & 0xFF)"), false),
                 0b111 => (format!("({x} & 0xFFFF)"), false),
-                _ => return interpret(out, scope, a, op),
+                _ => return unpredictable(out, scope, a, op),
             };
             match (rn, packed) {
                 (15, _) => extended,
@@ -720,7 +736,7 @@ fn pack_saturate_extend(out: &mut String, scope: &Scope, a: u32, op: u32, op1: u
             };
             format!("media_saturate(ctx, {shifted}, {bits}, {})", unsigned as u8)
         }
-        _ => return interpret(out, scope, a, op),
+        _ => return unpredictable(out, scope, a, op),
     };
     emit!(out, "    ctx->r[{rd}] = {value};");
     true
@@ -731,7 +747,7 @@ fn dual_multiply(out: &mut String, scope: &Scope, a: u32, op: u32, op1: u32) -> 
     let rd = (op >> 16) & 0xF;
     let ra = (op >> 12) & 0xF;
     if rd == 15 || (op1 == 0b10100 && ra == 15) {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let m = reg(scope, op & 0xF, a + 8);
     let s = reg(scope, (op >> 8) & 0xF, a + 8);
@@ -763,7 +779,7 @@ fn dual_multiply(out: &mut String, scope: &Scope, a: u32, op: u32, op1: u32) -> 
             let round = if bit5 { " + 0x80000000u" } else { "" };
             emit!(out, "    ctx->r[{rd}] = (uint32_t)(({acc} {sign} {product}{round}) >> 32);");
         }
-        _ => return interpret(out, scope, a, op),
+        _ => return unpredictable(out, scope, a, op),
     }
     true
 }
@@ -773,7 +789,7 @@ fn usad8(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let rd = (op >> 16) & 0xF;
     let ra = (op >> 12) & 0xF;
     if rd == 15 {
-        return interpret(out, scope, a, op);
+        return unpredictable(out, scope, a, op);
     }
     let sum = format!("media_usad8({}, {})", reg(scope, op & 0xF, a + 8), reg(scope, (op >> 8) & 0xF, a + 8));
     let value = if ra == 15 { sum } else { format!("{sum} + ctx->r[{ra}]") };
@@ -782,7 +798,7 @@ fn usad8(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
 }
 
 /// the cond 0xF space
-fn unconditional(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
+pub(super) fn unconditional(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     if op & 0xFE00_0000 == 0xFA00_0000 {
         // blx to Thumb
         let offset = (sign_extend_24(op & 0x00FF_FFFF) << 2) | (((op >> 24) & 1) << 1);

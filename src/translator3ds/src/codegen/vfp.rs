@@ -1,10 +1,12 @@
 //! lowers VFPv2 to C following `zakuro-cpu`'s VFP
 //! singles as f32 and doubles as f64 rounding once, results flushed to zero when fpscr asks
+//! under `Target::Switch32` the same w/ d16-d31 and no short vectors; its VFPv3/FP-ARMv8 additions are vfp8's
 
 use std::fmt::Write;
 
 use super::hoist::{Covered, read, write};
 use super::{Scope, words};
+use crate::Target;
 
 macro_rules! emit {
     ($out:expr, $($arg:tt)*) => {
@@ -18,29 +20,57 @@ fn interpret(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     true
 }
 
-fn sreg(vd: u32, extra: bool) -> u32 {
+pub(super) fn sreg(vd: u32, extra: bool) -> u32 {
     ((vd << 1) | extra as u32) & 31
 }
 
-fn dreg(vd: u32, extra: bool) -> u32 {
+pub(super) fn dreg(vd: u32, extra: bool) -> u32 {
     ((extra as u32) << 4) | vd
 }
 
-/// a reg of either size as C, doubles take the two singles at 2N
-fn get(double: bool, register: u32) -> String {
-    if double { format!("vfp_d(ctx, {})", register & 15) } else { format!("vfp_s(ctx, {register})") }
+/// does the code have d16-d31 (a 64-word bank, `Target::Switch32`); the 3DS's VFPv2 has d0-d15 and masks the rest
+fn wide(scope: &Scope) -> bool {
+    scope.target == Target::Switch32
 }
 
-fn set(double: bool, register: u32, value: &str) -> String {
-    if double { format!("vfp_set_d(ctx, {}, {value});", register & 15) } else { format!("vfp_set_s(ctx, {register}, {value});") }
+/// a reg of either size as C, doubles take the two singles at 2N
+/// d16-d31 (Switch32) live in the context's words 32-63, which no func keeps in locals
+pub(super) fn get(scope: &Scope, double: bool, register: u32) -> String {
+    if double && wide(scope) && register >= 16 {
+        format!("s32_vfp_d(ctx, {register})")
+    } else if double {
+        format!("vfp_d(ctx, {})", register & 15)
+    } else {
+        format!("vfp_s(ctx, {register})")
+    }
+}
+
+pub(super) fn set(scope: &Scope, double: bool, register: u32, value: &str) -> String {
+    if double && wide(scope) && register >= 16 {
+        format!("s32_vfp_set_d(ctx, {register}, *ctx->fpscr, {value});")
+    } else if double {
+        format!("vfp_set_d(ctx, {}, {value});", register & 15)
+    } else {
+        format!("vfp_set_s(ctx, {register}, {value});")
+    }
+}
+
+/// a VFP word (single, or half a double) as C
+pub(super) fn word(scope: &Scope, word: u32) -> String {
+    match (wide(scope), word) {
+        (true, 32..) => format!("S32_VFP(ctx)[{word}]"),
+        (true, _) => format!("ctx->vfp[{word}]"),
+        (false, _) => format!("ctx->vfp[{}]", word & 31),
+    }
 }
 
 /// writes body, or the loop over a short vector when fpscr says so (only a dest past the first bank can)
 /// operation numbers the math like vfp_apply does, regs are d, n and m
-fn scalar(out: &mut String, double: bool, operation: u32, registers: (u32, u32, u32), body: &str) -> bool {
+/// ARMv8 has no short vectors (`Target::Switch32`), there it's always body
+fn scalar(out: &mut String, scope: &Scope, double: bool, operation: u32, registers: (u32, u32, u32), body: &str) -> bool {
     let (d, n, m) = registers;
     let bank = if double { 4 } else { 8 };
-    if d < bank {
+    if d < bank || wide(scope) {
         emit!(out, "    {{ {body} }}");
     } else {
         emit!(
@@ -84,12 +114,12 @@ pub fn data_processing(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool
     let kind = if double { "double" } else { "float" };
     let body = format!(
         "{kind} a = {}, b = {}, acc = {}; {}",
-        get(double, rn),
-        get(double, rm),
-        get(double, rd),
-        set(double, rd, expression)
+        get(scope, double, rn),
+        get(scope, double, rm),
+        get(scope, double, rd),
+        set(scope, double, rd, expression)
     );
-    scalar(out, double, operation, (rd, rn, rm), &body)
+    scalar(out, scope, double, operation, (rd, rn, rm), &body)
 }
 
 fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd: u32, rm: u32) -> bool {
@@ -100,35 +130,40 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
         (0b0000 | 0b0001, _) => {
             let second = (op >> 16) & 1 != 0;
             let body = if double {
-                let (d, m) = (2 * (rd & 15), 2 * (rm & 15));
+                let (d, m) = if wide(scope) { (2 * rd, 2 * rm) } else { (2 * (rd & 15), 2 * (rm & 15)) };
                 let high = match (second, top) {
-                    (false, false) => format!("ctx->vfp[{}]", m + 1),
-                    (false, true) => format!("ctx->vfp[{}] & 0x7FFFFFFFu", m + 1),
-                    (true, false) => format!("ctx->vfp[{}] ^ 0x80000000u", m + 1),
+                    (false, false) => word(scope, m + 1),
+                    (false, true) => format!("{} & 0x7FFFFFFFu", word(scope, m + 1)),
+                    (true, false) => format!("{} ^ 0x80000000u", word(scope, m + 1)),
                     (true, true) => String::new(),
                 };
                 if high.is_empty() {
-                    format!("double v = {}; {}", get(true, rm), set(true, rd, "sqrt(v)"))
+                    format!("double v = {}; {}", get(scope, true, rm), set(scope, true, rd, "sqrt(v)"))
                 } else {
-                    format!("uint32_t low = ctx->vfp[{m}], high = {high}; ctx->vfp[{d}] = low; ctx->vfp[{}] = high;", d + 1)
+                    format!(
+                        "uint32_t low = {}, high = {high}; {} = low; {} = high;",
+                        word(scope, m),
+                        word(scope, d),
+                        word(scope, d + 1)
+                    )
                 }
             } else {
                 match (second, top) {
                     (false, false) => format!("ctx->vfp[{rd}] = ctx->vfp[{rm}];"),
                     (false, true) => format!("ctx->vfp[{rd}] = ctx->vfp[{rm}] & 0x7FFFFFFFu;"),
                     (true, false) => format!("ctx->vfp[{rd}] = ctx->vfp[{rm}] ^ 0x80000000u;"),
-                    (true, true) => set(false, rd, &format!("sqrtf({})", get(false, rm))),
+                    (true, true) => set(scope, false, rd, &format!("sqrtf({})", get(scope, false, rm))),
                 }
             };
-            scalar(out, double, 9 + ((second as u32) << 1 | top as u32), (rd, rd, rm), &body)
+            scalar(out, scope, double, 9 + ((second as u32) << 1 | top as u32), (rd, rd, rm), &body)
         }
         // vcmp against a reg or zero, singles compared as doubles
         (0b0100, _) => {
-            emit!(out, "    vfp_compare(ctx, {}, {});", get(double, rd), get(double, rm));
+            emit!(out, "    vfp_compare(ctx, {}, {});", get(scope, double, rd), get(scope, double, rm));
             true
         }
         (0b0101, _) => {
-            emit!(out, "    vfp_compare(ctx, {}, 0.0);", get(double, rd));
+            emit!(out, "    vfp_compare(ctx, {}, 0.0);", get(scope, double, rd));
             true
         }
         // vcvt between single and double
@@ -136,9 +171,10 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
             let (vd, vm) = ((op >> 12) & 0xF, op & 0xF);
             let (d_bit, m_bit) = (op & (1 << 22) != 0, op & (1 << 5) != 0);
             if double {
-                emit!(out, "    {}", set(false, sreg(vd, d_bit), &format!("(float){}", get(true, rm))));
+                emit!(out, "    {}", set(scope, false, sreg(vd, d_bit), &format!("(float){}", get(scope, true, rm))));
             } else {
-                emit!(out, "    {}", set(true, dreg(vd, d_bit), &format!("(double){}", get(false, sreg(vm, m_bit)))));
+                let value = format!("(double){}", get(scope, false, sreg(vm, m_bit)));
+                emit!(out, "    {}", set(scope, true, dreg(vd, d_bit), &value));
             }
             true
         }
@@ -147,12 +183,12 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
             let source = sreg(op & 0xF, op & (1 << 5) != 0);
             let integer = if top { format!("(double)(int32_t)ctx->vfp[{source}]") } else { format!("(double)ctx->vfp[{source}]") };
             let value = if double { integer } else { format!("(float){integer}") };
-            emit!(out, "    {}", set(double, rd, &value));
+            emit!(out, "    {}", set(scope, double, rd, &value));
             true
         }
         // vcvt to an int rounding toward zero, the other rounding modes are rare enough for the interpreter
         (0b1100 | 0b1101, true) => {
-            let source = if double { get(true, rm) } else { format!("(double){}", get(false, rm)) };
+            let source = if double { get(scope, true, rm) } else { format!("(double){}", get(scope, false, rm)) };
             let convert = if (op >> 16) & 1 != 0 { "vfp_to_s32" } else { "vfp_to_u32" };
             let destination = sreg((op >> 12) & 0xF, op & (1 << 22) != 0);
             emit!(out, "    ctx->vfp[{destination}] = {convert}({source});");
@@ -231,7 +267,7 @@ pub fn load_store(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     // a double is two words, the singles at 2N and 2N + 1
     let registers: Vec<String> = (0..count.max(1))
         .flat_map(|i| if double { vec![(first + i) * 2, (first + i) * 2 + 1] } else { vec![first + i] })
-        .map(|word| format!("ctx->vfp[{}]", word & 31))
+        .map(|w| word(scope, w))
         .collect();
     // vldr and vstr at base plus const, spans off the base can cover them, a word at a time
     let covered: Vec<Option<Covered>> = if pre && !writeback && rn != 15 {
@@ -271,15 +307,16 @@ fn move_pair(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool) -> 
     let (vm, m_bit) = (op & 0xF, op & (1 << 5) != 0);
     let (low, high) = if double {
         let dm = dreg(vm, m_bit);
-        ((dm * 2) & 31, (dm * 2 + 1) & 31)
+        if wide(scope) { (dm * 2, dm * 2 + 1) } else { ((dm * 2) & 31, (dm * 2 + 1) & 31) }
     } else {
         let sm = sreg(vm, m_bit);
         (sm, (sm + 1) & 31)
     };
+    let (low, high) = (word(scope, low), word(scope, high));
     if load {
-        emit!(out, "    ctx->r[{rt}] = ctx->vfp[{low}]; ctx->r[{rt2}] = ctx->vfp[{high}];");
+        emit!(out, "    ctx->r[{rt}] = {low}; ctx->r[{rt2}] = {high};");
     } else {
-        emit!(out, "    ctx->vfp[{low}] = ctx->r[{rt}]; ctx->vfp[{high}] = ctx->r[{rt2}];");
+        emit!(out, "    {low} = ctx->r[{rt}]; {high} = ctx->r[{rt2}];");
     }
     true
 }

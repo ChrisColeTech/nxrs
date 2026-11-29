@@ -5,17 +5,21 @@
 //! anything the code can't follow alone (unknown target, budget's gone, an svc the host needs more for)
 //! returns all the way out and the host picks up again from r15
 
+mod a32v8;
 mod arm;
+pub mod census;
 mod hoist;
 mod locals;
 mod thumb;
 mod vfp;
+mod vfp8;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::discover::{Analysis, Function, Mode, Program};
 use crate::overrides::Override;
+use crate::Target;
 
 pub use crate::abi::HEADER;
 
@@ -35,6 +39,8 @@ pub(crate) struct Scope<'a> {
     pub accesses: &'a std::cell::RefCell<Vec<hoist::Access>>,
     /// the page table looks they share, once worked out
     pub plan: Option<&'a hoist::Plan>,
+    /// what the code is for; `Target::Ctr` lowers every instr as before (A32-W2)
+    pub target: Target,
 }
 
 impl Scope<'_> {
@@ -222,7 +228,19 @@ pub struct Unit<'a> {
 /// the C sources for the units, exe first, as (name, contents)
 /// overrides replace the funcs they override, overrides.h still lets them call those
 pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)> {
+    generate_for(units, overrides, Target::Ctr)
+}
+
+/// `generate` for a target: under `Target::Switch32` the A32v8 lowering, and the code files include switch32.h
+/// (which includes recomp.h); `Target::Ctr` is `generate` exactly (A32-W2)
+pub fn generate_for(units: &[Unit], overrides: &[Override], target: Target) -> Vec<(String, String)> {
     let mut files = vec![("recomp.h".to_owned(), HEADER.to_owned())];
+    let code_header = if target == Target::Switch32 {
+        files.push(("switch32.h".to_owned(), crate::abi::SWITCH32_HEADER.to_owned()));
+        "switch32.h"
+    } else {
+        "recomp.h"
+    };
     // the code files as (name, contents), each inside one unit
     let mut sources: Vec<(String, String)> = Vec::new();
     let mut tables = String::from("#include \"recomp.h\"\n");
@@ -293,7 +311,7 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
         for (number, (&entry, function)) in functions.iter().enumerate() {
             if let Some((first, _)) = file {
                 if size >= FILE_MAX || (size >= FILE_MIN && cuts_at(entry)) {
-                    sources.push(code_file(&prefix, unit.module.is_some(), first, &source, &known));
+                    sources.push(code_file(code_header, &prefix, unit.module.is_some(), first, &source, &known));
                     (file, source, size) = (None, String::new(), 0);
                 }
             }
@@ -316,6 +334,7 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
                 interpreted: &interpreted,
                 accesses: &accesses,
                 plan: None,
+                target,
             };
             let (mut body, mut pieces) = (String::new(), Vec::new());
             write_body(&mut body, unit.program, &scope, entry, function, &slot, Some(&mut pieces));
@@ -336,13 +355,14 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
                 interpreted: &interpreted,
                 accesses: &accesses,
                 plan: Some(&plan),
+                target,
             };
             write_function(&mut source, unit.program, &scope, entry, &resumable, &slot);
             resumed.insert(entry, resumable.labels);
             size += function.instructions.len();
         }
         if let Some((first, _)) = file {
-            sources.push(code_file(&prefix, unit.module.is_some(), first, &source, &known));
+            sources.push(code_file(code_header, &prefix, unit.module.is_some(), first, &source, &known));
         }
 
         // every label the host can resume at, preferring the func that starts there
@@ -407,14 +427,16 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
 
 /// one code file of a unit: recomp.h, the unit's externs and a declaration of each func it names (not the
 /// unit's whole functions.h, which every added func changes), then its funcs; named after its first func
+/// header is the one it includes first, recomp.h (switch32.h for `Target::Switch32`)
 fn code_file(
+    header: &str,
     prefix: &str,
     relative: bool,
     first: u32,
     body: &str,
     known: &std::collections::HashSet<&str>,
 ) -> (String, String) {
-    let mut text = String::from("#include \"recomp.h\"\n\n");
+    let mut text = format!("#include \"{header}\"\n\n");
     if relative {
         emit!(text, "extern uint32_t {prefix}base;");
     }

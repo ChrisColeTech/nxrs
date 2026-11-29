@@ -46,8 +46,11 @@ const MOST: i64 = 512;
 
 /// words in an instr's C that hand control to the host or other code
 /// they can do anything to the page tables and locals get reloaded after
-const TURNS: &[&str] =
-    &["CALL(", "CALL_RETURNING(", "SVC(", "SVC_TICK(", "SVC_WAIT(", "SVC_RELEASE(", "INTERPRET(", "RETURN", "JUMP_TO(", "VFP_VECTOR(", "OUT_OF_BUDGET", "SYNC_"];
+/// (SVC32 and UNDEFINED32 are switch32.h's, A32-W2)
+const TURNS: &[&str] = &[
+    "CALL(", "CALL_RETURNING(", "SVC(", "SVC_TICK(", "SVC_WAIT(", "SVC_RELEASE(", "INTERPRET(", "RETURN", "JUMP_TO(", "VFP_VECTOR(",
+    "OUT_OF_BUDGET", "SYNC_", "SVC32(", "UNDEFINED32(",
+];
 
 /// does an instr's C let the host or other code run
 fn turns(text: &str) -> bool {

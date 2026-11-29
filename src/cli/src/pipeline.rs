@@ -825,7 +825,16 @@ fn head_of(input: &Path, len: usize) -> Result<Vec<u8>> {
 /// `nxrs-build a32-info`: each module of a 32-bit program at its place in the a32 layout, its Elf32 symbols and
 /// relocations, then translator3ds' Switch32 discovery: functions, text reached, tables, and where the named
 /// symbols (`find`, default the boot entry points) are and whether a function starts there (A32-W1).
-pub fn a32_info(input: &Path, update: &UpdateChoice, keys: Option<PathBuf>, find: &[String]) -> Result<()> {
+/// Then the lowering census (A32-W2): every instruction lowered under the 3DS lowering (Ctr, what the code had before
+/// the Switch32 lowering) and under Switch32, INTERPRET and UNDEFINED32 sites by class, NEON apart; with `gen`, each
+/// module's Switch32 C is written under `gen\<module>` and its INTERPRET/UNDEFINED32 lines counted.
+pub fn a32_info(
+    input: &Path,
+    update: &UpdateChoice,
+    keys: Option<PathBuf>,
+    find: &[String],
+    gen: Option<&Path>,
+) -> Result<()> {
     use translator::loader::elf32::*;
     let game = package::open_game(
         input,
@@ -907,6 +916,7 @@ pub fn a32_info(input: &Path, update: &UpdateChoice, keys: Option<PathBuf>, find
             *by_source.entry(format!("{:?}", f.source)).or_insert(0usize) += 1;
         }
         println!("  functions by how they were found: {by_source:?}");
+        a32_census(&m.name, &program, &a, gen)?;
         for (name, addr) in translator3ds::switch32::symbol_addresses(nso, base) {
             if wanted.contains(&name) {
                 let starts = a.functions.contains_key(&(addr & !1));
@@ -920,6 +930,74 @@ pub fn a32_info(input: &Path, update: &UpdateChoice, keys: Option<PathBuf>, find
             bail!("{w}: not found as a function");
         }
     }
+    Ok(())
+}
+
+/// `a32-info`'s lowering census of one module under the Ctr and the Switch32 lowering, and its Switch32 C in
+/// `gen\<module>` when asked (A32-W2)
+fn a32_census(
+    module: &str,
+    program: &translator3ds::discover::Program,
+    analysis: &translator3ds::discover::Analysis,
+    gen: Option<&Path>,
+) -> Result<()> {
+    use translator3ds::codegen::census;
+    for (label, target) in [
+        ("before (3DS lowering)", translator3ds::Target::Ctr),
+        ("after (Switch32 lowering)", translator3ds::Target::Switch32),
+    ] {
+        let t = Instant::now();
+        let c = census::census(program, analysis, target);
+        println!(
+            "  census {label}: {} instructions; INTERPRET outside NEON {}, NEON {}; UNDEFINED32 {} ({:.1}s)",
+            c.sites(),
+            c.interpreted_outside_neon(),
+            c.interpreted_neon(),
+            c.undefined(),
+            t.elapsed().as_secs_f64()
+        );
+        for (class, n) in &c.classes {
+            if *class == "base" && n.interpreted == 0 && n.undefined == 0 {
+                continue;
+            }
+            let examples: Vec<String> = c
+                .examples
+                .get(class)
+                .into_iter()
+                .flatten()
+                .map(|(at, op)| format!("{at:08x}:{op:08x}"))
+                .collect();
+            println!(
+                "    {class}: {} sites, {} INTERPRET, {} UNDEFINED32{}",
+                n.sites,
+                n.interpreted,
+                n.undefined,
+                if examples.is_empty() { String::new() } else { format!(" (e.g. {})", examples.join(" ")) }
+            );
+        }
+    }
+    let Some(gen) = gen else { return Ok(()) };
+    let dir = gen.join(module);
+    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("{}: {e}", dir.display()))?;
+    let t = Instant::now();
+    let units = [translator3ds::codegen::Unit { module: None, program, analysis }];
+    let files = translator3ds::codegen::generate_for(&units, &[], translator3ds::Target::Switch32);
+    let (mut interpret, mut undefined, mut bytes) = (0usize, 0usize, 0usize);
+    for (name, text) in &files {
+        if name.starts_with("code_") {
+            interpret += text.matches("INTERPRET(").count();
+            undefined += text.matches("UNDEFINED32(").count();
+        }
+        bytes += text.len();
+        std::fs::write(dir.join(name), text).map_err(|e| anyhow!("{name}: {e}"))?;
+    }
+    println!(
+        "  gen {}: {} files, {} MB; INTERPRET lines {interpret}, UNDEFINED32 lines {undefined} ({:.1}s)",
+        dir.display(),
+        files.len(),
+        bytes >> 20,
+        t.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
