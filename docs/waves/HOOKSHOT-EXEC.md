@@ -411,3 +411,71 @@ The next OoT runs (OOT-TAAU) are read for it. If it repeats under a quiet machin
 **Reading.** The stage moved (upload per new image 0.25 -> 0.20 ms) and no refusal or picture fault came with it.
 Upload-led hitches remain in about 40 % of the frames over 25 ms. Most registrations are dropped: the queue fills at
 loads with textures never drawn. Prioritising registrations made during the race is the next lever if M1 needs it.
+
+### 6. OOT-TAAU (O10): where the one-pixel checker comes from (diagnosis)
+
+**Run** `20261128-210724-hx-taau-dump`: `oot-saved`, GPU 1, with these switches:
+- `NXGFX_DUMP_AT_S=150,150`: pass dumps of two consecutive frames, 6644 and 6645, with Link standing in his house;
+- `NXGFX_DUMP_RAW=1`: raw texels.
+
+The dumps took ~13 s, so the harness stopped the run as hung at 176 s. This run is diagnostic only; its FPS is not used.
+The 3 GB of dumps went to the title's build folder (`captures/`, the default `NXGFX_DUMP_DIR`). They were moved out to
+the scratchpad (`taau1/`), and the build folder is as it was.
+
+**Measured** (scratch `checker_raw.py`): on every 2560x1440 target of the two frames, paired from the end of each frame,
+the 2x2 checker term `(a - b - c + d) / 4` of luminance, relative to the local mean, over:
+- Link's hair (0.475-0.52, 0.49-0.56 of the frame);
+- the lit grass (0.31-0.44, 0.67-0.77);
+- a lamp (0.60-0.66, 0.10-0.20).
+
+For each target, also the correlation of the checker term between the two frames:
+- static pattern: +1;
+- flipping: -1.
+
+| stage (frame 6644's pass) | hair | lit grass | frame-to-frame correlation (hair / grass) |
+|---|---|---|---|
+| lighting passes 99-113 | 0.040-0.044 | 0.016 -> **0.085** at 105 | +0.82 / +0.97 |
+| 141 (the scene composite, `ser236439`, before the chain below) | 0.045 | 0.046 | +0.80 / +0.96 |
+| **142** (after the four compute dispatches below, written to `ser6128`) | **0.111** | **0.103** | +0.81 / +0.95 |
+| 145 (the final RGBA8 picture) | 0.084 | 0.061 | +0.83 / +0.95 |
+
+**What sits between 141 and 142.** Four compute dispatches, the game's **NDSR** chain:
+- `f8965bffbdf51d78` and `d17eefaff4f0bc23` (`agl_ndsr_vr.pck`), then `6ff8c24d9f590be2`, then `8df148d58b7cbe8e`
+  (`agl_ndsr_vr_light.pck`). The manifest names them.
+- They read the scene (`ser236439`) and a 640x360 reduction of it. They write an RGBA8 map, a 2560x1440 intermediate,
+  and the scene target `ser6128`.
+- Their SPIR-V needs subgroup capabilities. This is the tensor-core network that our translator expands per lane with
+  shuffles (`InstEmitAmpereTensor`). Our own Orin comparison lists `HMMA.16816.F16` as approximate and the F32
+  accumulator as different (`src/graphics/tests/ampere_orin.rs`).
+
+**Reading.**
+- The checker is already in the scene before the network: it is the content of hair and grass at the pixel pitch.
+- The NDSR chain makes it **2.2-2.5 times stronger**.
+- It is **static from frame to frame**, before the network and after (correlation +0.8 to +0.97). No previous-frame
+  texture is among the chain's inputs, so this network is spatial, not temporal.
+- On the console the scene is jittered from frame to frame (Hookshot notes the tree-shadow pass's lit/shadowed flips
+  "the console's TAAU averages away", docs/38 H-04). A static checker in our lighting passes says either:
+  - no per-frame jitter reaches our scene (the camera constants printed in the dump log agree to three decimals
+    between the frames, too coarse to show a sub-pixel jitter); or
+  - the console's own picture has it too.
+- Not settled here:
+  - whether the network's amplification is the console's design (a sharpening super-resolution at 1x) or our
+    per-lane HMMA's numbers;
+  - whether the console jitters this scene.
+
+**Next steps (not built).**
+1. Read the projection constants exactly (`NXGFX_DUMP_RAW` keeps a constant bank once per address: dump two frames
+   with fresh addresses, or compare the bytes of the camera's bank across frames) to settle the jitter.
+2. Run the GPU-side Orin comparison of `HMMA.16816.F16` (the opt-in `ampere_orin` test against the recorded rows) on
+   the NDSR programs' exact forms.
+3. If both are right, O10 is the title's look and closes as such.
+
+No source change was made for O10.
+
+**The GPU-time question** (the lead's flag, §4.4). This run's standing window [80, 148] s, before the dumps:
+- mean frame 18.17 ms, GPU 7.93 ms; the frames over 20 ms average **GPU 8.0 ms**;
+- the 15.7 ms GPU frames of `203527-hx-wbc2-saved` did not come back. Those frames' cost here was replay 10.3 and
+  prep 9.9 ms, with another session's rustc at up to 4 cores from 120 s.
+
+So the GPU spikes were that run's, not WB-CHUNKS'. The pool-log and other diagnostics in this run make its CPU
+numbers not comparable either; a quiet-machine standing run is the lead's own check.
