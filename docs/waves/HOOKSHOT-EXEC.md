@@ -232,3 +232,132 @@ latency of submission -> replay -> GPU -> fence, not on the replay thread's thro
 first draw. The game registers them seconds before. Their storage read, deswizzle and pack lookup could run on a worker
 thread at registration and be checked against the storage's page hashes at first use, as `decode_unlocked` does. The
 fence latency is a separate, larger item.
+
+### 3. SOFT-MARKS (H-07): dropped, not safe in nxrs
+
+Lifted-store marks see only the translated game's stores. Guest addresses are host addresses here, and ~200 sites in
+`src/os`, `src/runtime` and `src/graphics` write guest memory directly: file reads into game buffers (streamed texture
+data into GPU pools among them), services, codecs, cheats. The OS write watch catches those today. Marks would miss
+them unless each one were marked by hand, as Hookshot's own host does (`hos_mark_written`). A missed one is stale data
+on the GPU. nxrs already has the safe equivalent: sealed pools and chunk tracking (`vk/seal.rs`) catch the first write,
+guest or host, by a page fault. Dropped by the lead; docs/38 H-07 is marked so.
+
+### 4. WB-CHUNKS: write-back pools under chunk tracking, and the per-pool pass split (plan, written first)
+
+What the OoT walk's pools line says (`185417-hx-v1b-walk`): write-watch scan 3.1-3.5 ms a frame and per-pool pass
+3.0-3.2 ms. What the scans still walk: 665 tracked pools' open chunks (269 MB) and **69 write-back pools (503 MB)**,
+about 2 scans a frame. A landing unseals its pool whole (`mem.rs` `apply_writebacks`: `seal::remove`, `tracked =
+false`), and `seal_eligible` refuses a pool with a landing in the last `quiet` frames. So a pool the GPU writes ~1.5 MB
+of a frame is walked whole, every scan.
+
+1. **The change** (`NXGFX_WB_CHUNKS`, default on).
+   - A landing into a tracked pool opens only the chunks it writes (`seal::host_write` over its range, before its
+     bytes land) instead of unsealing the pool. The pool stays tracked; the landing's own stores are reset from the write
+     watch as now, so they are no CPU write. Its chunks close again when quiet (`close_quiet`).
+   - With chunk tracking, `seal_eligible` lets a pool with landings be armed.
+   - **Lazy write-back's held pages:** they are kept out of every chunk this mechanism protects or opens.
+     - A pool holding pages held on the device is not armed while it holds any.
+     - A held page's protection stays lazy's: arming never protects a range lazy holds, and opening a chunk never
+       unprotects one.
+   - Expected files: `vk/mem.rs` (`apply_writebacks`, `seal_eligible`, `seal_some`), `vk/seal.rs` (chunk opening that
+     skips held pages if needed), `vk/lazy.rs` (a query), tests in `mem.rs` / `seal.rs`, `docs/env_switches.tsv`.
+2. **Tests:**
+   - a landing opens only its chunks;
+   - a host write into a write-back pool is caught by the fault;
+   - lazy write-back's held pages stay protected.
+3. **Per-pool pass split** (diagnosis): its parts timed in the pools line (`land_first`'s fence waits, `prehash`, the
+   staged uploads, the `Vec` growth, the per-pool loop), then cut the largest if it is ours to cut.
+4. **Verify:**
+   - `--faults` runs of `oot-saved` and `oot-saved-walk` (GPU 1), against group 1's baseline pools line (scanned
+     bytes, scan ms, per-pool ms) and FPS;
+   - an MKW regression (`mkw`, GPU 0).
+
+Disproof: the scanned bytes and scan ms don't fall, or a fault capture or a sheet shows stale or white data.
+
+### 4.1 What was built (`5024e51`, `ba85301`, `0984dbe`)
+
+**Landings** (`mem.rs` `apply_writebacks`):
+- A landing into a tracked pool calls `seal::open_for_landing(a, n)`. That opens (read-write) only the chunks of the
+  landing's range that are closed and wakes the pool; the pool stays tracked.
+- A chunk the GPU lands into keeps its open frame refreshed, so it is not closed and reopened at every landing. The
+  first version (`5024e51`) counted landed chunks as quiet: about 160 protection changes each way a frame in OoT's
+  walk. `0984dbe` fixed it.
+- Pools with landings are armed under chunk tracking (`seal_eligible_with`).
+
+**Lazy write-back's held pages:**
+- A page held on the device is made only during a landing, whose chunks are open. So **held pages live only in open
+  chunks**, and every protection change here leaves open chunks alone:
+  - `close_quiet` never closes a chunk that holds a held or returning page;
+  - `host_write` and `open_for_landing` do not reprotect a chunk that is already open;
+  - `remove` (unsealing a pool whole, at its release or replacement) opens everything but the held pages, which
+    `lazy::touch` then brings back;
+  - the seal's fault handler leaves a fault in an open chunk alone: it retries when the page is writable (a race with
+    the opening) and otherwise leaves the fault to lazy's handler.
+- Lock order: `seal::close_quiet` asks `lazy::holds_any` under the seal registry's lock. `lazy::bring_back` therefore no
+  longer asks `seal::holds` under its own lock.
+
+**Diagnostics.** The pools line adds:
+- the per-pool pass split: prehash, taking CPU writes, binding and uploading, pools worked on;
+- `write-watch scan bytes` (every `watch::take`);
+- `opened for landings` in the chunk-tracking part.
+
+**Switch:** `NXGFX_WB_CHUNKS` (default on with chunk tracking; `0`: landings unseal whole, as before).
+
+### 4.2 Runs (GPU 1 for OoT, GPU 0 for MKW; other sessions' load sampled)
+
+OoT, against group 1's runs (same scenarios, same diagnostics):
+
+| run | pools not sealed | scan ms a frame | per-pool pass ms | prep (pool sync) ms | FPS / 5 % low | load |
+|---|---|---|---|---|---|---|
+| `183955-hx-base-walk` (group 1 baseline) | 665 tracked (269 MB) + **69 write-back pools (503 MB) scanned whole** | 2.07-2.32 | 1.87-2.28 | walk 6.08 at 800-1,199 draws | 50.3 / 31.3 | not sampled |
+| `190807-hx-v1-saved` (group 1, standing) | the same | 1.77-2.15 | 2.02-2.29 | **5.84 (5.69)** | 59.0 / 54.0 | kyty 1 core |
+| `201802-hx-wbc-walk` (`5024e51`, churn) | 732 tracked (771 MB), none whole | 1.38-1.82 | 1.94-2.53 | | 44.4 / 30.0 | kyty 2 |
+| `203129-hx-wbc2-walk` (`0984dbe`) | 732 tracked, none whole | **1.41-1.75** | 1.94-2.44 | 6.70 at 800-1,199 draws | 48.1 / 36.4 | rustc 13 cores at 160-180 s, kyty 2 |
+| **`203527-hx-wbc2-saved`** (standing) | the same | **1.35-1.59** | 1.83-2.08 | **4.85 (4.72)** | 57.9 / 49.3 | kyty 3-4 cores in the window |
+
+- All runs `--faults`, 5/5 on route, every sheet read (house, walks, the door): pictures right.
+- 8 captures each, all `no-target` (the known empty pixel shader); no white or black flash.
+- The census: after the change no pool is left out as "write-backs"; the 503 MB are tracked by chunks.
+- Landing chunks after `0984dbe`: 0.0 opened a frame (they stay open), 2.7-3.9 chunks opened and closed a frame.
+
+**Reading.**
+- On the standing scene (matched: 694-695 draws, the same camera) the pool sync fell **5.69 -> 4.72 ms** and prep
+  **5.84 -> 4.85 ms a frame**: the write-watch scan -0.5 ms, the pass -0.15 ms.
+- FPS did not move with it: 57.9 / 49.3 against 59.0 / 54.0, with the emulator of another session at 3-4 cores
+  through the window. The replay thread's busy time was 12.3-16.6 ms a frame in both, and its idle time rose.
+- The walk runs differ in draws (`wbc2-walk` stayed at 400-1,199 draws) and ran under heavy load: not a comparison.
+
+**Per-pool pass split** (`wbc2-saved`, a frame), out of ~2.0 ms over ~694 pools:
+
+| part | ms |
+|---|---|
+| binding and uploading (`bind_written`, the upload skip's compares and staged copies, hot copies) | 1.1 |
+| prehash | 0.37-0.49 |
+| taking CPU writes | 0.11-0.13 |
+| the rest of the loop (~694 pools) | ~0.4 |
+
+The next cut there is binding and uploading. It is not done in this group.
+
+### 4.3 MKW regression (`20261128-204219-hx-mkw-wbc`, `mkw --faults`, GPU 0, `0984dbe`)
+
+Mario Bros. Circuit, the baseline's course (1,841 draws a frame against 1,861); 3/3 on route; sheets read: opening,
+title, grid, race, items, lap 2.
+
+| | `191923-hx-mkw-base` (group 2 baseline) | `204219-hx-mkw-wbc` |
+|---|---|---|
+| [250, 325] FPS / 5 % low | 52.7 / 35.9 | **58.5 / 51.3** |
+| frame ms / prep / pool sync | 18.95 / 3.30 / 3.14 | 17.12 / **2.67 / 2.57** |
+| write-watch scan / per-pool pass, ms a frame | 1.19-1.45 / 1.15-1.42 | **0.84-1.04 / 0.86-1.38** |
+| pools not sealed | 328 tracked (102 MB) + **243 write-back pools (56 MB) whole** + 9 with lazy pages | 510 tracked (399 MB), none whole |
+| other sessions' load | kyty 1-4, compilers from 260 s | kyty 1.7 to 290 s, one rustc at 321 s |
+
+`--faults` caught 10 captures:
+- 4 `flash-white`: at 22.4 s, the opening's sky pan (bright clouds), and at 109.6 s, a sunlit roof in the course
+  fly-over. The detector's own follow-up line says the white area stays at the next present ("1-9 % of the white area
+  is gone again (it stays)"). That is picture content, not a one-frame flash; the captures were read.
+- 1 `red`: a submission used its 256 timestamp queries, at 12.5 s, during boot.
+- 1 `stand-in`: texture ID 0, nothing registered, at boot.
+- 4 `at` lines: the follow-ups of the flash captures.
+
+The FPS gain is larger than the pool sync's ~0.6 ms alone explains. Part of it is load and part the run, so it is
+indicative only.
