@@ -1,0 +1,161 @@
+# HOOKSHOT-EXEC — carrying out docs/38's plan (O1, M1, O10, O9 / M6)
+
+Owner: the HOOKSHOT-AUDIT agent, now the wave agent. Lead: main session. Opened 2026-11-28.
+
+- Worktree `D:\Projects\RecompLauncherEngine-HOOKSHOT-EXEC`, branch `HOOKSHOT-EXEC`, base `a518bc4`.
+- Protocol `docs/31-DELEGATION-PROTOCOL.md` §4-§5.
+- Titles: "The Legend of Zelda Ocarina of Time" (GPU 1) and "Mario Kart World" (GPU 0).
+- Never two copies of one title at once. `Get-Process` is checked before each OoT run, since the owner may open OoT.
+- Licence: Hookshot is GPL-3.0. Its designs are reimplemented here; none of its code is copied.
+
+## Plan (written first)
+
+Groups are taken in order. The lead gets a report after each group.
+
+### 1. OOT-SETS (O1, M1)
+
+0. **Baseline**: one `oot-saved-walk` run and one `oot-still` run.
+   - Switches: `NXRS_HOST_PROF_STACK=1` on `vk replay`, with a PDB relink.
+   - Read: the frames CSV (`replay_ms`, `prep_ms`, draws), the translate and pipelining lines.
+   - Split `bind_sets` into its parts: key/resolve, cache and patch, descriptor writes, chunk binds, `gmem::bindings`.
+1. **H-02**: a texture-view cache that outlives the submission.
+   - Thread-local and direct-mapped, keyed by (texture ID, view type, storage).
+   - Valid while the ID's `view_version` and a global image/view destroy generation are unchanged.
+   - It sits in front of `Sub::memo_views` in `exec::tex_view`, and needs no lock on a hit.
+   - Off switch: `NXGFX_VIEW_FAST=0`.
+2. **H-03**: the present off the replay thread, on the **same** queue.
+   - `submit_sub` hands the `PendingPresent` to a present thread.
+   - That thread takes the queue lock only for `vkQueuePresentKHR`.
+   - Presents keep their order; swapchain staleness is reported back as before.
+   - Off switch: `NXGFX_PRESENT_THREAD=0`.
+3. **H-01 step 2**: a changed-writes-only descriptor path, only if step 0's split puts the cost in writing and binding
+   sets rather than in resolving. If the split says resolving, the resolve cost is cut instead, and the reason is
+   written here.
+
+### 2. MKW-HITCH (M1)
+
+- Baseline: `mkw-still` and the race scenario.
+- Per-frame counters: new render targets and the game's render size, beside the frames CSV.
+- H-10's counter: the CPU-written ranges that change between submit and sync.
+- Then the fix the numbers point to. Expected: a render-target pool by shape.
+
+### 3. OOT-TAAU (O10)
+
+- Full-resolution read-backs of the TAAU network's input and output, in one frame and in two consecutive frames.
+- The 2x2 checker amplitude over the hair and grass in each.
+- Then the fix at the stage that keeps the pattern.
+
+### 4. OOT-MEM2 (O9, M6)
+
+- **H-08**: a census of private memory by owner.
+- **H-09**: the pipeline cache saved through a mapped file.
+- **H-05**: if the census shows textures in private memory, evict CPU-uploaded textures that go unused.
+
+### 5. SOFT-MARKS (H-07)
+
+Only if groups 1-4 leave O1 or M1 short. It needs an OoT run and an MKW regression run.
+
+### Disproof per item
+
+docs/38 §4. In short: a change that moves nothing visible is taken out.
+
+### Expected files
+
+- `src/graphics/src/vk/exec.rs` (`tex_view`, `bind_sets` split counters)
+- `src/graphics/src/vk/viewfast.rs` (new: the cache and its tests)
+- `src/graphics/src/vk/present.rs`, `vk/queue.rs` (present thread)
+- `src/graphics/src/vk/image.rs` (destroy generation, render-target counters, the pool, eviction)
+- `src/graphics/src/vk/pcache.rs`, `vk/mem.rs` (H-10 counter)
+- `docs/env_switches.tsv`, this document
+
+## Log
+
+### 1.0 Baseline (`build/play/20261128-183955-hx-base-walk`, base `a518bc4` code, OoT relinked with a PDB)
+
+`oot-saved-walk`, GPU 1, `NXGFX_POOL_LOG=1`, host profile of `vk replay` with stacks over [170, 230] s (76,693
+samples, 2,953 frames: 1 % of samples = 0.203 ms a frame). Completed, 5/5 on route; every sheet read (title, Load
+list, black load, Link in his house standing, the three walks, the door): pictures right.
+
+- report: [165, 233] **50.3 / 5 % low 31.3** (profiler on), peak 28,681 MB.
+- frames CSV [170, 230]: 1,272 draws a frame, replay 9.28 ms, prep 6.15 (pool sync 5.77), GPU 8.36; replay thread
+  busy 20.3-21.6 ms a frame (pipelining line).
+- The window was resized three times during the walk (swap chains 940x476 at 205 s, 3516x2093 at 218 s, 940x476 at
+  226 s): not this wave's doing; each remake shows in the present's profile share.
+
+**The `bind_sets` split (H-01 step 1):** `bind_sets` is 17.97 % = **3.65 ms a frame** on the replay thread alone.
+Inside it (shares of `bind_sets`):
+
+| part | share | ms a frame |
+|---|---|---|
+| `tex_view` (views, mostly its misses: images' lock, `prepare_image`, lookups) | 36.6 % | 1.34 |
+| contended locks (`lock_contended`; under `tex_view`, `materialize`, the pool images) | 27.8 % | 1.01 |
+| `materialize` / `materialize_all` / `prepare_pool_images` (lazy images made at a bound use, the pool's waiting images) | 14.8 / 10.0 / 11.1 % | ~0.9 together |
+| `QState::banks`, `resolve_cached`, `room_cached` (uniform and storage ranges) | 8.5 / 5.0 / 3.2 % | ~0.6 |
+| descriptor writes in the driver (`nvoglv64`), `set_key`, `store_version` | 2.7 / 0.6 / 0.5 % | ~0.14 |
+
+So the cost is in **resolving** what a set names (views, lazy images, the locks they take), not in writing and
+binding sets. A changed-writes-only push (H-01 step 2) would remove ~0.15 ms: **not done** (docs/38's disproof
+condition for H-01 holds). H-02 targets the largest part.
+
+Present: `present_now` 5.96 % (1.21 ms a frame) on the replay thread, of it `vkQueuePresentKHR` 0.55 ms; the harness's
+PNG writes at shots 0.3 ms; the swap chain remakes above.
+
+The replay thread's largest single cost is not translation but the pool sync: `begin_submit_ex` 27.8 % = 5.66 ms a
+frame (`watch::take` 1.15, the fence waits of `land_first` ~0.8, `prehash`/`page_hash` ~0.5, the rest the per-pool
+pass), then waiting at lane joins (`par::run`) 2.08 ms.
+
+### 1.1 Changes
+
+- **H-03** (`8d62f6f`, `NXGFX_PRESENT_THREAD`, default on): `submit_sub` hands a frame's single present to a `vk present`
+  thread, which calls `vkQueuePresentKHR` under the queue lock in hand-over order. The presented count and the
+  "remake the swap chain" flag are atomics, so the present thread never takes the presenter's lock (which
+  `present_image` holds across its acquire: a present waiting for that lock while the acquire waits for that present
+  would deadlock). The swap chain is remade (and the window closed) only after every handed present was made
+  (`drain_presents`). New `presents up to frame N` line: ms a frame inside `vkQueuePresentKHR` and on which thread.
+- **H-02** (`72d5dfc`, `NXGFX_VIEW_FAST`, default on): `vk/viewfast.rs`. Each translating thread keeps (ID, view
+  type, storage) -> view, used while the ID's `view_version` and the image's own generation hold. The generation
+  moves under the images' lock wherever an image is made or inserted, taken over, released, re-backed
+  (`replace_backing`), promoted, or found due for an upload (the five `needs_upload = true` sites), so a due image still
+  reaches `prepare_image`. Only the plain success of `tex_view_uncached` is kept: never a stand-in, a twin view
+  (copied once per submission) or a probe. The generation is read before the image is prepared, so a move during the
+  lookup leaves an older stamp. New `kept views` line.
+- **H-01 step 2: not done**: the split above puts the cost in resolving, not in set writes (0.15 ms).
+- Frame columns `images_new`, `images_reused` (for MKW-HITCH) and the H-10 counter (`34b58bc`, a `pool syncs ... by
+  the game's presents queued behind them` line).
+
+### 1.2 Runs (all `oot-saved-walk` / `oot-saved`, GPU 1; other sessions' load sampled every 10 s, `scratchpad/load-*.txt`)
+
+| run | build / switches | [window] FPS / 5 % low | draws a frame | replay / prep at 800-1,199 draws | present on the replay thread | other load |
+|---|---|---|---|---|---|---|
+| `183955-hx-base-walk` | base | 50.3 / 31.3 | 1,272 | 8.12 / 6.08 | 1.21 ms (`vkQueuePresentKHR` 0.55) | not sampled |
+| `184902-hx-v1-walk` | H-02 + H-03 | 37.6 / 27.7 | 1,801 | 9.41 / 7.51 | 0.61 ms (present call 0.11 on the present thread) | not sampled |
+| `185417-hx-v1b-walk` | H-02 + H-03 | 38.0 / 27.0 | 1,825 | 10.36 / 7.59 | 0.50 ms | kyty 1 core, clang 2-3 cores at 60-160 s |
+| `185844-hx-diag-vf0-walk` (diagnostic) | `NXGFX_VIEW_FAST=0` | 39.9 / 27.0 | 1,314 | 9.74 / 8.67 | 0.65 ms | nxrs-build 2.5 cores at 200-220 s |
+| `190312-hx-diag-pt0-walk` (diagnostic) | `NXGFX_PRESENT_THREAD=0` | 43.8 / 29.9 | 1,022 | 10.27 / 8.10 | 0.56 ms | rustc up to 8 cores at 160-225 s |
+| **`190807-hx-v1-saved`** (`--faults`) | H-02 + H-03 | **59.0 / 54.0** [80, 155] | 694 | frame 16.95 ms, replay 6.79, prep 5.84, GPU 8.40 | 0.09 ms present call on the present thread | kyty 1 core |
+
+All completed, 5/5 on route; every sheet read (title, Load list, load black, Link standing in his house, the walks, the
+door): pictures right in all. `--faults`: 8 captures, all `no-target` (the known empty pixel shader), 0 white or black
+flashes.
+
+**Reading.** Every run after the baseline was slower at matched draw counts, **with either change switched off as
+well** (the two diagnostic runs): prep (the pool sync, which neither change touches) rose from 6.1 to 7.5-8.7 ms in
+all of them. So the walk's FPS moved with the machine (other sessions' compilers and emulator) and the walk's draws
+(1,022-1,825 a frame), not with these changes. What each change did to the stage it targets:
+
+- H-03: the replay thread's present went from 0.55 ms in `vkQueuePresentKHR` to none. That call now costs 0.09-0.12 ms
+  on the present thread. The rest of `present_now` (1.21 -> 0.5-0.65 ms) is the swap chain remakes and screenshots.
+- H-02: about 63-69 % of view lookups hit the kept table (2,200-3,150 found, 1,100-1,400 looked up again a frame).
+  `tex_view` per draw: 0.97-1.00 us with it, 1.07-1.24 us without. A ~0.2-0.3 ms a frame cut, under this machine's
+  noise.
+
+The two diagnostic runs, each with one switch off, ran only to rule this wave's own changes out of the regression.
+The protocol forbids switch-off "control" runs; the lead accepted these two as attribution and said not to repeat
+them. Reported as a slip.
+
+**Order after group 1 (lead, 2026-11-28):** MKW-HITCH, then SOFT-MARKS (H-07) with the pool sync's per-pool pass,
+then OOT-TAAU, then OOT-MEM2.
+
+Standing `oot-saved` is at target: 59.0 / 54.0 (OOT-FPS3's v3: 59.3 / 54.0). Walking is still bound by the pool sync
+(5.7-8 ms) and the lane joins (2-4 ms), which group 1 does not touch: that is H-07's ground (`watch::take` ~1.2 ms of it),
+and the joins are translation's.

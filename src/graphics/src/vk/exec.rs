@@ -3944,6 +3944,14 @@ fn tex_view(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) -> vk::Imag
     let by_id = view_by_id();
     let version = |g: &Gpu| if by_id { g.tables.view_version(id) } else { g.tables.generation() };
     let gen = version(g);
+    // the thread's kept view (docs/38 H-02): valid across submissions while the ID's version and its image's
+    // generation hold (`viewfast`)
+    let fast = by_id && super::viewfast::on();
+    if fast {
+        if let Some(v) = super::viewfast::lookup(id, ty, storage, gen) {
+            return vk::Handle::from_raw(v);
+        }
+    }
     if let Some(&v) = sub.memo_views.get(&(id, ty, storage, gen)) {
         return v;
     }
@@ -3955,11 +3963,16 @@ fn tex_view(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) -> vk::Imag
         sub.memo_views.insert(key, v);
         return v;
     }
+    super::viewfast::clear_cacheable();
     let v = tex_view_uncached(g, sub, id, ty, storage);
     if gen == version(g) {
         sub.memo_views.insert(key, v);
         super::gate::view_put(key, vk::Handle::as_raw(v));
+        if fast {
+            super::viewfast::store_if_cacheable(id, ty, storage, gen, vk::Handle::as_raw(v));
+        }
     }
+    super::viewfast::clear_cacheable();
     v
 }
 
@@ -4292,6 +4305,8 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
         }
         // an upload's reading and laying out of the storage made without the images' lock, which every other lane's
         // view lookup takes (MKW-SPIKE); `prepare_image` records it
+        // the image's generation before it is prepared (docs/38 H-02: a move after this leaves an older stamp)
+        let sgen = super::viewfast::serial_gen(serial);
         if super::image::upload_unlocked_on() {
             imgs = g.decode_unlocked(imgs, serial);
         }
@@ -4383,6 +4398,9 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
                             if super::gate::given_up() { " (segment given up)" } else { "" }
                         )
                     });
+                    if !probe {
+                        super::viewfast::note_cacheable(serial, sgen);
+                    }
                     return view;
                 }
             } else if !compatible {

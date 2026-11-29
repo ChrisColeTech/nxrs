@@ -4010,6 +4010,7 @@ pub fn begin_submit_ex(
     due: Option<u64>,
     present: bool,
 ) -> Vec<(u64, u64)> {
+    super::queue::note_sync_lag();
     // before the pool lock: the walker takes it for each piece
     let walked = present && walker_covers(due);
     // another sync that no scan covers may finish a walk in progress that does, instead of scanning itself
