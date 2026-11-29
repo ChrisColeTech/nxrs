@@ -209,10 +209,14 @@ No FPS table exists. The FPS above come from issues [V]. `docs/render-performanc
   (a game's `<name>_code.dll` statically links the engine library, so that DLL and the engine library) must be
   offered with its complete corresponding source under GPL-2 terms, with the licence text and notices kept. MIT code
   may be combined into such a work, so nxrs's own crates could go in as they are. Using their designs without their
-  code carries no such obligation. **Facts on our side**: nxrs is MIT (`LICENSE`), and DECISIONS §9 recommends
-  shipping the engine as binaries without source (`docs/DECISIONS.md:332-361`, "Awaiting owner") [V]. Taking GPL code
-  into the PS4 target would mean shipping at least the PS4 engine library and the PS4 game DLLs with source. Where
-  the code lives (inside nxrs or in a separate app) does not change that.
+  code carries no such obligation. **Facts on our side** (lead, 2026-11-29): nxrs is MIT (`LICENSE`), and its repository is
+  **public** (`github.com/ChrisColeTech/nxrs`, published 2026-11-25), so the source a GPL-2 linked PS4 engine library
+  needs offered is already public. DECISIONS §9 (`docs/DECISIONS.md:332-361`) predates that: it was written when the
+  engine repository was private. The PS4 game DLLs are built on the player's own machine from their own dumps, and
+  nxrs does not distribute them. What changes is that the distributed PS4 engine library, as a combined work, is
+  GPL-2 (MIT parts combine with it); the Switch and 3DS libraries don't link it and stay MIT. PORT_PLAN §8's "nothing
+  GPL copied" would need a PS4 exception recorded. Where the code lives (inside nxrs or in a separate app) does not
+  change this.
 - Permissive dependencies (as code: keep their notices): LibAtrac9 (MIT, `gh api`), minimp3 (CC0 [I]), SPIRV-Cross
   (Apache-2.0: notice and NOTICE file; not needed on Vulkan) [V]. The NID name list from ps4libdoc has no stated
   licence (§2.2) [V]. Candidates they do not use [I, not checked this session]: `iced-x86`
@@ -473,6 +477,18 @@ W6/W7 (W6 can run beside W5 once W4 has landed, on another title or headless). L
 - **Q2. Take shadPS4's GPL-2 shader recompiler (and possibly HLE code), or write our own?** Taking it saves most
   of W5. It also means the PS4 engine library and PS4 game DLLs ship with their source under GPL-2 (§2.8). That
   holds wherever the code lives. Needed before W5.
+  - **For taking it:** it is the most mature GCN → SPIR-V translator there is (it runs shadPS4's library), and it
+    already emits Vulkan SPIR-V.
+  - **Against, technical:** it is about 53k lines of C++ with Boost, fmt and sirit to build on MSVC and
+    llvm-mingw. Its asserts must be caught at the C boundary (PS4Recomp turns them into exceptions). It fixes
+    gpups4's binding model to shadPS4's (flattened user data, push data), which is a sensible model to follow.
+  - **Which copy:** upstream shadPS4 (Vulkan-native, maintained) or PS4Recomp's extract (standalone and with a C API
+    already, but pinned at `32021e4` and carrying Metal workarounds such as the 1 MiB SRT buffer). Upstream's SRT
+    walker is an Xbyak JIT of *host* code. It is not guest code, but PS4Recomp's bytecode replacement avoids it.
+  - **Against, licence:** the PS4 engine library (`nxfrontps4.lib`, which carries `front`, `os` and `config`) and
+    the PS4 game DLLs would be distributed with their source under GPL-2. The Switch and 3DS binaries are
+    unaffected.
+  - **No technical blocker** [I].
 - **Q3. Dumps.** Legally obtained **decrypted** dumps of the owner's own discs or purchases: the game folder
   (`eboot.bin` decrypted or fake-signed, `sce_module/*.prx`, `sce_sys/`, assets). No keys and no PKG decryption in
   the first waves. Are fPKG extraction or update and DLC folders wanted later? **Firmware modules are not needed**
