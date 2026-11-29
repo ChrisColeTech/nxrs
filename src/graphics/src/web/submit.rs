@@ -8,6 +8,7 @@ use super::bind::{take_dynamic, twin_for, Twin, DYN_UNIFORMS};
 use super::cmd::{Attachment, Cmd, Dyn};
 use super::fmt;
 use super::obj::{self, objs, op, Desc, Objs, Pipeline};
+use super::par;
 use super::ring::{self, Pk, Word};
 use super::seg::{self, Seg};
 use ash::vk;
@@ -97,9 +98,20 @@ impl GrpEnt {
     }
 }
 
-fn cache() -> std::sync::MutexGuard<'static, Cache> {
-    static C: OnceLock<Mutex<Cache>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Cache::default())).lock().unwrap()
+/// WEB-W10f: a read-write lock: a submission's command buffers are resolved by several threads at once (`par`), and
+/// as one mutex taken several times a draw it made each of them ~6x slower (six parts of ~1.6 ms alone took 9-10 ms
+/// each together); lookups read (`cache_r`), and only a miss takes it for writing and looks again.
+fn cache_lock() -> &'static std::sync::RwLock<Cache> {
+    static C: OnceLock<std::sync::RwLock<Cache>> = OnceLock::new();
+    C.get_or_init(|| std::sync::RwLock::new(Cache::default()))
+}
+
+fn cache() -> std::sync::RwLockWriteGuard<'static, Cache> {
+    cache_lock().write().unwrap()
+}
+
+fn cache_r() -> std::sync::RwLockReadGuard<'static, Cache> {
+    cache_lock().read().unwrap()
 }
 
 const DUMMY_BUF_SIZE: u64 = 65536;
@@ -344,6 +356,8 @@ struct Rs<'a> {
     retired: Vec<u32>,
     /// the aspects of the pass's depth/stencil attachment the bind groups being resolved sample
     hits: [bool; 2],
+    /// WEB-W10f: byte positions in `s` of uniform-block offsets (`par::Part::uni_at`)
+    uni_at: Vec<usize>,
 }
 
 fn h64(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
@@ -361,6 +375,7 @@ impl<'a> Rs<'a> {
             readbacks: Vec::new(),
             retired: Vec::new(),
             hits: [false; 2],
+            uni_at: Vec::new(),
             uniforms: Vec::new(),
             pass: None,
             compute: false,
@@ -379,6 +394,29 @@ impl<'a> Rs<'a> {
             dynoffs: Default::default(),
             dyn_left: DYN_UNIFORMS,
             alias: Vec::new(),
+        }
+    }
+
+    /// One command buffer of the submission, resolved after what this has resolved so far.
+    fn cmd_buffer(&mut self, c: vk::CommandBuffer) {
+        // SAFETY: a command buffer of this device
+        let cb = unsafe { super::cmd::cb(c) };
+        self.run(&cb.cmds);
+        self.end_compute();
+        if self.pass.take().is_some_and(|p| !p.empty) {
+            self.put(op::PASS_END, |_| {});
+        }
+    }
+
+    /// What was resolved, as a part of a submission (`par::join`).
+    fn part(mut self) -> par::Part<(u32, u64, u64, u64), u32> {
+        par::Part {
+            body: std::mem::take(&mut self.s.0),
+            uniforms: std::mem::take(&mut self.uniforms),
+            uni_at: std::mem::take(&mut self.uni_at),
+            uploads: std::mem::take(&mut self.uploads),
+            readbacks: std::mem::take(&mut self.readbacks),
+            retired: std::mem::take(&mut self.retired),
         }
     }
 
@@ -794,7 +832,7 @@ impl<'a> Rs<'a> {
             }
             return v.id;
         };
-        if let Some(&id) = cache().narrowed.get(&(v.id, base, n)) {
+        if let Some(&id) = cache_r().narrowed.get(&(v.id, base, n)) {
             return id;
         }
         let Some(im) = self.o.img.get(&v.image) else { return v.id };
@@ -897,7 +935,7 @@ impl<'a> Rs<'a> {
                         _ => (0, 0, 0),
                     };
                     let (id, mut off, mut size) = if id == 0 {
-                        (cache().dummy_buf, 0, need.clamp(16, DUMMY_BUF_SIZE))
+                        (cache_r().dummy_buf, 0, need.clamp(16, DUMMY_BUF_SIZE))
                     } else {
                         (id, off, size)
                     };
@@ -1014,7 +1052,7 @@ impl<'a> Rs<'a> {
                         sampler_twin(id, t)
                     }
                 },
-                None => cache().dummy_sampler[comparison as usize],
+                None => cache_r().dummy_sampler[comparison as usize],
             };
             entries.push(GrpEnt::Sampler(b.binding, id));
         }
@@ -1040,6 +1078,20 @@ impl<'a> Rs<'a> {
         // WEB-W8: the caches are keyed by the entries' plain values; JSON is written only for a layout or group not
         // seen before (building and printing JSON for every draw's groups was most of the web replay's "sets" time)
         let lkey = h64(|h| layout.hash(h));
+        {
+            // WEB-W10f: both found (nearly always): read only
+            let c = cache_r();
+            if let Some(&bgl) = c.bgl.get(&lkey) {
+                let k = h64(|h| {
+                    bgl.hash(h);
+                    entries.hash(h);
+                });
+                if let Some(&bg) = c.bg.get(&k) {
+                    stat(ST_GROUPS, 1);
+                    return Some((bgl, bg));
+                }
+            }
+        }
         let mut c = cache();
         let bgl = match c.bgl.get(&lkey) {
             Some(&id) => id,
@@ -1076,7 +1128,7 @@ impl<'a> Rs<'a> {
     /// Bind group layouts and groups 0-2 of a pipeline's stages; None: refused (red line given).
     fn groups(&mut self, compute: bool, stages: &[(&Wgsl, u32)]) -> Option<([u32; 3], [u32; 3])> {
         let (eb, eg) = {
-            let c = cache();
+            let c = cache_r();
             (c.empty_bgl, c.empty_bg)
         };
         let mut bgl = [eb; 3];
@@ -1098,6 +1150,12 @@ impl<'a> Rs<'a> {
     }
 
     fn playout(&mut self, bgl: [u32; 3]) -> u32 {
+        {
+            let c = cache_r();
+            if let Some(&id) = c.playout.get(&[bgl[0], bgl[1], bgl[2], c.g3_bgl]) {
+                return id;
+            }
+        }
         let mut c = cache();
         let key = [bgl[0], bgl[1], bgl[2], c.g3_bgl];
         if let Some(&id) = c.playout.get(&key) {
@@ -1132,7 +1190,7 @@ impl<'a> Rs<'a> {
     }
 
     fn set_groups(&mut self, bg: [u32; 3], uni: (u32, u32, u32)) {
-        let g3 = cache().g3_bg;
+        let g3 = cache_r().g3_bg;
         for (i, &b) in bg.iter().enumerate() {
             let offs = self.dynoffs[i];
             if self.bound.groups[i] != b || self.bound.dynoffs[i] != offs {
@@ -1149,6 +1207,10 @@ impl<'a> Rs<'a> {
         if self.bound.groups[3] != g3 || self.bound.g3 != uni {
             self.bound.groups[3] = g3;
             self.bound.g3 = uni;
+            // WEB-W10f: where the three uniform-block offsets go (the packet's header is 8 bytes, then 3 words), moved
+            // when this command buffer's block lands behind another's (`par::join`)
+            let at = self.s.0.len() + 8 + 12;
+            self.uni_at.extend([at, at + 4, at + 8]);
             self.put(op::SET_BIND_GROUP, |p| {
                 p.u32(3).u32(g3).u32(3).u32(uni.0).u32(uni.1).u32(uni.2);
             });
@@ -1180,7 +1242,10 @@ impl<'a> Rs<'a> {
             layout.hash(h);
             module.hash(h);
         });
-        let id = {
+        let hit = cache_r().cpipe.get(&key).copied();
+        let id = if let Some(id) = hit {
+            id
+        } else {
             let mut c = cache();
             match c.cpipe.get(&key) {
                 Some(&id) => id,
@@ -1389,7 +1454,7 @@ impl<'a> Rs<'a> {
                 }
             }
         });
-        let cached = cache().rpipe.get(&key).copied();
+        let cached = cache_r().rpipe.get(&key).copied();
         let id = match cached {
             Some(id) => id,
             None => {
@@ -1533,11 +1598,11 @@ impl<'a> Rs<'a> {
             let (bh, off, size) = self.vbufs.get(b).copied().unwrap_or((0, 0, 0));
             match self.buf_read(bh, off, size) {
                 Some((id, n)) => vbs.push((slot as u32, id, off, n)),
-                None => vbs.push((slot as u32, cache().dummy_buf, 0, 16)),
+                None => vbs.push((slot as u32, cache_r().dummy_buf, 0, 16)),
             }
         }
         if !missing.is_empty() {
-            vbs.push((slots.len() as u32, cache().dummy_buf, 0, 64));
+            vbs.push((slots.len() as u32, cache_r().dummy_buf, 0, 64));
         }
         if self.bound.vb != vbs {
             for &(slot, id, off, n) in &vbs {
@@ -1980,23 +2045,36 @@ fn submit_one(cbs: &[vk::CommandBuffer], signals: &[(u64, u64, u64)]) {
     let t0 = std::time::Instant::now();
     crate::vk::queue::chain_trace::note("web_xl0", cbs.len() as u64, signals.iter().map(|s| s.1).max().unwrap_or(0));
     let o = objs();
-    let mut rs = Rs::new(&o);
-    for &c in cbs {
-        // SAFETY: a command buffer of this device
-        let cb = unsafe { super::cmd::cb(c) };
-        rs.run(&cb.cmds);
-        rs.end_compute();
-        if rs.pass.take().is_some_and(|p| !p.empty) {
-            rs.put(op::PASS_END, |_| {});
+    let joined = if par::threads() > 0 && cbs.len() > 1 {
+        // WEB-W10f: each command buffer on its own (Vulkan: each starts with no state), in parallel, joined in order;
+        // the object lock stays held by this thread, the helpers only read through it
+        struct Shared<'a>(&'a Objs);
+        // SAFETY: the helpers only read the objects, and this thread holds their lock (no writer) until `map` returns
+        unsafe impl Sync for Shared<'_> {}
+        let sh = Shared(&o);
+        let parts = par::map(cbs.len(), &|i| {
+            let sh = &sh;
+            let t = std::time::Instant::now();
+            let mut rs = Rs::new(sh.0);
+            rs.cmd_buffer(cbs[i]);
+            let p = rs.part();
+            crate::vk::queue::chain_trace::note("web_part", i as u64, t.elapsed().as_micros() as u64);
+            p
+        });
+        par::join(parts)
+    } else {
+        let mut rs = Rs::new(&o);
+        for &c in cbs {
+            rs.cmd_buffer(c);
         }
-    }
-    let mut ups = std::mem::take(&mut rs.uploads);
-    let mut rbs = std::mem::take(&mut rs.readbacks);
-    let mut uniforms = std::mem::take(&mut rs.uniforms);
-    let body = std::mem::take(&mut rs.s);
-    let retired = std::mem::take(&mut rs.retired);
-    drop(rs);
+        rs.part()
+    };
     drop(o);
+    let mut ups = joined.uploads;
+    let mut rbs = joined.readbacks;
+    let mut uniforms = joined.uniforms;
+    let body = Pk(joined.body);
+    let retired = joined.retired;
     stat(ST_NS, t0.elapsed().as_nanos() as u64);
     stat(ST_SUBS, 1);
     stats_line();

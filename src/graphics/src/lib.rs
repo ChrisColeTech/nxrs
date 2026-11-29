@@ -25,6 +25,10 @@ mod web_seg;
 #[cfg(all(test, not(target_os = "emscripten")))]
 #[path = "web/bind.rs"]
 mod web_bind;
+/// And the parallel resolution of a submission's command buffers (WEB-W10f).
+#[cfg(all(test, not(target_os = "emscripten")))]
+#[path = "web/par.rs"]
+mod web_par;
 
 /// Where the game's translated shaders are (`<key>.spv` + `<key>.json`, lane C's output).
 pub fn set_shader_dir(p: std::path::PathBuf) {

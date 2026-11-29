@@ -53,4 +53,37 @@ Expected files: `src/graphics/src/vk/chain_trace.rs`, `src/graphics/src/web/ring
 
 ## Results
 
-(filled in as the wave goes)
+### The timeline (`build/WEB/W10f/mk8d/t2`, chain trace 200.0-200.4 s, 8 race frames)
+
+Run on a shared machine (Mario Kart World natively on GPU 1 and an Anime Girls web link at the same time), so the
+frame was ~46 ms (20 FPS) instead of run5's 23 ms; the order of the hops is what it shows. Merged by a scratch
+script (engine `chain` lines + worker `wchain` lines on one clock). Every frame, the same chain:
+
+| hop (ms after the game's `nvnSyncWait` began) | frame 1 | frame 3 | frame 5 | frame 8 |
+|---|---|---|---|---|
+| the game waits on the fence of the **frame it just submitted** (`0x40..288ad` -> timeline 9746) | 0 | 0 | 0 | 0 |
+| replay thread: the frame's NVN streams replayed to Vulkan (lanes), web translation starts (`web_xl0`) | 7.2 | 6.9 | 6.6 | 7.3 |
+| web translation of the submission done, packet in the ring (`vk_submit`) | 20.9 | 20.4 | 20.8 | 21.1 |
+| worker: execute done, `queue.submit` (`se`) | 23.7 | 22.9 | 23.3 | 23.7 |
+| GPU done seen by the worker (`sd`, `onSubmittedWorkDone`) | 33.3 | 34.0 | 34.9 | 31.8 |
+| signal words, completion thread, `done_cv` | 33.9 | 34.7 | 35.6 | 32.4 |
+| the game wakes | 34.0 | 34.7 | 35.6 | 32.4 |
+
+- The game keeps one frame on the GPU: its render thread (`guest 0x1004`) pushes the frame's big submit op only once
+  the main thread's (`guest 0x1001`) wait for the previous frame's fence has ended (e.g. wait ends 105.2 ms, op
+  `0x28901` pushed 106.0 ms), and the main thread then waits ~35 ms of a 46 ms frame for that op's GPU completion.
+  Natively the same wait costs 0.01 ms because the whole chain (replay ~8 ms + GPU ~1.5 ms) is done before the game
+  gets there. So **the frame time is the chain's latency, one serial path per frame**: op pushed -> replay thread
+  takes it at once (0.02 ms) -> pool scan / prep 1 ms -> **lanes replay the NVN streams to Vulkan (`xlated`, ~16
+  ms)** -> **web translation 13.5 ms** -> worker execute 2.7 ms -> GPU (+ done) 8-13 ms -> back to the game 0.6 ms
+  -> the next op ~1 ms later. (The table above counts from the wait's start, which comes ~10 ms after the op's push.)
+- **The biggest hop is the web translation of the frame's big submission (13.5-15 ms, 14 command buffers, one
+  thread, under the ICD's object lock)**; the second submission of each frame (2 command buffers, the present) takes
+  0.02 ms. The worker's execute is 2.5-2.9 ms; the return path (signals -> completion thread -> game) is 0.6 ms in
+  all, and `Atomics.waitAsync` wakes are 15-100 us: neither the ring handshake nor the completion path is the cost.
+- The GPU hop (8-13 ms here) was inflated by the other game on GPU 1; run5's 18% GPU at 43 FPS is ~4 ms a frame.
+- Side observation: the worker sleeps and wakes every 15-100 us while a translation pushes its object packets (each
+  push wakes it). Not on the critical path (the worker has nothing else to do then).
+
+Fix order from this: (1) the translation: the 14 command buffers are independent (Vulkan: each starts with no
+state), so they are translated in parallel; (2) then whatever the next timeline names.

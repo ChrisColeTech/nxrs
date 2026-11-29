@@ -11,6 +11,7 @@ pub mod cmd;
 pub mod fmt;
 pub mod icd;
 pub mod obj;
+pub mod par;
 pub mod ring;
 pub mod seg;
 pub mod submit;
