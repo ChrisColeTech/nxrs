@@ -35,6 +35,36 @@ pub enum Mode {
     Thumb,
 }
 
+/// whether an A32 instruction may write core register `r`; errs toward yes (used to stop a backward scan for a jump
+/// table's bound at an older value of its index)
+fn writes_register(w: u32, r: u32) -> bool {
+    let (rd, rn) = ((w >> 12) & 0xF, (w >> 16) & 0xF);
+    if w >> 28 == 0xF {
+        return false;
+    }
+    match (w >> 25) & 7 {
+        0 | 1 => {
+            let opcode = (w >> 21) & 0xF;
+            let compare = (8..=11).contains(&opcode) && w & 0x0010_0000 != 0;
+            let multiply_or_extra = w & 0x0200_0000 == 0 && w & 0x90 == 0x90;
+            if multiply_or_extra {
+                rd == r || rn == r
+            } else {
+                !compare && rd == r
+            }
+        }
+        3 if w & 0x10 != 0 => rd == r || rn == r, // media: bit fields, packing, saturation, parallel add
+        2 | 3 => {
+            let load = w & 0x0010_0000 != 0;
+            let writeback = w & 0x0020_0000 != 0 || w & 0x0100_0000 == 0;
+            (load && rd == r) || (writeback && rn == r)
+        }
+        4 => (w & 0x0010_0000 != 0 && w & (1 << r) != 0) || (w & 0x0020_0000 != 0 && rn == r),
+        5 => w & 0x0100_0000 != 0 && matches!(r, 0..=3 | 12 | 14),
+        _ => w & 0x0010_0000 != 0 && (rd == r || rn == r),
+    }
+}
+
 /// bit for mode in Discovery::modes
 fn mode_bit(mode: Mode) -> u8 {
     match mode {
@@ -679,6 +709,14 @@ impl Discovery<'_> {
         }
         let operands = [(word >> 16) & 0xF, word & 0xF];
         let (mut table, mut index) = (None, None);
+        // `cmp rK, #n` on a register other than the index, waiting for `lsr rK, rI, #s` before it (A32-W9: NSMBU's
+        // `sub r0, r0, #7; lsr r1, r0, #1; cmp r1, #166; bhi`: rI <= (n << s) + 2^s - 1, a table of (n + 1) << s)
+        let mut shifted: Option<(u32, u32)> = None;
+        let sized = |table: u32, entries: u32| {
+            let entries = Some(entries).filter(|&n| n >= 1 && n <= PIC_TABLE_MAX)?;
+            let last = table.checked_add(entries * 4 - 1)?;
+            (self.text.contains(table) && self.text.contains(last)).then_some((table, entries))
+        };
         for back in 1..=PIC_TABLE_WINDOW {
             let Some(w) = address.checked_sub(back * 4).and_then(|at| self.text.read32(at)) else { break };
             let at = address - back * 4;
@@ -688,11 +726,23 @@ impl Discovery<'_> {
                 index = Some(w & 0xF);
             } else if let (Some(table), Some(index), Some((register, limit))) = (table, index, arm::compare_immediate(w)) {
                 if register != index {
+                    shifted = shifted.or(Some((register, limit)));
                     continue;
                 }
-                let entries = limit.checked_add(1).filter(|&n| n <= PIC_TABLE_MAX)?;
-                let last = table.checked_add(entries * 4 - 1)?;
-                return (self.text.contains(table) && self.text.contains(last)).then_some((table, entries));
+                return sized(table, limit.checked_add(1)?);
+            } else if let (Some(table), Some(index), Some((register, limit))) = (table, index, shifted) {
+                // `lsr rK, rI, #s` (mov rK, rI, lsr #s, s > 0) sets the compared register from the index
+                let shift = (w >> 7) & 0x1F;
+                if w & 0x0FEF_0070 == 0x01A0_0020 && (w >> 12) & 0xF == register && w & 0xF == index && shift > 0 {
+                    return sized(table, limit.checked_add(1)?.checked_shl(shift)?);
+                }
+                if writes_register(w, index) || writes_register(w, register) {
+                    break; // an older compare bounds an older value
+                }
+            } else if let (Some(_), Some(index)) = (table, index) {
+                if writes_register(w, index) {
+                    break; // an older compare bounds an older value of the index (`cmp r0, #0` before `sub r0, r0, #7`)
+                }
             }
         }
         // the bound checked in another block (A32-W8: the SDK's MixContext::TsortInfo and zlib's inflate, `add r1,
@@ -1090,6 +1140,50 @@ mod tests {
         ]);
         let switch = analyze_for(&padded, Target::Switch32);
         assert_eq!((switch.jump_tables, switch.indirect_sites), (1, 0), "padded table");
+    }
+
+    /// Switch32: a PIC jump table bounded through a shifted copy of its index (`lsr r1, r0, #1; cmp r1, #n`: NSMBU's
+    /// 334-case switch was read as 1 case off an older `cmp r0, #0`, A32-W9); an older compare on the index before it
+    /// was changed does not bound it
+    #[test]
+    fn switch32_pic_table_bounded_through_a_shifted_index() {
+        let program = program(&[
+            0xE350_0000, // cmp r0, #0 (an older value of the index)
+            0x0A00_0007, // beq 0x100028
+            0xE240_0007, // sub r0, r0, #7
+            0xE1A0_10A0, // lsr r1, r0, #1
+            0xE351_0001, // cmp r1, #1: r0 <= 3, four entries
+            0x8A00_0003, // bhi 0x100028
+            0xE1A0_0100, // lsl r0, r0, #2
+            0xE28F_1008, // add r1, pc, #8 (table at 0x10002c)
+            0xE790_0001, // ldr r0, [r0, r1]
+            0xE080_F001, // add pc, r0, r1
+            0xE12F_FF1E, // 0x100028: bx lr
+            0x0000_0014, // case 0: 0x100040
+            0x0000_001C, // case 1: 0x100048
+            0x0000_0024, // case 2: 0x100050
+            0x0000_002C, // case 3: 0x100058
+            0x0000_0034, // padding that reads as an offset (0x100060): not a case
+            0xE3A0_0001, // 0x100040: mov r0, #1
+            0xE12F_FF1E, // bx lr
+            0xE3A0_0002, // mov r0, #2
+            0xE12F_FF1E, // bx lr
+            0xE3A0_0003, // mov r0, #3
+            0xE12F_FF1E, // bx lr
+            0xE3A0_0004, // mov r0, #4
+            0xE12F_FF1E, // bx lr
+            0xE3A0_0005, // 0x100060: mov r0, #5 (no case leads here)
+            0xE12F_FF1E, // bx lr
+        ]);
+        let switch = analyze_for(&program, Target::Switch32);
+        assert_eq!((switch.jump_tables, switch.indirect_sites), (1, 0));
+        let labels: Vec<_> = switch.functions[&BASE].labels.iter().map(|l| l - BASE).collect();
+        for case in [0x40, 0x48, 0x50, 0x58] {
+            assert!(labels.contains(&case), "case {case:#x} in {labels:x?}");
+        }
+        assert!(!labels.contains(&0x60), "the padding is not a case: {labels:x?}");
+        assert!(super::writes_register(0xE240_0007, 0) && !super::writes_register(0xE351_0001, 1));
+        assert!(super::writes_register(0xEB00_0000, 0) && !super::writes_register(0xEB00_0000, 4));
     }
 
     /// Switch32 takes `mov lr, pc` then b / bx as a call: the code after it is the same func, the target its own
