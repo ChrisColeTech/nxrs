@@ -494,6 +494,9 @@ enum Cmd {
         /// symbol names to look for (default: nn::init::Start and nninitStartup)
         #[arg(long)]
         find: Vec<String>,
+        /// write each module's Switch32 C into <gen>\<module>\ and count its INTERPRET/UNDEFINED32 sites (A32-W2)
+        #[arg(long)]
+        gen: Option<PathBuf>,
     },
     /// (development) Translate to C and stage the data folder: what nxrt-dev's end-to-end tests run.
     Translate {
@@ -684,8 +687,9 @@ fn run_v2(args: Vec<String>) -> i32 {
             Err(e) => fail(&e),
         },
         Cmd::PadBridge => pad_bridge(),
-        Cmd::A32Info { input, pkg, find } => {
-            match pipeline::a32_info(&input, &update_choice(&pkg.update, pkg.no_update), pkg.keys, &find) {
+        Cmd::A32Info { input, pkg, find, gen } => {
+            let update = update_choice(&pkg.update, pkg.no_update);
+            match pipeline::a32_info(&input, &update, pkg.keys, &find, gen.as_deref()) {
                 Ok(()) => 0,
                 Err(e) => fail(&e),
             }

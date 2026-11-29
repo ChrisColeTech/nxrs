@@ -6,6 +6,10 @@
 /// recomp.h, the generated code includes it
 pub const HEADER: &str = include_str!("abi/recomp.h");
 
+/// switch32.h, what code generated for `Target::Switch32` includes on top of recomp.h (A32-W2): the A32v8 context,
+/// the Horizon svc, counter and Undefined hooks, ordered and exclusive accesses, the VFPv3/FP-ARMv8 helpers
+pub const SWITCH32_HEADER: &str = include_str!("abi/switch32.h");
+
 /// interface version, code has to match it to run (recomp.h's RECOMP_ABI)
 pub const ABI: u32 = 8;
 
