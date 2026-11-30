@@ -59,11 +59,11 @@ pub fn on() -> bool {
 }
 
 /// (MEM6) The release: images no shader read through the pool for `NXGFX_POOL_RELEASE_S` seconds (60) go
-/// (`release_period`); a read of one makes it again (`frame`). On by default since MEM7 (their memory goes back to the
-/// driver: `arena`); `NXGFX_POOL_RELEASE=0` off.
+/// (`release_period`); a read of one makes it again (`frame`). `NXGFX_POOL_RELEASE=1`; off by default (MEM7: its
+/// memory now goes back to the driver, `arena`, but a standing stall in `m7-cas3-warm` is not explained yet).
 pub fn release_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NXGFX_POOL_RELEASE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("NXGFX_POOL_RELEASE").as_deref() == Ok("1"))
 }
 
 fn idle_frames() -> u64 {

@@ -74,3 +74,65 @@ Two problems, the two steps of this wave:
 - MKW `mkw-still` once at the end.
 
 ## Log
+
+All runs full `oot --faults` on GPU 1, games alone (one exception noted), folders under
+`D:\Projects\RecompLauncherEngine-MEM7\build\play\`. Steady = median private MB of the memory lines in [200, 830] s.
+
+### 1. Step 1: pool arenas (`37e3bf7`), `20261129-181659-m7-arena1`
+
+Images made for a shader that indexes the pool and filled from storage (`materialize_all`, `remake_unread`) get
+device memory from arenas (`vk/arena.rs`): each its own `gpu_allocator::Allocator` taking allocations up to one
+256 MB block, then sealed. A sealed arena whose last allocation is freed is dropped with its block. A sealed arena
+under 40 % live has its images moved into the open arena (`image::compact_arenas` at the start of a submission:
+new image, `vkCmdCopyImage` in `sub.pre`, slots rewritten, old image released after use; at most 48 a submission;
+aliases and their owners stay). Frees route to the owning arena (`destroy_released`).
+
+- Completed 6/6 on route, sheets right, 1 stand-in (the boot's ID 0), 6 one-frame pool re-reads.
+- 13 of 16 arenas dropped (1,567 images, 1,114 MB moved); allocator 5,357 MB of blocks for 5,057 allocated
+  (release4: 9,069 / 6,742). **Steady 20,205 MB** (MEM3 final2 23,588; release4 22,501).
+- Walk [845, 915] **53.9 / 44.4** (baseline 53.1 / 38.4), window 21,367 -> 21,948 MB.
+- A bound comeback's remake costs 0.06 ms typical, 4.3 ms worst, 11 ms for 286 in all: allocating from an arena is
+  cheap where the shared allocator's ~40 fragmented blocks were not.
+- Slip: the step-2 code was compiled while this run stood in the house (~300-330 s).
+
+### 2. Cohort ahead (`6074f01`, taken out in `0044358`), `20261129-183459-m7-ahead1`
+
+A bound comeback queued the released IDs a draw bound within 300 frames of it (and its ID neighbours) to be made at
+the next presents, 32 a present. It brought back 740 at once (all bound-before IDs share the intro's frames), the
+walk drifted to the vine wall and stalled (27.5 / 0.9). Taken out: remakes are cheap now (run 1), and it only added
+work and ~0.7 GB live.
+
+### 3. On by default (`0044358`), `20261129-185524-m7-default1`
+
+Steady 20,462 MB; walk 42.8 / 2.0: 50-57 FPS until 884 s, then frames of 0.4-0.8 s at the vine wall with the whole
+process slowed (guest CPU, waits and every thread's CPU down to a third, `audio_slowed_frames` thousands a second).
+The same signature is in release4 at 865-882 s and never in MEM3's final2: the release causes it. Cause found in
+`poolreads::frame`: whenever the mark count moved it read every released ID's bitmap word (~5,000) one by one from
+the ReBAR mapping (uncached reads over the bus) on the present path; where many new IDs are read every frame the
+count moves every frame.
+
+### 4. Ring of new marks (`cd246cb`), `20261129-191943-m7-ring1`
+
+Each new mark also writes its ID into a ring after the count (65,536 entries); `frame` reads the count and only the
+new entries; the period scan copies the bitmap out in one block and remakes released IDs read through a loop
+header's mark (no count there). 19 of OoT's pool-indexing modules marked this way pass `spirv-val`. Result: worse
+(46.6 / 23.0; standing disrupted at 86-222 and 584-712 s): the ring took 4.19 million entries (3.9 s of reads).
+The mark's load-then-store races: every invocation of a wave that reads a new ID sees 0, so each counted and
+appended.
+
+### 5. Compare-exchange mark (`514b69d`)
+
+The `then` block claims the word with `OpAtomicCompareExchange` 0 -> 1; only the invocation that set it counts and
+appends (a nested selection). 19 modules pass `spirv-val`.
+
+- `20261129-194250-m7-cas2` (first run of this build): ring 4,035 entries (6.3 ms in all); standing clean (no
+  present-interval changes 59-845 s); steady **18,933 MB**; walk 42.5 / 28.0, from one 5.2 s frame at the walk's
+  start that made 43 pipelines (10.2 s of compile: the marked modules' bytes changed, so the walk's pipelines missed
+  OoT's pipeline cache) and a 0.95 s one after it.
+- `20261129-195855-m7-cas3-warm` (same build, cache warm): walk **54.2 / 47.0** (baseline 53.1 / 38.4), window
+  20,429 -> 21,067 MB, steady **18,807 MB**, 6 one-frame pool re-reads, 1 stand-in (boot's ID 0), 3 arenas left.
+  **But standing fell to 1-2 FPS (0.8-1.2 s frames, whole process slowed) from 190 to 330 s**, after the release
+  and the moves had finished (173 s). `cas2` (same code) did not do it. Another project's `cargo test`
+  (`dump_ps5_full_tests`) ran on the machine during both runs. Not explained.
+
+The release is back off by default (`NXGFX_POOL_RELEASE=1` on) until that stall is explained.
