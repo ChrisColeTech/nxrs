@@ -109,18 +109,21 @@ window = [60, 1680]
 steps = ["wait 1680"]
 
 # Off the happy path (MKW-CHECK). These start from a frozen copy of the owner's save of 2026-11-30 (Pauline, Mach
-# Rocket; the menus remember them), not the live one the scenarios above copy: with it the game boots to the mode menu
-# (Grand Prix, Knockout Tour, Time Trials, VS Race, Battle) with the cursor on Grand Prix by ~50 s, no input
-# (build/play/20261130-145749-hand1). Every screen change is shot; driving is shot about every second. An A pressed
-# while a course loads only accelerates.
+# Rocket; the menus remember them), not the live one the scenarios above copy. The title comes at 45-80 s (48 s in
+# `-151310-base-mkw-roam`, ~79 s in `-152406-base-mkw-vs` with a build running), so the steps start at 85 s; the
+# hand run was already at the mode menu at 51 s (`-145749-hand1`). B from the title or the mode menu opens the main
+# menu, A there the mode menu (Grand Prix, Knockout Tour, Time Trials, VS Race, Battle) with the cursor on Grand Prix.
+# Every screen change is shot; driving is shot about every second. An A pressed while a course loads only accelerates.
 [mkw-ko]
 title = "Mario Kart World"
 about = "Knockout Tour (Golden Rally, Desert Hills): menus, intro, ~80 s of driving shot every second"
 save = "build/saves/mkw-1130"
-seconds = 300
-window = [130, 230]
-steps = ["wait 48", "shot modes", "press Down ; 1", "press A ; 3.5", "shot ko1", "press A ; 3.5", "shot ko2",
-         "press A ; 3.5", "shot ko3", "press A ; 3", "shot ko4 ; 3 * 6", "replay mkw_drive.txt ; 1",
+seconds = 340
+window = [167, 267]
+steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press A ; 3", "shot modes", "press Down ; 1",
+         "press A ; 3.5", "shot ko1", "press A ; 3.5", "shot ko2",
+         "press A ; 3.5", "shot ko3", "press A ; 3.5", "shot ko4", "press A ; 3", "shot load ; 3 * 6",
+         "replay mkw_drive.txt ; 1",
          "shot drive ; 1 * 40", "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40", "shot drive end"]
 [mkw-ko.checks]
 drive_end = { about = "in the knockout race (coin counter, place badge)", regions = "kart-hud" }
@@ -129,9 +132,9 @@ drive_end = { about = "in the knockout race (coin counter, place badge)", region
 title = "Mario Kart World"
 about = "Free Roam from the main menu: driving the open world ~80 s shot every second, then its pause menu"
 save = "build/saves/mkw-1130"
-seconds = 260
-window = [80, 170]
-steps = ["wait 48", "shot modes", "press B ; 3", "shot main", "press Plus ; 3", "shot roam ; 3 * 4",
+seconds = 300
+window = [117, 207]
+steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press Plus ; 3", "shot roam ; 3 * 4",
          "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40", "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40",
          "press Plus ; 2", "shot pause", "press Down ; 1", "shot pause2", "press B ; 2", "shot resumed"]
 
@@ -139,9 +142,10 @@ steps = ["wait 48", "shot modes", "press B ; 3", "shot main", "press Plus ; 3", 
 title = "Mario Kart World"
 about = "VS Race on Crown City (the second course of the first cup): menus, ~80 s of driving shot every second"
 save = "build/saves/mkw-1130"
-seconds = 300
-window = [130, 230]
-steps = ["wait 48", "shot modes", "press Down ; 0.7", "press Down ; 0.7", "press Down ; 1", "shot vs_mode",
+seconds = 340
+window = [167, 267]
+steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press A ; 3", "shot modes", "press Down ; 0.7",
+         "press Down ; 0.7", "press Down ; 1", "shot vs_mode",
          "press A ; 3", "shot chars", "press A ; 3", "shot karts", "press A ; 3", "shot rules", "press A ; 3",
          "shot items", "press A ; 3", "shot courses", "press Right ; 1", "shot course2", "press A ; 3", "shot ok",
          "press A ; 3", "shot load ; 3 * 6", "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40",
@@ -151,9 +155,10 @@ steps = ["wait 48", "shot modes", "press Down ; 0.7", "press Down ; 0.7", "press
 title = "Mario Kart World"
 about = "Time Trials on the third course of the first cup: menus, ~80 s of driving shot every second"
 save = "build/saves/mkw-1130"
-seconds = 300
-window = [130, 230]
-steps = ["wait 48", "shot modes", "press Down ; 0.7", "press Down ; 1", "shot tt_mode", "press A ; 3", "shot chars",
+seconds = 340
+window = [167, 267]
+steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press A ; 3", "shot modes", "press Down ; 0.7",
+         "press Down ; 1", "shot tt_mode", "press A ; 3", "shot chars",
          "press A ; 3", "shot karts", "press A ; 3", "shot courses", "press Down ; 1", "shot course3",
          "press A ; 3", "shot ghost", "press A ; 3", "shot ok", "press A ; 3", "shot load ; 3 * 6",
          "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40", "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40",
@@ -163,10 +168,11 @@ steps = ["wait 48", "shot modes", "press Down ; 0.7", "press Down ; 1", "shot tt
 title = "Mario Kart World"
 about = "Balloon Battle on the first arena: rules, items and arena screens, ~80 s of driving shot every second"
 save = "build/saves/mkw-1130"
-seconds = 300
-window = [130, 230]
-steps = ["wait 48", "shot modes", "press Down ; 0.7", "press Down ; 0.7", "press Down ; 0.7", "press Down ; 1",
-         "shot battle_mode", "press A ; 3", "shot chars", "press A ; 3", "shot karts", "press A ; 3", "shot rules",
+seconds = 340
+window = [167, 267]
+steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press A ; 3", "shot modes", "press Down ; 0.7",
+         "press Down ; 0.7", "press Down ; 0.7", "press Down ; 1", "shot battle_mode", "press A ; 3",
+         "shot chars", "press A ; 3", "shot karts", "press A ; 3", "shot rules",
          "press A ; 3", "shot items", "press A ; 3", "shot arenas", "press A ; 3", "shot ok", "press A ; 3",
          "shot load ; 3 * 6", "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40", "replay mkw_drive.txt ; 1",
          "shot drive ; 1 * 40", "shot drive end"]
@@ -175,29 +181,35 @@ steps = ["wait 48", "shot modes", "press Down ; 0.7", "press Down ; 0.7", "press
 title = "Mario Kart World"
 about = "Grand Prix, Flower Cup (the second cup) at 150cc: cup and class screens, ~80 s of driving shot every second"
 save = "build/saves/mkw-1130"
-seconds = 300
-window = [130, 230]
-steps = ["wait 48", "shot modes", "press A ; 3", "shot chars", "press A ; 3", "shot karts", "press A ; 3",
-         "shot cups", "press Right ; 1", "shot cup2", "press A ; 3", "shot classes", "press Right ; 0.7",
+seconds = 340
+window = [167, 267]
+steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press A ; 3", "shot modes", "press A ; 3",
+         "shot chars", "press A ; 3", "shot karts", "press A ; 3", "shot cups", "press Right ; 1", "shot cup2",
+         "press A ; 3", "shot classes", "press Right ; 0.7",
          "press Right ; 1", "shot class150", "press A ; 3", "shot ok", "press A ; 3", "shot load ; 3 * 6",
          "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40", "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40",
          "shot drive end"]
 
 [mkw-menus]
 title = "Mario Kart World"
-about = "the other screens: main menu, its three icons (license, map, help), settings, Online and Wireless Play, pause menus twice"
+about = "the other screens: the main menu's three icons, Online Play; a Knockout Tour paused three times 30 s apart (pause, settings, quit dialog)"
 save = "build/saves/mkw-1130"
-seconds = 330
-window = [60, 300]
-steps = ["wait 48", "shot modes", "press B ; 3", "shot main", "press X ; 3", "shot x", "press B ; 3", "shot back",
-         "press Down ; 0.7", "press Down ; 0.7", "press Down ; 0.7", "press Down ; 1", "shot icons",
-         "press A ; 4", "shot icon1 ; 2", "shot icon1b", "press B ; 3", "shot back1", "press Right ; 1",
-         "press A ; 4", "shot icon2 ; 2", "shot icon2b", "press B ; 3", "shot back2", "press Right ; 1",
-         "press A ; 4", "shot icon3 ; 2", "shot icon3b", "press B ; 3", "shot back3", "press Up ; 0.7",
-         "press Up ; 1", "shot online_sel", "press A ; 5", "shot online", "press B ; 3", "shot back4",
-         "press Down ; 1", "press A ; 5", "shot wireless", "press B ; 3", "shot back5",
-         "press Up ; 0.7", "press Up ; 0.7", "press Up ; 1", "press A ; 3", "shot modes2", "press Down ; 1",
-         "press A ; 3.5", "press A ; 3.5", "press A ; 3.5", "press A ; 3", "shot ko_load ; 3 * 5",
+# a menu entry that asks for more controllers opens the host's controller prompt, which scripted presses cannot
+# answer (the game waits on it): NXOS_CTRL_PROMPT=0 answers it at once (build/play/20261130-151615-base-mkw-menus)
+env = ["NXOS_CTRL_PROMPT=0"]
+seconds = 380
+window = [97, 340]
+# B at the title opens the main menu (Single Player, Multiplayer, Online Play, Wireless Play, then a row of three
+# icons); B there goes back to the title
+steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press Down ; 0.7", "press Down ; 0.7",
+         "press Down ; 0.7", "press Down ; 1", "shot icons", "press A ; 5", "shot icon1 ; 3", "shot icon1b",
+         "press B ; 4", "shot back1", "press Right ; 1", "shot sel2", "press A ; 5", "shot icon2 ; 3",
+         "shot icon2b", "press B ; 4", "shot back2", "press Right ; 1", "shot sel3", "press A ; 5",
+         "shot icon3 ; 3", "shot icon3b", "press B ; 4", "shot back3", "press Up ; 0.7", "press Up ; 1",
+         "shot online_sel", "press A ; 6", "shot online ; 3", "shot online2", "press B ; 3", "press B ; 3",
+         "shot back4", "press Up ; 0.7", "press Up ; 0.7", "press Up ; 0.7", "press Up ; 1", "shot single_sel",
+         "press A ; 3", "shot modes", "press Down ; 1", "press A ; 3.5", "press A ; 3.5", "press A ; 3.5",
+         "press A ; 3.5", "press A ; 3", "shot ko_load ; 3 * 5",
          "replay mkw_drive.txt ; 6", "press Plus ; 2", "shot pause1", "press X ; 2.5", "shot settings",
          "press B ; 2", "press B ; 1", "shot resumed", "wait 30", "press Plus ; 2", "shot pause2",
          "press Down ; 1", "press A ; 2", "shot quit_ask", "press B ; 2", "press B ; 1", "wait 30",
