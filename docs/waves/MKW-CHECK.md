@@ -82,9 +82,39 @@ through `remake_released` (its `note_tex` clears the placeholder mark), under `N
 parallel segment off the gate's frontier gives up and is translated again in order. Rule `scrubbed_slot_remake`,
 test `a_scrubbed_slot_of_a_storage_texture_is_made_again`.
 
-## Status
+## Relink
 
-The relink from this worktree's `dist` failed at 16:06: drive P: (the library) has 0 bytes free (`os error 112`
-after translation). The library build is untouched. The failed build had set MKW's `buildIncomplete` in
-`%LOCALAPPDATA%\nxrs\library.json`; that one field was put back to `false` (backup in the agent's scratchpad). The
-after-fix runs wait for space on P:.
+The first relink from this worktree's `dist` (16:06) failed: drive P: (the library) had 0 bytes free (`os error 112`
+after translation); it had set MKW's `buildIncomplete` in `%LOCALAPPDATA%\nxrs\library.json`, which was put back to
+`false` by hand (one field). With the owner's go-ahead the old build (exe, dll, pdb, 307 MB) was moved off P:, the
+relink went through at 16:12 (`1449fc6` code: both fixes), and the moved copy was deleted. P: has ~55 MB free: the
+game's own pipeline-cache save already failed for space at 15:58 (a 0-byte `pipeline-cache.bin.tmp`).
+
+## Verified (after `1449fc6`, GPU 0)
+
+| | before (library build of 11-29) | after |
+|---|---|---|
+| placeholder stand-ins a run | `base2-mkw-ko` 101, `base2-mkw-vs` 62, `base2-mkw-tt` 23, `base2-mkw-menus` 30 | `fix-mkw-vs` 0, `fix-mkw-ko` 0, `fix-mkw-menus` 0 |
+| character select | no portrait grid (`base2-mkw-vs` 11-20, `base2-mkw-ko` 04-07) | full grid, model, banner, bracket (`fix-mkw-vs` 15-18, `fix-mkw-ko` 04, `fix-mkw-menus` 32) |
+| kart select | no kart grid (`base2-mkw-vs` 21-58) | kart grid (`fix-mkw-vs` 19-58, `fix-mkw-ko` 05, `fix-mkw-menus` 33-34) |
+| a pause shown late | bare text, no plates (`hand1/x/97`, `x/105`, `x/143-144`) | plates and selection (`fix-mkw-menus` 31, ~300 s) |
+
+`fix-mkw-ko` ran its whole route (menus, Golden Rally, intro, 24-kart grid, the race through Desert Hills with its
+HUD, 43-94); its `drive_end` became `mkw-ko`'s route reference. FPS 41.6 / 30.3 over [167, 267] (the race; the
+`base2` run's 56.3 sat on the kart menu, not comparable). `fix-mkw-vs` 55.8 / 52.0 (kart menu again: route drift).
+`fix-mkw-roam` (the red-rock desert, a lake, the dunes): ripples on the sand throughout (61-86), the pause with its
+plates (87-88), 52.5 / 45.7 over [117, 207] (base 41.9 / 33.3 in another region and under load: not comparable).
+
+The ASTC-as-RGBA8 to BC7 copy encode (`1449fc6`, MKW-ATLAS's `f3a44c8` copy part) was in the relinked build but
+fired 0 times in `fix-mkw-roam` (no such material streamed in that region), so nothing in game shows it: taken out
+again (`7cd8acd`). The library build of 16:12 still has it (inactive there); the lead's rebuild after the merge drops
+it. Next: a held Free Roam view where the flat ground appears (`hand1` 72-75, `base-mkw-roam` 13, 42-48) with
+`NXGFX_COPY_TRACE=1`, to see whether those cells are among the 36 RGBA8 -> BC7 copies, then the encode verified there.
+
+## Left open
+
+- Free Roam's flat ground: not tied to a cause; not seen in `fix-mkw-roam` (another region).
+- Battle's 2-15 s stalls (first-use pipeline lookups) and Free Roam's 37-45 FPS: measured under load, not worked on.
+- Black screenshots with only the HUD timer: suspected `fullres` readback order, unproven.
+- Route drift of the off-path scenarios (menu presses landing on loads); only `mkw-ko` has a reference.
+- P: has ~55 MB free.
