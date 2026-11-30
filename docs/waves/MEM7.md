@@ -136,3 +136,14 @@ appends (a nested selection). 19 modules pass `spirv-val`.
   (`dump_ps5_full_tests`) ran on the machine during both runs. Not explained.
 
 The release is back off by default (`NXGFX_POOL_RELEASE=1` on) until that stall is explained.
+
+### 6. Quiet pair (lead's request), merged build `5abd18e`, OoT and MKW relinked
+
+- `20261129-203523-m7-quiet-saved`: the harness process died at ~65 s with no error; the orphaned game (my run's) was
+  stopped by PID; invalid.
+- `20261129-203654-m7-quiet-saved2` (`oot-saved --faults`, `NXGFX_POOL_RELEASE=1`, GPU 1; another project's cargo
+  seen in 1 of ~25 samples): completed, 5/5 on route, 1 stand-in (boot's ID 0), 12 one-frame pool re-reads; standing
+  [80, 155] **57.1 / 50.0** (bar 59.1 / 54.5); ring 1,300 entries (1.7 ms), scans worst 20.8 ms. **The walk stalls
+  again**: 12, 4 and 0 FPS in [220, 245] with ~0.5 s frames, so the stall is the release's, not the shared machine's.
+  No VRAM pressure seen (the hot-copy import failures are in MEM3's baseline too; no `VRAM:` lines).
+- Not run: the full `oot` and `mkw-still` (the gate already fails on standing and the stall).
