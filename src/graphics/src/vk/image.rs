@@ -929,6 +929,17 @@ fn released_slot_remake(
     (!t.mem.is_null() && t.d.target != target::BUFFER).then_some((t, v))
 }
 
+/// (MKW-CHECK) `released_slot_remake` for a slot scrubbed to the zero stand-in (`scrub_slots`) when the released
+/// object's parked image was evicted: only an image filled from its storage (`from_storage`), whose texels a make from
+/// the same registration gives back; a GPU-drawn image's content went with it.
+fn scrubbed_slot_remake(
+    slot: Option<(u64, Option<view_t>)>,
+    serial: u64,
+    released: Option<tex_t>,
+) -> Option<(tex_t, Option<view_t>)> {
+    released_slot_remake(slot, serial, released).filter(|(t, _)| from_storage(t))
+}
+
 /// Images made again by `remake_released` and the frame of their make, until `Gpu::sweep_remade` releases them.
 mod remade {
     use std::collections::HashMap;
@@ -1109,6 +1120,20 @@ mod released_slot_tests {
         assert!(released_slot_remake(Some((7, None)), 7, None).is_none(), "not released");
         assert!(released_slot_remake(Some((7, None)), 7, Some(tex(7, 0, target::T2D))).is_none(), "no storage");
         assert!(released_slot_remake(Some((7, None)), 7, Some(tex(7, 0x1000, target::BUFFER))).is_none());
+    }
+
+    /// (MKW-CHECK) A slot scrubbed after its released texture's parked image was evicted (MKW's pause-menu button
+    /// plates, shown again later) is made again the same way when the image comes from its storage; a GPU-drawn
+    /// (compressible) one is not, its content went with the image.
+    #[test]
+    fn a_scrubbed_slot_of_a_storage_texture_is_made_again() {
+        let t = tex(9, 0x2000, target::T2D);
+        assert!(matches!(scrubbed_slot_remake(Some((9, None)), 9, Some(t)), Some((x, None)) if x.serial == 9));
+        let mut drawn = t;
+        drawn.d.flags = (drawn.d.flags as u32 | tex_flags::COMPRESSIBLE) as _;
+        assert!(scrubbed_slot_remake(Some((9, None)), 9, Some(drawn)).is_none(), "a render target");
+        assert!(scrubbed_slot_remake(Some((10, None)), 9, Some(t)).is_none(), "slot names another object now");
+        assert!(scrubbed_slot_remake(Some((9, None)), 9, None).is_none(), "release not kept");
     }
 }
 
@@ -3478,6 +3503,22 @@ impl Gpu {
             remade::note(serial, super::present::frames());
         }
         made
+    }
+
+    /// (MKW-CHECK) The texture object a bound use of placeholder slot `id` makes again (`remake_released`), if any: the
+    /// slot was scrubbed to the zero stand-in when the image of the released object it still names was evicted from
+    /// the parked list (`tex_release_now`, `scrub_slots`), and nothing else brings it back. A remade image is released
+    /// `remade::KEEP` frames later and evicted a few after that, so every screen shown again after a while (Mario Kart
+    /// World's pause menu and dialogs: their button plates) bound the stand-in for good. `NXGFX_RELEASED_SLOT_USE=0`:
+    /// none, as before.
+    pub fn scrubbed_remake_due(&self, id: i32) -> Option<u64> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NXGFX_RELEASED_SLOT_USE").as_deref() != Ok("0")) {
+            return None;
+        }
+        let slot = self.tables.tex_at(id)?;
+        let released = self.images.lock().unwrap().released.get(&slot.0).copied();
+        scrubbed_slot_remake(Some(slot), slot.0, released).map(|_| slot.0)
     }
 
     /// Once a frame (a present): the images `remake_released` made `remade::KEEP` frames ago or more are released again

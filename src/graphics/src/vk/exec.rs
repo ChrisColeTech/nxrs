@@ -4252,6 +4252,17 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
             super::poolreads::rebind_live(g, id);
         }
     }
+    // (MKW-CHECK) a slot scrubbed when the parked image of the released object it still names was evicted: made again
+    // from that object's registration, as `remake_released` does for a parked one (its `note_tex` clears the mark); a
+    // parallel segment off the gate's frontier gives up and is translated again in order
+    if g.tables.placeholder_at(id) {
+        if let Some(serial) = g.scrubbed_remake_due(id) {
+            if super::gate::parallel() && !super::gate::pass(true) {
+                return dummy_view(g, sub, want, storage);
+            }
+            g.remake_released(id, serial);
+        }
+    }
     if g.tables.placeholder_at(id) {
         // the slot's image went (`image.rs` `scrub_slots`): counted and logged as the stand-in it binds (MKW-TEXLIFE)
         super::image::texlife::PLACEHOLDER_STAND_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
