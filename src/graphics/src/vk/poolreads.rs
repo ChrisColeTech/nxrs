@@ -31,6 +31,7 @@ const OP_LABEL: u32 = 248;
 const OP_BRANCH: u32 = 249;
 const OP_BRANCH_CONDITIONAL: u32 = 250;
 const OP_ATOMIC_IADD: u32 = 234;
+const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
 const OP_ACCESS_CHAIN: u32 = 65;
 const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
 const OP_DECORATE: u32 = 71;
@@ -47,6 +48,9 @@ const ADDRESSING_PSB64: u32 = 5348;
 const SC_PSB: u32 = 5349;
 const MEM_ALIGNED: u32 = 2;
 const EXT_PSB: &str = "SPV_KHR_physical_storage_buffer";
+/// (MEM7) Entries of the ring of new marks after the count (a power of two); an entry the host took is `RING_FREE`.
+const RING: u32 = 1 << 16;
+const RING_FREE: u32 = u32::MAX;
 
 /// `NXGFX_POOL_READS=1`, or the release on (it needs the marks).
 pub fn on() -> bool {
@@ -54,8 +58,9 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("NXGFX_POOL_READS").as_deref() == Ok("1") || release_on())
 }
 
-/// (MEM6) `NXGFX_POOL_RELEASE=1`: images no shader read through the pool for `NXGFX_POOL_RELEASE_S` seconds (60) go
-/// (`release_period`); a read of one makes it again (`frame`).
+/// (MEM6) The release: images no shader read through the pool for `NXGFX_POOL_RELEASE_S` seconds (60) go
+/// (`release_period`); a read of one makes it again (`frame`). `NXGFX_POOL_RELEASE=1`; off by default (MEM7: its
+/// memory now goes back to the driver, `arena`, but a standing stall in `m7-cas3-warm` is not explained yet).
 pub fn release_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NXGFX_POOL_RELEASE").as_deref() == Ok("1"))
@@ -179,10 +184,16 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
     decls.extend(ins(OP_CONSTANT, &[uint, cone, 1]));
     decls.extend(ins(OP_CONSTANT, &[uint, czero, 0]));
     // the word after the IDs counts the marks made (a store into a word that was 0): the host reads that one word a
-    // frame to know whether to look at the released IDs' words
+    // frame to know whether anything new was read
     let count_at = addr + ids * 4;
     let ccount = new_id();
     decls.extend(ins(OP_CONSTANT, &[ulong, ccount, count_at as u32, (count_at >> 32) as u32]));
+    // (MEM7) and each such mark writes its ID into the ring after the count, at the count's old value: the host reads
+    // only the new entries, not the released IDs' words (each an uncached read over the bus)
+    let ring_at = count_at + 4;
+    let (cring, cringmask) = (new_id(), new_id());
+    decls.extend(ins(OP_CONSTANT, &[ulong, cring, ring_at as u32, (ring_at >> 32) as u32]));
+    decls.extend(ins(OP_CONSTANT, &[uint, cringmask, RING - 1]));
     // a block split by a mark: its original label -> the label of its last part (its successors' OpPhi name it)
     let mut renamed: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
 
@@ -235,11 +246,30 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
                 out.extend(ins(OP_SELECTION_MERGE, &[merge, 0]));
                 out.extend(ins(OP_BRANCH_CONDITIONAL, &[zero, then, merge]));
                 out.extend(ins(OP_LABEL, &[then]));
-                out.extend(ins(OP_STORE, &[p, cone, MEM_ALIGNED, 4]));
+                // (MEM7) the word claimed with a compare-exchange 0 -> 1: of the invocations that all saw 0 (a whole
+                // wave reading a new ID), only the one that set it counts and appends; with a plain store each did,
+                // and one new ID filled the ring with thousands of entries (4.2 million in a run, `m7-ring1`)
+                let (cas, won, then2, merge2) = (new_id(), new_id(), new_id(), new_id());
+                out.extend(ins(OP_ATOMIC_COMPARE_EXCHANGE, &[uint, cas, p, cone, czero, czero, cone, czero]));
+                out.extend(ins(OP_IEQUAL, &[boolt, won, cas, czero]));
+                out.extend(ins(OP_SELECTION_MERGE, &[merge2, 0]));
+                out.extend(ins(OP_BRANCH_CONDITIONAL, &[won, then2, merge2]));
+                out.extend(ins(OP_LABEL, &[then2]));
                 // the count (device scope, no ordering: the host reads it after the submission completed)
                 let (pc, r) = (new_id(), new_id());
                 out.extend(ins(OP_CONVERT_U_TO_PTR, &[ptr, pc, ccount]));
                 out.extend(ins(OP_ATOMIC_IADD, &[uint, r, pc, cone, czero, cone]));
+                // (MEM7) ring[old count % RING] = the ID
+                let (ri, rw, roff, rat, rp, idw) = (new_id(), new_id(), new_id(), new_id(), new_id(), new_id());
+                out.extend(ins(OP_BITWISE_AND, &[uint, ri, r, cringmask]));
+                out.extend(ins(OP_UCONVERT, &[ulong, rw, ri]));
+                out.extend(ins(OP_SHIFT_LEFT_LOGICAL, &[ulong, roff, rw, ctwo]));
+                out.extend(ins(OP_IADD, &[ulong, rat, cring, roff]));
+                out.extend(ins(OP_CONVERT_U_TO_PTR, &[ptr, rp, rat]));
+                out.extend(ins(OP_UCONVERT, &[uint, idw, masked]));
+                out.extend(ins(OP_STORE, &[rp, idw, MEM_ALIGNED, 4]));
+                out.extend(ins(OP_BRANCH, &[merge2]));
+                out.extend(ins(OP_LABEL, &[merge2]));
                 out.extend(ins(OP_BRANCH, &[merge]));
                 out.extend(ins(OP_LABEL, &[merge]));
                 renamed.insert(c.1, merge);
@@ -291,10 +321,13 @@ fn bitmap() -> Option<(u64, u64)> {
         let ids = (g.layout.tex_cap as u64).next_power_of_two();
         // device-local and host-visible (ReBAR): every pixel's store stays in video memory. In system memory
         // (GpuToCpu) each went over PCIe and the house ran at 3.4 FPS (GPU 270 ms a frame; `m5-reads-saved`)
-        // the IDs' words and the count after them (`instrument`)
-        match g.buffer(ids * 4 + 4, ash::vk::BufferUsageFlags::STORAGE_BUFFER, gpu_allocator::MemoryLocation::CpuToGpu, "pool reads") {
+        // the IDs' words, the count after them and the ring of new marks after it (`instrument`)
+        let bytes = (ids + 1 + RING as u64) * 4;
+        match g.buffer(bytes, ash::vk::BufferUsageFlags::STORAGE_BUFFER, gpu_allocator::MemoryLocation::CpuToGpu, "pool reads") {
             Ok(buf) if buf.addr != 0 && !buf.ptr.is_null() => {
-                unsafe { core::ptr::write_bytes(buf.ptr, 0, (ids * 4 + 4) as usize) };
+                unsafe { core::ptr::write_bytes(buf.ptr, 0, ((ids + 1) * 4) as usize) };
+                // the ring's entries free
+                unsafe { core::ptr::write_bytes(buf.ptr.add(((ids + 1) * 4) as usize), 0xff, RING as usize * 4) };
                 crate::vklog!("pool reads: shaders that index the texture pool mark the IDs they read ({ids} IDs; NXGFX_POOL_READS)");
                 *b = Some(Bitmap { buf, ids });
             }
@@ -338,7 +371,22 @@ struct Rel {
     n_restored: u64,
     /// made again for a bound use (no stand-in)
     n_bound: u64,
+    /// (MEM7) the frame a draw last bound each released ID before its release (absent: never bound)
+    was_bound: std::collections::HashMap<i32, u64>,
+    /// (MEM7) bound comebacks of IDs a draw had bound before their release, the time their remakes took in all
+    /// (ns) and the worst
+    n_bound_before: u64,
+    bound_ns: u64,
+    bound_worst_ns: u64,
+    /// (MEM7) the ring of new marks: time reading it (ns) and entries taken; the period's scan of the bitmap: time
+    /// (ns) and the worst; released IDs found read only there (a loop header's mark)
+    ring_ns: u64,
+    ring_n: u64,
+    scan_ns: u64,
+    scan_worst_ns: u64,
+    n_reread_period: u64,
 }
+
 static REL: Mutex<Option<Rel>> = Mutex::new(None);
 
 /// A shader indexing the pool made `n` waiting images at once (`image::materialize_all`): a scene's load. Every
@@ -354,9 +402,36 @@ fn idle(now: u64, first: u64, last: Option<u64>, idle: u64) -> bool {
     now.saturating_sub(last.unwrap_or(0).max(first)) >= idle
 }
 
+/// (MEM7) The ring's entries from `from` up to the count `to` (wrapping counters): the IDs written, each entry taken
+/// set free again; stops at an entry not written yet (the GPU counted it but its store has not landed). With `read`
+/// false the entries are only set free (nothing released to look for). Returns the IDs and where it stopped. Past a
+/// whole ring behind, the oldest are lost (they were overwritten).
+fn drain_ring(ring: &mut [u32], from: u32, to: u32, read: bool) -> (Vec<u32>, u32) {
+    let n = ring.len() as u32;
+    let mut cur = if to.wrapping_sub(from) > n { to.wrapping_sub(n) } else { from };
+    let mut ids = Vec::new();
+    while cur != to {
+        let e = &mut ring[(cur & (n - 1)) as usize];
+        if read {
+            // SAFETY: a word of the mapping (or the test's slice)
+            let v = unsafe { core::ptr::read_volatile(e) };
+            if v == RING_FREE {
+                break;
+            }
+            ids.push(v);
+        }
+        unsafe { core::ptr::write_volatile(e, RING_FREE) };
+        cur = cur.wrapping_add(1);
+    }
+    (ids, cur)
+}
+
 /// Once a frame (a present): released IDs a shader read since are made again for the next submission (their slots
-/// named the zero stand-in for the submissions that read them), found by the mark count moving; after a load, every
-/// released one.
+/// named the zero stand-in for the submissions that read them), found in the ring of new marks (one uncached read for
+/// the count and one per new mark; MEM6 read every released ID's word whenever the count moved, ~5,000 reads over
+/// the bus a frame while Link walked, and the frames went to 0.4-0.8 s where many new IDs were read); after a load,
+/// every released one. A read through a loop header's mark (no count, no ring entry) is found at the period
+/// (`release_period`).
 pub fn frame(g: &super::Gpu) {
     if !release_on() {
         return;
@@ -364,6 +439,24 @@ pub fn frame(g: &super::Gpu) {
     let todo: Vec<(i32, crate::nvn::obj::tex_t, Option<crate::nvn::obj::view_t>, u64)> = {
         let mut r = REL.lock().unwrap();
         let Some(r) = r.as_mut() else { return };
+        let fresh = {
+            let b = BITMAP.lock().unwrap();
+            let Some(b) = b.as_ref() else { return };
+            // SAFETY: the bitmap's mapping: ids words, the count, then the ring
+            let all = unsafe { core::slice::from_raw_parts_mut(b.buf.ptr as *mut u32, b.ids as usize + 1 + RING as usize) };
+            let (head, ring) = all.split_at_mut(b.ids as usize + 1);
+            let c = unsafe { core::ptr::read_volatile(&head[b.ids as usize]) };
+            if c == r.count_seen {
+                Vec::new()
+            } else {
+                let t0 = std::time::Instant::now();
+                let (ids, at) = drain_ring(ring, r.count_seen, c, !r.released.is_empty() && !r.load);
+                r.count_seen = at;
+                r.ring_ns += t0.elapsed().as_nanos() as u64;
+                r.ring_n += ids.len() as u64;
+                ids
+            }
+        };
         if r.released.is_empty() {
             r.load = false;
             return;
@@ -373,21 +466,10 @@ pub fn frame(g: &super::Gpu) {
             r.n_restored += all.len() as u64;
             all
         } else {
-            let b = BITMAP.lock().unwrap();
-            let Some(b) = b.as_ref() else { return };
-            // SAFETY: the bitmap's mapping, ids + 1 words long
-            let words = unsafe { core::slice::from_raw_parts(b.buf.ptr as *const u32, b.ids as usize + 1) };
-            let c = unsafe { core::ptr::read_volatile(&words[b.ids as usize]) };
-            if c == r.count_seen {
-                return;
-            }
-            r.count_seen = c;
-            let read: Vec<i32> = r
-                .released
-                .keys()
-                .copied()
-                .filter(|&id| unsafe { core::ptr::read_volatile(&words[id as usize & (b.ids as usize - 1)]) } != 0)
-                .collect();
+            let mut read: Vec<i32> =
+                fresh.into_iter().map(|v| v as i32).filter(|id| r.released.contains_key(id)).collect();
+            read.sort_unstable();
+            read.dedup();
             r.n_reread += read.len() as u64;
             read.into_iter()
                 .filter_map(|id| r.released.remove(&id).map(|(t, v, s)| (id, t, v, s)))
@@ -439,21 +521,47 @@ pub fn released(id: i32) -> bool {
 /// the stand-in at every such use, 6,988 times (`20261129-165607-m6-release-oot`): the marks see pool-indexed reads
 /// only. Whether it was made.
 pub fn bound_use(g: &super::Gpu, id: i32) -> bool {
-    let e = {
+    let (e, before) = {
         let mut r = REL.lock().unwrap();
         let Some(r) = r.as_mut() else { return false };
         let e = r.released.remove(&id);
+        let before = r.was_bound.remove(&id);
         if e.is_some() {
             r.n_bound += 1;
+            r.n_bound_before += before.is_some() as u64;
             r.last_read.insert(id, super::present::frames());
         }
-        e
+        (e, before)
     };
     let Some((t, v, serial)) = e else { return false };
     if g.tables.tex_at(id).map(|e| e.0) != Some(serial) {
         return false;
     }
+    let t0 = std::time::Instant::now();
     g.remake_unread(id, &t, v);
+    let ns = t0.elapsed().as_nanos() as u64;
+    {
+        let mut r = REL.lock().unwrap();
+        if let Some(r) = r.as_mut() {
+            r.bound_ns += ns;
+            r.bound_worst_ns = r.bound_worst_ns.max(ns);
+        }
+    }
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+        let f = super::present::frames();
+        crate::vklog!(
+            "pool release: ID {id} (ser{serial}, {}x{} fmt {:#x}) bound again at frame {f}: made again in {:.2} ms ({})",
+            t.d.width,
+            t.d.height,
+            t.d.format,
+            ns as f64 / 1e6,
+            match before {
+                Some(b) => format!("a draw last bound it at frame {b} before its release"),
+                None => "no draw had bound it before its release".to_string(),
+            }
+        );
+    }
     !g.tables.placeholder_at(id)
 }
 
@@ -480,6 +588,18 @@ fn release_period(g: &super::Gpu, read: &[u64]) -> String {
     let r = r.get_or_insert_with(Rel::default);
     for &id in read {
         r.last_read.insert(id as i32, f);
+    }
+    // (MEM7) released IDs read through a loop header's mark (no ring entry: `frame` did not see them): made again now
+    let late: Vec<(i32, crate::nvn::obj::tex_t, Option<crate::nvn::obj::view_t>, u64)> = read
+        .iter()
+        .filter_map(|&id| r.released.remove(&(id as i32)).map(|(t, v, s)| (id as i32, t, v, s)))
+        .collect();
+    r.n_reread_period += late.len() as u64;
+    for (id, t, v, serial) in late {
+        if g.tables.tex_at(id).map(|e| e.0) == Some(serial) && g.tables.placeholder_at(id) {
+            crate::vklog!("pool release: ID {id} (ser{serial}, {}x{}) read again (seen at the period: a loop's read): made again", t.d.width, t.d.height);
+            g.remake_unread(id, &t, v);
+        }
     }
     let slots = g.tables.texture_slots();
     let mut by_serial: std::collections::HashMap<u64, Vec<(i32, Option<crate::nvn::obj::view_t>)>> = Default::default();
@@ -516,30 +636,49 @@ fn release_period(g: &super::Gpu, read: &[u64]) -> String {
             bytes += b;
             for (id, v) in ids {
                 r.released.insert(id, (t, v, serial));
+                if let Some(b) = bound_at(id) {
+                    r.was_bound.insert(id, b);
+                }
             }
         }
     }
+    r.was_bound.retain(|id, _| r.released.contains_key(id));
     r.n_released += n;
     r.bytes_released += bytes;
     format!(
-        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now; read again through the pool {} (a frame's stand-in each), made again for a bound use {}, restored at a load {}",
+        "; release: {n} images ({} MB) released in this period, {} ({} MB) in all; {} IDs released now ({} of them bound by a draw before); read again through the pool {} (a frame's stand-in each), made again for a bound use {} ({} bound by a draw before their release; remade in {:.1} ms in all, worst {:.2} ms), read again seen only at the period {}, restored at a load {}; new-mark ring {} entries read in {:.1} ms in all; bitmap scans {:.1} ms in all, worst {:.2} ms{}",
         bytes >> 20,
         r.n_released,
         r.bytes_released >> 20,
         r.released.len(),
+        r.was_bound.len(),
         r.n_reread,
         r.n_bound,
-        r.n_restored
+        r.n_bound_before,
+        r.bound_ns as f64 / 1e6,
+        r.bound_worst_ns as f64 / 1e6,
+        r.n_reread_period,
+        r.n_restored,
+        r.ring_n,
+        r.ring_ns as f64 / 1e6,
+        r.scan_ns as f64 / 1e6,
+        r.scan_worst_ns as f64 / 1e6,
+        super::arena::line()
     )
 }
 
-/// The IDs set in `words`, cleared.
+/// The IDs set in `words`, cleared. (MEM7) The words are copied out in one block first (a mapping of video memory:
+/// one word at a time each read is its own trip over the bus) and only the set ones are written back.
 fn take(words: &mut [u32]) -> Vec<u64> {
+    let mut copy = vec![0u32; words.len()];
+    // SAFETY: `words` and `copy` are as long and do not overlap
+    unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), copy.as_mut_ptr(), words.len()) };
     let mut v = Vec::new();
-    for (i, w) in words.iter_mut().enumerate() {
-        if *w != 0 {
+    for (i, &w) in copy.iter().enumerate() {
+        if w != 0 {
             v.push(i as u64);
-            *w = 0;
+            // SAFETY: a word of `words`
+            unsafe { core::ptr::write_volatile(&mut words[i], 0) };
         }
     }
     v
@@ -558,8 +697,15 @@ pub fn line(g: &super::Gpu) -> Option<String> {
         let b = b.as_ref()?;
         // SAFETY: the bitmap's mapping, ids words long; the GPU only stores 1 into it
         let words = unsafe { core::slice::from_raw_parts_mut(b.buf.ptr as *mut u32, b.ids as usize) };
-        take(words)
+        let t0 = std::time::Instant::now();
+        (take(words), t0.elapsed().as_nanos() as u64)
     };
+    let (now, ns) = now;
+    // (the release's lock after the bitmap's is let go: `frame` takes them the other way round)
+    if let Some(r) = REL.lock().unwrap().as_mut() {
+        r.scan_ns += ns;
+        r.scan_worst_ns = r.scan_worst_ns.max(ns);
+    }
     let mut seen = SEEN.lock().unwrap();
     seen.extend(now.iter().copied());
     seen.sort_unstable();
@@ -688,7 +834,7 @@ mod tests {
             i += len;
         }
         let first_chain = ops.iter().position(|o| o.0 == super::OP_ACCESS_CHAIN).unwrap();
-        let seq: Vec<u32> = ops[first_chain + 1..first_chain + 15].iter().map(|o| o.0).collect();
+        let seq: Vec<u32> = ops[first_chain + 1..first_chain + 30].iter().map(|o| o.0).collect();
         let at = |op: u32| seq.iter().position(|&x| x == op).unwrap();
         assert!(at(super::OP_LOAD) < at(super::OP_SELECTION_MERGE));
         assert!(at(super::OP_SELECTION_MERGE) + 1 == at(super::OP_BRANCH_CONDITIONAL));
@@ -702,6 +848,85 @@ mod tests {
         let after: Vec<u32> = ops[second_chain + 1..second_chain + 7].iter().map(|o| o.0).collect();
         assert_eq!(after[5], super::OP_STORE);
         assert!(!after.contains(&super::OP_BRANCH_CONDITIONAL));
+    }
+
+    /// MEM7: under the mark's branch, after the count's atomic add, the ID (narrowed to 32 bits) is stored at the ring
+    /// entry the add's old value names (masked to the ring, word-sized, after the count's address).
+    #[test]
+    fn a_new_mark_writes_its_id_into_the_ring_at_the_old_count() {
+        let w = module_with_pool_access();
+        let addr = 0x1000u64;
+        let ids = 1u64 << 18;
+        let (out, _) = super::instrument(&w, addr, ids, 6, &[0, 2]).unwrap();
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < out.len() {
+            let len = (out[i] >> 16) as usize;
+            ops.push((out[i] & 0xffff, out[i + 1..i + len].to_vec()));
+            i += len;
+        }
+        let ring_at = addr + ids * 4 + 4;
+        let cring = ops
+            .iter()
+            .find(|o| o.0 == super::OP_CONSTANT && o.1[2..] == [ring_at as u32, (ring_at >> 32) as u32])
+            .map(|o| o.1[1])
+            .expect("the ring's address is baked in");
+        let cmask = ops
+            .iter()
+            .find(|o| o.0 == super::OP_CONSTANT && o.1[2..] == [super::RING - 1])
+            .map(|o| o.1[1])
+            .expect("the ring's mask");
+        let atomic = ops.iter().position(|o| o.0 == super::OP_ATOMIC_IADD).unwrap();
+        let old = ops[atomic].1[1];
+        // only the invocation whose compare-exchange found 0 counts: CAS, its == 0, a selection, its true block
+        let cas = ops.iter().position(|o| o.0 == super::OP_ATOMIC_COMPARE_EXCHANGE).expect("the word is claimed");
+        assert!(cas < atomic);
+        assert_eq!(ops[cas + 1].0, super::OP_IEQUAL);
+        assert_eq!(ops[cas + 1].1[2], ops[cas].1[1]);
+        assert_eq!(ops[cas + 2].0, super::OP_SELECTION_MERGE);
+        assert_eq!(ops[cas + 3].0, super::OP_BRANCH_CONDITIONAL);
+        assert_eq!(ops[cas + 3].1[0], ops[cas + 1].1[1]);
+        assert!(!ops[..atomic].iter().any(|o| o.0 == super::OP_STORE), "no plain store of the word any more");
+        let after: Vec<&(u32, Vec<u32>)> = ops[atomic + 1..atomic + 9].iter().collect();
+        assert_eq!(after[0].0, super::OP_BITWISE_AND);
+        assert_eq!(after[0].1[2..], [old, cmask], "the old count masked to the ring");
+        assert_eq!(after[3].0, super::OP_IADD);
+        assert_eq!(after[3].1[2], cring);
+        assert_eq!(after[5].0, super::OP_UCONVERT, "the 64-bit ID narrowed");
+        assert_eq!(after[6].0, super::OP_STORE);
+        assert_eq!(after[6].1[..2], [after[4].1[1], after[5].1[1]], "the ID stored through the entry's pointer");
+        assert_eq!(after[7].0, super::OP_BRANCH, "then the branch to the merge");
+    }
+
+    /// MEM7: the host takes the ring's entries from its cursor to the count, frees each, and stops at one the GPU
+    /// counted but has not written; without anything to look for it only frees them; past a whole ring behind it
+    /// starts a ring before the count.
+    #[test]
+    fn the_ring_is_drained_up_to_the_count_or_an_unwritten_entry() {
+        let free = super::RING_FREE;
+        let mut ring = vec![free; 8];
+        ring[6] = 40;
+        ring[7] = 41;
+        ring[0] = 42;
+        // counted 6..10 (wrapping at 8); entry 9 (ring[1]) not written yet
+        let (ids, at) = super::drain_ring(&mut ring, 6, 10, true);
+        assert_eq!((ids, at), (vec![40, 41, 42], 9));
+        assert!(ring.iter().all(|&e| e == free), "taken entries are free again");
+        ring[1] = 43;
+        assert_eq!(super::drain_ring(&mut ring, 9, 10, true), (vec![43], 10));
+        // only freed
+        ring[2] = 44;
+        assert_eq!(super::drain_ring(&mut ring, 10, 11, false), (vec![], 11));
+        assert_eq!(ring[2], free);
+        // 20 behind an 8-entry ring: from 12
+        for e in ring.iter_mut() {
+            *e = 7;
+        }
+        let (ids, at) = super::drain_ring(&mut ring, 0, 20, true);
+        assert_eq!((ids.len(), at), (8, 20));
+        // counts wrap around u32
+        let mut ring = vec![5u32, free, free, free, free, free, free, 9];
+        assert_eq!(super::drain_ring(&mut ring, u32::MAX, 1, true), (vec![9, 5], 1));
     }
 
     #[test]
