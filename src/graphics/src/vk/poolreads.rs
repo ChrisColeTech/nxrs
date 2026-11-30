@@ -31,6 +31,7 @@ const OP_LABEL: u32 = 248;
 const OP_BRANCH: u32 = 249;
 const OP_BRANCH_CONDITIONAL: u32 = 250;
 const OP_ATOMIC_IADD: u32 = 234;
+const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
 const OP_ACCESS_CHAIN: u32 = 65;
 const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
 const OP_DECORATE: u32 = 71;
@@ -245,7 +246,15 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
                 out.extend(ins(OP_SELECTION_MERGE, &[merge, 0]));
                 out.extend(ins(OP_BRANCH_CONDITIONAL, &[zero, then, merge]));
                 out.extend(ins(OP_LABEL, &[then]));
-                out.extend(ins(OP_STORE, &[p, cone, MEM_ALIGNED, 4]));
+                // (MEM7) the word claimed with a compare-exchange 0 -> 1: of the invocations that all saw 0 (a whole
+                // wave reading a new ID), only the one that set it counts and appends; with a plain store each did,
+                // and one new ID filled the ring with thousands of entries (4.2 million in a run, `m7-ring1`)
+                let (cas, won, then2, merge2) = (new_id(), new_id(), new_id(), new_id());
+                out.extend(ins(OP_ATOMIC_COMPARE_EXCHANGE, &[uint, cas, p, cone, czero, czero, cone, czero]));
+                out.extend(ins(OP_IEQUAL, &[boolt, won, cas, czero]));
+                out.extend(ins(OP_SELECTION_MERGE, &[merge2, 0]));
+                out.extend(ins(OP_BRANCH_CONDITIONAL, &[won, then2, merge2]));
+                out.extend(ins(OP_LABEL, &[then2]));
                 // the count (device scope, no ordering: the host reads it after the submission completed)
                 let (pc, r) = (new_id(), new_id());
                 out.extend(ins(OP_CONVERT_U_TO_PTR, &[ptr, pc, ccount]));
@@ -259,6 +268,8 @@ pub fn instrument(words: &[u32], addr: u64, ids: u64, set: u32, bindings: &[u32]
                 out.extend(ins(OP_CONVERT_U_TO_PTR, &[ptr, rp, rat]));
                 out.extend(ins(OP_UCONVERT, &[uint, idw, masked]));
                 out.extend(ins(OP_STORE, &[rp, idw, MEM_ALIGNED, 4]));
+                out.extend(ins(OP_BRANCH, &[merge2]));
+                out.extend(ins(OP_LABEL, &[merge2]));
                 out.extend(ins(OP_BRANCH, &[merge]));
                 out.extend(ins(OP_LABEL, &[merge]));
                 renamed.insert(c.1, merge);
@@ -823,7 +834,7 @@ mod tests {
             i += len;
         }
         let first_chain = ops.iter().position(|o| o.0 == super::OP_ACCESS_CHAIN).unwrap();
-        let seq: Vec<u32> = ops[first_chain + 1..first_chain + 15].iter().map(|o| o.0).collect();
+        let seq: Vec<u32> = ops[first_chain + 1..first_chain + 30].iter().map(|o| o.0).collect();
         let at = |op: u32| seq.iter().position(|&x| x == op).unwrap();
         assert!(at(super::OP_LOAD) < at(super::OP_SELECTION_MERGE));
         assert!(at(super::OP_SELECTION_MERGE) + 1 == at(super::OP_BRANCH_CONDITIONAL));
@@ -867,6 +878,15 @@ mod tests {
             .expect("the ring's mask");
         let atomic = ops.iter().position(|o| o.0 == super::OP_ATOMIC_IADD).unwrap();
         let old = ops[atomic].1[1];
+        // only the invocation whose compare-exchange found 0 counts: CAS, its == 0, a selection, its true block
+        let cas = ops.iter().position(|o| o.0 == super::OP_ATOMIC_COMPARE_EXCHANGE).expect("the word is claimed");
+        assert!(cas < atomic);
+        assert_eq!(ops[cas + 1].0, super::OP_IEQUAL);
+        assert_eq!(ops[cas + 1].1[2], ops[cas].1[1]);
+        assert_eq!(ops[cas + 2].0, super::OP_SELECTION_MERGE);
+        assert_eq!(ops[cas + 3].0, super::OP_BRANCH_CONDITIONAL);
+        assert_eq!(ops[cas + 3].1[0], ops[cas + 1].1[1]);
+        assert!(!ops[..atomic].iter().any(|o| o.0 == super::OP_STORE), "no plain store of the word any more");
         let after: Vec<&(u32, Vec<u32>)> = ops[atomic + 1..atomic + 9].iter().collect();
         assert_eq!(after[0].0, super::OP_BITWISE_AND);
         assert_eq!(after[0].1[2..], [old, cmask], "the old count masked to the ring");
