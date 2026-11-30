@@ -6,12 +6,13 @@ use crate::model::facts::Facts;
 use crate::model::game::{Game, in_place_package, same_token};
 use crate::model::path_text::{join, same_path};
 
-/// Its executable, code module and data folder are there (a psxrs build: its player, the lifted
-/// image and the manifest), the build finished and was made from its source (or it has none).
+/// Its executable, code module and data folder are there (a psxrs build: its player, and the
+/// lifted image and manifest in its data folder), the build finished and was made from its source
+/// (or it has none).
 fn built_files(g: &Game) -> bool {
-    let beside = |name: &str| is_file(&join(&g.build_dir, name));
+    let data = |name: &str| is_file(&join(&g.data_dir(), name));
     let engine_files = if g.psxrs() {
-        beside(e::PSXRS_IMAGE) && beside(e::PSXRS_MANIFEST)
+        data(e::PSXRS_IMAGE) && data(e::PSXRS_MANIFEST)
     } else {
         is_file(&g.code_module()) && is_dir(&g.data_dir())
     };

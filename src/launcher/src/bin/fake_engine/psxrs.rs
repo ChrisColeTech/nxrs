@@ -1,6 +1,7 @@
 //! The fake engine copied as `psxrs-build`: answers as psxrs's docs/03 says. `doctor` (both checks
 //! pass), `info <source> --icon <png>` (the title is the source's file name, the icon a copy of
-//! `<source>.png` when there is one), `build` (the player, the lifted image and the manifest).
+//! `<source>.png` when there is one), `build` (the player; the lifted image and the manifest in
+//! `<name>_data`).
 
 use std::path::Path;
 
@@ -67,11 +68,11 @@ fn build(args: &[String]) -> i32 {
         return 1;
     }
     let root = Path::new(&dir);
-    let player = format!("{name}.exe");
-    let made = std::fs::create_dir_all(root).is_ok()
+    let (player, data) = (format!("{name}.exe"), root.join(format!("{name}_data")));
+    let made = std::fs::create_dir_all(&data).is_ok()
         && std::fs::write(root.join(&player), b"fake player").is_ok()
-        && std::fs::write(root.join("lift-image.exe"), b"fake image").is_ok()
-        && std::fs::write(root.join("manifest.json"), b"{}").is_ok();
+        && std::fs::write(data.join("lift-image.exe"), b"fake image").is_ok()
+        && std::fs::write(data.join("manifest.json"), b"{}").is_ok();
     println!("@result\tok\t{}", root.join(&player).display());
     if made { 0 } else { 1 }
 }

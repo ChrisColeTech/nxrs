@@ -13,13 +13,14 @@ pub const PSXRS_BUILD_NAME: &str = "psxrs-build";
 pub const PSXRS_BUNDLED: &str = "psxrs-engine";
 pub const ENV_PSXRS_BUILD: &str = "PSXRS_BUILD";
 pub const ENGINE_PSXRS: &str = "psxrs";
-/// What psxrs-build reads: a package by its `\x7FCNT` magic, or a game folder by these files.
-pub const PSXRS_PACKAGE_MAGIC: &[u8] = b"\x7FCNT";
+/// What psxrs-build reads: a package by its magic (`\x7FCNT`, or `\x7FFIH` around one), or a game
+/// folder by these files.
+pub const PSXRS_PACKAGE_MAGICS: [&[u8]; 2] = [b"\x7FCNT", b"\x7FFIH"];
 pub const PSXRS_FOLDER_FILES: [[&str; 2]; 2] = [
     ["eboot.bin", "sce_sys/param.sfo"],
     ["app0", "sce_sys/param.json"],
 ];
-/// Beside the build's player: the lifted program, and the build's manifest.
+/// In a psxrs build's data folder (`<name>_data`, its package): the lifted program and the manifest.
 pub const PSXRS_IMAGE: &str = "lift-image.exe";
 pub const PSXRS_MANIFEST: &str = "manifest.json";
 /// The release folder beside the launcher that holds nxrs-build and `engine.json`.

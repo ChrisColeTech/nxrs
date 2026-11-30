@@ -1,5 +1,5 @@
 //! A psxrs source (LAUNCH-ENGINES, psxrs docs/03): its shape, and its card at import. The launcher
-//! checks the container only (a package's `\x7FCNT`, or a game folder's files) and asks
+//! checks the container only (a package's magic, or a game folder's files) and asks
 //! `psxrs-build info <source> --icon <png>` for the title, the title ID and the icon.
 
 use super::files::{is_dir, is_file, read_at};
@@ -11,15 +11,15 @@ use crate::model::args;
 use crate::model::path_text::{from_native, join, suffix};
 use std::time::Duration;
 
-/// A package (`.pkg` with the `\x7FCNT` magic) or a folder psxrs-build reads.
+/// A package (`.pkg` starting `\x7FCNT` or `\x7FFIH`) or a folder psxrs-build reads.
 pub fn is_psxrs(source: &str) -> bool {
     if is_dir(source) {
         return e::PSXRS_FOLDER_FILES
             .iter()
             .any(|files| files.iter().all(|f| super::files::exists(&join(source, f))));
     }
-    suffix(source) == "pkg"
-        && read_at(source, 0, 4).is_ok_and(|head| head.starts_with(e::PSXRS_PACKAGE_MAGIC))
+    let magic = |head: Vec<u8>| e::PSXRS_PACKAGE_MAGICS.iter().any(|m| head.starts_with(m));
+    suffix(source) == "pkg" && read_at(source, 0, 4).is_ok_and(magic)
 }
 
 /// The engine a source builds with.

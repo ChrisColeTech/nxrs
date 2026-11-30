@@ -123,11 +123,11 @@ its reason when one is.
 one is chosen; also `nxrs.exe --psxrs-build <exe>`), then a release's `psxrs-engine\psxrs-build.exe` beside
 `nxrs.exe`. Settings > Engine > Status shows whether it was found, whether it runs and what `psxrs-build doctor`
 checks (10 s, off the UI thread); none of it gates nxrs. A source whose container psxrs reads (a `.pkg` starting
-`\x7FCNT`, or a folder holding `eboot.bin` + `sce_sys/param.sfo`, or `app0` + `sce_sys/param.json`) is added with
+`\x7FCNT` or `\x7FFIH`, or a folder holding `eboot.bin` + `sce_sys/param.sfo`, or `app0` + `sce_sys/param.json`) is added with
 `"engine": "psxrs"` and its `"titleId"`; its card comes from `psxrs-build info <source> --icon
 <temp>\nxrs-cards\<id>.png` (20 s); Build runs `psxrs-build build <source> --outdir <buildDir> -o <outputName>
 --jobs <n> --machine` through the same build job (progress, `@result`, build log, cancel); the build is there when
-`<outputName>.exe`, `lift-image.exe` and `manifest.json` are; Play starts `<outputName>.exe` (psxrs's window around
+`<outputName>.exe` and `<outputName>_data\lift-image.exe` and `manifest.json` (the lift package) are; Play starts `<outputName>.exe` (psxrs's window around
 the run, its own `psxrs.ini` and `run.log`; the launcher writes no INI for it); Web is disabled for these entries
 with its reason. Ready to build a psxrs entry: psxrs-build found.
 
