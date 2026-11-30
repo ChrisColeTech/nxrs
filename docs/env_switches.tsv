@@ -6,6 +6,7 @@ NXGFX_ALPHA_TEST	switch	The alpha test applied in the pixel shader (`NXGFX_ALPHA
 NXGFX_APPEND_RESET	switch	frame begins. Records written by dispatches or by the CPU are not touched. `NXGFX_APPEND_RESET=0` turns it off.	src/graphics/src/vk/exec.rs
 NXGFX_AQ_MERGE	switchNXGFX_AQ_MERGE=0: one submission each.	src/graphics/src/vk/queue.rs
 NXGFX_ASTC	switch	`rgba8` keeps every ASTC texture as RGBA8 (no BC7 re-encode of the 256x256 and larger ones)	src/graphics/src/vk/image.rs
+NXGFX_ASTC_BC7_COPY	switch	`0`: a texture copy from an ASTC texture kept as RGBA8 into a BC7 image is blitted (writes nothing) instead of encoded to BC7 and copied (MKW-CHECK: Mario Kart World's terrain arrays)	src/graphics/src/vk/image.rs
 NXGFX_ASTC_CACHE	switch	big enough that a read beats an encode (`MIN_BYTES`). `NXGFX_ASTC_CACHE=0` off, `NXGFX_ASTC_CACHE_MB` the most the	src/graphics/src/tex/astc_cache.rs
 NXGFX_ASTC_CACHE_MB	switch	big enough that a read beats an encode (`MIN_BYTES`). `NXGFX_ASTC_CACHE=0` off, `NXGFX_ASTC_CACHE_MB` the most the	src/graphics/src/tex/astc_cache.rs
 NXGFX_ASYNC	switch	sequence number) and resolve to its timeline value once it ran. `NXGFX_ASYNC=0`: replay on the game's thread.	src/graphics/src/vk/queue.rs

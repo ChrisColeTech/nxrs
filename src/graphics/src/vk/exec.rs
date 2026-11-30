@@ -2945,6 +2945,9 @@ fn source_image(
     let im = imgs.by_serial.get(&serial)?;
     Some((im.image, im.tf, im.extent))
 }
+/// Texture copies from an ASTC texture kept as RGBA8 into a BC7 image, encoded to BC7 (`image::copy_astc_into_bc7`).
+static ASTC_BC7_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Copies traced (`NXGFX_COPY_TRACE`).
 static COPY_TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -11835,11 +11838,36 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
             let Some((si, stf, _)) = source_image(g, sub, &s) else {
                 return true;
             };
-            let Some((di, dtf, _, _)) = target_image(g, sub, &d) else {
+            let Some((di, dtf, dsize, _)) = target_image(g, sub, &d) else {
                 return true;
             };
             let (ssl, soff, sext) = region_copy(&s, (c.has_sv != 0).then_some(&c.sv), &c.sr, &stf);
             let (dsl, doff, dext) = region_copy(&d, (c.has_dv != 0).then_some(&c.dv), &c.dr, &dtf);
+            // an ASTC texture kept as RGBA8 into one re-encoded as BC7 (or the game's own BC7): a blit cannot write a
+            // block-compressed image, so the source's ASTC blocks are encoded to BC7 and copied (MKW's terrain arrays)
+            if stf.astc.is_some()
+                && stf.vk != dtf.vk
+                && matches!(dtf.vk, vk::Format::BC7_UNORM_BLOCK | vk::Format::BC7_SRGB_BLOCK)
+            {
+                if super::image::copy_astc_into_bc7(
+                    g, sub, s.serial, ssl, soff, sext, di, dsize, dsl, doff,
+                ) {
+                    let n = ASTC_BC7_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 8 || n.is_power_of_two() {
+                        crate::vklog!(
+                            "texture copy {n} from an ASTC texture kept as RGBA8 into a BC7 image: encoded to BC7 (ser{} {}x{} level {} layer {} -> ser{} level {} layer {} at {},{})",
+                            s.serial, sext.width, sext.height, ssl.mip_level, ssl.base_array_layer, d.serial,
+                            dsl.mip_level, dsl.base_array_layer, doff.x, doff.y
+                        );
+                    }
+                    barrier(g, sub);
+                    return true;
+                }
+                crate::log::red_once(&format!(
+                    "a texture copy from an ASTC texture kept as RGBA8 into a BC7 image could not be encoded ({}x{} at {},{} -> {},{}): blitted, which writes nothing",
+                    sext.width, sext.height, soff.x, soff.y, doff.x, doff.y
+                ));
+            }
             // NXGFX_COPY_TRACE=1 (diagnostics, MKW-ATLAS): every copy into a sparse texture, its source, formats and
             // the physical pages behind the destination layer's last tile and its page past the tiles
             if copy_trace() && crate::nvn::vpool::is_sparse(d.mem as u64) {
