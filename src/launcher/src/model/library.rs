@@ -43,6 +43,8 @@ pub struct Library {
     pub output_root: String,
     pub keys_path: String,
     pub nxrs_build: String,
+    /// psxrs-build chosen in Settings or with `--psxrs-build` (`"psxrsBuild"`); empty: found
+    pub psxrs_build: String,
     pub jobs: i64,
     pub view_mode: i64,
     pub cover_width: i64,
@@ -72,6 +74,7 @@ impl Library {
             output_root: String::new(),
             keys_path: String::new(),
             nxrs_build: String::new(),
+            psxrs_build: String::new(),
             jobs: 8,
             view_mode: 0,
             cover_width: 180,

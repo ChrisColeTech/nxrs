@@ -125,7 +125,6 @@ fn nxrs_doctor_runs_the_engine() {
     assert!(!none.error.is_empty());
     let tools = Toolchain {
         nxrs_build: from_native(FAKE),
-        nxrs_contract: 2,
         ..Toolchain::default()
     };
     let d = run::doctor(&tools);
@@ -139,39 +138,10 @@ fn nxrs_doctor_runs_the_engine() {
     if let Ok(real) = std::env::var("NXRS_DOCTOR_EXE") {
         let r = run::doctor(&Toolchain {
             nxrs_build: real,
-            nxrs_contract: 2,
             ..Toolchain::default()
         });
         assert!(r.error.is_empty() && r.checks.len() >= 5, "{}", r.text());
     }
-}
-
-#[test]
-fn finds_the_engine_and_its_contract() {
-    let (_t, dir) = tmp();
-    let engine = format!("{dir}/engine dev/target/release");
-    std::fs::create_dir_all(&engine).unwrap();
-    let exe = format!("{engine}/nxrs-build{}", std::env::consts::EXE_SUFFIX);
-    std::fs::copy(FAKE, &exe).unwrap();
-    let t = Toolchain::find(&engine, "");
-    assert!(
-        same_path(&t.nxrs_build, &exe) && t.nxrs_contract == 2 && t.can_build(),
-        "{}",
-        t.problem()
-    );
-    write(
-        &format!("{engine}/engine.json"),
-        br#"{"contract": 1, "engine": "nxrs", "version": "0.0.1"}"#,
-    );
-    let t = Toolchain::find(&exe, "");
-    assert_eq!((t.nxrs_contract, t.nxrs_version.as_str()), (1, "0.0.1"));
-    assert!(t.problem().contains("contract 1"));
-    assert!(
-        Toolchain::find(&format!("{dir}/nowhere"), "")
-            .nxrs_build
-            .is_empty()
-            || std::env::var("NXRS_BUILD").is_ok()
-    );
 }
 
 #[test]

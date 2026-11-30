@@ -58,10 +58,8 @@ pub fn app_with(dir: &str, games: Vec<Game>) -> App {
     write(&keys, b"header_key = 00");
     app.tools = Toolchain {
         nxrs_build: from_native(FAKE),
-        nxrs_version: String::new(),
-        nxrs_contract: 2,
         keys,
-        browser: None,
+        ..Toolchain::default()
     };
     app.tools_checked = true;
     app.refresh_facts();

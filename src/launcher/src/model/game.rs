@@ -38,6 +38,8 @@ pub struct Game {
     /// an imported web build (`webBuild`): an nxrs web build's folder, or a web game's page; empty:
     /// the web build is the one this entry builds (`web_build::web_dir`)
     pub web_build: String,
+    /// a psxrs entry's title ID (`titleId`), from `psxrs-build info` at import
+    pub title_id: String,
     /// keys this launcher does not know, written back unchanged
     pub extra: Map<String, Value>,
 }
@@ -69,6 +71,7 @@ impl Default for Game {
             hints_built: 0,
             saves_offered: String::new(),
             web_build: String::new(),
+            title_id: String::new(),
             extra: Map::new(),
         }
     }
@@ -77,6 +80,10 @@ impl Default for Game {
 impl Game {
     pub fn nxrs(&self) -> bool {
         self.engine == e::ENGINE_NXRS
+    }
+    /// Built and played by psxrs-build (its package or folder was psxrs's at import).
+    pub fn psxrs(&self) -> bool {
+        self.engine == e::ENGINE_PSXRS
     }
     pub fn executable(&self) -> String {
         join(
@@ -115,6 +122,8 @@ impl Game {
             "3DS CIA"
         } else if ends_with_ci(s, ".cxi") || ends_with_ci(s, ".app") {
             "3DS CXI"
+        } else if ends_with_ci(s, ".pkg") {
+            "PKG"
         } else if s.is_empty() && self.build_dir.is_empty() && !self.web_build.is_empty() {
             "WEB BUILD"
         } else if s.is_empty() {

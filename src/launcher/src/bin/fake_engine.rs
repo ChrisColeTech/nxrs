@@ -1,6 +1,7 @@
 //! Answers like nxrs-build (contract v2) for the process and CLI tests, as the Qt test binary did:
-//! `contract`, `doctor` (one check fails), `update-info` (all but "other game" are 1.1.1), `dlc
-//! sync` (all but "refused" listed), `build`, `shader-xlate`, `pad-bridge`, `smdh` (card.rs).
+//! `contract` (never answers), `doctor` (one check fails, running.rs), `update-info` (all but
+//! "other game" are 1.1.1), `dlc sync` (all but "refused" listed), `build`, `shader-xlate`,
+//! `pad-bridge`, `smdh` (card.rs); copied as `psxrs-build`, psxrs's verbs (psxrs.rs).
 //! `FAKE_LINES`, `FAKE_SLEEP_MS`, `FAKE_FAIL`, `FAKE_CHILD` shape a build (stream, cancel tests).
 
 use std::io::Write;
@@ -32,17 +33,6 @@ fn env_num(name: &str) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
-}
-
-fn doctor() -> i32 {
-    println!(
-        "ok   CPU: AVX2, FMA, BMI2 (the game code is built for x86-64-v3)\r\n     toolchain: clang + Visual Studio's libraries (MSVC ABI)\r"
-    );
-    println!(
-        "ok   Vulkan loader (vulkan-1.dll)\r\nFAIL Vulkan device: Old GPU - Vulkan 1.2.0, driver 1.0 (the engine needs Vulkan 1.3: update the graphics driver)\r"
-    );
-    println!("ok   free disk for builds (C:\\nxrs): 120.5 GB\r");
-    1
 }
 
 fn update_info(args: &[String]) -> i32 {
@@ -172,17 +162,20 @@ fn shader_xlate(args: &[String]) -> i32 {
 
 #[path = "fake_engine/card.rs"]
 mod card;
+#[path = "fake_engine/psxrs.rs"]
+mod psxrs;
 #[path = "fake_engine/running.rs"]
 mod running;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if psxrs::named() {
+        std::process::exit(psxrs::main(&args));
+    }
     let code = match args.first().map(String::as_str) {
-        Some("contract") => {
-            println!("nxrs-contract 2");
-            0
-        }
-        Some("doctor") => doctor(),
+        // an engine whose contract answer never comes: the launcher must not ask (LAUNCH-ENGINES)
+        Some("contract") => running::sleep(),
+        Some("doctor") => running::doctor(),
         Some("update-info") => update_info(&args),
         Some("dlc") if args.get(1).is_some_and(|a| a == "sync") => dlc_sync(&args),
         Some("build") => build(&args),

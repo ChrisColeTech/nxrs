@@ -64,15 +64,16 @@ impl App {
             self.selected = g.id.clone();
             return true;
         }
-        // a 3DS dump's card: its SMDH's icon and title, read by nxrs-build (found now if the
-        // start-up search has not answered yet)
-        if source_card::is_3ds(source) && !self.tools_checked {
+        // a 3DS dump's card: its SMDH's icon and title, read by nxrs-build; a psxrs source's: its
+        // title, title ID and icon, read by psxrs-build (found now if the start-up search has not
+        // answered yet)
+        if (source_card::is_3ds(source) || game.psxrs()) && !self.tools_checked {
             self.refresh_tools_now();
         }
         match source_card::card(&self.tools, source, &game.id) {
             Some(Ok(card)) => {
                 sources::retitle(&mut game, &card.title, &self.lib.output_root);
-                game.cover = card.smdh;
+                (game.cover, game.title_id) = (card.smdh, card.title_id);
             }
             Some(Err(why)) => self
                 .console

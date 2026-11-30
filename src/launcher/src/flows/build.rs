@@ -8,10 +8,10 @@ use crate::constants::{engine as e, menus, words_build as w, words_web as ww};
 use crate::model::fill::fill;
 use crate::model::game::Game;
 use crate::model::names::output_name_for;
+use crate::model::output_lines;
 use crate::model::path_text::{display, ends_with_ci, file_name, parent};
 use crate::model::play::effective_button_layout;
 use crate::model::web_build::web_dir;
-use crate::model::{args, output_lines};
 use crate::services::jobs::{Job, Spec, open_build_log};
 use crate::services::{files, sources};
 
@@ -71,8 +71,12 @@ impl App {
         if self.build.is_some() {
             return Err(w::BUSY.into());
         }
-        if !self.tools.can_build() {
-            return Err(self.tools.problem());
+        let problem = self.build_problem(next);
+        if !problem.is_empty() {
+            return Err(problem);
+        }
+        if web && next.psxrs() {
+            return Err(crate::constants::words_target::NO_WEB_PSXRS.into());
         }
         let xci = ends_with_ci(&next.source, ".xci");
         if (xci || ends_with_ci(&next.source, ".nsp")) && !self.tools.keys_exist() {
@@ -102,24 +106,13 @@ impl App {
 
     fn start_build_job(&mut self, next: Game, web: bool) -> Result<(), String> {
         self.check_build(&next, web)?;
-        let (keys, have_keys, jobs) = (&self.tools.keys, self.tools.keys_exist(), self.lib.jobs);
-        let (log, a) = if web {
-            let a = args::build_web(&next, keys, have_keys, jobs);
-            (Self::web_build_log(&next), a)
-        } else {
-            (next.build_log(), args::build(&next, keys, have_keys, jobs))
-        };
-        let log = open_build_log(&log)?;
-        let (program, cwd, env) = (
-            self.tools.nxrs_build.clone(),
-            parent(&self.tools.nxrs_build),
-            self.tools.environment(),
-        );
+        let command = self.build_command(&next, web);
+        let log = open_build_log(&command.log)?;
         let spec = Spec {
-            program: &program,
-            args: &a,
-            cwd: &cwd,
-            env: &env,
+            program: &command.program,
+            args: &command.args,
+            cwd: &parent(&command.program),
+            env: &command.env,
             log: Some(log),
         };
         let job = Job::start(spec, self.notify.clone())

@@ -15,7 +15,10 @@ impl App {
         }
         let f = self.facts_of(id);
         let (running, building) = (self.is_running(id), self.is_building(id));
+        let psxrs = self.lib.find(id).is_some_and(|g| g.psxrs());
+        let problem = self.build_problem_of(id);
         let reason = match (build, web) {
+            (_, true) if psxrs => w::NO_WEB_PSXRS,
             (false, false) if building => w::BUILDING,
             (false, false) if running => w::RUNNING,
             (false, false) if !f.playable() => w::NO_NATIVE_BUILD,
@@ -24,7 +27,7 @@ impl App {
             (false, _) => return None,
             (true, _) if self.builder_busy() => w::OTHER_BUILD,
             (true, _) if !f.source_available => w::NO_SOURCE,
-            (true, _) if !self.tools.can_build() => return Some(self.tools.problem()),
+            (true, _) if !problem.is_empty() => return Some(problem),
             (true, false) if running => w::RUNNING,
             (true, false) if f.playable() => w::UP_TO_DATE,
             (true, _) => return None,

@@ -29,8 +29,6 @@ pub const CLOSE_VERB: &str = "Stop build and close";
 
 /// nxrs-build's problems (`Toolchain::nxrsProblem`).
 pub const NOT_FOUND: &str = "nxrs-build was not found. It ships in the nxrs-engine folder beside nxrs; for a development engine choose it in File > Settings > Engine (or set NXRS_BUILD).";
-pub const OLD_CONTRACT: &str =
-    "{} answers launcher contract {}; this launcher needs {}. Use a newer nxrs-build.";
 pub const PROBLEM_PREFIX: &str = "nxrs engine: ";
 pub const DOCTOR_NONE: &str =
     "nxrs-build doctor printed no checks (an engine older than the doctor command?)";

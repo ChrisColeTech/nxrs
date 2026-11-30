@@ -53,6 +53,7 @@ pub fn command() -> Command {
         .arg(value("serve-web", "folder", "Serve a web build folder on 127.0.0.1 (NXRS_WEB_PORT, default 8780) until closed"))
         .arg(value("engine", "engine", "Engine of the --select-title game, saved: nxrs (before --build and the DLC/update options)"))
         .arg(value("nxrs-build", "exe", "nxrs-build to use instead of the bundled one, saved in the library (empty: the bundled one)"))
+        .arg(value("psxrs-build", "exe", "psxrs-build to use instead of PSXRS_BUILD or the bundled one, saved in the library (empty: found)"))
         .arg(flag("show-dlc", "Open the selected game's DLC window (Game > Install DLC…)"))
         .arg(value("show-menu", "name", "Open a menu of the title bar (File, Game, Keys, View, Help)"))
         .arg(value("screenshot", "png", "Save a launcher preview and exit"))

@@ -81,6 +81,13 @@ pub fn show(
         ink,
         footer.width() - 18.0,
     );
+    // a psxrs entry's title ID (its card at import), on the fade above the title
+    if !game.title_id.is_empty() {
+        let id_pos = pos2(footer.left() + 9.0, footer.top() - 16.0);
+        let font = egui::FontId::proportional(tokens::FONT_SMALL);
+        let painter = ui.painter();
+        painter.text(id_pos, egui::Align2::LEFT_TOP, &game.title_id, font, ink);
+    }
     let gh = galley.size().y.min(footer.height() - 4.0);
     ui.painter().with_clip_rect(footer).galley(
         pos2(footer.left() + 9.0, footer.center().y - gh / 2.0),

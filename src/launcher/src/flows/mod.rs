@@ -4,6 +4,7 @@ mod action;
 mod add;
 mod artwork;
 mod build;
+mod build_engine;
 mod build_finish;
 mod dispatch;
 mod dlc;

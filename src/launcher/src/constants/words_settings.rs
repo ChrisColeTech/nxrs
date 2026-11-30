@@ -55,6 +55,21 @@ pub const CHECKS_ROW: &str = "Checks";
 pub const NXRS_PLACEHOLDER: &str = "The engine bundled with this launcher";
 pub const NXRS_PICK: &str = "Choose the engine (a development build)";
 pub const CHECK_AGAIN: &str = "Check again";
+pub const PSXRS_ROW: &str = "psxrs-build";
+pub const PSXRS_TIP: &str = "The psxrs-build this launcher builds and plays psxrs games with: the games whose package or folder psxrs-build reads at Add game. Left empty, it is PSXRS_BUILD or the psxrs-engine folder beside the launcher; choose another for a development build. Its status below says whether it was found, whether it runs, and what its doctor checks.";
+pub const PSXRS_PLACEHOLDER: &str = "PSXRS_BUILD, or psxrs-engine beside this launcher";
+pub const PSXRS_PICK: &str = "Choose psxrs-build";
+pub const PSXRS_NOT_FOUND: &str =
+    "psxrs-build was not found. Choose it in File > Settings > Engine (or set PSXRS_BUILD).";
+pub const PSXRS_CHECKING: &str = "{}: checking…";
+pub const PSXRS_SILENT: &str = "it did not start, or did not answer within {} s";
+pub const PSXRS_NOT_RUNNING: &str = "{}: does not run ({})";
+pub const PSXRS_NO_DOCTOR: &str =
+    "{}: runs, but has no doctor (a psxrs-build from before its launcher contract)";
+pub const PSXRS_READY: &str = "{}: runs; all checks passed";
+pub const PSXRS_FAILED: &str = "{}: runs; a check failed: {}";
+pub const PSXRS_MISSING_TITLE: &str = "psxrs-build not found";
+pub const PSXRS_MISSING: &str = "Select psxrs-build{} or the folder that holds it.";
 pub const OUTPUT_PLACEHOLDER: &str = "Empty: create builds beside the source package";
 pub const WORKERS_ROW: &str = "Compiler workers";
 pub const OLD_BUILDS_ROW: &str = "Old build folders";

@@ -6,15 +6,21 @@ use crate::model::facts::Facts;
 use crate::model::game::{Game, in_place_package, same_token};
 use crate::model::path_text::{join, same_path};
 
-/// Its executable, code module and data folder are there, the build finished and was made from its
-/// source (or it has none).
+/// Its executable, code module and data folder are there (a psxrs build: its player, and the
+/// lifted image and manifest in its data folder), the build finished and was made from its source
+/// (or it has none).
 fn built_files(g: &Game) -> bool {
+    let data = |name: &str| is_file(&join(&g.data_dir(), name));
+    let engine_files = if g.psxrs() {
+        data(e::PSXRS_IMAGE) && data(e::PSXRS_MANIFEST)
+    } else {
+        is_file(&g.code_module()) && is_dir(&g.data_dir())
+    };
     !g.build_incomplete
         && !g.build_dir.is_empty()
         && !g.output_name.is_empty()
         && is_file(&g.executable())
-        && is_file(&g.code_module())
-        && is_dir(&g.data_dir())
+        && engine_files
         && (g.source.is_empty() || same_path(&g.built_source, &g.source))
 }
 
@@ -31,9 +37,9 @@ pub fn source_available(g: &Game) -> bool {
     super::files::exists(&g.source)
 }
 
-/// Play can start it: an nxrs build that is there.
+/// Play can start it: an nxrs or psxrs build that is there.
 pub fn playable(g: &Game) -> bool {
-    g.nxrs() && has_build(g)
+    (g.nxrs() || g.psxrs()) && has_build(g)
 }
 
 pub fn facts(g: &Game) -> Facts {
