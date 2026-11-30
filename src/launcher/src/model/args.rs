@@ -82,4 +82,16 @@ pub fn smdh(source: &str, out: &str) -> Vec<String> {
 }
 
 pub const DOCTOR: &str = "doctor";
-pub const CONTRACT: &str = "contract";
+
+/// psxrs-build's build (its docs/03): `build <src> --outdir <dir> -o <name> --jobs <n> --machine`,
+/// the game's own workers over the launcher default; no keys and no updates.
+pub fn build_psxrs(game: &Game, jobs: i64) -> Vec<String> {
+    let mut args = build(game, "", false, jobs);
+    args.truncate(9);
+    args
+}
+
+/// `info <source> --icon <png>`: a psxrs source's card (title, title ID, version; the icon written).
+pub fn psxrs_info(source: &str, icon: &str) -> Vec<String> {
+    vec!["info".into(), native(source), "--icon".into(), native(icon)]
+}

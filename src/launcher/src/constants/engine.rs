@@ -6,9 +6,22 @@ pub const BUILDS_FOLDER: &str = "nxrs";
 /// The layout before: `<source folder>\SwitchRecomp Builds\<name> [nxrs]` (moved by the migration).
 pub const LEGACY_BUILDS: &str = "SwitchRecomp Builds";
 pub const LEGACY_SUFFIX: &str = " [nxrs]";
-/// `nxrs-build contract` answers `nxrs-contract <n>`; this launcher needs 2 (subcommands + `@` lines).
-pub const CONTRACT_NEEDED: i64 = 2;
 pub const NXRS_BUILD_NAME: &str = "nxrs-build";
+/// The second engine (psxrs docs/03): its program, its release folder beside the launcher, its
+/// development variable, and the `engine` its library entries carry.
+pub const PSXRS_BUILD_NAME: &str = "psxrs-build";
+pub const PSXRS_BUNDLED: &str = "psxrs-engine";
+pub const ENV_PSXRS_BUILD: &str = "PSXRS_BUILD";
+pub const ENGINE_PSXRS: &str = "psxrs";
+/// What psxrs-build reads: a package by its `\x7FCNT` magic, or a game folder by these files.
+pub const PSXRS_PACKAGE_MAGIC: &[u8] = b"\x7FCNT";
+pub const PSXRS_FOLDER_FILES: [[&str; 2]; 2] = [
+    ["eboot.bin", "sce_sys/param.sfo"],
+    ["app0", "sce_sys/param.json"],
+];
+/// Beside the build's player: the lifted program, and the build's manifest.
+pub const PSXRS_IMAGE: &str = "lift-image.exe";
+pub const PSXRS_MANIFEST: &str = "manifest.json";
 /// The release folder beside the launcher that holds nxrs-build and `engine.json`.
 pub const BUNDLED_FOLDER: &str = "nxrs-engine";
 pub const MANIFEST: &str = "engine.json";
@@ -57,8 +70,11 @@ pub const MODULE_SUFFIX: &str = "_code.dll";
 pub const MODULE_SUFFIX: &str = "_code.so";
 
 /// The `@progress` stages and what the launcher calls them.
-pub const STAGES: [(&str, &str); 7] = [
+pub const STAGES: [(&str, &str); 9] = [
     ("open", "Opening the game"),
+    // psxrs-build's (its docs/03)
+    ("load", "Opening the game"),
+    ("generate", "Writing native C"),
     ("analyze", "Analyzing ARM64 code"),
     ("translate", "Generating native C"),
     ("compile", "Compiling native code"),

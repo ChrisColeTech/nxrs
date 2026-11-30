@@ -1,38 +1,35 @@
-//! nxrs-build: where it is, which launcher contract it answers, what its runs are given.
+//! nxrs-build: where it is and what its runs are given; psxrs-build beside it (`psxrs`).
+//!
+//! No contract number is read or asked for (LAUNCH-ENGINES, owner 2026-11-30): the launcher and the
+//! engine ship together, the contract never changed, and a slow first answer after a fresh engine
+//! build was refusing builds. nxrs-build found is ready to build; `doctor` says what else is missing.
 
 use super::data_dir::{app_dir, env};
 use super::files::{is_dir, is_file, read_text};
-use super::run::run_captured;
-use crate::constants::{engine as e, timing, words_build as w};
-use crate::model::fill::fill;
+use super::psxrs::Psxrs;
+use crate::constants::{engine as e, words_build as w};
 use crate::model::path_text::{absolute, join, native, parent};
-use std::sync::LazyLock;
-use std::time::Duration;
-
-static CONTRACT: LazyLock<Option<regex::Regex>> =
-    LazyLock::new(|| regex::Regex::new(r"nxrs-contract (\d+)").ok());
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Toolchain {
     pub nxrs_build: String,
+    /// `engine.json`'s `version` beside nxrs-build, for display only
     pub nxrs_version: String,
-    pub nxrs_contract: i64,
     pub keys: String,
     /// the browser Play in browser opens (looked for with nxrs-build, off the UI thread)
     pub browser: Option<super::browser::Browser>,
+    /// the second engine, for PS4/PS5 sources (found and checked off the UI thread too)
+    pub psxrs: Psxrs,
 }
 
-/// A file, or the nxrs-build inside a folder; empty when neither.
-fn resolve(path: &str) -> String {
+/// A file, or the program `name` inside a folder; empty when neither.
+pub fn resolve(path: &str, name: &str) -> String {
     if path.is_empty() {
         return String::new();
     }
     let p = absolute(path);
     if is_dir(&p) {
-        let inside = join(
-            &p,
-            &format!("{}{}", e::NXRS_BUILD_NAME, e::EXECUTABLE_SUFFIX),
-        );
+        let inside = join(&p, &format!("{name}{}", e::EXECUTABLE_SUFFIX));
         return if is_file(&inside) {
             inside
         } else {
@@ -44,7 +41,8 @@ fn resolve(path: &str) -> String {
 
 impl Toolchain {
     /// `NXRS_BUILD`, else the one chosen in Settings, else the release's `nxrs-engine/` beside the
-    /// launcher, else nxrs-build beside the launcher itself; then its contract from `engine.json` beside it, else from `nxrs-build contract`.
+    /// launcher, else nxrs-build beside the launcher itself; its version from `engine.json` beside it
+    /// when there is one. nxrs-build is never started here.
     pub fn find(chosen: &str, keys: &str) -> Toolchain {
         let mut t = Toolchain {
             keys: keys.to_string(),
@@ -60,58 +58,25 @@ impl Toolchain {
             app_dir(),
         ]
         .iter()
-        .map(|c| resolve(c))
+        .map(|c| resolve(c, e::NXRS_BUILD_NAME))
         .find(|p| !p.is_empty())
         .unwrap_or_default();
-        if t.nxrs_build.is_empty() {
-            return t;
-        }
-        let manifest = read_text(&join(&parent(&t.nxrs_build), e::MANIFEST))
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        if let Some(m) = manifest {
-            t.nxrs_contract = m
-                .get("contract")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
-            t.nxrs_version = m
-                .get("version")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if t.nxrs_contract > 0 {
-                return t;
-            }
-        }
-        let asked = run_captured(
-            &t.nxrs_build,
-            &["contract".into()],
-            &t.environment(),
-            Duration::from_millis(timing::CONTRACT_MS),
-        );
-        if let Some((_, out)) = asked {
-            t.nxrs_contract = CONTRACT
-                .as_ref()
-                .and_then(|re| re.captures(&out))
-                .and_then(|m| m.get(1))
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(0);
+        if !t.nxrs_build.is_empty() {
+            t.nxrs_version = read_text(&join(&parent(&t.nxrs_build), e::MANIFEST))
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|m| m.get("version")?.as_str().map(str::to_string))
+                .unwrap_or_default();
         }
         t
     }
 
-    /// Why nxrs cannot build here; empty when it can (Windows and Linux).
+    /// Why nxrs cannot build here; empty when it can: nxrs-build was found (Windows and Linux).
     pub fn problem(&self) -> String {
         if self.nxrs_build.is_empty() {
-            return w::NOT_FOUND.into();
+            w::NOT_FOUND.into()
+        } else {
+            String::new()
         }
-        if self.nxrs_contract < e::CONTRACT_NEEDED {
-            let (have, need) = (
-                self.nxrs_contract.to_string(),
-                e::CONTRACT_NEEDED.to_string(),
-            );
-            return fill(w::OLD_CONTRACT, &[&native(&self.nxrs_build), &have, &need]);
-        }
-        String::new()
     }
     pub fn can_build(&self) -> bool {
         self.problem().is_empty()
@@ -128,21 +93,14 @@ impl Toolchain {
             vec![(e::ENV_KEYS.into(), self.keys.clone())]
         }
     }
-    /// For Settings and the engine badge: nxrs-build's path, contract and version; the keys.
+    /// For Settings and the engine badge: nxrs-build's path and version; the keys.
     pub fn health_text(&self) -> String {
         let nxrs = if self.nxrs_build.is_empty() {
             w::MISSING.to_string()
+        } else if self.nxrs_version.is_empty() {
+            native(&self.nxrs_build)
         } else {
-            let version = if self.nxrs_version.is_empty() {
-                String::new()
-            } else {
-                format!(", {}", self.nxrs_version)
-            };
-            format!(
-                "{} (contract {}{version})",
-                native(&self.nxrs_build),
-                self.nxrs_contract
-            )
+            format!("{} ({})", native(&self.nxrs_build), self.nxrs_version)
         };
         let keys = if self.keys.is_empty() {
             w::MISSING.to_string()

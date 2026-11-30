@@ -9,11 +9,13 @@ use crate::model::args;
 use crate::model::path_text::{from_native, join, suffix};
 use std::time::Duration;
 
-/// What the dump's SMDH gave: the file the card decodes, and its short title (may be empty).
+/// What the dump's SMDH gave: the file the card decodes, and its short title (may be empty); a
+/// psxrs source's card (`psxrs_source::card`) also its title ID, and its icon as the file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceCard {
     pub smdh: String,
     pub title: String,
+    pub title_id: String,
 }
 
 /// A 3DS dump by its suffix.
@@ -25,6 +27,9 @@ pub fn is_3ds(source: &str) -> bool {
 /// source that is no 3DS dump or when no engine can run here; the engine's reason when the query
 /// fails or its SMDH does not decode.
 pub fn card(tools: &Toolchain, source: &str, id: &str) -> Option<Result<SourceCard, String>> {
+    if super::psxrs_source::is_psxrs(source) {
+        return super::psxrs_source::card(tools, source, id);
+    }
     if !is_3ds(source) || !tools.can_build() {
         return None;
     }
@@ -46,6 +51,7 @@ pub fn card(tools: &Toolchain, source: &str, id: &str) -> Option<Result<SourceCa
                 .first()
                 .map(|t| t.trim().to_string())
                 .unwrap_or_default(),
+            title_id: String::new(),
             smdh: out,
         }),
         Some((_, said)) => Err(said.trim().to_string()),

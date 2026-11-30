@@ -25,7 +25,7 @@ impl App {
             self.is_running(&g.id),
             self.is_building(&g.id),
             self.builder_busy(),
-            self.tools.can_build(),
+            self.build_problem(g).is_empty(),
         );
         s.action_enabled &= !self.demo;
         if self.card_plays_web(&g.id, &s.action) {
@@ -158,12 +158,17 @@ impl App {
         } else {
             format!(" · v{version}")
         };
+        // a psxrs entry: its title ID where an nxrs entry shows its renderer
+        let last = if g.title_id.is_empty() {
+            &g.renderer
+        } else {
+            &g.title_id
+        };
         format!(
-            "{} · {} · {}{v} · {}",
+            "{} · {} · {}{v} · {last}",
             g.title,
             self.status_of(g),
-            g.format(),
-            g.renderer
+            g.format()
         )
     }
 }

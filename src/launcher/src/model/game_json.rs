@@ -36,6 +36,7 @@ const KNOWN: &[&str] = &[
     "hintsBuilt",
     "savesOffered",
     "webBuild",
+    "titleId",
     // a per-game pauseOnFocusLoss (written by a launcher of 382ff33) is not read: the setting is
     // global, and the next save leaves it out
     "pauseOnFocusLoss",
@@ -64,6 +65,10 @@ pub fn to_json(g: &Game) -> Value {
     // the launcher's own key, only on an entry with an imported web build (the Qt format otherwise)
     if !g.web_build.is_empty() {
         o.insert("webBuild".into(), json!(g.web_build));
+    }
+    // and on a psxrs entry, the title ID its package or folder carries (its card)
+    if !g.title_id.is_empty() {
+        o.insert("titleId".into(), json!(g.title_id));
     }
     Value::Object(o)
 }
@@ -120,14 +125,19 @@ pub fn from_json(value: &Value) -> Game {
         hints_built: int_of(o, "hintsBuilt", 0).max(0),
         saves_offered: str_of(o, "savesOffered"),
         web_build: str_of(o, "webBuild"),
+        title_id: str_of(o, "titleId"),
         extra: o
             .iter()
             .filter(|(k, _)| !KNOWN.contains(&k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     };
-    // an entry saved with another engine (or none) loads as nxrs, in an nxrs folder and not built
-    if str_of(o, "engine") != e::ENGINE_NXRS && !g.build_dir.is_empty() {
+    // a psxrs entry stays psxrs (LAUNCH-ENGINES); one saved with another engine (or none) loads as
+    // nxrs, in an nxrs folder and not built
+    let engine = str_of(o, "engine");
+    if engine == e::ENGINE_PSXRS {
+        g.engine = engine;
+    } else if engine != e::ENGINE_NXRS && !g.build_dir.is_empty() {
         g.build_dir = nxrs_folder_for(&g.build_dir);
         g.built_source.clear();
         g.built_update.clear();
