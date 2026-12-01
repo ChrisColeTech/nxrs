@@ -929,6 +929,17 @@ fn released_slot_remake(
     (!t.mem.is_null() && t.d.target != target::BUFFER).then_some((t, v))
 }
 
+/// (MKW-CHECK) `released_slot_remake` for a slot scrubbed to the zero stand-in (`scrub_slots`) when the released
+/// object's parked image was evicted: only an image filled from its storage (`from_storage`), whose texels a make from
+/// the same registration gives back; a GPU-drawn image's content went with it.
+fn scrubbed_slot_remake(
+    slot: Option<(u64, Option<view_t>)>,
+    serial: u64,
+    released: Option<tex_t>,
+) -> Option<(tex_t, Option<view_t>)> {
+    released_slot_remake(slot, serial, released).filter(|(t, _)| from_storage(t))
+}
+
 /// Images made again by `remake_released` and the frame of their make, until `Gpu::sweep_remade` releases them.
 mod remade {
     use std::collections::HashMap;
@@ -1110,6 +1121,20 @@ mod released_slot_tests {
         assert!(released_slot_remake(Some((7, None)), 7, Some(tex(7, 0, target::T2D))).is_none(), "no storage");
         assert!(released_slot_remake(Some((7, None)), 7, Some(tex(7, 0x1000, target::BUFFER))).is_none());
     }
+
+    /// (MKW-CHECK) A slot scrubbed after its released texture's parked image was evicted (MKW's pause-menu button
+    /// plates, shown again later) is made again the same way when the image comes from its storage; a GPU-drawn
+    /// (compressible) one is not, its content went with the image.
+    #[test]
+    fn a_scrubbed_slot_of_a_storage_texture_is_made_again() {
+        let t = tex(9, 0x2000, target::T2D);
+        assert!(matches!(scrubbed_slot_remake(Some((9, None)), 9, Some(t)), Some((x, None)) if x.serial == 9));
+        let mut drawn = t;
+        drawn.d.flags = (drawn.d.flags as u32 | tex_flags::COMPRESSIBLE) as _;
+        assert!(scrubbed_slot_remake(Some((9, None)), 9, Some(drawn)).is_none(), "a render target");
+        assert!(scrubbed_slot_remake(Some((10, None)), 9, Some(t)).is_none(), "slot names another object now");
+        assert!(scrubbed_slot_remake(Some((9, None)), 9, None).is_none(), "release not kept");
+    }
 }
 
 /// Whether a texture's upload from its storage goes through the GPU deswizzle: block-linear, not ASTC (its blocks are
@@ -1237,6 +1262,207 @@ fn decode_parts_of(im: &DecodeIn, storage: &[u8]) -> Vec<Part> {
         }
     }
     out
+}
+
+/// The ASTC blocks of the region (x, y, w, h) of a level `lw` texels wide stored as block rows (`data`, 16 bytes a
+/// block): None unless the region starts on a block corner and lies inside the level.
+fn astc_region_blocks(
+    data: &[u8],
+    lw: u32,
+    lh: u32,
+    (bw, bh): (u32, u32),
+    (x, y, w, h): (u32, u32, u32, u32),
+) -> Option<Vec<u8>> {
+    if x % bw != 0 || y % bh != 0 || w == 0 || h == 0 || x + w > lw || y + h > lh {
+        return None;
+    }
+    let row = lw.div_ceil(bw) as usize * 16;
+    let (bx0, by0) = ((x / bw) as usize, (y / bh) as usize);
+    let (nx, ny) = (w.div_ceil(bw) as usize, h.div_ceil(bh) as usize);
+    let mut out = Vec::with_capacity(nx * ny * 16);
+    for r in by0..by0 + ny {
+        let at = r * row + bx0 * 16;
+        out.extend_from_slice(data.get(at..at + nx * 16)?);
+    }
+    Some(out)
+}
+
+/// The extent a BC7 copy of a w x h region at `off` into a `dw` x `dh` level writes: each side a multiple of 4, or
+/// reaching the level's edge (Vulkan's rule for a block-compressed destination), the region's texels covered. None
+/// when no such extent fits (an offset off the 4x4 grid, a region past the level).
+fn bc7_copy_extent(w: u32, h: u32, off: (u32, u32), (dw, dh): (u32, u32)) -> Option<(u32, u32)> {
+    let side = |n: u32, o: u32, d: u32| -> Option<u32> {
+        if o % 4 != 0 || o + n > d {
+            return None;
+        }
+        Some(n.div_ceil(4).saturating_mul(4).min(d - o))
+    };
+    Some((side(w, off.0, dw)?, side(h, off.1, dh)?))
+}
+
+/// Whether a texture copy is one a blit cannot make: from an ASTC texture kept as RGBA8 (`src`: its format's ASTC
+/// footprint, `src_vk` the format its image holds) into a BC7 image. `vkCmdBlitImage` cannot write a block-compressed
+/// image, so such a copy has to be encoded (`copy_astc_into_bc7`).
+pub fn astc_into_bc7(src: &format::TexFormat, dst_vk: vk::Format) -> bool {
+    src.astc.is_some()
+        && src.vk != dst_vk
+        && matches!(
+            src.vk,
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB
+        )
+        && matches!(
+            dst_vk,
+            vk::Format::BC7_UNORM_BLOCK | vk::Format::BC7_SRGB_BLOCK
+        )
+}
+
+#[cfg(test)]
+mod astc_bc7_copy_tests {
+    use super::{astc_into_bc7, astc_region_blocks, bc7_copy_extent};
+    use crate::tex::format;
+    use ash::vk;
+
+    /// A region's blocks come out row by row; a region off the block grid or past the level gives none.
+    #[test]
+    fn region_blocks() {
+        // a 24x16 level of 8x8 blocks: 3 blocks a row, 2 rows; block k holds byte k
+        let data: Vec<u8> = (0..6u8).flat_map(|k| [k; 16]).collect();
+        let b = astc_region_blocks(&data, 24, 16, (8, 8), (8, 0, 16, 16)).unwrap();
+        let ids: Vec<u8> = b.chunks(16).map(|c| c[0]).collect();
+        assert_eq!(ids, [1, 2, 4, 5]);
+        // a partial block at the edge is one whole block (6x7 of a level of one 8x8 block)
+        assert_eq!(
+            astc_region_blocks(&data[..16], 6, 7, (8, 8), (0, 0, 6, 7))
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(astc_region_blocks(&data, 24, 16, (8, 8), (4, 0, 8, 8)).is_none());
+        assert!(astc_region_blocks(&data, 24, 16, (8, 8), (16, 0, 16, 8)).is_none());
+    }
+
+    /// A BC7 copy's extent: multiples of 4, or up to the destination level's edge; the region always covered.
+    #[test]
+    fn copy_extent() {
+        // MKW: a 324x246 level into the terrain array's level 3; a 5x3 into level 9; a 2x1 into level 10
+        assert_eq!(bc7_copy_extent(324, 246, (0, 0), (1024, 1024)), Some((324, 248)));
+        assert_eq!(bc7_copy_extent(5, 3, (0, 0), (16, 16)), Some((8, 4)));
+        assert_eq!(bc7_copy_extent(2, 1, (0, 0), (8, 8)), Some((4, 4)));
+        // the 1x1 and 2x2 levels: the edge
+        assert_eq!(bc7_copy_extent(1, 1, (0, 0), (1, 1)), Some((1, 1)));
+        assert_eq!(bc7_copy_extent(6, 6, (8, 0), (16, 8)), Some((8, 8)));
+        assert_eq!(bc7_copy_extent(6, 6, (2, 0), (16, 8)), None);
+        assert_eq!(bc7_copy_extent(10, 6, (8, 0), (16, 8)), None);
+    }
+
+    /// Only an ASTC texture kept as RGBA8 into a BC7 image is encoded: ASTC re-encoded as BC7 into BC7 is the same
+    /// format (a plain copy), a real RGBA8 texture into BC7 is not ASTC, and RGBA8 into RGBA8 is a plain copy.
+    #[test]
+    fn which_copies_are_encoded() {
+        let astc = format::tex_format(0x87).unwrap(); // ASTC 4x4 sRGB, kept as RGBA8
+        assert!(astc_into_bc7(&astc, vk::Format::BC7_SRGB_BLOCK));
+        assert!(!astc_into_bc7(&astc, vk::Format::R8G8B8A8_SRGB));
+        assert!(!astc_into_bc7(&astc, vk::Format::BC6H_UFLOAT_BLOCK));
+        let as_bc7 = format::TexFormat {
+            vk: vk::Format::BC7_SRGB_BLOCK,
+            ..astc
+        };
+        assert!(!astc_into_bc7(&as_bc7, vk::Format::BC7_SRGB_BLOCK));
+        let rgba = format::tex_format(56).unwrap(); // RGBA8 sRGB, not ASTC
+        assert_eq!(rgba.vk, vk::Format::R8G8B8A8_SRGB);
+        assert!(!astc_into_bc7(&rgba, vk::Format::BC7_SRGB_BLOCK));
+    }
+}
+
+/// A texture copy from an ASTC texture kept as RGBA8 (decoded, not re-encoded: under 256 texels on a side) into an
+/// image re-encoded as BC7. The formats differ and a blit cannot write a block-compressed image, so such a copy wrote
+/// nothing: Mario Kart World streams terrain materials into its 8192x8192x68 arrays this way (MKW-ATLAS; MKW-2: a
+/// material whose texture is under 256 on a side had no colour levels at all in the array). The source's own ASTC
+/// blocks of the region (from its storage) are encoded to BC7 (`astc::encode_bc7`, in the upload command buffer) and
+/// copied into the destination in the replay's command buffer, at the copy's place. False when it cannot (the caller
+/// keeps its blit). `NXGFX_ASTC_BC7_COPY=0`: the blit, as before.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_astc_into_bc7(
+    g: &Gpu,
+    sub: &mut Sub,
+    src_serial: u64,
+    src: vk::ImageSubresourceLayers,
+    soff: vk::Offset3D,
+    sext: vk::Extent3D,
+    dst: vk::Image,
+    dst_extent: vk::Extent3D,
+    dsl: vk::ImageSubresourceLayers,
+    doff: vk::Offset3D,
+) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("NXGFX_ASTC_BC7_COPY").as_deref() != Ok("0")) {
+        return false;
+    }
+    let (inp, astc) = {
+        let imgs = g.images.lock().unwrap();
+        let Some(im) = imgs.by_serial.get(&src_serial) else {
+            return false;
+        };
+        match im.tf.astc {
+            Some(a) if !im.bc7 && !im.tex.mem.is_null() && im.sparse.is_none() => {
+                (DecodeIn::of(im), a)
+            }
+            _ => return false,
+        }
+    };
+    let (bw, bh, srgb) = astc;
+    if soff.x < 0 || soff.y < 0 || doff.x < 0 || doff.y < 0 || sext.depth != 1 {
+        return false;
+    }
+    let (dw, dh) = (
+        (dst_extent.width >> dsl.mip_level).max(1),
+        (dst_extent.height >> dsl.mip_level).max(1),
+    );
+    let (w, h) = (sext.width, sext.height);
+    let Some((ew, eh)) = bc7_copy_extent(w, h, (doff.x as u32, doff.y as u32), (dw, dh)) else {
+        return false;
+    };
+    let (lo, size) = (inp.tex.mem as u64, inp.tex.l.size);
+    super::lazy::touch(lo, size);
+    let parts = decode_parts_of(&inp, &super::mem::guest_bytes(lo, size));
+    for l in 0..src.layer_count.min(dsl.layer_count) {
+        let Some(p) = parts
+            .iter()
+            .find(|p| p.level == src.mip_level && p.layer == src.base_array_layer + l)
+        else {
+            return false;
+        };
+        let reg = (soff.x as u32, soff.y as u32, w, h);
+        let Some(blocks) = astc_region_blocks(&p.data, p.lw, p.lh, (bw, bh), reg) else {
+            return false;
+        };
+        let Some((buf, off, rows, row)) =
+            crate::tex::astc::encode_bc7(g, sub, &blocks, w, h, bw, bh, srgb)
+        else {
+            return false;
+        };
+        let r = vk::BufferImageCopy {
+            buffer_offset: off,
+            buffer_row_length: row,
+            buffer_image_height: rows,
+            image_subresource: vk::ImageSubresourceLayers {
+                base_array_layer: dsl.base_array_layer + l,
+                layer_count: 1,
+                ..dsl
+            },
+            image_offset: vk::Offset3D { z: 0, ..doff },
+            image_extent: vk::Extent3D {
+                width: ew,
+                height: eh,
+                depth: 1,
+            },
+        };
+        unsafe {
+            g.dev()
+                .cmd_copy_buffer_to_image(sub.main, buf, dst, vk::ImageLayout::GENERAL, &[r])
+        };
+    }
+    true
 }
 
 /// Uploads from storage smaller than this are decoded under the images' lock (`Gpu::decode_unlocked`): releasing and
@@ -2365,18 +2591,28 @@ impl Gpu {
             }
         };
         let req = unsafe { self.dev().get_image_memory_requirements(image) };
-        let a = self
-            .alloc
-            .lock()
-            .unwrap()
-            .allocate(&AllocationCreateDesc {
-                name: "texture",
-                requirements: req,
-                location: MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .ok()?;
+        // (MEM7) an image the pool release may let go (made for the pool, filled from storage): in an arena, so its
+        // memory goes back to the driver when it is released (`arena`)
+        let pooled = if from_storage(t) && super::arena::wanted() {
+            super::arena::alloc(self, &req, "pool texture")
+        } else {
+            None
+        };
+        let a = match pooled {
+            Some(a) => a,
+            None => self
+                .alloc
+                .lock()
+                .unwrap()
+                .allocate(&AllocationCreateDesc {
+                    name: "texture",
+                    requirements: req,
+                    location: MemoryLocation::GpuOnly,
+                    linear: false,
+                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                })
+                .ok()?,
+        };
         unsafe { self.dev().bind_image_memory(image, a.memory(), a.offset()) }.ok()?;
         Some(Image {
             tex: *t,
@@ -3470,6 +3706,22 @@ impl Gpu {
         made
     }
 
+    /// (MKW-CHECK) The texture object a bound use of placeholder slot `id` makes again (`remake_released`), if any: the
+    /// slot was scrubbed to the zero stand-in when the image of the released object it still names was evicted from
+    /// the parked list (`tex_release_now`, `scrub_slots`), and nothing else brings it back. A remade image is released
+    /// `remade::KEEP` frames later and evicted a few after that, so every screen shown again after a while (Mario Kart
+    /// World's pause menu and dialogs: their button plates) bound the stand-in for good. `NXGFX_RELEASED_SLOT_USE=0`:
+    /// none, as before.
+    pub fn scrubbed_remake_due(&self, id: i32) -> Option<u64> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NXGFX_RELEASED_SLOT_USE").as_deref() != Ok("0")) {
+            return None;
+        }
+        let slot = self.tables.tex_at(id)?;
+        let released = self.images.lock().unwrap().released.get(&slot.0).copied();
+        scrubbed_slot_remake(Some(slot), slot.0, released).map(|_| slot.0)
+    }
+
     /// Once a frame (a present): the images `remake_released` made `remade::KEEP` frames ago or more are released again
     /// (parked, in queue order as the game's finalize); a later use takes the parked image back.
     pub fn sweep_remade(&self, frame: u64) {
@@ -3505,6 +3757,8 @@ impl Gpu {
             return;
         }
         let n = all.len();
+        // (MEM7) images made for the pool: the ones the release may let go, in arenas
+        let _pool = super::arena::PoolMake::new();
         for (id, (t, v, gone)) in all {
             textrace::ev(t.serial, || format!("taken at ID {id} for the pool (finalized {gone})"));
             self.reg_tex_now(id, &t, v, false);
@@ -3512,6 +3766,8 @@ impl Gpu {
                 self.release_after_use(t.serial);
             }
         }
+        // (MEM6) a scene's load: the pool images released for being unread come back too
+        super::poolreads::note_load(n);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             crate::vklog!(
@@ -3718,6 +3974,53 @@ impl Gpu {
             self.scrub_slots(im.tex.serial, im.tex.d.target);
             self.destroy_released(im);
         }
+    }
+
+    /// (MEM6, `poolreads::release_unread`) The image of live texture object `serial`, which no shader read through its
+    /// pool slots for a long time, goes now: its slots name the zero stand-in (as an image that goes, `scrub_slots`)
+    /// and its memory is freed once the GPU is done with it. Only an image the CPU filled from its storage (not one
+    /// the GPU wrote, an alias or an owner of aliases, a sparse one), so making it again from the same registration
+    /// gives the same texels. A bound use makes it again as for any texture (`ensure_image`); a pool read is seen in
+    /// the pool-read bitmap and `remake_unread` makes it again for the next submission. Returns its bytes, or None
+    /// (kept).
+    pub(crate) fn release_unread(&self, serial: u64) -> Option<u64> {
+        let mut imgs = self.images.lock().unwrap();
+        let ok = imgs.by_serial.get(&serial).is_some_and(|im| {
+            !im.gpu_owned
+                && im.alias_of.is_none()
+                && im.sparse.is_none()
+                && im.alloc.is_some()
+                && !im.needs_upload
+                && !im.tex.mem.is_null()
+        }) && !imgs.by_serial.values().any(|a| a.alias_of == Some(serial));
+        if !ok {
+            return None;
+        }
+        let im = imgs.by_serial.remove(&serial)?;
+        textrace::ev(serial, || "unread through the pool for long: released (MEM6)".to_string());
+        if let Some(v) = imgs.by_addr.get_mut(&(im.tex.mem as u64)) {
+            v.retain(|s| *s != serial);
+        }
+        imgs.addr_gen += 1;
+        let lo = im.tex.mem as u64;
+        imgs.span_edit(lo, lo + im.tex.l.size, serial, false);
+        drop(imgs);
+        self.tables.invalidate_images();
+        self.forget_cube_twin(serial);
+        super::viewfast::bump(serial);
+        let bytes = im.alloc.as_ref().map_or(0, |a| a.size());
+        self.scrub_slots(serial, im.tex.d.target);
+        self.destroy_released(im);
+        Some(bytes)
+    }
+
+    /// (MEM6) A pool slot whose image `release_unread` let go was read: its image is made again from the registration
+    /// (the slot named the zero stand-in for the submissions that read it before this).
+    pub(crate) fn remake_unread(&self, id: i32, t: &tex_t, v: Option<view_t>) {
+        let _making = lazy::make_lock();
+        // (MEM7) back into an arena, so it can go again
+        let _pool = super::arena::PoolMake::new();
+        self.reg_tex_now(id, t, v, false);
     }
 
     /// VRAM budget (on by default; `NXGFX_VRAM_EVICT=0` off): once a frame, the device-local heaps'
@@ -4272,6 +4575,191 @@ impl Gpu {
         n
     }
 
+    /// (MEM7, with the pool release on) The live images of the sparsest sealed pool arena (`arena`), at most
+    /// `MOVE_MAX` a submission: each made again in the open arena, its content copied at the start of this submission
+    /// (`sub.pre`, before anything of it reads the image), its pool slots pointed at the new image, the old one released
+    /// after the GPU's last use. Once an arena's last image went, its block goes back to the driver. Images shared with
+    /// another texture object (aliases and their owners) and sparse ones stay. Returns how many were moved.
+    fn compact_arenas(&self, imgs: &mut Images, sub: &mut Sub) -> usize {
+        const MOVE_MAX: usize = 48;
+        if !super::poolreads::release_on() {
+            return 0;
+        }
+        let frame = super::present::frames();
+        let Some((arena, mems)) = super::arena::sparse_blocks(frame, 2) else {
+            return 0;
+        };
+        let owners: std::collections::HashSet<u64> = imgs.by_serial.values().filter_map(|a| a.alias_of).collect();
+        let movable: Vec<u64> = imgs
+            .by_serial
+            .iter()
+            .filter(|(s, im)| {
+                im.alloc.as_ref().is_some_and(|a| mems.contains(&super::arena::mem_of(a)))
+                    && im.alias_of.is_none()
+                    && im.sparse.is_none()
+                    && !owners.contains(s)
+            })
+            .map(|(s, _)| *s)
+            .take(MOVE_MAX)
+            .collect();
+        if movable.is_empty() {
+            // what is left cannot move (or goes with frees still pending): looked at again in 10 s
+            super::arena::defer(arena, frame + 600);
+            return 0;
+        }
+        let _pool = super::arena::PoolMake::new();
+        let cb = sub.pre;
+        let mut done = std::collections::HashSet::new();
+        let mut gone = Vec::new();
+        for serial in movable {
+            let tex = imgs.by_serial[&serial].tex;
+            let Some(new) = self.create_image(&tex) else {
+                continue;
+            };
+            let im = &imgs.by_serial[&serial];
+            let same = new.format == im.format
+                && new.extent == im.extent
+                && new.levels == im.levels
+                && new.layers == im.layers
+                && new.samples == im.samples
+                && new.ty == im.ty
+                && new.usage == im.usage
+                && new.sparse.is_none()
+                && new.alloc.as_ref().is_some_and(|a| {
+                    let m = super::arena::mem_of(a);
+                    super::arena::holds(m) && !mems.contains(&m)
+                });
+            if !same {
+                self.destroy_released(new);
+                continue;
+            }
+            // its pending upload or initialization lands in the old image first; the copy carries it over
+            self.prepare_image(imgs, serial, sub);
+            let im = imgs.by_serial.get_mut(&serial).unwrap();
+            super::queue::full_barrier(self, cb);
+            let asp = aspect(&im.tf);
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: asp,
+                base_mip_level: 0,
+                level_count: im.levels,
+                base_array_layer: 0,
+                layer_count: im.layers,
+            };
+            let b = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .image(new.image)
+                .subresource_range(range)];
+            unsafe {
+                self.dev().cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b))
+            };
+            if !im.needs_init {
+                let regions: Vec<vk::ImageCopy> = (0..im.levels)
+                    .map(|lv| {
+                        let sl = vk::ImageSubresourceLayers {
+                            aspect_mask: asp,
+                            mip_level: lv,
+                            base_array_layer: 0,
+                            layer_count: if im.ty == vk::ImageType::TYPE_3D { 1 } else { im.layers },
+                        };
+                        vk::ImageCopy {
+                            src_subresource: sl,
+                            src_offset: vk::Offset3D::default(),
+                            dst_subresource: sl,
+                            dst_offset: vk::Offset3D::default(),
+                            extent: vk::Extent3D {
+                                width: (im.extent.width >> lv).max(1),
+                                height: (im.extent.height >> lv).max(1),
+                                depth: (im.extent.depth >> lv).max(1),
+                            },
+                        }
+                    })
+                    .collect();
+                unsafe {
+                    self.dev().cmd_copy_image(
+                        cb,
+                        im.image,
+                        vk::ImageLayout::GENERAL,
+                        new.image,
+                        vk::ImageLayout::GENERAL,
+                        &regions,
+                    )
+                };
+            }
+            let mut new = new;
+            let bytes = new.alloc.as_ref().map_or(0, |a| a.size());
+            let (old_image, old_creation) = im.replace_backing(new.image, new.backing_creation());
+            let old = Image {
+                tex: im.tex,
+                image: old_image,
+                creation: old_creation,
+                alloc: std::mem::replace(&mut im.alloc, new.alloc.take()),
+                format: im.format,
+                tf: im.tf,
+                ty: im.ty,
+                extent: im.extent,
+                levels: im.levels,
+                layers: im.layers,
+                samples: im.samples,
+                usage: im.usage,
+                views: std::mem::take(&mut im.views),
+                view_metadata: HashMap::new(),
+                gpu_owned: im.gpu_owned,
+                needs_init: false,
+                needs_upload: false,
+                bc7: im.bc7,
+                decoded: None,
+                sparse: None,
+                page_hash: Vec::new(),
+                rewrites: 0,
+                hashed_early: false,
+                scale: im.scale,
+                alias_of: None,
+                gpu_seq: 0,
+            };
+            textrace::ev(serial, || "moved out of a sparse pool arena (MEM7)".to_string());
+            super::arena::note_moved(bytes);
+            gone.push(old);
+            done.insert(serial);
+        }
+        if done.is_empty() {
+            return 0;
+        }
+        super::queue::full_barrier(self, cb);
+        // the pool's descriptors of the moved images (a slot showing the stand-in stays as it is)
+        for (id, serial, v) in self.tables.texture_slots() {
+            let serial = imgs.live(serial);
+            if !done.contains(&serial) || self.tables.placeholder_at(id) {
+                continue;
+            }
+            if let Some(im) = imgs.by_serial.get_mut(&serial) {
+                if let Some(view) = self.image_view(im, v.as_ref(), false) {
+                    let sview = if !im.usage.contains(vk::ImageUsageFlags::STORAGE)
+                        || self.emulated_storage(im.format)
+                        || self.emulated_storage(self.view_format(im, v.as_ref()))
+                    {
+                        None
+                    } else {
+                        self.storage_view(im, v.as_ref())
+                    };
+                    let (sview, own) = self.storage_or_stand_in(sview, im.tex.d.target, v.as_ref());
+                    self.tables.write_image(&self.d, id, view, sview, own);
+                }
+            }
+        }
+        // views looked up before name the old images (as `upgrade_storage`)
+        self.tables.invalidate_images();
+        sub.memo_views.clear();
+        for im in gone {
+            self.destroy_released(im);
+        }
+        done.len()
+    }
+
     /// An image's (or its views') destruction after the GPU is past its last use; `NXGFX_DESTROY_DELAY=<frames>`
     /// (diagnosis, lane K2) holds it that many presents longer first (MKW's mesh-draw faults: a freed image still read?).
     fn defer_image_free(&self, f: Box<dyn FnOnce(&Gpu) + Send>) {
@@ -4371,7 +4859,10 @@ impl Gpu {
                 super::sparse::destroy(im.image);
                 g.dev().destroy_image(im.image, None);
                 if let Some(a) = im.alloc {
-                    let _ = g.alloc.lock().unwrap().free(a);
+                    // (MEM7) an arena's memory goes back to its arena (dropped with its block once empty)
+                    if let Err(a) = super::arena::free(a) {
+                        let _ = g.alloc.lock().unwrap().free(a);
+                    }
                     super::lost::note_freed(g.q.completed(), g.q.last_fence(), || {
                         format!(
                             "image {:#x} of texture ser{} ({}x{})",
@@ -4787,6 +5278,8 @@ impl Gpu {
             let cb = sub.pre;
             self.upgrade_storage(&mut imgs, &pending, sub, cb);
         }
+        // (MEM7) the few images left in a sparse pool arena moved out, so its block goes back
+        self.compact_arenas(&mut imgs, sub);
         let t_all = std::time::Instant::now();
         // (web: no write watch) the textures' storage is compared with its pool's snapshot here, by use (texture storage
         // is not resolved as a buffer: `mem::web_compare`); what the CPU changed joins the dirty ranges. Lock order

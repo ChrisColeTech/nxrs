@@ -47,6 +47,10 @@ impl App {
         if !build_facts::has_build(&game) {
             return (false, w::MISSING_FILES.into());
         }
+        // psxrs's player keeps its own settings beside it (its docs/03): nothing to write
+        if game.psxrs() {
+            return (true, w::DONE.into());
+        }
         // the copy's layout was resolved when the build started
         match ini_file::write_game_settings(&game, &game.button_layout, &run.play) {
             Err(err) => (false, format!("{}{err}", w::NO_SETTINGS)),

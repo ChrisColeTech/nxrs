@@ -31,6 +31,7 @@ const KNOWN: &[&str] = &[
     "dockState",
     "window",
     "consolePanel",
+    "psxrsBuild",
 ];
 /// A key only this launcher writes: its absence says the Qt launcher wrote the file last.
 pub const OWN_KEY: &str = "consolePanel";
@@ -44,6 +45,7 @@ pub fn settings_from(o: &Map<String, Value>, lib: &mut Library) {
     lib.output_root = str_of(o, "outputRoot");
     lib.keys_path = str_of(o, "keysPath");
     lib.nxrs_build = str_of(o, "nxrsBuild");
+    lib.psxrs_build = str_of(o, "psxrsBuild");
     lib.jobs = int_of(o, "jobs", 8).clamp(1, 64);
     lib.view_mode = int_of(o, "viewMode", 0).clamp(0, 1);
     lib.cover_width = int_of(o, "coverWidth", 180).clamp(130, 240);
@@ -109,6 +111,11 @@ pub fn to_json(lib: &Library) -> Value {
         let place = json!({"x": w.x.round() as i64, "y": w.y.round() as i64, "width": w.width.round() as i64,
             "height": w.height.round() as i64, "maximized": w.maximized});
         o.insert("window".into(), place);
+    }
+    // this launcher's own key, written only when a psxrs-build was chosen (a library that never
+    // chose one is written as before)
+    if !lib.psxrs_build.is_empty() {
+        o.insert("psxrsBuild".into(), json!(lib.psxrs_build));
     }
     Value::Object(o)
 }

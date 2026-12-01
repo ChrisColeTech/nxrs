@@ -12,6 +12,9 @@ pub fn apply(app: &mut App, o: &Options) -> Result<(), i32> {
     if let Some(path) = &o.nxrs_build {
         app.set_nxrs_build(path);
     }
+    if let Some(path) = &o.psxrs_build {
+        app.set_psxrs_build(path);
+    }
     if let Some(title) = &o.select_title {
         app.select_title(title);
     }

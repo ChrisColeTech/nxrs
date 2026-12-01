@@ -35,6 +35,9 @@ fn u64_be(bytes: &[u8], i: usize) -> Option<u64> {
 /// engine decrypts with its built-in keys and judges by the ExHeader hash (docs/37), so the
 /// launcher checks the container's shape only and lets the engine refuse a dump it cannot open.
 pub fn valid_source(source: &str) -> Result<(), String> {
+    if super::psxrs_source::is_psxrs(source) {
+        return Ok(());
+    }
     if is_dir(source) {
         if ["main", "exefs/main", "ExeFS/main"]
             .iter()
@@ -146,7 +149,7 @@ pub fn game_from_source(source: &str, output_root: &str) -> Game {
         id: uuid::Uuid::new_v4().to_string(),
         source: absolute(source),
         build_dir: build_dir_for(&absolute(source), output_root, &output_name),
-        engine: e::ENGINE_NXRS.into(),
+        engine: super::psxrs_source::engine_for(source).into(),
         title,
         output_name,
         ..Game::default()

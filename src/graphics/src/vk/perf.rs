@@ -521,7 +521,7 @@ pub fn frame(frame: u64) {
     if interval > slow_ms() * 1_000_000 && st.slow_lines < 20_000 {
         st.slow_lines += 1;
         crate::vklog!(
-            "slow frame {frame}: {:.0} ms: replay {:.1} ms ({}), GPU {:.1} ms ({} submissions), pipelines {:.1} ms ({} made), texture uploads {:.1} ms, {} draws",
+            "slow frame {frame}: {:.0} ms: replay {:.1} ms ({}), GPU {:.1} ms ({} submissions), pipelines {:.1} ms ({} made), texture uploads {:.1} ms, {} draws; the replay thread busy {:.1} ms, idle {:.1} ms (idle: the frame waited for the game, not for the replay); the game waited {:.1} ms for the frame's fence and {:.1} ms for room in the replay queue",
             interval as f64 / 1e6,
             d(C::ReplayNs, &st.slow) as f64 / 1e6,
             breakdown(&cur, &st.slow, 1.0),
@@ -530,7 +530,11 @@ pub fn frame(frame: u64) {
             d(C::PipeNs, &st.slow) as f64 / 1e6,
             d(C::PipesGfx, &st.slow) + d(C::PipesCompute, &st.slow),
             d(C::TexUploadNs, &st.slow) as f64 / 1e6,
-            d(C::Draws, &st.slow)
+            d(C::Draws, &st.slow),
+            d(C::AqBusyNs, &st.slow) as f64 / 1e6,
+            d(C::AqIdleNs, &st.slow) as f64 / 1e6,
+            d(C::WaitSyncNs, &st.slow) as f64 / 1e6,
+            (d(C::WaitRoomNs, &st.slow) + d(C::WaitRoomPresentNs, &st.slow)) as f64 / 1e6
         );
     }
     st.slow = cur;
@@ -650,6 +654,10 @@ pub fn frame(frame: u64) {
         super::census::start();
         if let Some(g) = super::Gpu::try_get() {
             crate::vklog!("{}", g.image_census());
+            // (MEM5, NXGFX_POOL_READS=1) the texture-pool IDs the shaders read
+            if let Some(l) = super::poolreads::line(g) {
+                crate::vklog!("{l}");
+            }
         }
         st.rsz_frame = frame;
     }

@@ -34,7 +34,16 @@ pub fn engine(ui: &mut Ui, app: &mut App, s: &mut SettingsDraft) {
             w::NXRS_PLACEHOLDER,
         );
     });
-    row(ui, "Status", "", |ui| readout(ui, &app.health_text()));
+    let psxrs: (&str, &[&str]) = (
+        e::PSXRS_BUILD_NAME,
+        if cfg!(windows) { &["exe"] } else { &["*"] },
+    );
+    row(ui, w::PSXRS_ROW, w::PSXRS_TIP, |ui| {
+        let browse = Browse::File(Some(psxrs));
+        let (pick, hint) = (w::PSXRS_PICK, w::PSXRS_PLACEHOLDER);
+        field::path(ui, &mut s.psxrs_build, w::PSXRS_ROW, pick, browse, hint);
+    });
+    row(ui, "Status", "", |ui| readout(ui, &app.engines_text()));
     rule(ui);
     group(ui, Icon::Engine, w::CHECKS_ROW, CHECKS_TIP);
     readout(ui, &app.doctor_text);

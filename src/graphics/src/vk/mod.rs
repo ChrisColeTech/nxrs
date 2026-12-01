@@ -13,8 +13,10 @@
 //! | `queue` | submissions, the timeline, completion and its CPU-visible effects, queue parking, presents |
 //! | `present` | the host window's swap chain and the pacing log |
 
+pub mod arena;
 pub mod capture;
 pub mod census;
+pub mod clampwin;
 pub mod counters;
 pub mod defer;
 pub mod device;
@@ -36,6 +38,7 @@ pub mod occl;
 pub mod pcache;
 pub mod perf;
 pub mod pipe;
+pub mod poolreads;
 pub mod present;
 pub mod queue;
 pub mod rt;

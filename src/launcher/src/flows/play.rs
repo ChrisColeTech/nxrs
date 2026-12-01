@@ -50,17 +50,22 @@ impl App {
         let Some(game) = self.selected_game().cloned() else {
             return;
         };
-        if let Err(err) =
+        // a psxrs player keeps its own settings (psxrs docs/03); an nxrs game's are written now
+        let settings = if game.psxrs() {
+            Ok(())
+        } else {
             ini_file::write_game_settings(&game, &self.lib.button_layout, &self.lib.play())
-        {
+        };
+        if let Err(err) = settings {
             self.message(c::PLAY, w::NO_SETTINGS, &err, true);
             return;
         }
-        match platform::launch_detached(
-            &game.executable(),
-            &game.build_dir,
-            &self.tools.environment(),
-        ) {
+        let env = if game.psxrs() {
+            Vec::new()
+        } else {
+            self.tools.environment()
+        };
+        match platform::launch_detached(&game.executable(), &game.build_dir, &env) {
             Err(err) => self.message(c::PLAY, w::NOT_LAUNCHED, &err, true),
             Ok(pid) => {
                 self.running.insert(game.id.clone(), pid);

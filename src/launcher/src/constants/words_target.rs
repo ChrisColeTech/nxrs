@@ -25,3 +25,6 @@ pub const UP_TO_DATE: &str = "The native build is up to date.";
 pub const OTHER_BUILD: &str = "Another build is running.";
 pub const NO_SOURCE: &str = "The source package is missing.";
 pub const PREVIEW: &str = "Not in the preview.";
+/// A psxrs entry (LAUNCH-ENGINES): psxrs-build makes Windows programs only.
+pub const NO_WEB_PSXRS: &str =
+    "No web version: psxrs-build builds this game as a Windows program only, for now.";

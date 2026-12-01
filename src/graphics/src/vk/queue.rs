@@ -93,6 +93,8 @@ pub struct Sub {
     qshare: Option<std::sync::Arc<[std::sync::atomic::AtomicU32; 2]>>,
     /// children whose segment was translated again (`exec::run_segmented`): never submitted, retired with this one
     pub dropped: Vec<Sub>,
+    /// indirect draw records this recording already holds to the device's limits (`clampwin`)
+    pub clamp: super::clampwin::ClampWindows,
 }
 
 pub(crate) const DB_CHUNK: u64 = 4 << 20;
@@ -1035,6 +1037,7 @@ fn make_sub(
             lane,
             qshare: None,
             dropped: Vec::new(),
+            clamp: Default::default(),
         }
     };
     static SUB_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3271,6 +3274,8 @@ fn present_now(
     let frame = present_frame(t, crop, origin_ll, true);
     // images made again for slots naming released textures, released once they had their frames (MKW-RENDER)
     g.sweep_remade(frame);
+    // (MEM6) released pool images a shader read since: made again for the next submission
+    super::poolreads::frame(g);
     let mut st = g.q.sub.lock().unwrap();
     take_recycled(g, &mut st);
     present_locked(g, &mut st, qserial, origin_ll, t, crop, frame, due, due.is_some())

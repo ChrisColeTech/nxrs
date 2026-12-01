@@ -20,11 +20,15 @@ impl App {
             }
             // and its engine field shows the engine found, when none was chosen
             let found = crate::model::path_text::native(&self.tools.nxrs_build);
+            let psxrs = crate::model::path_text::native(&self.tools.psxrs.path);
             for s in &mut self.surfaces {
-                if let super::surface::Surface::Settings(d) = s
-                    && d.nxrs_build.trim().is_empty()
-                {
-                    d.nxrs_build = found.clone();
+                if let super::surface::Surface::Settings(d) = s {
+                    if d.nxrs_build.trim().is_empty() {
+                        d.nxrs_build = found.clone();
+                    }
+                    if d.psxrs_build.trim().is_empty() {
+                        d.psxrs_build = psxrs.clone();
+                    }
                 }
             }
         }

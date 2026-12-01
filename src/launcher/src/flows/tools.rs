@@ -2,35 +2,45 @@
 //! `--nxrs-build` (`refreshTools`, `toolProblem`, `setEngine`, `setNxrsBuild`).
 
 use super::App;
-use crate::constants::{engine as e, words_build as w};
+use crate::constants::{engine as e, timing, words_build as w};
 use crate::model::path_text::absolute;
 use crate::services::run;
 use crate::services::toolchain::Toolchain;
 use std::sync::mpsc::channel;
+use std::time::Duration;
 
 impl App {
-    /// Finds nxrs-build and reads its contract on a worker thread (it may start nxrs-build).
+    /// Finds nxrs-build (never starting it) and psxrs-build (asking its doctor) on a worker thread.
     pub fn refresh_tools(&mut self) {
         let (tx, rx) = channel();
-        let (chosen, keys, notify) = (
+        let (chosen, psxrs, keys, notify) = (
             self.lib.nxrs_build.clone(),
+            self.lib.psxrs_build.clone(),
             self.lib.keys_path.clone(),
             self.notify.clone(),
         );
         std::thread::spawn(move || {
-            let _ = tx.send(Toolchain::find(&chosen, &keys));
+            let _ = tx.send(Self::find_tools(&chosen, &psxrs, &keys));
             notify();
         });
         self.tools_rx = Some(rx);
     }
     /// The same, waited for (command-line verbs).
     pub fn refresh_tools_now(&mut self) {
+        let l = &self.lib;
         (self.tools, self.tools_checked, self.tools_rx) = (
-            Toolchain::find(&self.lib.nxrs_build, &self.lib.keys_path),
+            Self::find_tools(&l.nxrs_build, &l.psxrs_build, &l.keys_path),
             true,
             None,
         );
         self.refresh_facts();
+    }
+    fn find_tools(nxrs: &str, psxrs: &str, keys: &str) -> Toolchain {
+        let limit = Duration::from_millis(timing::PSXRS_CHECK_MS);
+        Toolchain {
+            psxrs: crate::services::psxrs::check(psxrs, limit),
+            ..Toolchain::find(nxrs, keys)
+        }
     }
 
     /// What keeps nxrs from building; empty when nothing does (or while it is being checked).
@@ -57,6 +67,18 @@ impl App {
     pub fn health_text(&self) -> String {
         if self.tools_checked {
             self.tools.health_text()
+        } else {
+            w::BADGE_CHECKING.into()
+        }
+    }
+    /// Settings > Engine > Status: nxrs-build and the keys, then psxrs-build's line.
+    pub fn engines_text(&self) -> String {
+        if self.tools_checked {
+            format!(
+                "{}\npsxrs: {}",
+                self.tools.health_text(),
+                self.tools.psxrs.status()
+            )
         } else {
             w::BADGE_CHECKING.into()
         }
@@ -88,6 +110,15 @@ impl App {
     /// `--nxrs-build`: saved; empty = the bundled one.
     pub fn set_nxrs_build(&mut self, path: &str) {
         self.lib.nxrs_build = if path.is_empty() {
+            String::new()
+        } else {
+            absolute(path)
+        };
+        self.save();
+    }
+    /// `--psxrs-build`: saved; empty = found (`PSXRS_BUILD`, or psxrs-engine beside the launcher).
+    pub fn set_psxrs_build(&mut self, path: &str) {
+        self.lib.psxrs_build = if path.is_empty() {
             String::new()
         } else {
             absolute(path)
