@@ -259,6 +259,22 @@ regression, then the report; M9 as far as it is known. One hour from 21:58. `mkw
 part of the verification (their `final-*` runs above stay as they are, under the other build). The queued second
 runs of those two were stopped; `final2-mkw` and `final2-mkw-menus` are the regression runs.
 
+### The verification set of the cut scope (final build `d768875`)
+
+| scenario | run | FPS (mean / 5 % low) | before | sheets |
+|---|---|---|---|---|
+| `mkw-battle` | `-212414-final-mkw-battle` (machine not yet saturated) | **57.4 / 48.2** over [167, 267]; no frame over 0.5 s after the arena starts; 0 frames with over 60 ms of pipeline work | `base-battle` 41.7 / 23.9 (this wave's baseline); MKW-CHECK 18.5 with 2-15 s frames | all 9 read: right |
+| `mkw-roam` | `-212034-final-mkw-roam` (not yet saturated) | 39.4 / 30.4 over [117, 207]; longest frame 306 ms; 223 passes a frame | `reg-mkw-roam` (`5ed5090`) 43.8 / 26.8, 770 passes; MKW-CHECK 41.9-52.5. Another place every run: not comparable as FPS. The held scenario at one seed: `base-roam-hold` 49.9 / 33.0 -> `cw3-roam-hold` **59.5 / 58.0** | all 8 read: right |
+| `mkw` | `-220228-final2-mkw` (44 compiler processes, CPU 93 %) | **OFF-ROUTE, FPS invalid** (49.9 / 39.0): the title came early, the menu presses chose another character and one landed on the pause menu at the `race` shot; `grid` and `race_later` on route. `-213654-final-mkw` (CPU 99 %): 3/3 on route, 44.9 / 0.0 | `hx-mkw-ahead` 58.8 / 53.0, `reg-mkw` 54.4 / 47.0 | both read: character and kart grids, cup and class screens, intro, start grid, race with HUD: right |
+| `mkw-menus` | `-220814-final2-mkw-menus` (same load) | 38.0 / 20.0; no frame over a second | off its route as in every run of it (the Knockout Tour never starts) | all 3 read: menus, plates, pause, character and kart grids right; the three icon screens show a near-black page with one small icon (04, 05, 20), as in `reg-mkw-menus` |
+
+Neither regression run could be made on an unsaturated machine inside the hour: Grand Prix's frame rate after this
+wave is **not measured** (`reg-mkw` 54.4 / 47.0 was before the clamp windows and the save gate).
+
+**Slip:** two copies of the game ran together from 22:04:33 to about 22:05 (a chain reported as failed at 21:59 had
+in fact started `final2-mkw` at 22:02:28; the chain started in its place launched a second `mkw`, folder
+`-220433-final2-mkw`, killed when I stopped that chain). The crash list still names 2 pipelines, as before.
+
 ## Handover (written 21:50, context large)
 
 State: branch `MKW-2`, last commit `894c911` plus uncommitted: `pcache.rs` (save interval 20 -> 60 times),
