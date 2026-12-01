@@ -906,6 +906,10 @@ fn doctor() -> i32 {
         Ok(e) => check(true, format!("engine library: {}", e.lib.display())),
         Err(e) => check(false, format!("engine library: {e}")),
     }
+    match cc::find_engine3ds(gnu) {
+        Ok(e) => check(true, format!("3DS engine library: {}", e.lib.display())),
+        Err(e) => check(false, format!("3DS engine library: {e}")),
+    }
     if cfg!(target_os = "linux") {
         linux_checks(&mut check);
     } else {

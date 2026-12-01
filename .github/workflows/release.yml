@@ -84,7 +84,7 @@ jobs:
           $out = & dist\nxrs\nxrs-engine\nxrs-build.exe doctor
           $out
           $dist = (Resolve-Path dist\nxrs).Path
-          foreach ($what in 'compiler', 'runtime library', 'engine library') {
+          foreach ($what in 'compiler', 'runtime library', 'engine library', '3DS engine library') {
             $line = $out | Where-Object { $_ -match "^(ok  |FAIL) $what" }
             if (-not $line -or $line -notmatch '^ok' -or $line -notlike "*$dist*") { throw "doctor: $what is not the release's own: $line" }
           }
@@ -124,7 +124,7 @@ jobs:
       - name: Engine release build
         run: |
           export NXGFX_GLSLANG=$(command -v glslangValidator)
-          cargo build --release --locked --jobs 4 -p nxrs-cli -p front -p runtime
+          cargo build --release --locked --jobs 4 -p nxrs-cli -p front -p front3ds -p runtime
       - name: Launcher release build
         # its own workspace: its .cargo/config.toml (the root target/) only applies from inside src/launcher
         run: cargo build --release --locked --jobs 4 --manifest-path src/launcher/Cargo.toml --target-dir target
