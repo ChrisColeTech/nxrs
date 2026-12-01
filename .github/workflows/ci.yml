@@ -153,7 +153,7 @@ jobs:
         if: env.ON_MAIN == 'true'
         run: |
           export NXGFX_GLSLANG=$HOME/glslang/glslangValidator
-          cargo build --release --locked --jobs 4 -p nxrs-cli -p front -p runtime
+          cargo build --release --locked --jobs 4 -p nxrs-cli -p front -p front3ds -p runtime
       - uses: actions/setup-dotnet@v4
         if: env.ON_MAIN == 'true'
         with:
@@ -245,7 +245,7 @@ jobs:
         if: env.ON_MAIN == 'true'
         run: |
           export NXGFX_GLSLANG=$HOME/glslang/glslangValidator
-          cargo build --release --locked --jobs 4 -p nxrs-cli -p front -p runtime
+          cargo build --release --locked --jobs 4 -p nxrs-cli -p front -p front3ds -p runtime
       - uses: actions/setup-dotnet@v4
         if: env.ON_MAIN == 'true'
         with:
@@ -344,9 +344,9 @@ jobs:
           CC_x86_64_pc_windows_gnullvm: x86_64-w64-mingw32-clang
         run: |
           $env:PATH = "C:\llvm-mingw\bin;$env:PATH"
-          cargo build --locked --release --jobs 4 --target x86_64-pc-windows-gnullvm -p front -p runtime
+          cargo build --locked --release --jobs 4 --target x86_64-pc-windows-gnullvm -p front -p front3ds -p runtime
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Get-Item target\x86_64-pc-windows-gnullvm\release\libnxfront.a, target\x86_64-pc-windows-gnullvm\release\libnxrt.a
+          Get-Item target\x86_64-pc-windows-gnullvm\release\libnxfront.a, target\x86_64-pc-windows-gnullvm\release\libnxfront3ds.a, target\x86_64-pc-windows-gnullvm\release\libnxrt.a
 
   oracle:
     name: dynarmic oracle (T-lane, on request)

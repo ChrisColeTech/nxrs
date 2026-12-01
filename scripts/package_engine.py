@@ -10,6 +10,7 @@ nxrs-engine/
   engine.json                   {"contract", "engine": "nxrs", "version", "platform"} (+ "requires" on Linux)
   libnxfront.a, libnxrt.a       Linux: the engine and the runtime a game's <name>_code.so links (x86-64 or arm64)
   nxfront.lib, nxrt.lib         Windows: the MSVC engine; gnu/ the gnullvm one (llvm-mingw ships beside, by the launcher)
+  libnxfront3ds.a, nxfront3ds.lib   beside each of those: the engine a 3DS game's code links
   tools/dmsh_xlate(.exe)        the shader translator nxrs-build runs during a build
   tools/spirv-val(.exe)         the SPIR-V validator it runs over the translated shaders
   LICENSES/                     the engine's third-party licenses
@@ -77,14 +78,14 @@ def main():
     eng = stage / 'nxrs-engine'
     put(target / f'nxrs-build{exe}', eng / f'nxrs-build{exe}', True)
     if platform == 'linux':
-        for name in ('libnxfront.a', 'libnxrt.a'):
+        for name in ('libnxfront.a', 'libnxfront3ds.a', 'libnxrt.a'):
             put(target / name, eng / name)
     else:
-        for name in ('nxfront.lib', 'nxrt.lib'):
+        for name in ('nxfront.lib', 'nxfront3ds.lib', 'nxrt.lib'):
             put(target / name, eng / name)
         gnu = arg('--gnu')
         if gnu:
-            for name in ('libnxfront.a', 'libnxrt.a'):
+            for name in ('libnxfront.a', 'libnxfront3ds.a', 'libnxrt.a'):
                 put(Path(gnu) / name, eng / 'gnu' / name)
             # the windows crate's import library the gnullvm engine links (windows_x86_64_gnullvm's lib/)
             put(arg('--windows-lib', ROOT / 'build/tools/gnu-libs/libwindows.0.52.0.a'), eng / 'gnu/libwindows.0.52.0.a')

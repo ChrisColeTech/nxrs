@@ -7,8 +7,9 @@
   launcher (src/launcher, its own workspace, building into the same target/), and assembles dist/nxrs as
   a release is laid out:
     nxrs.exe                 the launcher (vcruntime140*.dll, msvcp140.dll beside it, nxrs-build and spirv-val)
-    nxrs-engine/             nxrs-build.exe, engine.json (its contract), nxfront.lib + nxrt.lib, tools/
-                             (dmsh_xlate, spirv-val), gnu/ (libnxfront.a, libnxrt.a, libwindows.0.52.0.a)
+    nxrs-engine/             nxrs-build.exe, engine.json (its contract), nxfront.lib + nxrt.lib, nxfront3ds.lib
+                             (what 3DS games link), tools/ (dmsh_xlate, spirv-val), gnu/ (libnxfront.a,
+                             libnxfront3ds.a, libnxrt.a, libwindows.0.52.0.a)
     toolchain/llvm-mingw/    the compiler and linker games are built with on a machine without Visual
                              Studio (x86_64 only: the other targets, lldb, clangd and Python are left out)
   So the release builds games with nothing else installed. -LlvmMingw names the llvm-mingw folder
@@ -65,7 +66,7 @@ Push-Location $root
 try {
     $env:CARGO_INCREMENTAL = '0'   # release never uses it; a user config must not turn it on
     Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue   # never a lane folder
-    cargo build --release --locked --jobs $Jobs --target-dir $target -p nxrs-cli -p front -p runtime
+    cargo build --release --locked --jobs $Jobs --target-dir $target -p nxrs-cli -p front -p front3ds -p runtime
     if ($LASTEXITCODE -ne 0) { throw "engine build failed ($LASTEXITCODE)" }
     cargo build --release --locked --jobs $Jobs --manifest-path src\launcher\Cargo.toml --target-dir $target
     if ($LASTEXITCODE -ne 0) { throw "launcher build failed ($LASTEXITCODE)" }
@@ -83,7 +84,7 @@ try {
             # no line tables: ld.lld would keep them as DWARF in every game DLL (lld-link drops the MSVC engine's, no
             # PDB is written), so the libraries and each game would be twice the size for nothing
             $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
-            cargo build --release --locked --jobs $Jobs --target-dir $target --target x86_64-pc-windows-gnullvm -p front -p runtime
+            cargo build --release --locked --jobs $Jobs --target-dir $target --target x86_64-pc-windows-gnullvm -p front -p front3ds -p runtime
             if ($LASTEXITCODE -ne 0) { throw "gnullvm engine build failed ($LASTEXITCODE)" }
         } finally {
             $env:PATH = $path
@@ -102,7 +103,7 @@ $dist = $stage  # Existing production stays intact until all staging checks have
 $engine = Join-Path $dist 'nxrs-engine'
 New-Item -ItemType Directory -Force (Join-Path $engine 'tools') | Out-Null
 Copy-Item (Join-Path $release 'nxrs.exe') $dist
-foreach ($file in 'nxrs-build.exe', 'nxfront.lib', 'nxrt.lib') { Copy-Item (Join-Path $release $file) $engine }
+foreach ($file in 'nxrs-build.exe', 'nxfront.lib', 'nxfront3ds.lib', 'nxrt.lib') { Copy-Item (Join-Path $release $file) $engine }
 Copy-Item $xlate (Join-Path $engine 'tools')
 Copy-Item $spirv (Join-Path $engine 'tools')
 
@@ -121,7 +122,7 @@ foreach ($dir in $dist, $engine, (Join-Path $engine 'tools')) {
 $gnu = Join-Path $target 'x86_64-pc-windows-gnullvm\release'
 if (-not $SkipGnu) {
     New-Item -ItemType Directory -Force (Join-Path $engine 'gnu') | Out-Null
-    foreach ($lib in 'libnxfront.a', 'libnxrt.a') { Copy-Item (Join-Path $gnu $lib) (Join-Path $engine 'gnu') }
+    foreach ($lib in 'libnxfront.a', 'libnxfront3ds.a', 'libnxrt.a') { Copy-Item (Join-Path $gnu $lib) (Join-Path $engine 'gnu') }
     # the windows crate's import library the gnullvm engine links: windows_x86_64_gnullvm's lib/ (Cargo.lock: 0.52.6)
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
     $winlib = Get-ChildItem (Join-Path $cargoHome 'registry\src\*\windows_x86_64_gnullvm-0.52.6\lib\libwindows.0.52.0.a') -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -148,8 +149,8 @@ $info | ConvertTo-Json | Set-Content (Join-Path $engine 'engine.json') -Encoding
 
 # Check copied bytes against this build's target artifacts before any production rename.
 $hashes = [ordered]@{}
-$files = @('nxrs.exe', 'nxrs-build.exe', 'nxfront.lib', 'nxrt.lib')
-if (-not $SkipGnu) { $files += 'gnu\libnxfront.a', 'gnu\libnxrt.a' }
+$files = @('nxrs.exe', 'nxrs-build.exe', 'nxfront.lib', 'nxfront3ds.lib', 'nxrt.lib')
+if (-not $SkipGnu) { $files += 'gnu\libnxfront.a', 'gnu\libnxfront3ds.a', 'gnu\libnxrt.a' }
 foreach ($file in $files) {
     $built = if ($file -like 'gnu\*') { Join-Path $gnu (Split-Path $file -Leaf) } else { Join-Path $release $file }
     $packaged = if ($file -eq 'nxrs.exe') { Join-Path $dist $file } else { Join-Path $engine $file }
