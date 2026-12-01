@@ -42,6 +42,22 @@ pub fn build(game: &Game, keys: &str, keys_exist: bool, jobs: i64) -> Vec<String
     args
 }
 
+/// `relink --outdir <dir> -o <name> --machine`: the built game linked again with the current
+/// engine from its kept objects (no source, keys or workers: nothing is opened or compiled).
+pub fn relink(game: &Game) -> Vec<String> {
+    let dir = native(&game.build_dir);
+    [
+        "relink",
+        "--outdir",
+        &dir,
+        "-o",
+        &game.output_name,
+        "--machine",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 /// The same build for the web (docs/35 W5): `--outdir <web folder> … --target web`.
 pub fn build_web(game: &Game, keys: &str, keys_exist: bool, jobs: i64) -> Vec<String> {
     let mut web = game.clone();

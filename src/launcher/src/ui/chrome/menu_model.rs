@@ -13,6 +13,8 @@ pub enum Item {
         shortcut: &'static str,
         enabled: bool,
         checked: Option<bool>,
+        /// why it is disabled, when that needs saying (its tooltip)
+        why: String,
         action: Action,
     },
 }
@@ -23,6 +25,7 @@ fn cmd(label: impl Into<String>, shortcut: &'static str, enabled: bool, action: 
         shortcut,
         enabled,
         checked: None,
+        why: String::new(),
         action,
     }
 }
@@ -32,8 +35,25 @@ fn check(label: &str, checked: bool, action: Action) -> Item {
         shortcut: "",
         enabled: true,
         checked: Some(checked),
+        why: String::new(),
         action,
     }
+}
+
+/// Relink host, for an nxrs game with a native build: beside Build; disabled with its reason.
+fn relink(app: &App) -> Vec<Item> {
+    let Some(id) = app.selected_id().filter(|id| app.offers_relink(id)) else {
+        return Vec::new();
+    };
+    let why = app.why_not_relink(&id).unwrap_or_default();
+    vec![Item::Command {
+        label: m::RELINK.into(),
+        shortcut: "",
+        enabled: why.is_empty(),
+        checked: None,
+        why,
+        action: Action::Relink,
+    }]
 }
 
 pub fn filter_label(app: &App) -> String {
@@ -104,9 +124,12 @@ pub fn menu(app: &App, name: &str) -> Vec<Item> {
 /// The game context menu of the gallery and the list.
 pub fn context(app: &App) -> Vec<Item> {
     let e = enabled(app);
-    vec![
+    let mut items = vec![
         cmd(m::PLAY, "", e.play, Action::Play),
         cmd(app.build_label(), m::KEY_BUILD, e.build, Action::Build),
+    ];
+    items.extend(relink(app));
+    items.extend([
         cmd(
             m::PROPERTIES,
             m::KEY_PROPERTIES,
@@ -119,7 +142,8 @@ pub fn context(app: &App) -> Vec<Item> {
         cmd(m::GAME_LOG, "", e.log, Action::ViewGameLog),
         Item::Separator,
         cmd(m::REMOVE, "", e.remove, Action::RemoveGame),
-    ]
+    ]);
+    items
 }
 
 /// The Add game button's drop-down.

@@ -14,6 +14,8 @@ pub struct BuildRun {
     pub holds_dlc: bool,
     /// a web build (`--target web`, into the game's web folder): the native build is not touched
     pub web: bool,
+    /// Relink host (`relink`): the code linked again; the library entry is not touched
+    pub relink: bool,
 }
 
 pub struct ProbeRun {

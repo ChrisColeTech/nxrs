@@ -98,6 +98,8 @@ pub fn run(app: &mut App, o: &Options) -> i32 {
         app.start_build();
     } else if o.build_web {
         app.start_web_build();
+    } else if o.relink {
+        app.start_relink();
     } else if source_changed {
         return 0;
     }

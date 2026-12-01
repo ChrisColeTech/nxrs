@@ -12,6 +12,7 @@ pub const STOP: &str = "Stop";
 pub const CANCEL_BUILD: &str = "Cancel build";
 pub const BUILD: &str = "Build";
 pub const REBUILD: &str = "Rebuild";
+pub const RELINK: &str = "Relink host";
 pub const PROPERTIES: &str = "Properties";
 pub const INSTALL_DLC: &str = "Install DLC…";
 pub const INSTALL_UPDATES: &str = "Install Updates…";

@@ -53,6 +53,7 @@ pub fn items(ui: &mut Ui, items: &[Item], p: &Palette) -> Option<Action> {
             shortcut,
             enabled,
             checked,
+            why,
             action,
         } = item
         else {
@@ -73,6 +74,12 @@ pub fn items(ui: &mut Ui, items: &[Item], p: &Palette) -> Option<Action> {
         };
         let (rect, resp) = ui.allocate_exact_size(vec2(width, 31.0), sense);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, *enabled, label));
+        // a disabled entry says why when it has a reason of its own
+        let resp = if !*enabled && !why.is_empty() {
+            resp.on_hover_text(why.as_str())
+        } else {
+            resp
+        };
         let painter = ui.painter();
         if *enabled && resp.hovered() {
             painter.rect_filled(rect, CornerRadius::same(4), p.selected);

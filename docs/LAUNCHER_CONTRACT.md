@@ -58,6 +58,7 @@ Lines end in CRLF (Python's text mode); the launcher trims them. Exit codes: 0 d
 <outdir>\mods\                   the player's mods
 <outdir>\<name>.ini              written when missing; the launcher then writes the game's settings into it
 <outdir>\<name>_build[_v<N>|_base]\gen, obj   generated C and objects, kept for rebuilds
+<outdir>\<name>_build[_v<N>|_base]\nxrs.link.json   what the last full build linked (`relink`, v2 below)
 ```
 
 `<outdir>` defaults to `<the input's folder>\nxrs\<name>` (the launcher always passes it: the same folder, or
@@ -139,6 +140,7 @@ The program is nxrs-build itself; working directory: its folder; stdout and stde
 | What | Arguments (`nxrsBuildArguments`, `nxrsUpdateInfoArguments`, `nxrsDlcSyncArguments`) |
 |---|---|
 | Build | `build <source> --outdir <buildDir> -o <outputName> --jobs <n> --machine [--no-update \| --update <pkg>] [--keys <prod.keys>]` |
+| Relink host | `relink --outdir <buildDir> -o <outputName> --machine` (`model::args::relink`; added 2026-11-30, RELINK); below |
 
 **3DS inputs** (3DS-W1, decrypt CIA-W3): `<source>` also accepts a 3DS dump — `.3ds` (NCSD at 0x100),
 `.cia` (0x2020 at 0; the game's executable is content index 0), `.cxi`/`.app` (NCCH at 0) — decrypted
@@ -176,6 +178,20 @@ exit codes 0 / 1 / 2, the output layout and the data folder), plus, with `--mach
   shows `shaders` and `data` too if they come). Machine lines are not shown in the build console; the log file keeps
   them.
 - One final `@result\tok\t<exe>` or `@result\terror\t<reason>`; the exit code still decides.
+
+### Relink host (`relink`, RELINK, owner 2026-11-30)
+
+After a change to the host (runtime, os, graphics, front end and its window) a built game needs only its link:
+`nxrs-build relink --outdir <buildDir> -o <outputName> [--machine] [--cc <clang>] [-q]` links
+`<outputName>_code.dll` again from the objects the last full build kept, with the `nxfront.lib` / `nxrt.lib` beside
+nxrs-build, and refreshes the loader. No source package, translation or compile; the data folder, INI and saves
+are not touched. A full build writes `<outputName>_build[_v<N>|_base]\nxrs.link.json` once it linked (objects in
+link order, target, engine library, the key of the generated code's headers); `relink` links the newest one. It
+refuses (exit 1, `Cannot relink <name>: …`, also as `@result\terror`) a build without the record (made before
+2026-11-30, or unfinished), a missing object, another target, changed generated-code headers, and 3DS and 32-bit
+builds; each needs a full build. Its lines are a build's (`Linking …`, `@progress\tlink`, `@result`). Launcher:
+**Relink host** in the game's context menu after Build (disabled with its reason as tooltip), run as the build
+job with its log, the library entry unchanged; headless `nxrs.exe --select-title <title> --relink`.
 
 ### Engine and the build folder
 

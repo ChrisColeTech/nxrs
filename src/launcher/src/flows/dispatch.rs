@@ -17,6 +17,7 @@ impl App {
             Action::Play => self.ask_target(false),
             Action::Stop => self.stop(),
             Action::Build => self.ask_target(true),
+            Action::Relink => self.start_relink(),
             Action::PlayNative => self.play(),
             Action::BuildNative => self.start_build(),
             Action::BuildWeb => self.start_web_build(),
