@@ -166,4 +166,5 @@ items, for example COMMIT-RW, and lost track of what the owner had actually repo
 - The lead returns a brief, report or merge that breaks §§3-5, and records the return in the ledger row.
 - Repeated slips of one rule end that agent's reuse.
 - The lead's own breaches (a misattributed instruction, an unmerged accepted wave, a question a source answered) are
-  logged in the ledger when the owner points them out, and the rule that was missed is added here.
+  logged in the lead's memory when the owner points them out, never in the ledger or a plan (owner, 2026-12-01: keep
+  them clean), and the rule that was missed is added here.
