@@ -32,10 +32,12 @@ or window it only needs a quick rebuild".
 - **A relink changes nothing in the library entry** (no `builtSource`, `lastBuilt`, INI): it is not a build of the
   game, and a cancelled relink leaves a whole build (the link writes `.part` files and renames).
 
+- **3DS and 32-bit builds (2026-12-01).** They write the same record at their link. Its `engine` names the host
+  (`nxfront3ds`, `nxfront32`), which decides the library, the objects' folder and the headers the ABI key covers:
+  `recomp.h` for 3DS, `recomp.h` and `switch32.h` for 32-bit. A 32-bit title's module libraries hold no engine, so
+  only its entry file is linked again.
+
 ## Left
 
-- 3DS builds (`nxfront3ds.lib`) and 32-bit (AArch32) builds: refused by name. Both link few objects with the
-  engine (`units3ds` / the `_entry` unit), so a record at their link sites would cover them; not done here because
-  neither could be verified in the time.
 - Linux builds: refused (`relink is built for Windows builds so far`); `link_so` would take the same record.
 - Web builds have no relink (the web link is the whole module; `refresh_web_lib` already keeps its library current).

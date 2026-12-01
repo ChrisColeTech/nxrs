@@ -14,6 +14,7 @@
 
 use crate::cc::{self, Clang, Unit};
 use crate::out::Out;
+use crate::relink::{Host, LinkRecord};
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1280,6 +1281,7 @@ fn build_a32(
             out.say(&format!("  {}: C unchanged since the last build", m.name));
         } else {
             let _ = std::fs::remove_file(&stamp);
+            crate::relink::forget(&build_dir);
             let t_gen = Instant::now();
             let program = translator3ds::switch32::program(nso, m.base as u32).map_err(|e| anyhow!("{}: {e}", m.name))?;
             let analysis = translator3ds::discover::analyze_for(&program, translator3ds::Target::Switch32);
@@ -1344,6 +1346,8 @@ fn build_a32(
     // ---- shaders (beside the compile), compile and link
     let compile_link = |timings: &mut Vec<(&'static str, f64)>| -> Result<()> {
         let t = Instant::now();
+        // the link record (`relink`) describes a finished build: gone until this one's link succeeds
+        crate::relink::forget(&build_dir);
         out.say(&format!(
             "Compiling with {} {} ({}, {} at a time)...",
             clang.path.file_name().unwrap().to_string_lossy(),
@@ -1387,7 +1391,7 @@ fn build_a32(
         out.say(&format!("Linking {} ...", dll.file_name().unwrap().to_string_lossy()));
         out.progress("link", 0, 0);
         out.say(&format!("  with {} (nxfront32_main)", engine.lib.file_name().unwrap().to_string_lossy()));
-        let obj = obj_root.join("_entry");
+        let obj = Host::Front32.obj_dir(&build_dir);
         std::fs::create_dir_all(&obj)?;
         let src = obj.join("nxrs_main32.c");
         crate::write_if_changed(&src, cc::main32_c(cfg!(windows)).as_bytes())?;
@@ -1398,8 +1402,10 @@ fn build_a32(
             headers: cc::headers_key(clang, &[])?,
         };
         cc::compile(clang, std::slice::from_ref(&unit), &build_dir, 1, &|_| {})?;
-        cc::link_dll(clang, std::slice::from_ref(&unit.obj), &engine, &obj, &dll)?;
+        let objs = std::slice::from_ref(&unit.obj);
+        cc::link_dll(clang, objs, &engine, &obj, &dll)?;
         cc::link_exe(clang, &obj, &exe)?;
+        LinkRecord::of(&name, clang, Host::Front32, objs).write(&build_dir)?;
         out.progress("link", 1, 1);
         timings.push(("link", t.elapsed().as_secs_f64()));
         Ok(())
@@ -1533,6 +1539,7 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
             .count();
     } else {
         let _ = std::fs::remove_file(&stamp);
+        crate::relink::forget(&with("_build"));
         let t_gen = Instant::now();
         let generated = translator3ds::gen::generate(
             &game.title,
@@ -1617,6 +1624,8 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     let engine = cc::find_engine3ds(clang.gnu)?;
     let (exe, dll) = (with(".exe"), with(&format!("_code.{}", dll_ext())));
     let t = Instant::now();
+    // the link record (`relink`) describes a finished build: gone until this one's link succeeds
+    crate::relink::forget(&with("_build"));
     let units = units3ds(&clang, &gen, &obj)?;
     out.say(&format!(
         "Compiling with {} {} ({}, {} at a time)...",
@@ -1653,6 +1662,7 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
     cc::link_dll(&clang, &objs, &engine, &obj, &dll)?;
     cc::link_exe(&clang, &obj, &exe)?;
+    LinkRecord::of(&name, &clang, Host::Front3ds, &objs).write(&with("_build"))?;
     out.progress("link", 1, 1);
     timings.push(("link", t.elapsed().as_secs_f64()));
     out.say(&format!("Built {}", exe.display()));
@@ -2210,7 +2220,8 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
                 cc::link_dll(&clang, &objs, engine, &obj, &dll)?;
                 cc::link_exe(&clang, &obj, &exe)?;
                 // what `nxrs-build relink` links again after an engine change, without the source
-                crate::relink::LinkRecord::of(&name, &clang, engine, &objs).write(&build_dir)?;
+                let host = if engine.front { Host::Front } else { Host::Runtime };
+                LinkRecord::of(&name, &clang, host, &objs).write(&build_dir)?;
             }
             None => {
                 // the hot/cold split (websplit.rs) when the data folder has a recorded hot set and NXRS_WEB_SPLIT=1:

@@ -188,8 +188,9 @@ nxrs-build, and refreshes the loader. No source package, translation or compile;
 are not touched. A full build writes `<outputName>_build[_v<N>|_base]\nxrs.link.json` once it linked (objects in
 link order, target, engine library, the key of the generated code's headers); `relink` links the newest one. It
 refuses (exit 1, `Cannot relink <name>: …`, also as `@result\terror`) a build without the record (made before
-2026-11-30, or unfinished), a missing object, another target, changed generated-code headers, and 3DS and 32-bit
-builds; each needs a full build. Its lines are a build's (`Linking …`, `@progress\tlink`, `@result`). Launcher:
+2026-11-30, or 2026-12-01 for a 3DS or 32-bit title, or unfinished), a missing object, another target, and changed
+generated-code headers; each needs a full build. A 3DS title links `nxfront3ds.lib`; a 32-bit title's module
+libraries (`<name>_data\code32`) hold no engine and stay as they are (a missing one refuses). Its lines are a build's (`Linking …`, `@progress\tlink`, `@result`). Launcher:
 **Relink host** in the game's context menu after Build (disabled with its reason as tooltip), run as the build
 job with its log, the library entry unchanged; headless `nxrs.exe --select-title <title> --relink`.
 
