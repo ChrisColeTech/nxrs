@@ -194,6 +194,13 @@ libraries (`<name>_data\code32`) hold no engine and stay as they are (a missing 
 **Relink host** in the game's context menu after Build (disabled with its reason as tooltip), run as the build
 job with its log, the library entry unchanged; headless `nxrs.exe --select-title <title> --relink`.
 
+A psxrs game has Relink host too (PSXRELINK, 2026-12-01): `psxrs-build relink` with the same arguments, from the
+psxrs-build that Settings chose, without the keys (psxrs's `docs/03-LAUNCHER-CONTRACT.md`, section 8). It can run when
+the game has a build and that psxrs-build's `contract` (3 s limit, asked after its `doctor`) lists `relink`; nothing
+else depends on that answer. A psxrs build has no link record for the launcher to look at: psxrs-build checks the kept
+objects itself and says when the game needs a full build. A headless run prints that reason. One that exits 2 (it was
+replaced by an older one) is reported as having no relink.
+
 ### Engine and the build folder
 
 - Every game builds with nxrs. `library.json`'s game field `"engine"` is written as `"nxrs"`; an entry saved with

@@ -44,10 +44,11 @@ pub fn build(game: &Game, keys: &str, keys_exist: bool, jobs: i64) -> Vec<String
 
 /// `relink --outdir <dir> -o <name> --machine`: the built game linked again with the current
 /// engine from its kept objects (no source, keys or workers: nothing is opened or compiled).
+/// psxrs-build takes the same (its docs/03).
 pub fn relink(game: &Game) -> Vec<String> {
     let dir = native(&game.build_dir);
     [
-        "relink",
+        RELINK,
         "--outdir",
         &dir,
         "-o",
@@ -98,6 +99,9 @@ pub fn smdh(source: &str, out: &str) -> Vec<String> {
 }
 
 pub const DOCTOR: &str = "doctor";
+/// psxrs-build lists its verbs; the launcher looks for `RELINK` there.
+pub const CONTRACT: &str = "contract";
+pub const RELINK: &str = "relink";
 
 /// psxrs-build's build (its docs/03): `build <src> --outdir <dir> -o <name> --jobs <n> --machine`,
 /// the game's own workers over the launcher default; no keys and no updates.

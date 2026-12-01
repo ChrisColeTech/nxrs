@@ -27,6 +27,10 @@ pub const PSXRS_FOLDER_FILES: [[&str; 2]; 2] = [
 /// In a psxrs build's data folder (`<name>_data`, its package): the lifted program and the manifest.
 pub const PSXRS_IMAGE: &str = "lift-image.exe";
 pub const PSXRS_MANIFEST: &str = "manifest.json";
+/// What psxrs-build starts an error's line with.
+pub const PSXRS_ERROR: &str = "psxrs-build: ";
+/// An engine's exit code for arguments it does not take, a verb it does not have among them.
+pub const EXIT_BAD_ARGUMENTS: i32 = 2;
 /// The release folder beside the launcher that holds nxrs-build and `engine.json`.
 pub const BUNDLED_FOLDER: &str = "nxrs-engine";
 pub const MANIFEST: &str = "engine.json";

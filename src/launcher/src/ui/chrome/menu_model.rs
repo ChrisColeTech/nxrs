@@ -40,7 +40,7 @@ fn check(label: &str, checked: bool, action: Action) -> Item {
     }
 }
 
-/// Relink host, for an nxrs game with a native build: beside Build; disabled with its reason.
+/// Relink host, for an nxrs or psxrs game with a native build: beside Build; disabled with its reason.
 fn relink(app: &App) -> Vec<Item> {
     let Some(id) = app.selected_id().filter(|id| app.offers_relink(id)) else {
         return Vec::new();
