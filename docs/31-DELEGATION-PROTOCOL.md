@@ -13,7 +13,7 @@ the owner's instructions govern both. The ledger is `32-REMAINING-WORK-PLAN.md`;
 | Role | Who | Does | Never does |
 |---|---|---|---|
 | **Owner** | the person | sets scope and order, decides real choices, authorizes | - |
-| **Lead** | the main session | writes briefs, opens and removes worktrees, reviews reports, re-runs tests, reads the sheets, takes the accepted perf numbers, merges and commits, keeps the ledger, rebuilds the main `dist` | attributes its own inferences to the owner; lets accepted work sit uncommitted |
+| **Lead** | the main session | writes briefs, opens and removes worktrees, reviews reports, re-runs tests, reads the sheets, takes the accepted perf numbers, merges and commits, keeps the ledger, rebuilds the main `dist` | attributes its own inferences to the owner; lets accepted work sit uncommitted; builds or runs the actual games while agents are doing CPU- or GPU-heavy work (§2) |
 | **Wave agent** | a subagent, one per wave | owns a bug or feature **end to end** in its own worktree: diagnosis, the fix, its tests, its build, verification in the game, the wave doc, commits on its own branch | touches another wave's worktree or branch, commits to `gameplay-harness`, pushes, edits the ledger, kills by image name |
 | **Audit agent** | a fresh subagent with no stake | compares built work with the spec, the reference and the pictures, writes a findings document; only when the owner asks for one | writes or changes code or tests |
 
@@ -39,6 +39,10 @@ Owner, 2026-11-25: builds and games may run concurrently at full parallelism. Wa
 - **Perf numbers:** agents' numbers are indicative (the machine is shared); an agent's report says what else was
   running during its runs if it knows. The lead's quiet-machine numbers are a regression check after merge, never a
   merge gate (2026-11-27: eight finished waves sat unmerged waiting for a quiet machine that never came).
+- **The lead does not build or run the actual games while agents are doing CPU- or GPU-heavy work** (owner,
+  2026-12-01): the agents need the CPU and GPU. Agents on nxrs and psxrs both count, because they share the machine.
+  Game builds include relinks; game runs include play tests and performance measurements. They wait until that work
+  is done, and never hold a merge. This does not stop a wave agent's own build or run from its brief.
 
 ## 3. The brief (lead to agent)
 
@@ -125,10 +129,11 @@ The lead merges a wave only when every line holds:
 - [ ] The lead read the wave's final sheets and `report.md`s (anomalies, route checks), and any fault captures.
 - [ ] Perf: the report's numbers against the wave's baseline are recorded in the ledger. The lead's quiet-machine
       run comes after the merge when the machine is free; it never holds a merge. Titles already at their target
-      (owner: work the broken titles, don't re-verify passing ones) get one regression run each, by the lead;
-      agents spend their runs only on the titles below target.
+      (owner: work the broken titles, don't re-verify passing ones) get one regression run each, by the lead,
+      also after the merge and only when §2 allows it; agents spend their runs only on the titles below target.
 - [ ] Merge into `gameplay-harness` (`git merge --no-ff <wave>`), message ending with the attribution line; the
-      ledger row updated and committed; the main `dist` rebuilt and the wave's titles relinked from it.
+      ledger row updated and committed; the main `dist` rebuilt. The wave's titles are relinked from it once §2
+      allows it, and the ledger row says the relink is owed until then.
 - [ ] The lead merges each wave as soon as it reports and these lines hold, never batching finished waves; the
       worktree is removed (junction first) right after its merge, after its `build\play\` run folders are moved
       into the main checkout's `build\play\` (`build/` is not in git: removing the worktree deletes the runs, as
