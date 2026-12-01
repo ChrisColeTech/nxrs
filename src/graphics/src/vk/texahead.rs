@@ -10,7 +10,12 @@
 //!
 //! Bounded: at most `QUEUE` registrations wait (later ones are not decoded ahead), and the results kept are at most
 //! `KEEP_BYTES` (the oldest go first). Most of MKW's ~38,800 registrations are never drawn in a race: those results
-//! only age out.
+//! only age out. A first use that comes after its result aged out, or whose registration found the queue full, pays
+//! the CPU part itself as before: both are counted (`MISSED_AGED`, `MISSED_FULL`), since they are what the two bounds
+//! cost. (MKW-2 tried 4096 queued and 2 GB kept in a Battle arena, where the game registers 100-170 textures a
+//! second: 1-75 first uses in 15 s had aged out even then, the share of uploads taken from here stayed a third, the
+//! process grew 4 GB and no stage moved, so the bounds are as they were. The other two thirds of the uploads were
+//! not broken down: textures under 64 KB and textures that are not ASTC are never queued.)
 
 use super::image::AheadDone;
 use crate::nvn::obj::tex_t;
@@ -29,8 +34,26 @@ pub static DONE: AtomicU64 = AtomicU64::new(0);
 pub static USED: AtomicU64 = AtomicU64::new(0);
 pub static REFUSED: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// First uses that found no result because it had aged out of the kept results, or because the queue was full at
+/// the registration.
+pub static MISSED_AGED: AtomicU64 = AtomicU64::new(0);
+pub static MISSED_FULL: AtomicU64 = AtomicU64::new(0);
 /// The workers' time (ns).
 pub static WORK_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Why a registration has no result: its serial and whether the queue was full (else its result aged out). Asked
+/// once, by its first use (`take`); forgotten wholesale past `LOST_MAX` (the registrations never drawn).
+static LOST: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+const LOST_MAX: usize = 1 << 16;
+
+fn lost(serial: u64, queue_full: bool) {
+    let mut g = LOST.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= LOST_MAX {
+        m.clear();
+    }
+    m.insert(serial, queue_full);
+}
 
 /// A registration to decode: its serial, its description, and whether its image will be BC7 (`create_image`'s rule).
 struct Job(u64, tex_t, bool);
@@ -70,6 +93,8 @@ pub fn queue(serial: u64, t: tex_t, bc7: bool) {
     let mut q = JOBS.lock().unwrap();
     if q.len() >= QUEUE {
         DROPPED.fetch_add(1, Ordering::Relaxed);
+        drop(q);
+        lost(serial, true);
         return;
     }
     q.push_back(Job(serial, t, bc7));
@@ -99,7 +124,15 @@ fn work() {
 }
 
 fn keep(serial: u64, d: AheadDone) {
-    let mut g = KEPT.lock().unwrap();
+    let aged = keep_in(&mut KEPT.lock().unwrap(), serial, d, KEEP_BYTES);
+    for s in aged {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        lost(s, false);
+    }
+}
+
+/// Keeps `serial`'s result; the serials whose results went for it (the oldest, until the kept ones fit `limit`).
+fn keep_in(g: &mut Option<Kept>, serial: u64, d: AheadDone, limit: u64) -> Vec<u64> {
     let k = g.get_or_insert_with(|| Kept { map: HashMap::new(), order: VecDeque::new(), bytes: 0 });
     k.bytes += d.bytes;
     if let Some(old) = k.map.insert(serial, d) {
@@ -107,37 +140,54 @@ fn keep(serial: u64, d: AheadDone) {
     } else {
         k.order.push_back(serial);
     }
-    while k.bytes > KEEP_BYTES {
+    let mut aged = Vec::new();
+    while k.bytes > limit {
         let Some(s) = k.order.pop_front() else { break };
         if let Some(old) = k.map.remove(&s) {
             k.bytes -= old.bytes;
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            aged.push(s);
         }
     }
+    aged
 }
 
-/// Texture `serial`'s result, if one is kept (taken: a first use either uses it or reads the storage itself).
+/// Texture `serial`'s result, if one is kept (taken: a first use either uses it or reads the storage itself). A
+/// first use with none is counted by why (`MISSED_AGED`, `MISSED_FULL`).
 pub fn take(serial: u64) -> Option<AheadDone> {
-    let mut g = KEPT.lock().unwrap();
-    let k = g.as_mut()?;
-    let d = k.map.remove(&serial)?;
-    k.bytes -= d.bytes;
-    if let Some(i) = k.order.iter().position(|&s| s == serial) {
-        k.order.remove(i);
+    let d = {
+        let mut g = KEPT.lock().unwrap();
+        g.as_mut().and_then(|k| {
+            let d = k.map.remove(&serial)?;
+            k.bytes -= d.bytes;
+            if let Some(i) = k.order.iter().position(|&s| s == serial) {
+                k.order.remove(i);
+            }
+            Some(d)
+        })
+    };
+    if d.is_none() {
+        match LOST.lock().unwrap().as_mut().and_then(|m| m.remove(&serial)) {
+            Some(true) => MISSED_FULL.fetch_add(1, Ordering::Relaxed),
+            Some(false) => MISSED_AGED.fetch_add(1, Ordering::Relaxed),
+            None => 0,
+        };
     }
-    Some(d)
+    d
 }
 
 /// The line logged with the uploads: what was decoded ahead and what of it the first uses took.
 pub fn summary() -> String {
     let t = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
     format!(
-        "textures decoded ahead (NXGFX_TEX_AHEAD): {} queued, {} decoded in {:.0} ms of the workers, {} taken by a first use, {} refused there (written since or another shape), {} dropped",
+        "textures decoded ahead (NXGFX_TEX_AHEAD): {} queued, {} decoded in {:.0} ms of the workers, {} taken by a first use, {} refused there (written since or another shape), {} dropped; first uses with none: {} aged out of the {} MB kept, {} found the queue full",
         t(&QUEUED),
         t(&DONE),
         t(&WORK_NS) as f64 / 1e6,
         t(&USED),
         t(&REFUSED),
-        t(&DROPPED)
+        t(&DROPPED),
+        t(&MISSED_AGED),
+        KEEP_BYTES >> 20,
+        t(&MISSED_FULL)
     )
 }

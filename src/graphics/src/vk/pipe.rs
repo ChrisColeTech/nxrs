@@ -1057,18 +1057,25 @@ pub fn prebuild(g: &'static Gpu, keys: Vec<ShaderKey>) {
             let r = r.clone();
             let _ = std::thread::Builder::new().name(format!("vk shader parts {i}")).spawn(move || {
                 low_priority();
-                // the driver's memory bounds it: the process's private memory, at most parts_cap()
+                // the driver's memory bounds it: the process's private memory other than the game's own and the GPU
+                // allocator's blocks (`accounted`), and its growth since the first part, at most parts_cap()
                 let cap = parts_cap();
+                static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
                 loop {
                     let job = r.lock().unwrap().recv();
                     let Ok(keys) = job else { return };
                     if COMPILERS.stopping() {
                         return;
                     }
-                    if private_bytes() > cap {
+                    let (private, known) = (private_bytes(), accounted(g));
+                    let base = *BASE.get_or_init(|| {
+                        crate::vklog!("shader parts made ahead: at the first, the process's private memory is {} MB, {} MB of it the game's own and the GPU allocator's blocks; they stop {} MB past the rest (NXGFX_PARTS_PRIVATE_MB)", private >> 20, known >> 20, cap >> 20);
+                        private.saturating_sub(known)
+                    });
+                    if parts_past_cap(private, known, base, cap) {
                         static SAID: AtomicBool = AtomicBool::new(false);
                         if !SAID.swap(true, Ordering::Relaxed) {
-                            crate::vklog!("shader parts are no longer made ahead: the process's private memory is past {} MB (NXGFX_PARTS_PRIVATE_MB)", cap >> 20);
+                            crate::vklog!("shader parts are no longer made ahead: the process's private memory other than the game's own and the GPU allocator's blocks ({} MB of {} MB) grew more than {} MB past the {} MB it was at the first part (NXGFX_PARTS_PRIVATE_MB)", private.saturating_sub(known) >> 20, private >> 20, cap >> 20, base >> 20);
                         }
                         continue;
                     }
@@ -1103,12 +1110,17 @@ pub fn prebuild(g: &'static Gpu, keys: Vec<ShaderKey>) {
     let _ = tx.as_ref().unwrap().send(keys);
 }
 
-/// The private memory past which no more shader parts are made ahead: NXGFX_PARTS_PRIVATE_MB, default an eighth of
-/// the machine's memory, at least 6 GB. (A budget on the parts' own growth stopped them at 4.3 s in Super Mario Bros.
-/// Wonder's first run, the game's boot loading counted with them: 3,100 parts, the process at 2.4 GB, and the first
-/// level compiled 61 pipelines in 2 s. The fixed 6 GB counts the guest's own memory too: Super Smash Bros. Ultimate's
-/// process passes it before its first match, so every new stage's and effect's parts were made at their draws on the
-/// replay thread, 50-330 ms frames mid-match.)
+/// The growth past which no more shader parts are made ahead: NXGFX_PARTS_PRIVATE_MB, default an eighth of the
+/// machine's memory, at least 6 GB. What grows is the process's private memory other than the game's own and the GPU
+/// allocator's blocks (`accounted`), measured from the first part on (`parts_past_cap`). (A budget on the parts' own
+/// growth stopped them at 4.3 s in Super Mario Bros. Wonder's first run, the game's boot loading counted with them:
+/// 3,100 parts, the process at 2.4 GB, and the first level compiled 61 pipelines in 2 s. A fixed 6 GB of the whole
+/// process counted the guest's own memory too: Super Smash Bros. Ultimate's process passes it before its first
+/// match, so every new stage's and effect's parts were made at their draws on the replay thread, 50-330 ms frames
+/// mid-match. An eighth of the machine for the whole process did the same to Mario Kart World on a 128 GB machine:
+/// its process is 17-19 GB, 13 GB of it the game's own and the allocator's blocks, and passed 16.3 GB 39-120 s into
+/// every run, in its first loads; every program set after that had its parts compiled at its first draw on the
+/// replay thread, 80-440 ms a pipeline in Free Roam, where new programs keep coming: MKW-2.)
 fn parts_cap() -> u64 {
     std::env::var("NXGFX_PARTS_PRIVATE_MB")
         .ok()
@@ -1118,6 +1130,36 @@ fn parts_cap() -> u64 {
 
 fn parts_cap_for(total_phys: u64) -> u64 {
     (total_phys / 8).max(6 << 30)
+}
+
+/// Whether the parts' budget is spent: the process's private memory other than what is accounted for (`private`
+/// less `known`: the game's own memory and the GPU allocator's blocks) has grown more than `cap` past what it was at
+/// the first part (`base`).
+fn parts_past_cap(private: u64, known: u64, base: u64, cap: u64) -> bool {
+    private.saturating_sub(known).saturating_sub(base) > cap
+}
+
+/// The private memory of this process that is known not to be the driver's compiler's: the game's own committed
+/// memory (its heap and its physical maps; none without a guest: tools, tests) and the GPU allocator's blocks
+/// (Mario Kart World, MKW-2: the private memory less these two stayed at 5.8-6.1 GB from 30 s to 122 s of a run while
+/// the blocks grew 6.7 -> 8.2 GB and the game's own 3.0 -> 5.0 GB). Taken at most four times a second: the first
+/// walks every region of two address ranges, the second reads the allocator's report under its lock.
+fn accounted(g: &Gpu) -> u64 {
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, v)) = *last {
+        if at.elapsed() < std::time::Duration::from_millis(250) {
+            return v;
+        }
+    }
+    let guest = nxrt::kernel::try_get().map_or(0, |k| {
+        let (heap, alias) = k.space.committed();
+        heap + alias
+    });
+    let blocks = g.alloc.lock().unwrap().generate_report().total_reserved_bytes;
+    let v = guest + blocks;
+    *last = Some((std::time::Instant::now(), v));
+    v
 }
 
 /// A pipeline replaced (its optimized build took its place, or another thread made the same one first): destroyed once
@@ -1710,6 +1752,30 @@ mod pipeline_identity_tests {
         assert_eq!(parts_cap_for(0), 6 * G, "unknown memory: the old 6 GB");
         assert_eq!(parts_cap_for(32 * G), 6 * G);
         assert_eq!(parts_cap_for(128 * G), 16 * G);
+    }
+
+    /// The parts' budget counts the process's private memory other than the game's own and the GPU allocator's
+    /// blocks, from the first part on. Mario Kart World at a Battle arena's load (`base-battle` at 122 s: 19,285 MB
+    /// private, 4,988 MB the game's heap and physical maps, 8,192 MB the allocator's blocks; `fix-battle3`: 3,291 MB
+    /// private at the first part, 243 MB of it the game's) is inside the budget of a 128 GB and of a 32 GB machine,
+    /// where the whole process's size was past both; a process whose other memory really grows past it is not.
+    #[test]
+    fn parts_budget_leaves_out_the_games_own_memory_and_the_allocators_blocks() {
+        const M: u64 = 1 << 20;
+        let cap = parts_cap_for(128 << 30);
+        let (private, known) = (19_285 * M, (4_988 + 8_192) * M);
+        assert!(private > cap, "the old rule: the whole process against the cap");
+        let base = (3_291 - 243) * M;
+        assert!(!parts_past_cap(private, known, base, cap));
+        assert!(private > parts_cap_for(32 << 30));
+        assert!(!parts_past_cap(private, known, base, parts_cap_for(32 << 30)));
+        // the rest grown by more than the budget
+        assert!(parts_past_cap(private + 17_000 * M, known, base, cap));
+        // the game's own growth alone never spends it
+        assert!(!parts_past_cap(private + 30_000 * M, known + 30_000 * M, base, cap));
+        // no guest and no blocks yet (tools): the whole process's growth
+        assert!(parts_past_cap(20_000 * M, 0, 1_000 * M, cap));
+        assert!(!parts_past_cap(500 * M, 0, 1_000 * M, cap));
     }
 
     #[test]

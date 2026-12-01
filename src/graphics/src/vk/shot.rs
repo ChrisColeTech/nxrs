@@ -131,28 +131,138 @@ pub fn on_present(t: &tex_t, frame: u64, crop: Option<[i32; 4]>, origin_ll: bool
     } else {
         PathBuf::from(path)
     };
+    // only the readback is made here, on the replay thread: the conversion, the PNG and the file are the writer
+    // thread's (`writer`). Made here they held the frame ~100 ms a 2560x1440 screenshot (MKW-2: a scenario shooting
+    // every second lost a tenth of its frame rate to its own screenshots)
     let t0 = std::time::Instant::now();
-    match capture(t, crop, origin_ll) {
-        Some((mut px, w, h)) => {
-            // opaque, as the window shows it: games leave alpha 0 under parts of the picture
-            for p in px.chunks_exact_mut(4) {
-                p[3] = 255;
-            }
-            let ok = png_write(&path, &px, w, h).is_ok();
-            COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::vklog!(
-                "screenshot: present {frame} ({w}x{h}) {} {} ({:.1} ms)",
-                if ok {
-                    "written to"
-                } else {
-                    "could not be written to"
-                },
-                path.display(),
-                t0.elapsed().as_secs_f64() * 1e3
-            );
-        }
+    let read = Gpu::try_get().and_then(|g| {
+        capture_raw_with(&t.d, crop, |r, raw, row| {
+            // SAFETY: as in `capture`.
+            unsafe { g.read_texels(t, None, r, raw.as_mut_ptr(), row, raw.len()) }
+        })
+    });
+    match read {
+        Some(raw) => writer::queue(writer::Job {
+            raw,
+            flip: origin_ll,
+            path,
+            frame,
+            read_ms: t0.elapsed().as_secs_f64() * 1e3,
+        }),
         None => crate::vklog!("screenshot of present {frame}: nothing to read back"),
     }
+}
+
+/// Screenshots are converted, encoded and written on a thread of their own, in the order they were read back.
+mod writer {
+    use super::{png_write, Raw, COUNT};
+    use std::path::PathBuf;
+    use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+
+    pub struct Job {
+        pub raw: Raw,
+        pub flip: bool,
+        pub path: PathBuf,
+        pub frame: u64,
+        /// the readback's time on the replay thread
+        pub read_ms: f64,
+    }
+
+    /// Screenshots read back and not yet written.
+    static PENDING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+    fn sender() -> Option<&'static Mutex<mpsc::Sender<Job>>> {
+        static TX: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("screenshot writer".into())
+                .spawn(move || {
+                    for job in rx {
+                        write(job);
+                        done();
+                    }
+                })
+                .ok()
+                .map(|_| Mutex::new(tx))
+        })
+        .as_ref()
+    }
+
+    fn done() {
+        let mut n = PENDING.0.lock().unwrap();
+        *n = n.saturating_sub(1);
+        PENDING.1.notify_all();
+    }
+
+    /// The most screenshots waiting for the writer (a 2560x1440 readback is 15 MB): past it the caller waits for one
+    /// to be written, as it did for every screenshot before (`NXGFX_SHOT_SPAN` asks for every present).
+    const MAX_PENDING: usize = 8;
+
+    /// Hands a readback to the writer thread (written here if the thread could not be started).
+    pub fn queue(job: Job) {
+        {
+            let n = PENDING.0.lock().unwrap();
+            let mut n = PENDING.1.wait_while(n, |n| *n >= MAX_PENDING).unwrap();
+            *n += 1;
+        }
+        let job = match sender() {
+            Some(tx) => match tx.lock().unwrap().send(job) {
+                Ok(()) => return,
+                Err(e) => e.0,
+            },
+            None => job,
+        };
+        write(job);
+        done();
+    }
+
+    fn write(job: Job) {
+        let t0 = std::time::Instant::now();
+        let Job {
+            raw,
+            flip,
+            path,
+            frame,
+            read_ms,
+        } = job;
+        let Some((mut px, w, h)) = raw.into_rgba(flip) else {
+            crate::vklog!("screenshot of present {frame}: its format is not converted");
+            return;
+        };
+        // opaque, as the window shows it: games leave alpha 0 under parts of the picture
+        for p in px.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        let ok = png_write(&path, &px, w, h).is_ok();
+        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::vklog!(
+            "screenshot: present {frame} ({w}x{h}) {} {} (read back in {read_ms:.1} ms on the replay thread, written in {:.1} ms on the writer thread)",
+            if ok {
+                "written to"
+            } else {
+                "could not be written to"
+            },
+            path.display(),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+
+    /// Waits until every screenshot read back so far is written, at most `limit`. False if some were left.
+    pub fn wait_written(limit: std::time::Duration) -> bool {
+        let n = PENDING.0.lock().unwrap();
+        let (n, _) = PENDING
+            .1
+            .wait_timeout_while(n, limit, |n| *n > 0)
+            .unwrap();
+        *n == 0
+    }
+}
+
+/// Waits until the screenshots read back so far are on disk (at most `limit`): the exit path, so a screenshot asked
+/// for just before quitting is not lost with the writer thread. False if some were left.
+pub fn wait_written(limit: std::time::Duration) -> bool {
+    writer::wait_written(limit)
 }
 
 /// The presented texture as RGBA8 rows, top row first.
@@ -173,6 +283,47 @@ fn capture_with(
     flip: bool,
     read: impl FnOnce(&NVNcopyRegion, &mut [u8], usize) -> bool,
 ) -> Option<(Vec<u8>, u32, u32)> {
+    capture_raw_with(d, crop, read)?.into_rgba(flip)
+}
+
+/// A screenshot's readback before its conversion: the region's texels in the presented texture's own format.
+pub struct Raw {
+    vk: vk::Format,
+    raw: Vec<u8>,
+    w: u32,
+    h: u32,
+}
+
+impl Raw {
+    /// The texels as RGBA8 rows, top row first (`flip`: the readback's rows are bottom-up). None for a format
+    /// `to_rgba8` does not convert.
+    fn into_rgba(self, flip: bool) -> Option<(Vec<u8>, u32, u32)> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let n = w * h;
+        let mut out = vec![0u8; n * 4];
+        if !to_rgba8(self.vk, &self.raw, n, &mut out) {
+            crate::log::red_once(&format!(
+                "screenshot: the presented image's format {:?} is not converted",
+                self.vk
+            ));
+            return None;
+        }
+        if flip {
+            for y in 0..h / 2 {
+                let (a, b) = out.split_at_mut((h - 1 - y) * w * 4);
+                a[y * w * 4..(y + 1) * w * 4].swap_with_slice(&mut b[..w * 4]);
+            }
+        }
+        Some((out, self.w, self.h))
+    }
+}
+
+/// The readback half of a capture (the half that needs the GPU), with an injectable readback.
+fn capture_raw_with(
+    d: &crate::tex::layout::TexDesc,
+    crop: Option<[i32; 4]>,
+    read: impl FnOnce(&NVNcopyRegion, &mut [u8], usize) -> bool,
+) -> Option<Raw> {
     let tf = crate::tex::format::tex_format(d.format)?;
     let (tw, th) = (d.width as i32, d.height as i32);
     let mut r = NVNcopyRegion {
@@ -199,27 +350,17 @@ fn capture_with(
     if bw != 1 || bh != 1 || bpb == 0 {
         return None;
     }
-    let (n, bytes) = capture_len(r.width, r.height, bpb)?;
+    let (_, bytes) = capture_len(r.width, r.height, bpb)?;
     let mut raw = vec![0u8; bytes];
     if !read(&r, &mut raw, r.width as usize * bpb as usize) {
         return None;
     }
-    let mut out = vec![0u8; n * 4];
-    if !to_rgba8(tf.vk, &raw, n, &mut out) {
-        crate::log::red_once(&format!(
-            "screenshot: the presented image's format {:?} is not converted",
-            tf.vk
-        ));
-        return None;
-    }
-    let (w, h) = (r.width as usize, r.height as usize);
-    if flip {
-        for y in 0..h / 2 {
-            let (a, b) = out.split_at_mut((h - 1 - y) * w * 4);
-            a[y * w * 4..(y + 1) * w * 4].swap_with_slice(&mut b[..w * 4]);
-        }
-    }
-    Some((out, w as u32, h as u32))
+    Some(Raw {
+        vk: tf.vk,
+        raw,
+        w: r.width as u32,
+        h: r.height as u32,
+    })
 }
 
 /// Pixel count and destination byte length for a one-image, uncompressed screenshot readback.
@@ -506,6 +647,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(captured, (vec![5, 6, 7, 8, 1, 2, 3, 4], 1, 2));
+    }
+
+    /// A readback handed to the writer thread becomes the same PNG the present path used to write itself (rows
+    /// turned over, alpha opaque), and `wait_written` returns once it is on disk.
+    #[test]
+    fn a_queued_readback_is_written_by_the_writer_thread() {
+        let d = crate::tex::layout::TexDesc {
+            format: 37,
+            width: 1,
+            height: 2,
+            ..Default::default()
+        };
+        let raw = super::capture_raw_with(&d, None, |_, raw, _| {
+            raw.copy_from_slice(&[1, 2, 3, 0, 5, 6, 7, 0]);
+            true
+        })
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("nxgfx-shot-writer-{}.png", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let before = super::count();
+        super::writer::queue(super::writer::Job {
+            raw,
+            flip: true,
+            path: path.clone(),
+            frame: 1,
+            read_ms: 0.0,
+        });
+        assert!(super::wait_written(std::time::Duration::from_secs(10)));
+        assert!(super::count() > before);
+        let written = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, super::png_bytes(&[5, 6, 7, 255, 1, 2, 3, 255], 1, 2));
     }
 
     #[test]

@@ -61,6 +61,43 @@ side (ASTC kept as RGBA8) was never written into the BC7 arrays (a blit cannot w
 mkw-recomp fixes the same thing the same way (`vk_texture_astc_copy`). Fixed here (`copy_astc_into_bc7`), 16-36
 copies a run now encoded; no picture found yet that shows it (the cells are small edge ones).
 
+### Where M9 stands
+
+`grid2-roam-hold` polled the game's cell grid (`(**0x70036ce208)->[0xb0]`, 16x16 entries of 64 bytes: two uv
+rects, 4 x min LOD, the layer; scratch script `gridpoll.py` over the control pipe's `peek`) against the copies:
+
+| event | files opened | last copy recorded | grid entries changed |
+|---|---|---|---|
+| window one row on | 126.33-126.61 s | 126.52 s (`[vk]` clock, ~0.2 s behind) | 126.41 s (new row at min LOD 3, old row to 11), 126.56 / 126.72 s (the two new inner cells to min LOD 0) |
+| window one column on | 159.84-160.22 s | 160.17 s | 159.90 s, 160.06 s, 160.37 s |
+
+So from the game deciding to move its window to the shader's table naming the full textures is 0.4-0.5 s, the
+engine's copies inside it, and the picture follows at once (`grid2-roam-hold` 41 at 159 s soft grass, 42 at 160 s
+sharp, 43-44 sharp). The seconds of flat ground are before that: the kart is already on a cell that has only its
+`.min` texture when the game moves the window (39-41: 157-159 s). The move is not waiting for the engine: the kart
+stood 20 s by a cell edge with no move, and the move came 2.3 s after it drove off. **Not found:** what the game's
+move waits for (its position rule, or the area's other streaming: terrain tiles `TerrainArc/Game03_Proc/<id>.*`,
+models and `Piece_Gridify_*` pieces load continuously, 10-70 files a second, in the seconds before each move). No
+fix for the flat seconds is in this wave; the copy fault above is fixed.
+
+## M10: what was found
+
+1. **Battle's 2-15 s freezes were the full P: drive** (Decisions). On the same build with 80 GB free
+   (`base-battle`, `--diag pipeline`): no frame over 0.76 s in the run, none over 0.5 s in the arena; 41.7 FPS over
+   [167, 267] (the run ended at 237 s: with no freezes the route is done 100 s sooner).
+2. **Screenshots cost the frame rate of every dense-shot scenario.** A 2560x1440 screenshot held the replay thread
+   ~103 ms (readback, conversion, PNG, file: `screenshot: present ... (103.6 ms)`), and the off-path scenarios shoot
+   every second: `fix-mkw-roam` 80 slow frames outside the replay in [117, 207] = its 80 shots, 7.4 s of 88 s;
+   without them 58.1 FPS against the 52.4 reported. Free Roam's and Knockout's "42-52 against Grand Prix's ~59" was
+   mostly this (Grand Prix's scenario takes 3 shots in its window). Fixed: the readback stays on the replay thread
+   (5.9 ms), conversion, PNG and file go to a writer thread (`shot::writer`).
+3. **A course's or arena's first visit compiles its shader parts at their first draws.** Shader parts are made
+   ahead at `nvnProgramSetShaders` on two threads until the process's private memory passes an eighth of the
+   machine's (16,302 MB here). MKW's process is 17-19 GB (5 GB of it the game's heap and physical maps), so
+   `shader parts are no longer made ahead` is logged at 39-120 s of every run, in the first load, and every program
+   set later is compiled on the replay thread at its first draw. Runs after the first have the pipelines from the
+   key file and the cache, which is why `base-battle` (the arena's second visit) shows none.
+
 ## Runs
 
 (GPU 0. Other load on the machine: three psxrs agents building and running on GPU 1 throughout; a LAUNCH-ENGINES
