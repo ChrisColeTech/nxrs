@@ -2250,8 +2250,20 @@ fn draw_limits() -> [u32; 4] {
     [1 << 24, 1 << 18, u32::MAX, prod]
 }
 
+/// [a, a + n) as the pools hold it: a sparse virtual pool's range at the physical memory it maps (None when it maps
+/// none), any other address as it is (`mem::note_gpu_write` names GPU writes this way).
+fn pool_address(a: u64, n: u64) -> Option<u64> {
+    if crate::nvn::vpool::is_sparse(a) {
+        crate::nvn::vpool::translate(a, n)
+    } else {
+        Some(a)
+    }
+}
+
 /// A plain indirect draw's record, held to `draw_limits` before the draw reads it. The copy and the dispatch may not be
-/// inside a render pass: the pass ends here (the draw's set-up begins it again).
+/// inside a render pass: the pass ends here (the draw's set-up begins it again), unless this recording already holds
+/// the record (`clampwin`: then the pass stays open). At a record not held, the records after it are held with it
+/// when the game is walking an array of them.
 fn clamped_draw_record(
     g: &Gpu,
     sub: &mut Sub,
@@ -2259,6 +2271,22 @@ fn clamped_draw_record(
     ind: u64,
     rec: u32,
 ) -> Option<(vk::Buffer, u64)> {
+    // (the diagnostics that read each record at its draw keep the record-by-record path)
+    let windows = clamp_on()
+        && super::clampwin::on()
+        && !super::indlog::on()
+        && !qs.tf_on
+        && qs.raw_probe.borrow().is_none();
+    if qs.tf_on {
+        // transform feedback writes buffers without a note of where
+        sub.clamp.clear();
+    }
+    if windows {
+        if let Some(held) = sub.clamp.find(sub.serial, ind, rec) {
+            super::clampwin::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(held);
+        }
+    }
     // (remembered on the thread with the lane caches: MKW's mesh draws resolved their record under the pools' lock)
     let (b, o, _) = if super::mem::lane_caches() {
         resolve_cached(g, sub, ind, rec as u64)?
@@ -2269,6 +2297,51 @@ fn clamped_draw_record(
         return Some((b, o));
     }
     end_pass(g, sub, qs);
+    if windows {
+        super::clampwin::MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let room = room_cached(ind);
+        let (stride, before, n) = sub.clamp.plan(sub.serial, ind, rec, room);
+        // the window's bytes as one range of its pool: with the records before this one, else from this one on, else
+        // this record alone. (The records before it are asked for only when they lie in the record's own pool: the
+        // room from the first of them is then this record's room and the bytes between; a range outside the pools
+        // is an error to `resolve`.)
+        let bytes = |n: u32| (n as u64 - 1) * stride as u64 + rec as u64;
+        let after = n - before;
+        let mut win = None;
+        // (half as many before it at each try, down to none: a record near its pool's start)
+        let mut before = before;
+        loop {
+            let n = before + after;
+            let back = before as u64 * stride as u64;
+            let first = ind.checked_sub(back).filter(|f| back == 0 || room_cached(*f) == room + back);
+            if let Some(first) = first.filter(|_| n >= 2) {
+                if let Some((wb, wo, _)) = super::mem::resolve(g, sub, first, bytes(n)) {
+                    win = Some((first, wb, wo, before, n));
+                }
+            }
+            if win.is_some() || before == 0 {
+                break;
+            }
+            before /= 2;
+        }
+        let Some((first, wb, wo, before, n)) = win else {
+            let used = clamped_indirect(g, sub, b, o, 1, rec, rec, draw_limits());
+            if used != (b, o) {
+                if let Some(at) = pool_address(ind, rec as u64) {
+                    sub.clamp.add(sub.serial, [ind, at], rec, 1, rec, used.0, used.1);
+                }
+            }
+            return Some(used);
+        };
+        let used = clamped_indirect(g, sub, wb, wo, n, stride, rec, draw_limits());
+        // (held only as a staged copy: where the clamp could not be made, the records are read where they are)
+        if used != (wb, wo) {
+            if let Some(at) = pool_address(first, bytes(n)) {
+                sub.clamp.add(sub.serial, [first, at], stride, n, rec, used.0, used.1);
+            }
+        }
+        return Some((used.0, used.1 + before as u64 * stride as u64));
+    }
     let used = clamped_indirect(g, sub, b, o, 1, rec, rec, draw_limits());
     if super::indlog::on() {
         let keys = format!(
@@ -2809,9 +2882,103 @@ fn linear_rt_readback(g: &Gpu, sub: &mut Sub, qs: &QState) {
     }
 }
 
+/// What ends render passes (diagnostics, MKW-2): each open pass ended is counted by the record being emitted then
+/// (`at`, set where records are dispatched) or by the end of its stream or segment. A game that changes its targets
+/// between every few draws makes hundreds of passes a frame (Mario Kart World's Free Roam: ~560 passes on the scene's
+/// targets and ~450 on the minimap's 588x588 ones), and this says which record does it. One line with the translate
+/// lines, every 600 frames.
+pub(super) mod pass_ends {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const N: usize = crate::nvn::obj::op::COUNT as usize + 1;
+    /// the pseudo-record of a pass ended with its stream or segment
+    pub const STREAM_END: u32 = crate::nvn::obj::op::COUNT;
+    static BY: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    /// SetRenderTargets records that named the targets of the open pass (`same_targets`)
+    pub static SAME_RT: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static CUR: std::cell::Cell<u32> = const { std::cell::Cell::new(STREAM_END) };
+    }
+
+    /// The record this thread emits now.
+    pub fn at(opc: u32) {
+        CUR.set(opc.min(STREAM_END));
+    }
+
+    /// An open pass was ended.
+    pub fn ended() {
+        BY[CUR.get() as usize].fetch_add(1, Relaxed);
+    }
+
+    fn name(opc: u32) -> String {
+        use crate::nvn::obj::op;
+        match opc {
+            op::SET_RT => "render targets set".into(),
+            op::DISPATCH => "dispatch".into(),
+            op::COPY_B2B => "buffer copy".into(),
+            op::COPY_B2T => "buffer to texture copy".into(),
+            op::COPY_T2B => "texture to buffer copy".into(),
+            op::COPY_T2T => "texture copy".into(),
+            op::COPY_STRIDE => "strided copy".into(),
+            op::CLEAR_TEX => "texture clear".into(),
+            op::CLEAR_BUF => "buffer clear".into(),
+            op::UPDATE_UB => "uniform update".into(),
+            op::BARRIER => "barrier".into(),
+            op::DOWNSAMPLE => "downsample".into(),
+            op::RESOLVE_DEPTH => "depth resolve".into(),
+            op::DRAW_TEX => "texture draw".into(),
+            op::WAIT_EVENT | op::WAIT_SYNC => "wait".into(),
+            STREAM_END => "the stream's or segment's end".into(),
+            o => format!("record {o}"),
+        }
+    }
+
+    /// The counts since the last call, per frame over `frames`, largest first.
+    pub fn line(frames: f64) -> String {
+        let mut v: Vec<(u32, u64)> = (0..N as u32)
+            .map(|i| (i, BY[i as usize].swap(0, Relaxed)))
+            .filter(|x| x.1 > 0)
+            .collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let parts: Vec<String> = v
+            .iter()
+            .map(|(o, n)| format!("{} {:.1}", name(*o), *n as f64 / frames))
+            .collect();
+        format!(
+            "passes ended a frame, by what ended them: {}; of the render target sets, {:.1} a frame named the open pass's own targets again",
+            parts.join(", "),
+            SAME_RT.swap(0, Relaxed) as f64 / frames
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// An ended pass is counted under the record its thread was emitting, and the line names it per frame.
+        #[test]
+        fn ended_passes_are_counted_by_record() {
+            use crate::nvn::obj::op;
+            // (this thread only: the counters are shared, so the line is searched, not compared whole)
+            super::at(op::SET_RT);
+            for _ in 0..1200 {
+                super::ended();
+            }
+            super::at(op::DISPATCH);
+            for _ in 0..600 {
+                super::ended();
+            }
+            let l = super::line(600.0);
+            assert!(l.starts_with("passes ended a frame, by what ended them: "), "{l}");
+            assert!(l.contains("render targets set 2.0"), "{l}");
+            assert!(l.contains("dispatch 1.0"), "{l}");
+        }
+    }
+}
+
 fn end_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
     end_query(g, sub, qs);
     if qs.in_pass {
+        pass_ends::ended();
         unsafe { g.dev().cmd_end_rendering(sub.main) };
         qs.in_pass = false;
         barrier(g, sub);
@@ -2885,6 +3052,7 @@ fn end_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
 
 pub fn end(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
     flush_ndve(g, sub, qs);
+    pass_ends::at(pass_ends::STREAM_END);
     end_pass(g, sub, qs);
     qs.ub_upd.clear();
 }
@@ -2945,6 +3113,9 @@ fn source_image(
     let im = imgs.by_serial.get(&serial)?;
     Some((im.image, im.tf, im.extent))
 }
+/// Texture copies from an ASTC texture kept as RGBA8 into a BC7 image, encoded to BC7 (`image::copy_astc_into_bc7`).
+static ASTC_BC7_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Copies traced (`NXGFX_COPY_TRACE`).
 static COPY_TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -9618,6 +9789,9 @@ fn dispatch_guest(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_dispatch) {
         }
     }
     super::queue::wait_diag::phase("dispatch: push/issue/barrier");
+    // a dispatch is what writes indirect draw records (the game's culling): the records held before it are dropped
+    // whole, whatever its bindings said it writes (`clampwin`)
+    sub.clamp.clear();
     push_constants(g, sub, qs, false);
     unsafe {
         if d.ind != 0 {
@@ -10166,6 +10340,8 @@ pub mod seg_stats {
         }
         let s = STREAMS.swap(0, Relaxed);
         let w = WHY.each_ref().map(|x| x.swap(0, Relaxed));
+        crate::vklog!("{}", super::pass_ends::line(600.0));
+        crate::vklog!("{}", super::super::clampwin::line(600.0));
         if super::translate_lanes() > 1 {
             crate::vklog!(
                 "translate (parallel), over the last 600 frames: {} streams in parallel, {} cuts inside a pass, lanes translated {:.2} ms a frame together (waiting for locks: pools {:.2} ms at GPU writes, {:.2} ms at resolves, images {:.2} ms), the replay thread waited {:.2} ms a frame for the lanes, {} segments translated again; the gate asked {} times, {} segments gave up; asked at {}; {} uses of an object a later segment's takeover holds; views shared between segments: {} found, {} looked up; segments translated by the threads {}, by the replay thread {}; a thread joined a run {:.3} ms after it began",
@@ -11277,6 +11453,100 @@ fn is_state_op(opc: u32) -> bool {
 }
 
 /// SetRenderTargets' state: the targets (the pass they were drawn in is ended first by the caller).
+/// Whether a SetRenderTargets record names exactly the targets set now (`set_rt_state` would leave the state as it
+/// is): the same count, the same texture objects with the same views in every colour slot, the same depth target.
+/// A record with a target that is not an initialized texture is never the same (it takes the old path, which logs it).
+fn same_targets(qs: &QState, rec: &[u8]) -> bool {
+    let r: p_set_rt = rd_payload(rec);
+    if r.n.clamp(0, 8) as usize != qs.rt_n {
+        return false;
+    }
+    let same = |cur: &Rt, t: Option<tex_t>, view: Option<view_t>| match (cur.tex, t) {
+        (None, None) => true,
+        (Some(c), Some(t)) => t.valid() && c.serial == t.serial && cur.view == view,
+        _ => false,
+    };
+    for i in 0..qs.rt_n {
+        let t = (!r.color[i].is_null())
+            .then(|| unsafe { record_texture::<p_set_rt>(rec, i, r.color[i]) });
+        let view = (t.is_some() && r.has_cview[i] != 0).then_some(r.cview[i]);
+        if !same(&qs.rt[i], t, view) {
+            return false;
+        }
+    }
+    let t = (!r.depth.is_null())
+        .then(|| unsafe { record_texture::<p_set_rt>(rec, qs.rt_n, r.depth) });
+    let view = (t.is_some() && r.has_dview != 0).then_some(r.dview);
+    same(&qs.rt_depth, t, view)
+}
+
+#[cfg(test)]
+mod same_targets_tests {
+    use super::*;
+
+    /// A SetRenderTargets record of `colors` (serial, view) and a depth target, snapshots after the payload.
+    fn record(colors: &[(u64, Option<view_t>)], depth: Option<(u64, Option<view_t>)>) -> Vec<u8> {
+        let off = 8 + snap_off(core::mem::size_of::<p_set_rt>());
+        let mut rec = vec![0u8; off + 9 * core::mem::size_of::<tex_t>()];
+        let mut r: p_set_rt = unsafe { core::mem::zeroed() };
+        r.n = colors.len() as i32;
+        let put = |rec: &mut Vec<u8>, i: usize, serial: u64| {
+            let mut t: tex_t = unsafe { core::mem::zeroed() };
+            t.magic = MAGIC_TEX;
+            t.serial = serial;
+            unsafe {
+                core::ptr::write_unaligned(
+                    rec.as_mut_ptr().add(off + i * core::mem::size_of::<tex_t>()) as *mut tex_t,
+                    t,
+                )
+            };
+        };
+        // (the pointers only say "set": the snapshots in the record are what is read)
+        let set = core::ptr::NonNull::<tex_t>::dangling().as_ptr() as *const tex_t;
+        for (i, (serial, view)) in colors.iter().enumerate() {
+            r.color[i] = set;
+            if let Some(v) = view {
+                r.cview[i] = *v;
+                r.has_cview[i] = 1;
+            }
+            put(&mut rec, i, *serial);
+        }
+        if let Some((serial, view)) = depth {
+            r.depth = set;
+            if let Some(v) = view {
+                r.dview = v;
+                r.has_dview = 1;
+            }
+            put(&mut rec, colors.len(), serial);
+        }
+        unsafe { core::ptr::write_unaligned(rec.as_mut_ptr().add(8) as *mut p_set_rt, r) };
+        rec
+    }
+
+    /// The targets set again are the same; another texture, another view, another count or another depth target
+    /// are not.
+    #[test]
+    fn only_the_very_same_targets_are_the_same() {
+        let layer1 = view_t { bits: 2, min_layer: 1, nlayers: 1, ..Default::default() };
+        let mut qs = QState::new(false);
+        let set = record(&[(10, None), (11, Some(layer1))], Some((20, None)));
+        set_rt_state(&mut qs, &set);
+        assert!(qs.rt[0].tex.is_some_and(|t| t.serial == 10), "the test's record is read as a real one");
+        assert!(same_targets(&qs, &set));
+        assert!(!same_targets(&qs, &record(&[(10, None), (12, Some(layer1))], Some((20, None)))));
+        assert!(!same_targets(&qs, &record(&[(10, None), (11, None)], Some((20, None)))));
+        let layer2 = view_t { min_layer: 2, ..layer1 };
+        assert!(!same_targets(&qs, &record(&[(10, None), (11, Some(layer2))], Some((20, None)))));
+        assert!(!same_targets(&qs, &record(&[(10, None)], Some((20, None)))));
+        assert!(!same_targets(&qs, &record(&[(10, None), (11, Some(layer1))], Some((21, None)))));
+        assert!(!same_targets(&qs, &record(&[(10, None), (11, Some(layer1))], None)));
+        // no depth target on both sides
+        let flat = record(&[(10, None)], None);
+        set_rt_state(&mut qs, &flat);
+        assert!(same_targets(&qs, &flat));
+    }
+}
+
 fn set_rt_state(qs: &mut QState, rec: &[u8]) {
     let r: p_set_rt = rd_payload(rec);
     qs.rt_n = r.n.clamp(0, 8) as usize;
@@ -11370,8 +11640,15 @@ fn global_op(g: &Gpu, opc: u32, rec: &[u8]) {
 /// and clears here, the rest in `emit_op2` and `emit_op3`.
 fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
     let dev = g.dev();
+    pass_ends::at(opc);
     match opc {
         op::SET_RT => {
+            // (counted only: the targets of the open pass set again, where nothing changes and the pass could go on.
+            // Mario Kart World does it ~13 times a frame of ~400 passes: keeping the pass there was tried in MKW-2
+            // and moved nothing that could be measured, so the pass ends as before)
+            if qs.in_pass && same_targets(qs, rec) {
+                pass_ends::SAME_RT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             end_pass(g, sub, qs);
             set_rt_state(qs, rec);
         }
@@ -11835,7 +12112,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
             let Some((si, stf, _)) = source_image(g, sub, &s) else {
                 return true;
             };
-            let Some((di, dtf, _, _)) = target_image(g, sub, &d) else {
+            let Some((di, dtf, dsize, _)) = target_image(g, sub, &d) else {
                 return true;
             };
             let (ssl, soff, sext) = region_copy(&s, (c.has_sv != 0).then_some(&c.sv), &c.sr, &stf);
@@ -11853,6 +12130,30 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                         dsl.base_array_layer, dsl.layer_count, doff.x, doff.y, dext.width, dext.height, pages
                     );
                 }
+            }
+            // an ASTC texture kept as RGBA8 into one re-encoded as BC7: a blit cannot write a block-compressed image
+            // (such a copy wrote nothing), so the source's ASTC blocks are encoded to BC7 and copied (MKW's terrain
+            // material arrays: MKW-2)
+            if super::image::astc_into_bc7(&stf, dtf.vk) && sext == dext {
+                if super::image::copy_astc_into_bc7(
+                    g, sub, s.serial, ssl, soff, sext, di, dsize, dsl, doff,
+                ) {
+                    let n = ASTC_BC7_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 8 || n.is_power_of_two() {
+                        crate::vklog!(
+                            "texture copy {n} from an ASTC texture kept as RGBA8 into a BC7 image: encoded to BC7 (ser{} {}x{} level {} layer {} -> ser{} level {} layer {} at {},{})",
+                            s.serial, sext.width, sext.height, ssl.mip_level, ssl.base_array_layer, d.serial,
+                            dsl.mip_level, dsl.base_array_layer, doff.x, doff.y
+                        );
+                    }
+                    barrier(g, sub);
+                    pass_ring::copied(g, sub, &s, &d, dsl.mip_level, dsl.base_array_layer);
+                    return true;
+                }
+                crate::log::red_once(&format!(
+                    "a texture copy from an ASTC texture kept as RGBA8 into a BC7 image could not be encoded ({}x{} at {},{} -> {},{}): blitted, which writes nothing",
+                    sext.width, sext.height, soff.x, soff.y, doff.x, doff.y
+                ));
             }
             let (ss, ds) = (img_scale(g, s.serial), img_scale(g, d.serial));
             if ss != 1.0 || ds != 1.0 {

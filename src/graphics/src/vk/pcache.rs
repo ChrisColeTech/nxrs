@@ -3,6 +3,19 @@
 //! 2000), through a temporary file and an atomic replace, so a crash or a kill at any moment leaves either the
 //! previous file or the new one. A file is used only when its header names this device and driver
 //! (`pipelineCacheUUID`); it is merged into the live cache when the game's data folder is known.
+//!
+//! A save and the frame (MKW-2). The driver holds the cache while it writes it out, and every pipeline made with
+//! the cache waits for that: Mario Kart World's cache is 500 MB, a save of it took 0.7 s on an idle disk and 4-9 s
+//! on a busy one, and a pipeline first used meanwhile held its draw (and the frame) that long, the game's 1-5 s
+//! freezes at new places. In an open world new pipelines never stop arriving for long, so the quiet stretch came
+//! round every ~10 s: 17 saves, 8.6 GB written, in a three-minute Free Roam run. Two rules:
+//!
+//! * a pipeline made while a save reads the cache is made without the cache (`shared`: the gate a creation holds
+//!   shared and a save holds alone; a creation that cannot have it at once does not wait). It is as valid, only not
+//!   in this session's cache: the key file has it, and the next run makes it ahead;
+//! * a save waits, after the last one, sixty times what that one took, at least 15 s and at most 120 s
+//!   (`min_interval`; `NXGFX_PCACHE_MIN_S` fixes it, 0: no wait, as before): saving is at most a sixtieth of the time
+//!   (Mario Kart World: a save every ~47 s instead of every ~10 s).
 
 use super::Gpu;
 use ash::vk;
@@ -20,6 +33,46 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 static SAVE_NS: AtomicU64 = AtomicU64::new(0);
 static PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LOCK: Mutex<()> = Mutex::new(());
+/// When the last save ended (`now_ns`; 0: none yet) and what it took.
+static SAVE_END_NS: AtomicU64 = AtomicU64::new(0);
+static SAVE_TOOK_NS: AtomicU64 = AtomicU64::new(0);
+/// Pipelines made without the cache because a save was reading it.
+static UNCACHED: AtomicU64 = AtomicU64::new(0);
+
+/// Held shared by a pipeline's creation with the live cache, alone by a save while the driver reads the cache.
+static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// For a pipeline's creation: the hold under which it uses the live cache, or None while a save reads the cache (or
+/// waits to): the pipeline is then made without the cache instead of waiting for the save.
+pub fn shared() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    let hold = GATE.try_read().ok();
+    if hold.is_none() {
+        UNCACHED.fetch_add(1, Ordering::Relaxed);
+    }
+    hold
+}
+
+/// The least time from one save's end to the next one's start, after a save that took `took`: sixty times that,
+/// 15 s to 120 s. `fixed` (`NXGFX_PCACHE_MIN_S`): that many seconds whatever the save took.
+fn min_interval(took: std::time::Duration, fixed: Option<u64>) -> std::time::Duration {
+    use std::time::Duration;
+    match fixed {
+        Some(s) => Duration::from_secs(s),
+        None => (took * 60).clamp(Duration::from_secs(15), Duration::from_secs(120)),
+    }
+}
+
+fn fixed_interval() -> Option<u64> {
+    static V: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NXGFX_PCACHE_MIN_S").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// Whether the saver may save now: no save yet, or the last one ended at least its `min_interval` ago.
+fn interval_passed(now_ns: u64, end_ns: u64, took_ns: u64, fixed: Option<u64>) -> bool {
+    end_ns == 0
+        || now_ns.saturating_sub(end_ns) as u128
+            >= min_interval(std::time::Duration::from_nanos(took_ns), fixed).as_nanos()
+}
 
 /// Whether `data` is a pipeline cache this device and driver made.
 pub fn header_ok(data: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
@@ -66,9 +119,16 @@ pub fn attach(g: &'static Gpu, dir: &Path) {
                 if c == SAVED_AT.load(Ordering::Relaxed) {
                     continue;
                 }
-                if crate::nvn::device::now_ns().saturating_sub(LAST_NS.load(Ordering::Relaxed))
-                    < quiet * 1_000_000
-                {
+                let now = crate::nvn::device::now_ns();
+                if now.saturating_sub(LAST_NS.load(Ordering::Relaxed)) < quiet * 1_000_000 {
+                    continue;
+                }
+                if !interval_passed(
+                    now,
+                    SAVE_END_NS.load(Ordering::Relaxed),
+                    SAVE_TOOK_NS.load(Ordering::Relaxed),
+                    fixed_interval(),
+                ) {
                     continue;
                 }
                 save_now(g);
@@ -92,6 +152,14 @@ pub fn note_created(n: u64) {
 
 /// Writes the cache now (temporary file, then an atomic replace). True on success.
 pub fn save_now(g: &Gpu) -> bool {
+    let t0 = std::time::Instant::now();
+    let ok = save_in(g);
+    SAVE_TOOK_NS.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    SAVE_END_NS.store(crate::nvn::device::now_ns().max(1), Ordering::Relaxed);
+    ok
+}
+
+fn save_in(g: &Gpu) -> bool {
     let Some(path) = PATH.lock().unwrap().clone() else {
         return false;
     };
@@ -106,7 +174,11 @@ pub fn save_now(g: &Gpu) -> bool {
             if let Some(d) = path.parent() {
                 std::fs::create_dir_all(d)?;
             }
-            let n = write_mapped(&tmp, |p, n| unsafe { f(dev, cache, n, p.cast()) })?;
+            // (the gate held alone only while the driver reads the cache: pipelines made meanwhile go without it)
+            let n = write_mapped(&tmp, |p, n| {
+                let _alone = GATE.write();
+                unsafe { f(dev, cache, n, p.cast()) }
+            })?;
             if n.is_some() {
                 std::fs::rename(&tmp, &path)?;
             }
@@ -120,10 +192,12 @@ pub fn save_now(g: &Gpu) -> bool {
                 BYTES.store(n as u64, Ordering::Relaxed);
                 SAVE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 crate::vklog!(
-                    "pipeline cache saved through a mapped file: {} MB in {:.0} ms (mapped save {})",
+                    "pipeline cache saved through a mapped file: {} MB in {:.0} ms (mapped save {}); {} pipelines made without the cache during saves so far; the next save no sooner than {:.0} s from now (NXGFX_PCACHE_MIN_S)",
                     n >> 20,
                     t0.elapsed().as_secs_f64() * 1e3,
-                    mapped_saves()
+                    mapped_saves(),
+                    UNCACHED.load(Ordering::Relaxed),
+                    min_interval(t0.elapsed(), fixed_interval()).as_secs_f64()
                 );
                 return true;
             }
@@ -176,6 +250,8 @@ pub fn save_now(g: &Gpu) -> bool {
 /// `NXGFX_PCACHE_TRY_ALLOC=0`: ash's allocation, as before.
 fn cache_data(g: &Gpu) -> Option<Vec<u8>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (the gate held alone while the driver reads the cache, as in the mapped save)
+    let _alone = GATE.write();
     if !*ON.get_or_init(|| std::env::var("NXGFX_PCACHE_TRY_ALLOC").as_deref() != Ok("0")) {
         return unsafe { g.dev().get_pipeline_cache_data(g.pipes.cache) }.ok();
     }
@@ -356,6 +432,40 @@ mod tests {
         // an empty cache writes nothing
         assert_eq!(super::write_mapped(&tmp, |_, n| { *n = 0; vk::Result::SUCCESS }).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While a save holds the gate alone, a pipeline's creation gets no hold (it is made without the cache) and
+    /// does not wait; before and after the save it gets one, and several creations hold it together.
+    #[test]
+    fn a_creation_never_waits_for_a_save() {
+        let (a, b) = (super::shared(), super::shared());
+        assert!(a.is_some() && b.is_some(), "creations share the gate");
+        drop((a, b));
+        let alone = super::GATE.write().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(super::shared().is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100), "it did not wait");
+        drop(alone);
+        assert!(super::shared().is_some());
+    }
+
+    /// A save waits sixty times what the last one took, 15 s to 120 s, after that one's end; the first save and a
+    /// fixed interval of 0 wait for nothing.
+    #[test]
+    fn saves_keep_their_distance() {
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        assert_eq!(super::min_interval(Duration::from_millis(10), None), s(15));
+        assert_eq!(super::min_interval(Duration::from_millis(775), None), Duration::from_millis(46_500));
+        assert_eq!(super::min_interval(s(9), None), s(120));
+        assert_eq!(super::min_interval(s(9), Some(0)), s(0));
+        assert_eq!(super::min_interval(Duration::from_millis(10), Some(40)), s(40));
+        const NS: u64 = 1_000_000_000;
+        assert!(super::interval_passed(5 * NS, 0, 0, None), "no save yet");
+        // a 1 s save that ended at 100 s: the next no sooner than 160 s
+        assert!(!super::interval_passed(159 * NS, 100 * NS, NS, None));
+        assert!(super::interval_passed(160 * NS, 100 * NS, NS, None));
+        assert!(super::interval_passed(101 * NS, 100 * NS, NS, Some(0)), "as before MKW-2");
     }
 
     /// A buffer too large to allocate is an error to skip the save on, not an abort.

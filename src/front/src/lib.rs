@@ -200,6 +200,11 @@ pub fn quit(why: &str) -> ! {
         // Before the watchdog can terminate us: detached pipeline compiles are not crashes on normal quit.
         // This only closes their disk journal; it never waits for a driver compile or a GPU fence.
         nxgfx::vk::pipe::begin_clean_shutdown();
+        // a screenshot read back just before the quit is still with its writer thread: on disk first (a 2560x1440
+        // one takes ~0.1 s)
+        if !nxgfx::vk::shot::wait_written(std::time::Duration::from_secs(2)) {
+            flog!("exit: a screenshot was still being written after 2 s and is left");
+        }
         let _ = std::thread::Builder::new()
             .name("exit deadline".into())
             .spawn(|| {
