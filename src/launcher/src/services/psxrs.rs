@@ -4,8 +4,8 @@
 use super::data_dir::{app_dir, env};
 use super::run::run_captured;
 use super::toolchain::resolve;
-use crate::constants::{engine as e, words_settings as w};
-use crate::model::args::DOCTOR;
+use crate::constants::{engine as e, timing, words_settings as w};
+use crate::model::args::{CONTRACT, DOCTOR, RELINK};
 use crate::model::doctor::{self, NxrsDoctor};
 use crate::model::fill::fill;
 use crate::model::path_text::{join, native};
@@ -16,6 +16,8 @@ pub struct Psxrs {
     pub path: String,
     /// its `doctor`'s answer; None while not found or not asked yet
     pub doctor: Option<NxrsDoctor>,
+    /// its `contract` lists the `relink` verb (Relink host)
+    pub relinks: bool,
 }
 
 /// `PSXRS_BUILD` (a file or its folder), else the one chosen in Settings or with `--psxrs-build`,
@@ -35,20 +37,34 @@ pub fn find_in(env: &str, chosen: &str, bundled: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Found, then asked `doctor` (at most `limit`): whether it runs, and what it checks.
+/// Found, then asked `doctor` (at most `limit`: whether it runs, and what it checks) and, when
+/// that answered, `contract` (whether it can relink, which nothing but Relink host depends on).
 pub fn check(chosen: &str, limit: Duration) -> Psxrs {
     let path = find(chosen);
     if path.is_empty() {
         return Psxrs::default();
     }
-    let doctor = match run_captured(&path, &[DOCTOR.into()], &[], limit) {
-        Some((code, out)) => doctor::parse(&out, code),
-        None => NxrsDoctor::failed_to_run(&fill(w::PSXRS_SILENT, &[&limit.as_secs().to_string()])),
+    let (doctor, relinks) = match run_captured(&path, &[DOCTOR.into()], &[], limit) {
+        Some((code, out)) => (doctor::parse(&out, code), lists_relink(&path)),
+        None => {
+            let silent = fill(w::PSXRS_SILENT, &[&limit.as_secs().to_string()]);
+            (NxrsDoctor::failed_to_run(&silent), false)
+        }
     };
     Psxrs {
         path,
         doctor: Some(doctor),
+        relinks,
     }
+}
+
+/// A psxrs-build from before the verb has no such line (or no `contract`).
+fn lists_relink(path: &str) -> bool {
+    let limit = Duration::from_millis(timing::PSXRS_CONTRACT_MS);
+    run_captured(path, &[CONTRACT.into()], &[], limit).is_some_and(|(code, out)| {
+        let mut verbs = out.lines().map(|l| l.split_whitespace().next());
+        code == 0 && verbs.any(|verb| verb == Some(RELINK))
+    })
 }
 
 impl Psxrs {

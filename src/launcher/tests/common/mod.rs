@@ -81,6 +81,7 @@ pub fn nxrs(data: &str, args: &[&str]) -> Output {
         .args(args)
         .env("NXRS_DATA_DIR", data)
         .env_remove("NXRS_BUILD")
+        .env_remove("PSXRS_BUILD")
         .output()
         .unwrap()
 }

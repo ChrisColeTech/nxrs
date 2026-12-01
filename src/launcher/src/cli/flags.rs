@@ -50,7 +50,7 @@ pub fn command() -> Command {
         .arg(flag("show-updates", "Open the selected game's Updates window (Game > Install Updates…)"))
         .arg(flag("build", "Build the --select-title game with its saved options and exit"))
         .arg(flag("build-web", "Build the --select-title game for the web (the browser version) and exit"))
-        .arg(flag("relink", "Relink the --select-title game's native build with the current engine (after a host change: no translation or compile) and exit"))
+        .arg(flag("relink", "Relink the --select-title game's native build (an nxrs or psxrs game) with the current engine (after a host change: the game's code is not translated or compiled again) and exit"))
         .arg(value("serve-web", "folder", "Serve a web build folder on 127.0.0.1 (NXRS_WEB_PORT, default 8780) until closed"))
         .arg(value("engine", "engine", "Engine of the --select-title game, saved: nxrs (before --build and the DLC/update options)"))
         .arg(value("nxrs-build", "exe", "nxrs-build to use instead of the bundled one, saved in the library (empty: the bundled one)"))
