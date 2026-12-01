@@ -68,7 +68,9 @@ fn build(args: &[String]) -> i32 {
         return 1;
     }
     let root = Path::new(&dir);
-    let (player, data) = (format!("{name}.exe"), root.join(format!("{name}_data")));
+    // the player's name follows the platform, as the fake nxrs-build's does (the launcher looks for it so)
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let (player, data) = (format!("{name}{suffix}"), root.join(format!("{name}_data")));
     let made = std::fs::create_dir_all(&data).is_ok()
         && std::fs::write(root.join(&player), b"fake player").is_ok()
         && std::fs::write(data.join("lift-image.exe"), b"fake image").is_ok()
