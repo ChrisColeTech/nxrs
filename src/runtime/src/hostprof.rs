@@ -921,6 +921,23 @@ mod tests {
         assert!(r.contains("#  25.00 %       1  vk_replay_cmd -> nvoglv64.dll!vkQueueSubmit+10"));
     }
 
+    /// Samples for `first` seconds, then longer while there are fewer than [`MIN_SAMPLES`]: how long that takes depends
+    /// on how busy the machine is (a CI runner gave 4 samples in 0.2 s), so a fixed time fails now and then.
+    #[cfg(windows)]
+    fn sample_enough(name: &str, first: f64, stacks: bool) -> String {
+        let mut seconds = first;
+        loop {
+            let text = win::run_ex(name, seconds, std::time::Instant::now(), stacks).unwrap();
+            // the head's count: the lines below it are the samples and the modules
+            let n = text.split(" samples in ").next().and_then(|h| h.rsplit(' ').next());
+            let n: usize = n.unwrap().parse().unwrap();
+            if n >= MIN_SAMPLES || seconds >= 8.0 {
+                return text;
+            }
+            seconds *= 4.0;
+        }
+    }
+
     /// A named spinning thread is found and sampled; its samples land in this image.
     #[cfg(windows)]
     #[test]
@@ -937,10 +954,9 @@ mod tests {
                 x
             })
             .unwrap();
-        let text = run("hostprof test spinner", 0.2, std::time::Instant::now());
+        let text = sample_enough("hostprof test spinner", 0.2, false);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         h.join().unwrap();
-        let text = text.unwrap();
         let head = text.lines().next().unwrap();
         assert!(
             head.starts_with("# host profile of thread \"hostprof test spinner\" (1 threads): "),
@@ -982,16 +998,10 @@ mod tests {
             .name("hostprof stack spinner".into())
             .spawn(move || spin(&s2))
             .unwrap();
-        let text = win::run_ex(
-            "hostprof stack spinner",
-            1.0, // a stack sample is slow on CI runners (6 in 0.2 s there); 1 s gives the floor room
-
-            std::time::Instant::now(),
-            true,
-        );
+        // a stack sample is slow on CI runners (6 in 0.2 s there), so it starts at 1 s
+        let text = sample_enough("hostprof stack spinner", 1.0, true);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         h.join().unwrap();
-        let text = text.unwrap();
         let with = text
             .lines()
             .filter(|l| !l.starts_with('#') && l.contains(" | "))
@@ -1076,6 +1086,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn threads_started_later_are_sampled() {
+        // each try starts over, so the second thread is late in it too; only a try with too few samples is repeated
+        let (n, late) = late_samples(0.8);
+        let (n, late) = if n < MIN_SAMPLES { late_samples(8.0) } else { (n, late) };
+        assert!(n >= MIN_SAMPLES, "{late}");
+    }
+
+    /// Samples for `seconds` with a thread that starts 150 ms in: its sample count and its line of the head.
+    #[cfg(windows)]
+    fn late_samples(seconds: f64) -> (usize, String) {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first = spinner("hostprof late 0", &stop);
         let st = stop.clone();
@@ -1083,7 +1102,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(150));
             spinner("hostprof late 1", &st)
         });
-        let text = win::run_ex("hostprof late", 0.8, std::time::Instant::now(), false);
+        let text = win::run_ex("hostprof late", seconds, std::time::Instant::now(), false);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         first.join().unwrap();
         later.join().unwrap().join().unwrap();
@@ -1097,7 +1116,7 @@ mod tests {
             .lines()
             .find(|l| l.contains("\"hostprof late 1\""))
             .expect("the late thread named");
-        let n: u64 = late
+        let n: usize = late
             .split(": ")
             .nth(1)
             .unwrap()
@@ -1106,6 +1125,6 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!(n as usize >= MIN_SAMPLES, "{late}");
+        (n, late.to_string())
     }
 }
