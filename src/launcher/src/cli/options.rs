@@ -28,6 +28,7 @@ pub struct Options {
     pub show_updates: bool,
     pub build: bool,
     pub build_web: bool,
+    pub relink: bool,
     pub serve_web: Option<String>,
     pub engine: Option<String>,
     pub nxrs_build: Option<String>,
@@ -52,6 +53,7 @@ impl Options {
         self.screenshot.is_none()
             && (self.build
                 || self.build_web
+                || self.relink
                 || self.smoke_build.is_some()
                 || !self.install_dlc.is_empty()
                 || !self.remove_dlc.is_empty()
@@ -110,6 +112,7 @@ fn from_matches(m: &ArgMatches) -> Options {
         show_updates: f("show-updates"),
         build: f("build"),
         build_web: f("build-web"),
+        relink: f("relink"),
         serve_web: s("serve-web"),
         engine: s("engine"),
         nxrs_build: s("nxrs-build"),

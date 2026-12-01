@@ -1,7 +1,7 @@
 //! Answers like nxrs-build (contract v2) for the process and CLI tests, as the Qt test binary did:
 //! `contract` (never answers), `doctor` (one check fails, running.rs), `update-info` (all but
 //! "other game" are 1.1.1), `dlc sync` (all but "refused" listed), `build`, `shader-xlate`,
-//! `pad-bridge`, `smdh` (card.rs); copied as `psxrs-build`, psxrs's verbs (psxrs.rs).
+//! `relink` (relink.rs), `pad-bridge`, `smdh` (card.rs); copied as `psxrs-build`: psxrs.rs.
 //! `FAKE_LINES`, `FAKE_SLEEP_MS`, `FAKE_FAIL`, `FAKE_CHILD` shape a build (stream, cancel tests).
 
 use std::io::Write;
@@ -113,6 +113,11 @@ fn build(args: &[String]) -> i32 {
         && std::fs::write(root.join(&module), b"fake module").is_ok()
         && std::fs::write(root.join(format!("{name}_build/gen/nxrs.gen.key")), b"k").is_ok()
         && std::fs::write(
+            root.join(format!("{name}_build")).join(relink::RECORD),
+            b"{}",
+        )
+        .is_ok()
+        && std::fs::write(
             root.join(format!("{name}.ini")),
             b"[Graphics]\nrenderer=vulkan\n",
         )
@@ -164,6 +169,8 @@ fn shader_xlate(args: &[String]) -> i32 {
 mod card;
 #[path = "fake_engine/psxrs.rs"]
 mod psxrs;
+#[path = "fake_engine/relink.rs"]
+mod relink;
 #[path = "fake_engine/running.rs"]
 mod running;
 
@@ -179,6 +186,7 @@ fn main() {
         Some("update-info") => update_info(&args),
         Some("dlc") if args.get(1).is_some_and(|a| a == "sync") => dlc_sync(&args),
         Some("build") => build(&args),
+        Some("relink") => relink::relink(&args),
         Some("shader-xlate") => shader_xlate(&args),
         Some("smdh") => card::smdh(&args),
         Some("pad-bridge") => running::pad_bridge(),

@@ -1,6 +1,10 @@
 //! nxrs-build's launcher contract and the names the build folder uses.
 
 pub const ENGINE_NXRS: &str = "nxrs";
+/// `<name>_build*\nxrs.link.json`: written by a full build once it linked; `nxrs-build relink`
+/// links the game again from it (Relink host).
+pub const BUILD_FOLDER_SUFFIX: &str = "_build";
+pub const LINK_RECORD: &str = "nxrs.link.json";
 /// A build goes into `<source folder or Build location>\nxrs\<name>` (owner, 2026-11-26).
 pub const BUILDS_FOLDER: &str = "nxrs";
 /// The layout before: `<source folder>\SwitchRecomp Builds\<name> [nxrs]` (moved by the migration).

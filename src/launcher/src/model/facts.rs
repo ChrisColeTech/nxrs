@@ -15,6 +15,8 @@ pub struct Facts {
     pub build_incomplete: bool,
     /// its web folder holds a finished web build (`build.json` and the module): Play in browser
     pub web_build: bool,
+    /// its build folder keeps the link record a full build writes: Relink host can run
+    pub relinkable: bool,
 }
 
 impl Facts {

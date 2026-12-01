@@ -51,7 +51,20 @@ pub fn facts(g: &Game) -> Facts {
         in_place: in_place_package(&g.source) && super::markers::reads_in_place(&g.data_dir()),
         build_incomplete: g.build_incomplete,
         web_build: super::web_serve::can_serve(g),
+        relinkable: has_link_record(g),
     }
+}
+
+/// One of its build folders (`<name>_build`, `_build_v<N>`, `_build_base`) holds the link record
+/// nxrs-build writes when a full build's link succeeded (what `relink` links again).
+pub fn has_link_record(g: &Game) -> bool {
+    let base = format!("{}{}", g.output_name, e::BUILD_FOLDER_SUFFIX);
+    g.nxrs()
+        && !g.output_name.is_empty()
+        && super::files::list(&g.build_dir)
+            .iter()
+            .filter(|(name, folder)| *folder && name.starts_with(&base))
+            .any(|(name, _)| is_file(&join(&join(&g.build_dir, name), e::LINK_RECORD)))
 }
 
 /// The built game's display version ("1.1.1"), from the control data the build staged.

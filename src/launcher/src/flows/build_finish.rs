@@ -62,6 +62,9 @@ impl App {
         if run.web {
             return self.finish_web_build(run, code);
         }
+        if run.relink {
+            return self.finish_relink(run, code);
+        }
         let (ok, detail) = Self::outcome(&run, code);
         run.job.log_line(&detail);
         let id = run.game.id.clone();

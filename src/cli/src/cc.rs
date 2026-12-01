@@ -1055,8 +1055,18 @@ pub fn link_dll(
         "{}.part",
         dll.file_name().unwrap().to_string_lossy()
     ));
+    let args = dll_link_args(clang.gnu, engine, obj_dir, &rsp, &part);
+    run_link(clang, &args, obj_dir)?;
+    rename_retry(&part, dll)
+        .with_context(|| format!("{} is in use. Close the game and try again.", dll.display()))?;
+    Ok(())
+}
+
+/// The Windows code DLL's link command after the compiler and its target: what a full build and `relink` both run
+/// (the one place its flags are spelled, so the two cannot differ).
+pub fn dll_link_args(gnu: bool, engine: &Engine, obj_dir: &Path, rsp: &Path, part: &Path) -> Vec<String> {
     let mut args: Vec<String> = vec!["-shared".into(), "-fuse-ld=lld".into()];
-    if !clang.gnu {
+    if !gnu {
         args.push("-fms-runtime-lib=dll".into());
     }
     args.extend([
@@ -1065,21 +1075,18 @@ pub fn link_dll(
         format!("@{}", rsp.display()),
         engine.lib.display().to_string(),
         // the import library and export file stay with the objects, not beside the game
-        if clang.gnu {
+        if gnu {
             format!("-Wl,--out-implib,{}", obj_dir.join("code.dll.a").display())
         } else {
             format!("-Wl,/implib:{}", obj_dir.join("code.lib").display())
         },
     ]);
-    if clang.gnu {
+    if gnu {
         // compiler-rt's builtins, statically: no llvm-mingw DLL beside the game
         args.extend(["-static-libgcc".into(), "--rtlib=compiler-rt".into()]);
     }
-    args.extend(extra_libs(engine.front, clang.gnu));
-    run_link(clang, &args, obj_dir)?;
-    rename_retry(&part, dll)
-        .with_context(|| format!("{} is in use. Close the game and try again.", dll.display()))?;
-    Ok(())
+    args.extend(extra_libs(engine.front, gnu));
+    args
 }
 
 /// A code library with no engine in it (A32-W5): a 32-bit Switch module's generated C, which needs only the C

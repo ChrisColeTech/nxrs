@@ -13,6 +13,8 @@ pub enum Action {
     Stop,
     /// Build: asks Native or Web (the target chooser)
     Build,
+    /// Relink host: the native build's code linked again with the current engine, nothing compiled
+    Relink,
     /// the chooser's answers: the native build started from this PC, the native build made
     PlayNative,
     BuildNative,

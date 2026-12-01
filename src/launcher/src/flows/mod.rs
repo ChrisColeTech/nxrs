@@ -16,6 +16,7 @@ mod play;
 pub mod properties;
 mod properties_apply;
 mod queries;
+mod relink;
 mod runs;
 mod saves;
 mod selection;

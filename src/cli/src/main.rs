@@ -33,6 +33,7 @@ mod out;
 mod pipeline;
 mod priority;
 mod profile;
+mod relink;
 mod shaderimport;
 mod shaderxlate;
 mod stubgen;
@@ -358,6 +359,31 @@ fn build(o: &Out, b: &pipeline::BuildArgs) -> i32 {
     }
 }
 
+/// `relink`: the game and, for a multi-program application, each `<name>_p<N>` built beside it; a build's lines.
+fn relink(o: &Out, outdir: PathBuf, name: String, cc: Option<String>) -> i32 {
+    let mut names = vec![name.clone()];
+    names.extend(relink::other_programs(&outdir, &name));
+    let mut first = None;
+    for n in names {
+        let a = relink::RelinkArgs { outdir: outdir.clone(), name: n, cc: cc.clone() };
+        match relink::relink(&a, o) {
+            Ok(built) => {
+                let t: Vec<String> =
+                    built.timings.iter().map(|(k, v)| format!("{k} {v:.1}s")).collect();
+                o.say(&format!("  time: {}", t.join(", ")));
+                o.say(&format!("Done: {}", built.exe.display()));
+                first.get_or_insert(built.exe);
+            }
+            Err(e) => {
+                o.result(false, &format!("{e:#}").replace(['\r', '\n'], " "));
+                return fail(&e);
+            }
+        }
+    }
+    o.result(true, &first.map(|e| e.display().to_string()).unwrap_or_default());
+    0
+}
+
 fn update_info(o: &Out, packages: &[PathBuf], game: Option<&Path>, keys: Option<&Path>) -> i32 {
     let mut failed = false;
     for p in packages {
@@ -444,6 +470,26 @@ enum Cmd {
         /// title that makes its shaders at run time; a web build cannot translate them in the browser
         #[arg(long)]
         shaders_from: Option<PathBuf>,
+    },
+    /// Link a built game again with the engine libraries beside nxrs-build (after a change to the host: runtime,
+    /// os, graphics, front end), from the objects its last full build kept: no source package, no translation, no
+    /// compile. Refused by name when the build has no link record, an object is missing, or the generated-code
+    /// headers changed (then a full build is needed).
+    Relink {
+        /// the game's build folder (what `build --outdir` was given)
+        #[arg(long)]
+        outdir: PathBuf,
+        /// the game's output name (`<name>.exe`)
+        #[arg(short = 'o', long = "out")]
+        out: String,
+        /// clang to link with (default: as `build`)
+        #[arg(long)]
+        cc: Option<String>,
+        #[arg(short, long)]
+        quiet: bool,
+        /// also print @progress and @result lines
+        #[arg(long)]
+        machine: bool,
     },
     /// Say what each update package is; with --game, check it belongs to that game (exit 1 on any error).
     UpdateInfo {
@@ -561,6 +607,7 @@ enum DlcCmd {
 
 const SUBCOMMANDS: &[&str] = &[
     "build",
+    "relink",
     "update-info",
     "dlc",
     "profile",
@@ -635,6 +682,9 @@ fn run_v2(args: Vec<String>) -> i32 {
                 shaders_from,
             };
             build(&o, &b)
+        }
+        Cmd::Relink { outdir, out, cc, quiet, machine } => {
+            relink(&Out::new(quiet, machine), outdir, out, cc)
         }
         Cmd::UpdateInfo {
             packages,

@@ -133,7 +133,7 @@ pub fn default_web_outdir(input: &Path, name: &str) -> PathBuf {
 pub const WEB_ENTRY: &str = "nxweb_main";
 
 /// A running game holds its executable and DLL open: say so before minutes of work, not after.
-fn check_writable(paths: &[&Path]) -> Result<()> {
+pub(crate) fn check_writable(paths: &[&Path]) -> Result<()> {
     for p in paths {
         if p.exists() && std::fs::OpenOptions::new().append(true).open(p).is_err() {
             bail!("{} is in use. Close the game and try again.", p.display());
@@ -433,7 +433,7 @@ pub fn modules_c(mods: &[(String, String, String)], entry: &str, web: bool) -> S
 }
 
 /// The runtime's C interface (src/runtime/include/nxrt.h), carried by nxrs so a release needs only the libraries.
-const NXRT_H: &str = include_str!("../../runtime/include/nxrt.h");
+pub(crate) const NXRT_H: &str = include_str!("../../runtime/include/nxrt.h");
 
 /// The compile units of a generated tree: every chunk and table of the modules in layout.json, and modules.c.
 pub fn units(
@@ -1986,6 +1986,8 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         ));
     } else {
         let _ = std::fs::remove_file(&stamp);
+        // new C: the kept objects are no longer this build's until it has compiled and linked
+        crate::relink::forget(&build_dir);
         let started = std::sync::atomic::AtomicBool::new(false);
         let t_gen = Instant::now();
         let report = generate(&code, &opts, &|line: &str| {
@@ -2123,6 +2125,8 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     let exact_profile_build = prof.as_ref().is_some_and(|m| m.how == profiles::How::Build);
     let compile_link = |timings: &mut Vec<(&'static str, f64)>| -> Result<()> {
         let t = Instant::now();
+        // the link record (`relink`) describes a finished build: gone until this one's link succeeds
+        crate::relink::forget(&build_dir);
         let mods = layout_modules(&gen)?;
         let mut units = units(&clang, &gen, &obj, &mods, entry)?;
         let extra = extra_cflags(std::env::var("NXRS_CFLAGS").ok().as_deref());
@@ -2205,6 +2209,8 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
                 ));
                 cc::link_dll(&clang, &objs, engine, &obj, &dll)?;
                 cc::link_exe(&clang, &obj, &exe)?;
+                // what `nxrs-build relink` links again after an engine change, without the source
+                crate::relink::LinkRecord::of(&name, &clang, engine, &objs).write(&build_dir)?;
             }
             None => {
                 // the hot/cold split (websplit.rs) when the data folder has a recorded hot set and NXRS_WEB_SPLIT=1:

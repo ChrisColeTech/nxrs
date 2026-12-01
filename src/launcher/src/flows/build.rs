@@ -123,6 +123,7 @@ impl App {
             play: self.lib.play(),
             holds_dlc: false,
             web,
+            relink: false,
         });
         self.set_progress(e::STARTING, 0, 0);
         Ok(())
