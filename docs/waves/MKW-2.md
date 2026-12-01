@@ -251,6 +251,14 @@ in the `reg-*` set of `5ed5090`. MKW-CHECK's runs under a build had the same kin
 with 1.5-16 ms of replay during the title). So the saturated machine is the likely cause, **but it is not shown**:
 these four are to be run again on a machine that is not saturated before the wave is accepted (see "Handover").
 
+## Scope correction (lead, 21:55 and 21:58)
+
+The wave is cut to one deliverable: what is fixed so far (the screenshot stall, the indirect-draw pass breaks, the
+pipeline cache save freezes), verified by one run each of `mkw-battle` and `mkw-roam`, with `mkw` and `mkw-menus` as
+regression, then the report; M9 as far as it is known. One hour from 21:58. `mkw-vs` and `mkw-ko` are no longer
+part of the verification (their `final-*` runs above stay as they are, under the other build). The queued second
+runs of those two were stopped; `final2-mkw` and `final2-mkw-menus` are the regression runs.
+
 ## Handover (written 21:50, context large)
 
 State: branch `MKW-2`, last commit `894c911` plus uncommitted: `pcache.rs` (save interval 20 -> 60 times),
