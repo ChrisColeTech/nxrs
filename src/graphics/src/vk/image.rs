@@ -1264,6 +1264,207 @@ fn decode_parts_of(im: &DecodeIn, storage: &[u8]) -> Vec<Part> {
     out
 }
 
+/// The ASTC blocks of the region (x, y, w, h) of a level `lw` texels wide stored as block rows (`data`, 16 bytes a
+/// block): None unless the region starts on a block corner and lies inside the level.
+fn astc_region_blocks(
+    data: &[u8],
+    lw: u32,
+    lh: u32,
+    (bw, bh): (u32, u32),
+    (x, y, w, h): (u32, u32, u32, u32),
+) -> Option<Vec<u8>> {
+    if x % bw != 0 || y % bh != 0 || w == 0 || h == 0 || x + w > lw || y + h > lh {
+        return None;
+    }
+    let row = lw.div_ceil(bw) as usize * 16;
+    let (bx0, by0) = ((x / bw) as usize, (y / bh) as usize);
+    let (nx, ny) = (w.div_ceil(bw) as usize, h.div_ceil(bh) as usize);
+    let mut out = Vec::with_capacity(nx * ny * 16);
+    for r in by0..by0 + ny {
+        let at = r * row + bx0 * 16;
+        out.extend_from_slice(data.get(at..at + nx * 16)?);
+    }
+    Some(out)
+}
+
+/// The extent a BC7 copy of a w x h region at `off` into a `dw` x `dh` level writes: each side a multiple of 4, or
+/// reaching the level's edge (Vulkan's rule for a block-compressed destination), the region's texels covered. None
+/// when no such extent fits (an offset off the 4x4 grid, a region past the level).
+fn bc7_copy_extent(w: u32, h: u32, off: (u32, u32), (dw, dh): (u32, u32)) -> Option<(u32, u32)> {
+    let side = |n: u32, o: u32, d: u32| -> Option<u32> {
+        if o % 4 != 0 || o + n > d {
+            return None;
+        }
+        Some(n.div_ceil(4).saturating_mul(4).min(d - o))
+    };
+    Some((side(w, off.0, dw)?, side(h, off.1, dh)?))
+}
+
+/// Whether a texture copy is one a blit cannot make: from an ASTC texture kept as RGBA8 (`src`: its format's ASTC
+/// footprint, `src_vk` the format its image holds) into a BC7 image. `vkCmdBlitImage` cannot write a block-compressed
+/// image, so such a copy has to be encoded (`copy_astc_into_bc7`).
+pub fn astc_into_bc7(src: &format::TexFormat, dst_vk: vk::Format) -> bool {
+    src.astc.is_some()
+        && src.vk != dst_vk
+        && matches!(
+            src.vk,
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB
+        )
+        && matches!(
+            dst_vk,
+            vk::Format::BC7_UNORM_BLOCK | vk::Format::BC7_SRGB_BLOCK
+        )
+}
+
+#[cfg(test)]
+mod astc_bc7_copy_tests {
+    use super::{astc_into_bc7, astc_region_blocks, bc7_copy_extent};
+    use crate::tex::format;
+    use ash::vk;
+
+    /// A region's blocks come out row by row; a region off the block grid or past the level gives none.
+    #[test]
+    fn region_blocks() {
+        // a 24x16 level of 8x8 blocks: 3 blocks a row, 2 rows; block k holds byte k
+        let data: Vec<u8> = (0..6u8).flat_map(|k| [k; 16]).collect();
+        let b = astc_region_blocks(&data, 24, 16, (8, 8), (8, 0, 16, 16)).unwrap();
+        let ids: Vec<u8> = b.chunks(16).map(|c| c[0]).collect();
+        assert_eq!(ids, [1, 2, 4, 5]);
+        // a partial block at the edge is one whole block (6x7 of a level of one 8x8 block)
+        assert_eq!(
+            astc_region_blocks(&data[..16], 6, 7, (8, 8), (0, 0, 6, 7))
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(astc_region_blocks(&data, 24, 16, (8, 8), (4, 0, 8, 8)).is_none());
+        assert!(astc_region_blocks(&data, 24, 16, (8, 8), (16, 0, 16, 8)).is_none());
+    }
+
+    /// A BC7 copy's extent: multiples of 4, or up to the destination level's edge; the region always covered.
+    #[test]
+    fn copy_extent() {
+        // MKW: a 324x246 level into the terrain array's level 3; a 5x3 into level 9; a 2x1 into level 10
+        assert_eq!(bc7_copy_extent(324, 246, (0, 0), (1024, 1024)), Some((324, 248)));
+        assert_eq!(bc7_copy_extent(5, 3, (0, 0), (16, 16)), Some((8, 4)));
+        assert_eq!(bc7_copy_extent(2, 1, (0, 0), (8, 8)), Some((4, 4)));
+        // the 1x1 and 2x2 levels: the edge
+        assert_eq!(bc7_copy_extent(1, 1, (0, 0), (1, 1)), Some((1, 1)));
+        assert_eq!(bc7_copy_extent(6, 6, (8, 0), (16, 8)), Some((8, 8)));
+        assert_eq!(bc7_copy_extent(6, 6, (2, 0), (16, 8)), None);
+        assert_eq!(bc7_copy_extent(10, 6, (8, 0), (16, 8)), None);
+    }
+
+    /// Only an ASTC texture kept as RGBA8 into a BC7 image is encoded: ASTC re-encoded as BC7 into BC7 is the same
+    /// format (a plain copy), a real RGBA8 texture into BC7 is not ASTC, and RGBA8 into RGBA8 is a plain copy.
+    #[test]
+    fn which_copies_are_encoded() {
+        let astc = format::tex_format(0x87).unwrap(); // ASTC 4x4 sRGB, kept as RGBA8
+        assert!(astc_into_bc7(&astc, vk::Format::BC7_SRGB_BLOCK));
+        assert!(!astc_into_bc7(&astc, vk::Format::R8G8B8A8_SRGB));
+        assert!(!astc_into_bc7(&astc, vk::Format::BC6H_UFLOAT_BLOCK));
+        let as_bc7 = format::TexFormat {
+            vk: vk::Format::BC7_SRGB_BLOCK,
+            ..astc
+        };
+        assert!(!astc_into_bc7(&as_bc7, vk::Format::BC7_SRGB_BLOCK));
+        let rgba = format::tex_format(56).unwrap(); // RGBA8 sRGB, not ASTC
+        assert_eq!(rgba.vk, vk::Format::R8G8B8A8_SRGB);
+        assert!(!astc_into_bc7(&rgba, vk::Format::BC7_SRGB_BLOCK));
+    }
+}
+
+/// A texture copy from an ASTC texture kept as RGBA8 (decoded, not re-encoded: under 256 texels on a side) into an
+/// image re-encoded as BC7. The formats differ and a blit cannot write a block-compressed image, so such a copy wrote
+/// nothing: Mario Kart World streams terrain materials into its 8192x8192x68 arrays this way (MKW-ATLAS; MKW-2: a
+/// material whose texture is under 256 on a side had no colour levels at all in the array). The source's own ASTC
+/// blocks of the region (from its storage) are encoded to BC7 (`astc::encode_bc7`, in the upload command buffer) and
+/// copied into the destination in the replay's command buffer, at the copy's place. False when it cannot (the caller
+/// keeps its blit). `NXGFX_ASTC_BC7_COPY=0`: the blit, as before.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_astc_into_bc7(
+    g: &Gpu,
+    sub: &mut Sub,
+    src_serial: u64,
+    src: vk::ImageSubresourceLayers,
+    soff: vk::Offset3D,
+    sext: vk::Extent3D,
+    dst: vk::Image,
+    dst_extent: vk::Extent3D,
+    dsl: vk::ImageSubresourceLayers,
+    doff: vk::Offset3D,
+) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("NXGFX_ASTC_BC7_COPY").as_deref() != Ok("0")) {
+        return false;
+    }
+    let (inp, astc) = {
+        let imgs = g.images.lock().unwrap();
+        let Some(im) = imgs.by_serial.get(&src_serial) else {
+            return false;
+        };
+        match im.tf.astc {
+            Some(a) if !im.bc7 && !im.tex.mem.is_null() && im.sparse.is_none() => {
+                (DecodeIn::of(im), a)
+            }
+            _ => return false,
+        }
+    };
+    let (bw, bh, srgb) = astc;
+    if soff.x < 0 || soff.y < 0 || doff.x < 0 || doff.y < 0 || sext.depth != 1 {
+        return false;
+    }
+    let (dw, dh) = (
+        (dst_extent.width >> dsl.mip_level).max(1),
+        (dst_extent.height >> dsl.mip_level).max(1),
+    );
+    let (w, h) = (sext.width, sext.height);
+    let Some((ew, eh)) = bc7_copy_extent(w, h, (doff.x as u32, doff.y as u32), (dw, dh)) else {
+        return false;
+    };
+    let (lo, size) = (inp.tex.mem as u64, inp.tex.l.size);
+    super::lazy::touch(lo, size);
+    let parts = decode_parts_of(&inp, &super::mem::guest_bytes(lo, size));
+    for l in 0..src.layer_count.min(dsl.layer_count) {
+        let Some(p) = parts
+            .iter()
+            .find(|p| p.level == src.mip_level && p.layer == src.base_array_layer + l)
+        else {
+            return false;
+        };
+        let reg = (soff.x as u32, soff.y as u32, w, h);
+        let Some(blocks) = astc_region_blocks(&p.data, p.lw, p.lh, (bw, bh), reg) else {
+            return false;
+        };
+        let Some((buf, off, rows, row)) =
+            crate::tex::astc::encode_bc7(g, sub, &blocks, w, h, bw, bh, srgb)
+        else {
+            return false;
+        };
+        let r = vk::BufferImageCopy {
+            buffer_offset: off,
+            buffer_row_length: row,
+            buffer_image_height: rows,
+            image_subresource: vk::ImageSubresourceLayers {
+                base_array_layer: dsl.base_array_layer + l,
+                layer_count: 1,
+                ..dsl
+            },
+            image_offset: vk::Offset3D { z: 0, ..doff },
+            image_extent: vk::Extent3D {
+                width: ew,
+                height: eh,
+                depth: 1,
+            },
+        };
+        unsafe {
+            g.dev()
+                .cmd_copy_buffer_to_image(sub.main, buf, dst, vk::ImageLayout::GENERAL, &[r])
+        };
+    }
+    true
+}
+
 /// Uploads from storage smaller than this are decoded under the images' lock (`Gpu::decode_unlocked`): releasing and
 /// taking the lock again costs more than they do.
 const UNLOCKED_MIN: u64 = 64 << 10;

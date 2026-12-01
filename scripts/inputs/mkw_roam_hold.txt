@@ -1,0 +1,4 @@
+# Mario Kart World, Free Roam: accelerate 4 s (A held), then nothing: the kart rolls to a stop and the camera holds
+0 1 0 0 0 0
+4000 0 0 0 0 0
+60000 0 0 0 0 0

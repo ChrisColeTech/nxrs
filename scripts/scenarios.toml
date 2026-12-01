@@ -138,6 +138,19 @@ steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press Plus ; 3", "
          "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40", "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40",
          "press Plus ; 2", "shot pause", "press Down ; 1", "shot pause2", "press B ; 2", "shot resumed"]
 
+[mkw-roam-hold]
+title = "Mario Kart World"
+about = "Free Roam from a fixed title place (the game's random seed fixed: the sand desert), a short roll, the view held ~16 s shot every 2 s, then ~40 s of driving shot every second (ground materials A/B; MKW-2)"
+save = "build/saves/mkw-1130"
+# the title's place is random: NXRS_MKW_SEED fixes it (seed 6: the sand desert with the round rocks). The title's demo
+# drives on while it waits, so the place Free Roam starts still moves a little with the boot's length
+env = ["NXRS_PATCH_MKW_SEED=1", "NXRS_MKW_SEED=6"]
+seconds = 190
+window = [125, 165]
+steps = ["wait 85", "shot boot", "press B ; 3", "shot main", "press Plus ; 3", "shot roam ; 3 * 2",
+         "replay mkw_roam_hold.txt ; 8", "shot hold ; 2 * 8", "replay mkw_drive.txt ; 1", "shot drive ; 1 * 40",
+         "shot drive end"]
+
 [mkw-vs]
 title = "Mario Kart World"
 about = "VS Race on Crown City (the second course of the first cup): menus, ~80 s of driving shot every second"
