@@ -132,10 +132,13 @@ wall with and without it: no difference in the view (those cells are small edge 
    full drive making each save slower still. **Changed** (`pcache.rs`, `pipe.rs`): (a) a creation holds a gate
    shared and a save holds it alone while the driver reads the cache; a creation that cannot have the gate at once
    is made without the cache (`VK_NULL_HANDLE`), so no draw waits for a save; (b) a save waits, after the last
-   one's end, twenty times what that one took, 15 s to 120 s (`NXGFX_PCACHE_MIN_S`). A slow pipeline is now
-   explained in the log: `a pipeline made at its draw took N ms on <thread> (...): driver calls: <each with its
-   time and the compiles under way beside it>; the in-flight marker file written k times in m ms`.
-   On the same build with 80 GB free and no save in the way, a Battle run has no frame over 0.76 s
+   one's end, sixty times what that one took, 15 s to 120 s (`NXGFX_PCACHE_MIN_S`). A pipeline that takes 250 ms
+   or more at its draw is now explained in the log: `a pipeline made at its draw took N ms on <thread> (...):
+   driver calls: <each with its time and the compiles under way beside it>; the in-flight marker file written k
+   times in m ms`. `cw3-roam-hold` (the gate, saves at least 15 s apart: the factor was 20 in that build): 10 saves
+   of 760-782 ms in 175 s instead of 17, 10 pipelines made without the cache, no pipeline of 250 ms or more, no
+   frame over 58 ms in [125, 165] (`cw2-roam-hold`, the build before: 4,186 / 1,637 / 738 ms).
+   On the base build with 80 GB free and no save in the way, a Battle run has no frame over 0.76 s
    (`base-battle`).
 2. **Screenshots cost the frame rate of every dense-shot scenario.** A 2560x1440 screenshot held the replay thread
    ~103 ms (readback, conversion, PNG, file: `screenshot: present ... (103.6 ms)`), and the off-path scenarios shoot
@@ -180,10 +183,16 @@ wall with and without it: no difference in the view (those cells are small edge 
    | before (`pe-roam-hold`, `grid2-roam-hold`) | 713-946 | 934-1,131 | 12.0-13.6 | 17.4-19.4 | 23.5-24.4 |
    | windows from the missed record on (`cw-roam-hold`) | 206-258 | 409 | 11.6 | 13.5 | 21.5 |
    | windows around it (`cw2-roam-hold`) | 58-76 | 252 | 7.8 | (stalls: item 1) | 20.3 |
+   | the same inside the pool, with item 1's change (`cw3-roam-hold`) | 57-58 | 239 | 7.2 | 10.4 | 16.6 |
+
+   The kart's place differs from run to run (the title's demo), and with it the frame's load: `cw3` drew 1,815
+   draws a frame, `cw2` 2,516, the "before" runs 2,330-2,550, `base-roam-hold` 1,880 (670 passes, GPU 9.0 ms,
+   replay 11.9 ms, 17.5 ms a frame, 49.9 / 33.0 FPS). `cw3-roam-hold`: **59.5 / 58.0 FPS** over [125, 165], 11
+   frames of 2,392 over 25 ms.
 
    (`cw2-roam-hold` logged `[RED] GPU address ... is in no memory pool` nine times: a window asked for records before
-   its pool's start. Fixed before the next run: the records before are asked for only when `room` says they are
-   in the record's own pool.)
+   its pool's start. Fixed before the next run, where the line is gone: the records before are asked for only
+   when `room` says they are in the record's own pool.)
 6. **Tried and taken out:** keeping the pass when SetRenderTargets names the open pass's own targets (13 times a
    frame of ~400 passes: nothing measurable; the count stays in the pass-ends line).
 7. **What bounds a normal frame after these.** Battle (before item 5): the replay thread busy 20.8 ms a frame
@@ -211,11 +220,55 @@ launcher open; my own `cargo test` / build ran during the first 85 s (boot wait)
 | `-193002-cold-battle2` | + shot writer | `mkw-battle2 --diag pipeline` (new arena) | 43.1 / 32.0; parts stop at 44.8 s; 6 frames over 60 ms of pipeline work (1.6 s); a shot 5.9 ms on the replay thread |
 | `-193845-fix-battle3` | + parts budget | `mkw-battle3 --diag pipeline` (new arena) | 41.3 / 31.0; parts never stop; 1 such frame (60 ms) |
 | `-194727-fix2-battle3` | + texture-ahead 4096 / 2 GB | `mkw-battle3 --diag pipeline` | 38.5 / 27.0; nothing moved (taken out) |
+| `-200008-reg-mkw-roam` ... `-202144-reg-mkw-menus` | `5ed5090` | a first regression set (roam, battle, ko, vs, mkw, menus) | roam 43.8 / 26.8, battle 48.3 / 32.0, ko 45.2 / 30.0 (on route), vs 33.4 / 22.6, mkw 54.4 / 47.0 (3/3 on route), menus off its route (below); superseded by the final set |
+| `-203130-pe-roam-hold` | + pass-end tally | `mkw-roam-hold` + file trace, threads sampled | `record 26` ends 394-946 passes a frame; 34.5 / 27.0 |
+| `-204312-cw-roam-hold` | + clamp windows (from the missed record on) | `mkw-roam-hold` | 640-710 draws a frame found their record held, 206-258 did not; 42.3 / 28.0 |
+| `-204629-indlog-roam-hold` | same | + `NXGFX_INDIRECT_LOG=128-128.4`, 134 s | the record layout (item 5). The log file went into the game's folder on P: (`indirect-log.txt`, 3.2 MB): moved to the scratchpad and removed there |
+| `-205724-cw2-roam-hold` | + windows around the record | `mkw-roam-hold` | 42-67 misses a frame; three pipeline stalls of 0.7-4.2 s at cache saves of 4.1 and 9.1 s; 9 `[RED] ... in no memory pool`; 38.9 / 0.0 |
+| `-211032-cw3-roam-hold` | + windows inside the pool, the save gate, slow-pipeline notes | `mkw-roam-hold` | **59.5 / 58.0**; no red line of its own; 10 saves; sheets 1 and 3 read (wall, fences, trees, flowers, grass, minimap: nothing missing) |
 | `-195134-fix2-roam` | same | `mkw-roam --diag pipeline` | 31.6 / 19.0 in a heavy place (1,031 passes a frame; 6,994 gate give-ups at first GPU writes, not seen in any other run) |
 
-## Regression (final build, normal runs)
+## Regression (final build `894c911` + the save interval at sixty times, normal runs)
 
-(filled below)
+`final-*` (21:20-21:48). **From ~21:28 another agent's build ran 55 clang processes and the machine's CPU stood at
+99 %** (a 1.5 MB log search of mine took two minutes); the first two runs were made before it.
+
+| run | FPS (mean / 5 % low) | longest frame in the window | notes |
+|---|---|---|---|
+| `-212034-final-mkw-roam` | 39.4 / 30.4 over [117, 207] (`reg-mkw-roam`: 43.8 / 26.8; another place each run) | 306 ms (texture uploads) | 223 passes a frame; the replay thread busy 19.4 ms a frame there; all 8 sheets read: grass, roads, bridge, cliffs, trees, traffic, minimap, pause plates, nothing missing or flat |
+| `-212414-final-mkw-battle` | **57.4 / 48.2** over [167, 267] (`base-battle` 41.7 / 23.9) | 492 ms (the arena's first frame: 584 new images) | no frame over 0.5 s after the arena starts; all 9 sheets read: grids, plates, balloons, HUD, items, the whole arena; shot 35 is a near-black frame with the HUD (MKW-CHECK's problem 4, not new) |
+| `-212820-final-mkw-ko` | 41.9 / 30.8 over [167, 267]; on route | one 5.0 s frame at 119.9 s (the course load) | under the other build |
+| `-213224-final-mkw-vs` | 35.2 / 15.0 | 4.7 s x3 during the title (35-63 s), 9.5 s at 160.4 s | under the other build |
+| `-213654-final-mkw` | 44.9 / 0.0 over [250, 325]; 3/3 on route | - | under the other build |
+| `-214316-final-mkw-menus` | 49.8 / 41.5 | 17.8 s at 41.3 s (boot), 4.8 s at 74.6 s | under the other build |
+
+**The multi-second frames of the last four runs are not explained.** Each has almost no replay work (3-13 ms), no
+pipeline made, GPU 0.3-1.9 ms, `the replay thread busy <the whole frame>, idle 0.0`, and the game's main thread in
+`nvnSyncWait` (the 6 s watchdog at 157.2 s of `final-mkw-vs`). None is at a pipeline cache save (those are logged),
+none logs `a pipeline made at its draw took`, and no allocation was refused over the system memory cap. They were
+not in `cw3-roam-hold`, `final-mkw-roam` or `final-mkw-battle` (the same code, before the other build started), nor
+in the `reg-*` set of `5ed5090`. MKW-CHECK's runs under a build had the same kind (`fix-mkw-ko`: 1.0-4.9 s frames
+with 1.5-16 ms of replay during the title). So the saturated machine is the likely cause, **but it is not shown**:
+these four are to be run again on a machine that is not saturated before the wave is accepted (see "Handover").
+
+## Handover (written 21:50, context large)
+
+State: branch `MKW-2`, last commit `894c911` plus uncommitted: `pcache.rs` (save interval 20 -> 60 times),
+`docs/env_switches.tsv`, this document. The library's MKW build is this code (relinked 21:19).
+
+To do next, in order:
+1. Commit the above. Wait for the other agent's clang build to end (`Get-Process clang*`), then run once each:
+   `mkw-vs`, `mkw-ko`, `mkw`, `mkw-menus` (`py scripts/play.py <s> --env NXGFX_GPU=0 --label final2-<s>`). If no
+   frame over a second with small replay time shows, the stalls above were the machine. If they show again on a
+   quiet machine: `--diag pipeline` (it sets `NXGFX_WAIT_DIAG=1`, which names what `nvnSyncWait` waits on) on
+   `mkw-vs`, and suspect in this order: the shader-part threads now working through the whole run at below-normal
+   priority (the parts budget, `pipe.rs` `parts_past_cap`; `NXGFX_PARTS_PRIVATE_MB=1` brings the old early stop
+   back), the clamp windows (`NXGFX_CLAMP_WINDOW=0`), the save gate (`NXGFX_PCACHE_MIN_S=0` only undoes the interval).
+2. Read the sheets of `final-mkw-ko`, `-vs`, `-mkw`, `-menus` (not read yet when this was written).
+3. `mkw-menus` is off its route in both sets (`reg-mkw-menus`, sheet 2-3): the Knockout Tour never starts (the A
+   presses after "Single Player" land on the Wireless Play prompt, `[RED] error applet` x3-4), and the run ends in
+   Free Roam's pause and the character select. MKW-CHECK's `fix-mkw-menus` shows the same kind of drift. Not a
+   picture fault: the scenario's presses. Not fixed here.
 
 ## Left open
 
