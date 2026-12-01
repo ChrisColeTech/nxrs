@@ -16,6 +16,7 @@
 pub mod arena;
 pub mod capture;
 pub mod census;
+pub mod clampwin;
 pub mod counters;
 pub mod defer;
 pub mod device;

@@ -575,7 +575,102 @@ fn note_inflight(g: &Gpu, k: &GfxKey, on: bool) {
     let Some((inflight, _)) = crash_files(g) else {
         return;
     };
+    let t0 = std::time::Instant::now();
     COMPILERS.note(&inflight, k, on);
+    cost::marker(t0.elapsed());
+}
+
+/// Where a pipeline made at its draw spent its time (MKW-2). A draw whose pipeline nothing made ahead waits for it on
+/// the replay or a translation thread; Mario Kart World had such waits of 1-4 s for one pipeline. Each driver call
+/// made for it is timed with what it was and how many other driver compiles (the shader-part and optimizer threads,
+/// which run below normal priority) were under way when it began, and the in-flight marker file's writes are timed
+/// apart; a pipeline that took `SLOW` or more is logged with them (`Gpu::gfx_pipeline`).
+mod cost {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Duration;
+
+    pub const SLOW: Duration = Duration::from_millis(250);
+    /// Driver compiles under way, every thread.
+    static COMPILING: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct Notes {
+        /// (what, ms, other compiles under way when it began)
+        calls: Vec<(&'static str, f64, u64)>,
+        marker_ms: f64,
+        markers: u32,
+    }
+    thread_local! {
+        static NOTES: RefCell<Notes> = RefCell::new(Notes::default());
+    }
+
+    /// A driver call that makes a pipeline or a part of one, timed.
+    pub fn compile<T>(what: &'static str, f: impl FnOnce() -> T) -> T {
+        let others = COMPILING.fetch_add(1, Relaxed);
+        let t0 = std::time::Instant::now();
+        let r = f();
+        COMPILING.fetch_sub(1, Relaxed);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        NOTES.with(|n| {
+            let mut n = n.borrow_mut();
+            if n.calls.len() < 16 {
+                n.calls.push((what, ms, others));
+            }
+        });
+        r
+    }
+
+    /// A write of the in-flight marker file by this thread.
+    pub fn marker(d: Duration) {
+        NOTES.with(|n| {
+            let mut n = n.borrow_mut();
+            n.marker_ms += d.as_secs_f64() * 1e3;
+            n.markers += 1;
+        });
+    }
+
+    /// Forgets this thread's notes (a pipeline's making begins).
+    pub fn begin() {
+        NOTES.with(|n| *n.borrow_mut() = Notes::default());
+    }
+
+    /// This thread's notes since `begin`, as the slow pipeline's line says them.
+    pub fn told() -> String {
+        NOTES.with(|n| {
+            let n = n.borrow();
+            let calls: Vec<String> = n
+                .calls
+                .iter()
+                .map(|(what, ms, others)| format!("{what} {ms:.0} ms ({others} other compiles under way)"))
+                .collect();
+            format!(
+                "driver calls: {}; the in-flight marker file written {} times in {:.0} ms",
+                if calls.is_empty() { "none".to_string() } else { calls.join(", ") },
+                n.markers,
+                n.marker_ms
+            )
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// A pipeline's notes name each driver call with its time and the compiles under way beside it, and the
+        /// marker file's writes; `begin` starts them over.
+        #[test]
+        fn notes_name_the_calls_and_the_marker_writes() {
+            super::begin();
+            assert_eq!(super::compile("a part", || 7), 7);
+            super::marker(std::time::Duration::from_millis(3));
+            super::marker(std::time::Duration::from_millis(2));
+            let t = super::told();
+            assert!(t.starts_with("driver calls: a part "), "{t}");
+            assert!(t.contains("other compiles under way)"), "{t}");
+            assert!(t.ends_with("the in-flight marker file written 2 times in 5 ms"), "{t}");
+            super::begin();
+            assert_eq!(super::told(), "driver calls: none; the in-flight marker file written 0 times in 0 ms");
+        }
+    }
 }
 
 /// `NXGFX_PIPE_LOG=1`: every pipeline the driver compiles is logged as it starts and ends (the one a compiler crash
@@ -694,15 +789,28 @@ fn build_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Result<vk::Pipeline, 
     let ml: Vec<&Module> = mods.iter().map(|m| &**m).collect();
     pipe_log("graphics", &ml, "compiling");
     note_inflight(g, k, true);
-    let p = unsafe {
-        g.dev()
-            .create_graphics_pipelines(g.pipes.cache, &[ci], None)
-    };
+    let (cache, hold) = create_cache(g);
+    let p = cost::compile("a whole pipeline", || unsafe {
+        g.dev().create_graphics_pipelines(cache, &[ci], None)
+    });
     note_inflight(g, k, false);
     pipe_log("graphics", &ml, if p.is_ok() { "made" } else { "failed" });
     let p = p.map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))?;
-    super::pcache::note_created(1);
+    // (made without the cache during a save: nothing new for the next save)
+    if hold.is_some() {
+        super::pcache::note_created(1);
+    }
     Ok(p[0])
+}
+
+/// The cache a pipeline (or a part of one) is made with, and the hold it is used under: the live cache, or none
+/// while a save reads the live cache (`pcache::shared`: the driver holds the cache for the whole of a save, and a
+/// pipeline made with it meanwhile waited the save out on its draw's thread).
+fn create_cache(g: &Gpu) -> (vk::PipelineCache, Option<std::sync::RwLockReadGuard<'static, ()>>) {
+    match super::pcache::shared() {
+        Some(hold) => (g.pipes.cache, Some(hold)),
+        None => (vk::PipelineCache::null(), None),
+    }
 }
 
 /// Pipelines of the shared layout read descriptor buffers when the device has them (`caps.descbuf`).
@@ -754,10 +862,17 @@ fn gpl_part(
             vk::PipelineCreateFlags::empty()
         };
     let ci = ci.flags(f).push_next(&mut li);
-    let p = match unsafe {
-        g.dev()
-            .create_graphics_pipelines(g.pipes.cache, &[ci], None)
-    } {
+    let name = if what == vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS {
+        "the pre-rasterization shaders' part"
+    } else if what == vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER {
+        "the fragment shader's part"
+    } else {
+        "an interface part"
+    };
+    let (cache, _hold) = create_cache(g);
+    let p = match cost::compile(name, || unsafe {
+        g.dev().create_graphics_pipelines(cache, &[ci], None)
+    }) {
         Ok(v) => v[0],
         Err((_, e)) => {
             static N: AtomicU64 = AtomicU64::new(0);
@@ -867,10 +982,10 @@ fn link_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Option<vk::Pipeline> {
         .flags(db_flag(g))
         .layout(g.layout.pipeline)
         .push_next(&mut li);
-    match unsafe {
+    match cost::compile("the link", || unsafe {
         g.dev()
             .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
-    } {
+    }) {
         Ok(v) => Some(v[0]),
         Err((_, e)) => {
             static N: AtomicU64 = AtomicU64::new(0);
@@ -1230,10 +1345,13 @@ fn build_compute(g: &Gpu, m: &Module) -> Result<vk::Pipeline, String> {
         .stage(st)
         .layout(g.layout.pipeline);
     pipe_log("compute", &[m], "compiling");
-    let p = unsafe { g.dev().create_compute_pipelines(g.pipes.cache, &[ci], None) };
+    let (cache, hold) = create_cache(g);
+    let p = unsafe { g.dev().create_compute_pipelines(cache, &[ci], None) };
     pipe_log("compute", &[m], if p.is_ok() { "made" } else { "failed" });
     let p = p.map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?;
-    super::pcache::note_created(1);
+    if hold.is_some() {
+        super::pcache::note_created(1);
+    }
     Ok(p[0])
 }
 
@@ -1349,6 +1467,7 @@ impl Gpu {
             return None;
         }
         let t0 = std::time::Instant::now();
+        cost::begin();
         note_targets(k);
         let linked = if self.d.caps.gpl {
             note_inflight(self, k, true);
@@ -1362,7 +1481,21 @@ impl Gpu {
             Some(p) => Ok(p),
             None => build_gfx(self, k, mods),
         };
-        let ns = t0.elapsed().as_nanos() as u64;
+        let took = t0.elapsed();
+        let ns = took.as_nanos() as u64;
+        if took >= cost::SLOW {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 200 {
+                let th = std::thread::current();
+                crate::vklog!(
+                    "a pipeline made at its draw took {:.0} ms on {} ({}): {}",
+                    took.as_secs_f64() * 1e3,
+                    th.name().unwrap_or("?"),
+                    if linked.is_some() { "linked from its parts" } else { "made whole" },
+                    cost::told()
+                );
+            }
+        }
         super::perf::add(super::perf::C::PipeNs, ns);
         super::perf::max(super::perf::C::PipeMaxNs, ns);
         match r {

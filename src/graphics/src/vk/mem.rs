@@ -4716,6 +4716,9 @@ pub(crate) fn note_gpu_write_version(g: &Gpu, sub: &mut super::queue::Sub, a: u6
             }
         }
     }
+    // indirect draw records held to the limits earlier in this recording (`clampwin`): a copy over any of these
+    // bytes is no longer what a draw would read (by the game's address here, by the pools' below)
+    sub.clamp.written(a, n);
     // a sparse virtual pool's range was bound at the physical memory it maps (`resolve_in`): the write-back goes there
     // too, or the GPU's bytes are lost and a later CPU write to the page uploads stale guest memory over them
     // the GPU copy changes: its pages' hashes are parked until this submission's write-back lands (`upskip`)
@@ -4728,6 +4731,7 @@ pub(crate) fn note_gpu_write_version(g: &Gpu, sub: &mut super::queue::Sub, a: u6
     } else {
         a
     };
+    sub.clamp.written(a, n);
     super::upskip::gpu_writes(a, n);
     // the same range noted again by this recording with no pool change since (a storage buffer bound draw after draw):
     // the note it made stands (the same pool, pieces and identity; `note_writeback` would find it), so the pool lock is
