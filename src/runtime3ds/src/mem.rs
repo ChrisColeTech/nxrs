@@ -418,11 +418,18 @@ impl Memory {
         ])
     }
 
+    /// a write nothing takes: counted, and named like a read fault (W2 counted writes without
+    /// their address, so a boot of write faults reported "last at 0x0")
+    fn write_fault(&self, address: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.stats.faults += 1;
+        inner.stats.last_fault = address;
+    }
+
     /// the write8 callback of the Host struct
     pub fn write8(&self, address: u32, value: u8) {
         let Some(region) = self.region(address) else {
-            self.inner.lock().unwrap().stats.faults += 1;
-            
+            self.write_fault(address);
             return;
         };
         if region.kind == Kind::Mmio {
@@ -432,14 +439,12 @@ impl Memory {
         if !self.readable(address) {
             self.ensure_commit(address);
             if !self.readable(address) {
-                self.inner.lock().unwrap().stats.faults += 1;
-            
+                self.write_fault(address);
                 return;
             }
         }
         if !region.perm.writable() {
-            self.inner.lock().unwrap().stats.faults += 1;
-            
+            self.write_fault(address);
             return;
         }
         if region.kind == Kind::Vram {
@@ -703,8 +708,9 @@ mod tests {
         let mem = Memory::new().unwrap();
         assert_eq!(mem.read32(0x5E00_0000), 0);
         assert_eq!(mem.stats().faults, 4, "read32 walks four bytes");
-        mem.write8(0x5E00_0000, 1);
+        mem.write8(0x5E00_0123, 1);
         assert_eq!(mem.stats().faults, 5);
+        assert_eq!(mem.stats().last_fault, 0x5E00_0123, "a write fault names its address too");
         assert!(mem.read_entry(0x5E00_0000 / PAGE).is_null());
     }
 

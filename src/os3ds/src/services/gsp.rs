@@ -179,6 +179,21 @@ pub fn command(host: &Host, process: &Process3ds, tls: u32, request: &Request) -
             }
             Reply::new(vec![R_OK, (size << 14) | 2, buffer], 2)
         }
+        IMPORT_DISPLAY_CAPTURE_INFO if host.gsp_address.load(std::sync::atomic::Ordering::Acquire) != 0 => {
+            // Azahar `GSP_GPU::ImportDisplayCaptureInfo`: each screen's current framebuffer
+            // info from the shared memory (left address, right address, format, stride); the
+            // SDK copies the screens from there before a library applet takes them
+            let shared = host.gsp_address.load(std::sync::atomic::Ordering::Acquire);
+            let mut words = vec![R_OK];
+            for screen in 0..2u32 {
+                let info = shared + FRAMEBUFFER_INFO + screen * 0x40;
+                let index = (process.memory.read8(info) & 1) as u32;
+                let entry = info + 4 + index * 0x1C;
+                let read = |at: u32| process.memory.read32(entry + at);
+                words.extend_from_slice(&[read(4), read(8), read(0x10), read(0xC)]);
+            }
+            Reply::new(words, 0)
+        }
         SET_BUFFER_SWAP | WRITE_HW_REGS | WRITE_HW_REGS_WITH_MASK | WRITE_HW_REG_REPEAT | READ_HW_REGS
         | IMPORT_DISPLAY_CAPTURE_INFO => {
             host.gap(format!("gsp: command {:#06x} (GPU registers/display) refused (no GPU in this run)", request.cmd));

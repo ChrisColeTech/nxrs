@@ -33,16 +33,27 @@ fn u16s(a: u64, max: usize) -> String {
 
 /// The text the player gives (or the default, with no window); None = cancelled.
 pub fn ask(title: &str, default: &str, max: usize) -> Option<String> {
-    let auto = !nxconfig::flag("keyboard_box")
-        || std::env::var("NXOS_SWKBD").is_ok_and(|v| v == "auto")
-        || std::env::var("NXGFX_HEADLESS").is_ok();
     crate::services::oe::applet_enter("swkbd");
-    let r = if auto {
-        Some(default.to_string())
-    } else {
-        without_core(|| window::input(title, default, max))
-    };
+    let r = without_core(|| ask_text(title, default, max));
     crate::services::oe::applet_leave();
+    r
+}
+
+/// does a box open (keyboard_box on, a window to show it over), or is the default answered at once
+pub fn box_opens() -> bool {
+    !(!nxconfig::flag("keyboard_box")
+        || std::env::var("NXOS_SWKBD").is_ok_and(|v| v == "auto")
+        || std::env::var("NXGFX_HEADLESS").is_ok())
+}
+
+/// `ask` without the Switch applet bookkeeping (the 3DS keyboard applet uses it from its own
+/// thread): the box, or the default at once, cut to `max` characters and logged
+pub fn ask_text(title: &str, default: &str, max: usize) -> Option<String> {
+    let r = if box_opens() {
+        window::input(title, default, max)
+    } else {
+        Some(default.to_string())
+    };
     let r = r.map(|t| {
         t.chars()
             .take(if max > 0 { max } else { 500 })
@@ -58,7 +69,8 @@ pub fn ask(title: &str, default: &str, max: usize) -> Option<String> {
     r
 }
 
-fn default_text() -> String {
+/// the `keyboard_text` setting ("Player" when empty)
+pub fn default_text() -> String {
     let t = crate::options::get("keyboard_text");
     if t.is_empty() {
         "Player".into()

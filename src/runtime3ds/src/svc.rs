@@ -43,6 +43,30 @@ fn probe_svc() -> bool {
     std::env::var_os("RUNTIME3DS_PROBE").is_some()
 }
 
+/// the ticks a SIGNAL that woke no thread costs a low-priority caller: the official kernel's
+/// 1614, charged from priority 49 as Azahar does (`AddressArbiter::ArbitrateAddress`: "Prevents
+/// lag from low priority threads that spam svcArbitrateAddress and wake no threads"; the kernel's
+/// threshold is 50, Azahar's 49 because the FMV threads it is for run at 49). The budget counts
+/// ticks 1:1 (hostfast), so the spinning thread's slice ends sooner and a higher-priority thread
+/// waiting for the core gets it at the slice boundary.
+pub const NO_WAKE_SIGNAL_TICKS: i32 = 1614;
+pub const NO_WAKE_SIGNAL_PRIORITY: i32 = 49;
+
+pub fn no_wake_signal_cost(woken: usize, priority: i32) -> i32 {
+    if woken == 0 && priority >= NO_WAKE_SIGNAL_PRIORITY {
+        NO_WAKE_SIGNAL_TICKS
+    } else {
+        0
+    }
+}
+
+/// RUNTIME3DS_TRACE_THREAD=<index>: every svc of that thread for its first 400, then one in
+/// 20,000 (the boot log; a diagnostic, read once)
+fn traced_thread() -> Option<usize> {
+    static THREAD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *THREAD.get_or_init(|| std::env::var("RUNTIME3DS_TRACE_THREAD").ok().and_then(|v| v.parse().ok()))
+}
+
 fn probe_line(process: &Process3ds, line: String) {
     if PROBE_LINES.fetch_add(1, Ordering::Relaxed) < 24 {
         process.say(line);
@@ -89,8 +113,15 @@ pub fn dispatch(process: &Process3ds, state: &mut ThreadState, number: u32) {
     trace.site.store(state.ctx.r[15], Ordering::Relaxed);
     let header = if number == 0x32 { process.memory.read32(state.ctx.tls.wrapping_add(0x80)) } else { 0 };
     trace.header.store(header, Ordering::Relaxed);
-    trace.count.fetch_add(1, Ordering::Relaxed);
+    let nth = trace.count.fetch_add(1, Ordering::Relaxed);
     trace.inside.store(true, Ordering::Relaxed);
+    if traced_thread() == Some(state.thread) && (nth < 400 || nth.is_multiple_of(20_000)) {
+        let r = &state.ctx.r;
+        process.say(format!(
+            "svc trace thread {} #{nth}: svc {number:#04x} r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x} site {:#x} lr {:#x}",
+            state.thread, r[0], r[1], r[2], r[3], r[15], r[14]
+        ));
+    }
     let slot = HANDLERS.get((number & 0xFF) as usize).map(handler_of).flatten();
     if let Some(f) = slot {
         if f(process, &mut state.ctx, number) {
@@ -357,7 +388,9 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
             match kind {
                 // SIGNAL
                 0 => {
-                    process.arbitrate_signal(handle, address, value as u32);
+                    let woken = process.arbitrate_signal(handle, address, value);
+                    let priority = process.thread_of_index_priority(me);
+                    ctx.budget -= no_wake_signal_cost(woken, priority);
                     ctx.r[0] = R_OK;
                 }
                 // WAIT_IF_LESS_THAN / DECREMENT_AND_WAIT_IF_LESS_THAN, with their timeout forms

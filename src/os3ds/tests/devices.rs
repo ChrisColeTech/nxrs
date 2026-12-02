@@ -135,6 +135,35 @@ fn gsp_runs_cpu_gx_commands_and_refuses_gpu_ones() {
     let _ = SharedKind::Gsp;
 }
 
+/// ImportDisplayCaptureInfo answers each screen's current framebuffer from the shared memory
+/// (Azahar `GSP_GPU::ImportDisplayCaptureInfo`: left, right, format, stride); Senran Kagura 2's
+/// keyboard start copied the screens from garbage addresses while it was refused
+#[test]
+fn display_capture_info_is_the_current_framebuffers() {
+    let host = Host::new(staged("gsp-capture"), Vec::new());
+    let process = process();
+    let register = request(gsp::REGISTER_INTERRUPT_RELAY_QUEUE, vec![1], vec![0, process.create_event(0)]);
+    let reply = gsp::command(&host, &process, TLS, &register);
+    assert!(host.map_block(&process, reply.words[3], SHARED_AT));
+    let memory = &process.memory;
+    // top: index 1 (second entry), bottom: index 0
+    let top = SHARED_AT + 0x200;
+    memory.write8(top, 1);
+    for (i, word) in [1, 0x1F00_0000, 0x1F04_6500, 240 * 3, 1].iter().enumerate() {
+        memory.write32(top + 4 + 0x1C + 4 * i as u32, *word);
+    }
+    let bottom = SHARED_AT + 0x240;
+    memory.write8(bottom, 0);
+    for (i, word) in [0, 0x1F08_C000, 0, 240 * 3, 1].iter().enumerate() {
+        memory.write32(bottom + 4 + 4 * i as u32, *word);
+    }
+    let info = gsp::command(&host, &process, TLS, &request(gsp::IMPORT_DISPLAY_CAPTURE_INFO, vec![], vec![]));
+    assert_eq!(
+        info.words,
+        vec![R_OK, 0x1F00_0000, 0x1F04_6500, 1, 240 * 3, 0x1F08_C000, 0, 1, 240 * 3]
+    );
+}
+
 /// 3DS-W5d, the stall deadlock (runs 20261128-140346/-140813): a GX command holding its guest
 /// thread for seconds let the frame clock fill the interrupt queue with VBlanks; the command
 /// list's P3D was then dropped and the thread waiting for it never woke

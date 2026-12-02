@@ -102,12 +102,15 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    fn from_words(request: &Request) -> Buffer {
+    /// the transfer unit and the gap are 16-bit (Azahar `ConversionBuffer`: `u16 transfer_unit`,
+    /// `u16 gap`, filled from the request's u32 words): titles leave garbage in the high half
+    /// (Senran Kagura 2 sends gap 0xFFFF0070, a 0x70-byte gap)
+    pub fn from_words(request: &Request) -> Buffer {
         Buffer {
             address: request.word(0),
             image_size: request.word(1),
-            transfer_unit: request.word(2),
-            gap: request.word(3),
+            transfer_unit: request.word(2) & 0xFFFF,
+            gap: request.word(3) & 0xFFFF,
         }
     }
 }
@@ -192,6 +195,8 @@ pub struct Y2rState {
     pub transfer_end_interrupt: bool,
     pub dithering_weights: [u32; 8],
     pub completion_event: Option<u32>,
+    /// the last conversion shape the boot log named (buffers left out)
+    pub logged_shape: Option<Conversion>,
     pub busy: Arc<AtomicBool>,
     /// bumped by every start and stop, so a stopped conversion's late completion is dropped
     pub generation: Arc<AtomicU64>,
@@ -245,8 +250,12 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             } as u32)
         }
         GET_TRANSFER_END_EVENT => {
+            // the reply copies the service's event to the title (Azahar `PushCopyObjects`): a
+            // new handle each call, so the title can close an older copy without losing the
+            // event (Senran Kagura 2 fetches it again after its intro movie and closes the first)
             let event = completion_event(host, process);
-            Reply::new(vec![R_OK, 0, event], 2)
+            let copy = process.duplicate_handle(event, 0).unwrap_or(event);
+            Reply::new(vec![R_OK, 0, copy], 2)
         }
         SET_SENDING_Y | SET_SENDING_U | SET_SENDING_V | SET_SENDING_YUYV | SET_RECEIVING => {
             let buffer = Buffer::from_words(request);
@@ -360,6 +369,31 @@ fn start_conversion(host: &Host, process: &Process3ds) -> Reply {
         let state = host.state.lock().unwrap();
         (state.y2r.conversion, state.y2r.busy.clone(), state.y2r.generation.clone())
     };
+    {
+        // the boot log names each new shape of conversion (formats, sizes, buffers) once
+        let mut state = host.state.lock().unwrap();
+        let none = Buffer::default();
+        let shape = Conversion { src_y: none, src_u: none, src_v: none, src_yuyv: none, dst: none, ..conversion };
+        if state.y2r.logged_shape != Some(shape) {
+            state.y2r.logged_shape = Some(shape);
+            drop(state);
+            host.say(format!(
+                "y2r: StartConversion in {} out {} rotation {} alignment {} {}x{} alpha {:#x}; y {:x?} u {:x?} v {:x?} yuyv {:x?} -> {:x?}",
+                conversion.input_format,
+                conversion.output_format,
+                conversion.rotation,
+                conversion.block_alignment,
+                conversion.input_line_width,
+                conversion.input_lines,
+                conversion.alpha,
+                conversion.src_y,
+                conversion.src_u,
+                conversion.src_v,
+                conversion.src_yuyv,
+                conversion.dst
+            ));
+        }
+    }
     if let Err(why) = convert(process, conversion) {
         host.gap(format!("y2r: StartConversion refused: {why}"));
         return Reply::err(R_OUT_OF_RANGE);

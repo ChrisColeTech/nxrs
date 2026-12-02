@@ -18,6 +18,11 @@ pub const PCM16: u16 = 1;
 pub const ADPCM: u16 = 2;
 
 const ONE: u64 = 1 << 24;
+
+/// buffers dropped because no memory backs their address (the boot log's DSP line), and the
+/// last such address
+pub static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_DROPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// PCM samples read from guest memory per fetch
 const CHUNK: u32 = 256;
 
@@ -353,6 +358,8 @@ impl Source {
         }
         let mut probe = [0u8; 1];
         if !bus.read_phys(buffer.address, &mut probe) {
+            DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LAST_DROPPED.store(buffer.address, std::sync::atomic::Ordering::Relaxed);
             // an address no memory backs: the buffer is dropped (Azahar logs and moves on)
             return true;
         }
@@ -510,6 +517,22 @@ impl Source {
         shared::put_u16(&mut s, 8, self.current_buffer_id);
         shared::put_u16(&mut s, 10, self.last_buffer_id);
         s
+    }
+
+    /// `id:format/buffer@position+queued` while enabled (the boot log's voice line)
+    pub fn summary(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let (buffer, position, length) =
+            self.playing.as_ref().map(|p| (p.buffer.id, p.pos, p.buffer.length)).unwrap_or((0, 0, 0));
+        Some(format!(
+            "{}:{}{}/{buffer}@{position}of{length}+{}",
+            self.id,
+            ["pcm8", "pcm16", "adpcm", "?"][(self.format & 3) as usize],
+            if self.stereo { "s" } else { "" },
+            self.queue.len()
+        ))
     }
 
     pub fn playing_id(&self) -> Option<u16> {

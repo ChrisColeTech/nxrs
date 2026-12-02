@@ -14,4 +14,5 @@ pub mod nwm;
 pub mod ptm;
 pub mod soc;
 pub mod srv;
+pub mod swkbd;
 pub mod y2r;
