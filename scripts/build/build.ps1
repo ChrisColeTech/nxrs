@@ -30,26 +30,19 @@ param(
     [switch]$KeepCache,
     [ValidateRange(1, 64)][int]$Jobs = [Environment]::ProcessorCount,
     [switch]$SkipGnu,
-    [string]$LlvmMingw,
-    [switch]$RetainPrevious,
-    [string]$PublicationJournal
+    [string]$LlvmMingw
 )
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 $target = Join-Path $root 'target'   # both workspaces build here (src/launcher/.cargo/config.toml)
 $release = Join-Path $target 'release'
 $dist = Join-Path $root 'dist\nxrs'
-$live = $dist
-$transaction = [guid]::NewGuid().ToString('N')
-$stage = Join-Path $root "dist\nxrs-stage-$transaction"
-$previous = Join-Path $root "dist\nxrs-previous-$transaction"
 
 # Validate packaging prerequisites before doing compiler work.
 $xlate = Join-Path $root 'build\tools\dmsh_xlate\dmsh_xlate.exe'
 $spirv = if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Bin\spirv-val.exe' } else { '' }
 if (-not (Test-Path $xlate)) { throw "missing $xlate (the shader translator a build runs)" }
 if (-not $spirv -or -not (Test-Path $spirv)) { throw 'missing spirv-val: install the Vulkan SDK (VULKAN_SDK)' }
-if ($PublicationJournal -and (Test-Path $PublicationJournal)) { throw 'publication journal already exists' }
 $llvm = if ($LlvmMingw) { $LlvmMingw } else { Join-Path $root 'build\tools\llvm-mingw' }
 if (-not $SkipGnu -and -not (Test-Path (Join-Path $llvm 'bin\clang.exe'))) {
     throw "missing $llvm\bin\clang.exe: unpack llvm-mingw-20261104-ucrt-x86_64.zip (github.com/mstorsjo/llvm-mingw) there, or pass -SkipGnu"
@@ -99,7 +92,9 @@ $spirv = if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Bin\spirv-val.exe' } 
 if (-not (Test-Path $xlate)) { throw "missing $xlate (the shader translator a build runs)" }
 if (-not $spirv -or -not (Test-Path $spirv)) { throw 'missing spirv-val: install the Vulkan SDK (VULKAN_SDK)' }
 
-$dist = $stage  # Existing production stays intact until all staging checks have passed.
+# dist/nxrs is built in place: the old one goes only now, after every compile has succeeded (nothing runs from it:
+# checked above)
+if (Test-Path $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
 $engine = Join-Path $dist 'nxrs-engine'
 New-Item -ItemType Directory -Force (Join-Path $engine 'tools') | Out-Null
 Copy-Item (Join-Path $release 'nxrs.exe') $dist
@@ -147,8 +142,7 @@ $commit = (git -C $root rev-parse --short=12 HEAD 2>$null)
 $info = [ordered]@{ contract = 2; engine = 'nxrs'; version = "$commit"; platform = 'windows-x64' }
 $info | ConvertTo-Json | Set-Content (Join-Path $engine 'engine.json') -Encoding utf8
 
-# Check copied bytes against this build's target artifacts before any production rename.
-$hashes = [ordered]@{}
+# Check the copied bytes against this build's target artifacts.
 $files = @('nxrs.exe', 'nxrs-build.exe', 'nxfront.lib', 'nxfront3ds.lib', 'nxrt.lib')
 if (-not $SkipGnu) { $files += 'gnu\libnxfront.a', 'gnu\libnxfront3ds.a', 'gnu\libnxrt.a' }
 foreach ($file in $files) {
@@ -156,33 +150,9 @@ foreach ($file in $files) {
     $packaged = if ($file -eq 'nxrs.exe') { Join-Path $dist $file } else { Join-Path $engine $file }
     $hash = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
     if ($hash -ne (Get-FileHash -LiteralPath $packaged -Algorithm SHA256).Hash) {
-        throw "staged artifact differs from target: $file"
-    }
-    $hashes[$file] = $hash
-}
-$journal = [ordered]@{ state = 'prepared'; stage = $stage; previous = $previous; live = $live;
-    had_previous = (Test-Path $live); hashes = $hashes; contract = "$answer"; jobs = $Jobs;
-    skipped_gnu = [bool]$SkipGnu }
-function Save-PublicationJournal {
-    if ($PublicationJournal) {
-        $temporary = "$PublicationJournal.tmp"
-        $journal | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temporary -Encoding utf8
-        Move-Item -LiteralPath $temporary -Destination $PublicationJournal -Force
+        throw "copied artifact differs from target: $file"
     }
 }
-Save-PublicationJournal
-try {
-    if (Test-Path $live) { Move-Item -LiteralPath $live -Destination $previous }
-    Move-Item -LiteralPath $stage -Destination $live
-    $journal.state = 'promoted'
-    Save-PublicationJournal
-} catch {
-    if ((Test-Path $previous) -and -not (Test-Path $live)) {
-        Move-Item -LiteralPath $previous -Destination $live
-    }
-    throw
-}
-$dist = $live
 $gb = (Get-ChildItem $dist -Recurse -File | Measure-Object Length -Sum).Sum / 1GB
 Write-Host ("dist/nxrs: {0:N2} GB  ({1})" -f $gb, $dist)
 
@@ -197,5 +167,4 @@ if (-not $KeepCache) {
     }
 }
 
-if (-not $RetainPrevious -and (Test-Path $previous)) { Remove-Item $previous -Recurse -Force }
 if ($Run) { Start-Process (Join-Path $dist 'nxrs.exe') }
