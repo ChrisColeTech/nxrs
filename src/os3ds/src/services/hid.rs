@@ -13,12 +13,16 @@ pub const DISABLE_ACCELEROMETER: u32 = 0x0012;
 pub const ENABLE_GYROSCOPE: u32 = 0x0013;
 pub const DISABLE_GYROSCOPE: u32 = 0x0014;
 pub const GET_GYROSCOPE_COEFFICIENT: u32 = 0x0015;
+pub const GET_GYROSCOPE_CALIBRATION: u32 = 0x0016;
 pub const GET_SOUND_VOLUME: u32 = 0x0017;
 
 /// the block HID serves (3dbrew's 0x2B0 region, rounded to a page)
 pub const SHARED_SIZE: u32 = 0x1000;
 /// the gyroscope's raw-to-degrees-per-second coefficient (3dbrew HID:GetGyroscopeLowRawToDpsCoefficient)
 pub const GYRO_COEFFICIENT: f32 = 14.375;
+/// the gyroscope calibration's unit point (Azahar `GetGyroscopeLowCalibrateParam`: "an approximate
+/// value taken from hw"); each axis is {zero 0, positive +unit, negative -unit}
+pub const GYRO_UNIT_POINT: i16 = 6700;
 /// the volume slider, 0-63: full
 pub const SOUND_VOLUME: u32 = 0x3F;
 
@@ -60,10 +64,23 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
         }
         DISABLE_ACCELEROMETER | DISABLE_GYROSCOPE => Reply::ok(),
         GET_GYROSCOPE_COEFFICIENT => Reply::new(vec![R_OK, GYRO_COEFFICIENT.to_bits()], 0),
+        GET_GYROSCOPE_CALIBRATION => Reply::new(gyro_calibration_reply(), 0),
         GET_SOUND_VOLUME => Reply::new(vec![R_OK, SOUND_VOLUME], 0),
         other => {
             host.gap(format!("hid: command {other:#010x} not implemented"));
             Reply::err(R_INVALID_CMD)
         }
     }
+}
+
+/// GetGyroscopeLowCalibrateParam (0x00160000): the result, then words 2-6 carry the 18-byte
+/// calibration, three axes of s16 {zero point, positive unit point, negative unit point}
+/// (Azahar `GyroscopeCalibrateParam`, 3dbrew `HID:GetGyroscopeLowCalibrateParam`). Games divide by
+/// positive - negative, so the points are the hardware's, never zero.
+pub fn gyro_calibration_reply() -> Vec<u32> {
+    let axis = [0, GYRO_UNIT_POINT, -GYRO_UNIT_POINT];
+    let halves: Vec<u16> = (0..3).flat_map(|_| axis).map(|half| half as u16).collect();
+    let mut words = vec![R_OK];
+    words.extend(halves.chunks(2).map(|pair| pair[0] as u32 | (pair.get(1).copied().unwrap_or(0) as u32) << 16));
+    words
 }
