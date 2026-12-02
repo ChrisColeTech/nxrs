@@ -47,6 +47,15 @@ pub fn env_str(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// `NXRS_TEST_RUN=1` (the harness sets it for every run): only the control pipe's presses and the input replay drive
+/// the game. No controller is opened (no XInput, Sony / Nintendo HID, WinMM joystick or Switch 2 pad) and the window
+/// drops its keyboard and mouse messages (Alt+F4 and the close button still work), so a pad or keyboard of whoever
+/// works at the PC cannot drive a test run.
+pub fn test_run() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| env_flag("NXRS_TEST_RUN"))
+}
+
 macro_rules! ilog {
     ($($a:tt)*) => { crate::log::line(&format!("controllers: {}", format!($($a)*))) };
 }
@@ -1553,14 +1562,22 @@ impl Dev {
 static INPUTS: Mutex<Option<Inputs>> = Mutex::new(None);
 
 fn tick(inp: &mut Inputs) {
+    tick_as(inp, test_run());
+}
+
+/// One input pass; `test`: a test run's (no controller opened or read).
+fn tick_as(inp: &mut Inputs, test: bool) {
     let now = motion::now_s();
     inp.layout_update();
     // the web: the page's keyboard and gamepads (no front end there), its pad through the same layout
     #[cfg(target_os = "emscripten")]
     web::poll(&inp.map);
-    inp.xinput();
-    if RESCAN.swap(false, Ordering::AcqRel) || now - inp.last_scan > 2.0 {
-        inp.scan(now);
+    // a test run opens no controller: neither XInput's slots nor the device scan
+    if !test {
+        inp.xinput();
+        if RESCAN.swap(false, Ordering::AcqRel) || now - inp.last_scan > 2.0 {
+            inp.scan(now);
+        }
     }
     for d in inp.devs.iter_mut() {
         d.poll(now);
@@ -1601,7 +1618,9 @@ pub fn start() {
         skipped: vec![],
     });
     script::start_keys();
-    if !bridged() {
+    if test_run() {
+        ilog!("test run (NXRS_TEST_RUN=1): no controller is opened (XInput, HID, WinMM, Switch 2) and the window's keyboard and mouse are dropped; only the control pipe and the input replay drive the game");
+    } else if !bridged() {
         // the bridge never connects a Switch 2 pad: that connection would take it from the browser
         switch2_ble::start();
     }
@@ -1702,6 +1721,33 @@ pub fn home_held() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test run's input pass opens and reads no controller: no device scan (a pending rescan stays pending) and no
+    /// device; scripted presses still reach player 1.
+    #[test]
+    fn test_run_opens_no_controller() {
+        let mut inp = Inputs {
+            devs: vec![],
+            slots: Slots::default(),
+            map: Default::default(),
+            map_nin: Default::default(),
+            map_desc: String::new(),
+            map_gen: 0,
+            last_scan: -10.0,
+            active: true,
+            record: None,
+            replay: None,
+            skipped: vec![],
+        };
+        RESCAN.store(true, Ordering::Release);
+        tick_as(&mut inp, true);
+        assert_eq!(inp.last_scan, -10.0, "no device scan");
+        assert!(RESCAN.swap(false, Ordering::AcqRel), "the rescan was not taken");
+        assert!(inp.devs.is_empty());
+        SCRIPT.set(1, [0; 4]);
+        assert_eq!(peek_player1().0 & 1, 1, "a pipe press still reaches player 1");
+        SCRIPT.clear();
+    }
 
     #[test]
     fn rumble_settings_as_nxnative() {

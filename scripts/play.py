@@ -1,7 +1,8 @@
 """Gameplay troubleshooting harness: run one built title through a scenario and report where it broke.
 
     py scripts/play.py <scenario> [--seconds N] [--diag pipeline|render] [--env K=V] [--option k=v]
-                                  [--exe game.exe] [--real-save] [--label text] [--faults] [--ab-lanes]
+                                  [--exe game.exe] [--real-save] [--owner-input] [--label text] [--faults]
+                                  [--ab-lanes]
     py scripts/play.py --list
     py scripts/play.py report <run folder>
     py scripts/play.py checkpoint <run folder>   # a known-good run's shots become the scenario's route references
@@ -320,6 +321,9 @@ def start(a, sc, name):
     env = dict(os.environ, NXRS_METRICS=str(folder), NXRS_INPUT_REPLAY=str(folder / 'replay.txt'),
                NXRS_CONTROLLER_BACKGROUND='1', NXRS_KEEP_FOCUS='1', NXRS_NO_ACTIVATE='1',
                NXOS_SWKBD='auto')  # nobody types in a scripted run: the keyboard answers its default at once
+    if not a.owner_input:
+        # only the pipe and the replay drive the game: no controller opened, the window's keys and mouse dropped
+        env['NXRS_TEST_RUN'] = '1'
     if a.diag in ('pipeline', 'render'):
         env.update(NXGFX_PIPE_LOG='1', NXGFX_WAIT_DIAG='1')
     if a.diag == 'render':
@@ -443,6 +447,9 @@ def main():
     ap.add_argument('--env', action='append', default=[], help='NAME=VALUE for the game')
     ap.add_argument('--option', action='append', default=[], help='key=value ini option for this run')
     ap.add_argument('--real-save', action='store_true', help='use the title\'s real save folder')
+    ap.add_argument('--owner-input', action='store_true',
+                    help='a run the owner asked to play: pads, keyboard and mouse are read (by default a run is a '
+                         'test run, NXRS_TEST_RUN=1: only the pipe and the replay drive the game)')
     ap.add_argument('--faults', action='store_true',
                     help='fault-triggered captures into <run>/faults (NXGFX_FAULT_SHOTS): the presented frame and '
                          'the one before at every engine anomaly or one-frame white/black flash')

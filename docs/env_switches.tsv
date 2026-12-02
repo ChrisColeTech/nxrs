@@ -368,6 +368,7 @@ NXRS_SECONDS	test	the run ends after that many seconds (harness runs)	src/front/
 NXRS_SLEEP_SPIN_US	switch	SleepThread sleeps as long as asked: the host's sleep for all but its last `NXRS_SLEEP_SPIN_US` microseconds (default 1000), then yields until the time is up (the host timer alone woke ~0.6 ms late: 20 us sleeps took 0.58 ms); `0`: the host's sleep alone	src/runtime/src/kernel.rs
 NXRS_STACK_SET	test	set by the build's compiler wrapper after raising its stack limit (internal)	src/cli/src/cc.rs
 NXRS_SWITCH2	switch	a button press wakes it toward this PC and it connects without Sync. `NXRS_SWITCH2=0` turns it off,	src/os/src/input/switch2_ble.rs
+NXRS_TEST_RUN	test	`NXRS_TEST_RUN=1` (scripts/play.py sets it unless `--owner-input`): only the control pipe and the input replay drive the game; no controller is opened (XInput, HID, WinMM, Switch 2) and the window drops its key and mouse messages (Alt+F4 and the close button still work)	src/os/src/input/mod.rs, src/front/src/window.rs
 NXRS_TICK_HZ	switch	- the system counter: 19.2 MHz for a Switch program, 31.25 MHz for a Switch 2 one (`NXRS_TICK_HZ=<Hz>` sets it);	src/runtime/src/process.rs
 NXRS_TOOLCHAIN	switch	Which toolchain: `NXRS_TOOLCHAIN=msvc|gnu`, else MSVC when it can work here (Visual Studio installed, a clang	src/cli/src/cc.rs
 NXRS_USER_PROMPT_TEXT	switch	any line with `NXRS_CTRL_PROMPT_TEXT`, `NXRS_HOME_QUIT_TEXT`, `NXRS_USER_PROMPT_TEXT` (the lines of a prompt, one per	src/os/src/ui_text.rs

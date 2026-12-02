@@ -315,7 +315,12 @@ pub fn poll_input() {
     } else {
         None
     };
-    let (b, a) = keys::state(held, m);
+    // a test run: the keyboard and mouse count for nothing, the pipe's presses alone
+    let (b, a) = if nxos::input::test_run() {
+        (0, [0; 4])
+    } else {
+        keys::state(held, m)
+    };
     nxos::input::set_keyboard(b | crate::script_now(), a);
     home_quit();
     cheat_combo();
@@ -431,7 +436,25 @@ pub fn diag_dump() {
 
 /// The game window's procedure; the 3DS screen window sends its keys and focus messages here too, so one
 /// key handler serves both.
+/// A test run (`NXRS_TEST_RUN=1`) drops this message: a key or mouse message, except Alt+F4 (which closes the window
+/// as the close button does).
+pub(crate) fn test_run_drops(m: u32, w: WPARAM) -> bool {
+    match m {
+        WM_SYSKEYDOWN => w as u32 != VK_F4 as u32,
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR | WM_DEADCHAR
+        | WM_SYSDEADCHAR | WM_INPUT => true,
+        _ => (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m),
+    }
+}
+
 pub(crate) unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if nxos::input::test_run() && test_run_drops(m, w) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            crate::flog!("window: a key or mouse message dropped (test run, NXRS_TEST_RUN=1; message {m:#x})");
+        }
+        return if m == WM_INPUT { DefWindowProcW(h, m, w, l) } else { 0 };
+    }
     match m {
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
@@ -783,6 +806,26 @@ pub fn open(title: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// A test run's window drops every key and mouse message (the owner's keyboard and mouse cannot drive it), but
+    /// not Alt+F4, the close button, painting or focus changes.
+    #[test]
+    fn test_run_drops_keys_and_mouse_only() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_RETURN, VK_SPACE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let drops = |m: u32, w: u16| super::test_run_drops(m, w as usize);
+        for m in [WM_KEYDOWN, WM_KEYUP, WM_SYSKEYUP, WM_CHAR, WM_INPUT] {
+            assert!(drops(m, VK_SPACE), "{m:#x}");
+        }
+        for m in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_MOUSEWHEEL] {
+            assert!(drops(m, 0), "{m:#x}");
+        }
+        assert!(drops(WM_SYSKEYDOWN, VK_RETURN), "Alt+Enter (fullscreen) dropped");
+        assert!(!drops(WM_SYSKEYDOWN, VK_F4), "Alt+F4 still closes");
+        for m in [WM_CLOSE, WM_PAINT, WM_SETFOCUS, WM_KILLFOCUS, WM_SIZE, WM_NCLBUTTONDOWN] {
+            assert!(!drops(m, 0), "{m:#x}");
+        }
+    }
+
     /// Display and system kept awake while playing; released when the window is behind others.
     #[test]
     fn display_kept_awake_while_focused() {
