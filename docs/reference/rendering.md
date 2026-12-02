@@ -244,8 +244,12 @@ device.
   GPU-written, and level 0, written in parts of 640 and 384 KB, was kept out.
 - **Fix:** an image remembers whether every GPU write into it was a copy (`Image::copy_only`, `tex_gpu_copied` from
   the B2T / T2T copies). A CPU write into such an image uploads the levels it overlaps from the storage alone
-  (`written_levels`, `levels_due`); the copied levels stay. A render target, clear or storage write ends it. Test:
-  `a_cpu_write_names_the_levels_it_covers`. Next run (`build/play/20261202-100529-yoshi4-boot5`): 8 such uploads
+  (`written_levels`, `levels_due`); the copied levels stay. A render target, clear or storage write ends it. This
+  holds whatever share of the storage the write covers (`cpu_write_path`): first it applied only below half, and a
+  larger write (level 0 of a 4096x4096 BC5 at once, 73% of its storage) took the whole-texture upload, which put the
+  storage's stale bytes over the copied levels: the foreground ground red and green speckled in one run of two
+  (`build/play/20261202-110607-yoshi4-boot9-final`, shot 27). Tests: `a_cpu_write_names_the_levels_it_covers`,
+  `a_large_write_into_a_copy_only_image_takes_the_level_path`. Next run (`build/play/20261202-100529-yoshi4-boot5`): 8 such uploads
   (BC5 / BC1 / BC3 levels of streamed 1024² to 4096² textures), every CPU-filled texture dumped at the dialogue
   holds its storage's blocks (54 of 54), the habitat's arch and trunks show their leaf texture instead of checker
   blocks, the "You now stand inside..." text box is clean, the monocle shows fine speckles instead of blocks and

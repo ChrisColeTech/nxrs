@@ -223,6 +223,31 @@ mod view_evidence_tests {
     }
 }
 
+/// What a CPU write of `covered` bytes into a texture's `size` bytes of storage does to its image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CpuWrite {
+    Nothing,
+    /// the levels it covers uploaded from the storage (a texture the GPU wrote only by copies)
+    Levels,
+    /// kept out: a GPU-written texture keeps its content against a write to a part of its storage
+    KeptOut,
+    /// the whole texture uploaded from the storage again
+    Whole,
+}
+
+fn cpu_write_path(covered: u64, size: u64, gpu_owned: bool, copy_only: bool) -> CpuWrite {
+    if covered == 0 {
+        CpuWrite::Nothing
+    } else if gpu_owned && copy_only {
+        // whatever share it covers: a whole upload would put the storage's stale bytes over the copied levels
+        CpuWrite::Levels
+    } else if gpu_owned && covered * 2 < size {
+        CpuWrite::KeptOut
+    } else {
+        CpuWrite::Whole
+    }
+}
+
 /// Whether an upload whose level mask is `mask` (`Image::levels_due`, 0: every level) takes `level`.
 fn level_due(mask: u32, level: u32) -> bool {
     mask == 0 || level < 32 && mask & (1 << level) != 0
@@ -802,6 +827,21 @@ mod copy_only_tests {
         t.l = tex_layout(&one);
         assert_eq!(written_levels(&t, &[(lo, 16)]), 0);
         assert!(level_due(0, 5) && level_due(1, 0) && !level_due(1, 1) && level_due(1 << 10, 10));
+    }
+
+    /// A CPU write into a texture the GPU wrote only by copies takes the level path however much of the storage it
+    /// covers (level 0 of a 4096x4096 BC5 written at once is 73% of it: the whole upload put the storage's stale
+    /// bytes over the copied levels, YOSHI4 boot 9); other GPU-written textures keep the half rule.
+    #[test]
+    fn a_large_write_into_a_copy_only_image_takes_the_level_path() {
+        let size = 21_847 << 10;
+        assert_eq!(cpu_write_path(16 << 20, size, true, true), CpuWrite::Levels);
+        assert_eq!(cpu_write_path(640 << 10, size, true, true), CpuWrite::Levels);
+        assert_eq!(cpu_write_path(size, size, true, true), CpuWrite::Levels);
+        assert_eq!(cpu_write_path(640 << 10, size, true, false), CpuWrite::KeptOut);
+        assert_eq!(cpu_write_path(16 << 20, size, true, false), CpuWrite::Whole);
+        assert_eq!(cpu_write_path(4096, size, false, false), CpuWrite::Whole);
+        assert_eq!(cpu_write_path(0, size, true, true), CpuWrite::Nothing);
     }
 }
 
@@ -5891,7 +5931,9 @@ impl Gpu {
                     // from the storage; the copied ones stay (Unreal's streamer copies the resident levels into a new
                     // texture and writes the finer ones from the CPU: Yoshi and the Mysterious Book's level 0 of
                     // streamed BC5 normal maps written in two parts of 640 and 384 KB, each kept out below)
-                    if covered > 0 && im.gpu_owned && im.copy_only && covered * 2 < hi - lo {
+                    // (whatever share of the storage the write covers: level 0 of a 4096x4096 BC5 is 73% of it, and
+                    // the whole-texture upload below would put the storage's stale bytes over the copied levels)
+                    if cpu_write_path(covered, hi - lo, im.gpu_owned, im.copy_only) == CpuWrite::Levels {
                         let mask = written_levels(&im.tex, dirty);
                         if mask != 0 {
                             static SAID: std::sync::atomic::AtomicU32 =
