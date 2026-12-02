@@ -1547,7 +1547,11 @@ pub mod passdump {
             if bpb == 0 || decoded && (bw != 1 || bh != 1) {
                 continue;
             }
-            let n = ext.width.div_ceil(bw) as u64 * ext.height.div_ceil(bh) as u64 * bpb as u64;
+            // a 3D texture: every depth slice, one after another
+            let n = ext.width.div_ceil(bw) as u64
+                * ext.height.div_ceil(bh) as u64
+                * bpb as u64
+                * ext.depth.max(1) as u64;
             let Ok(buf) = g.buffer(
                 n,
                 vk::BufferUsageFlags::TRANSFER_DST,
@@ -1570,7 +1574,7 @@ pub mod passdump {
                 image_extent: vk::Extent3D {
                     width: ext.width,
                     height: ext.height,
-                    depth: 1,
+                    depth: ext.depth.max(1),
                 },
             };
             super::super::queue::full_barrier(g, sub.main);
@@ -1684,17 +1688,27 @@ pub mod passdump {
                 .filter(|v| v.bits & VW_LAYERS != 0)
                 .map(|v| v.min_layer as u32)
                 .unwrap_or(0);
-            let (w, h) = ((t.d.width >> level).max(1), (t.d.height >> level).max(1));
-            let n = w as u64 * h as u64 * bpb as u64;
+            let (w, mut h) = ((t.d.width >> level).max(1), (t.d.height >> level).max(1));
             let img = {
                 g.images
                     .lock()
                     .unwrap()
                     .by_serial
                     .get(&t.serial)
-                    .map(|im| im.image)
+                    .map(|im| (im.image, im.ty, im.extent.depth))
             };
-            let Some(img) = img else { continue };
+            let Some((img, ty, depth)) = img else { continue };
+            // a 3D target: its depth slices from the view's first one on, stacked top to bottom in one picture (a
+            // layered pass writes one slice per primitive)
+            let (layer, z, slices) = if ty == vk::ImageType::TYPE_3D {
+                let d = (depth >> level).max(1);
+                (0, layer.min(d - 1), d - layer.min(d - 1))
+            } else {
+                (layer, 0, 1)
+            };
+            let row_h = h;
+            h *= slices;
+            let n = w as u64 * h as u64 * bpb as u64;
             let Ok(buf) = g.buffer(
                 n,
                 vk::BufferUsageFlags::TRANSFER_DST,
@@ -1713,11 +1727,15 @@ pub mod passdump {
                     base_array_layer: layer,
                     layer_count: 1,
                 },
-                image_offset: vk::Offset3D::default(),
+                image_offset: vk::Offset3D {
+                    x: 0,
+                    y: 0,
+                    z: z as i32,
+                },
                 image_extent: vk::Extent3D {
                     width: w,
-                    height: h,
-                    depth: 1,
+                    height: row_h,
+                    depth: slices,
                 },
             };
             unsafe {
@@ -3150,10 +3168,13 @@ fn attach_layers(im: &super::image::Image, v: Option<&view_t>) -> u32 {
     } else {
         im.layers
     };
+    view_layers_of(total, v)
+}
+
+/// The layers a pass draws into through view `v` of a target with `total` layers (a 3D target: depth slices).
+fn view_layers_of(total: u32, v: Option<&view_t>) -> u32 {
     match v.filter(|v| v.bits & VW_LAYERS != 0) {
-        Some(v) => (v.nlayers as u32)
-            .max(1)
-            .min(total.saturating_sub(v.min_layer as u32).max(1)),
+        Some(v) => super::image::view_layers(v.nlayers, total.saturating_sub(v.min_layer as u32)),
         None => total,
     }
 }
@@ -3242,6 +3263,19 @@ fn attach_view_layers(
     }
     let fmt = g.view_format(im, v);
     let layers = attach_layers(im, v);
+    if im.ty == vk::ImageType::TYPE_3D {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::vklog!(
+                "3D render target ser{} {}x{}x{} drawn as {layers} layers (view {:?})",
+                t.serial,
+                im.extent.width,
+                im.extent.height,
+                im.extent.depth,
+                v.map(|v| (v.bits, v.min_layer, v.nlayers, v.base_level, v.target))
+            );
+        }
+    }
     let view = g.image_view(im, v, true)?;
     super::image::life_log(t, || {
         format!(
@@ -11536,6 +11570,22 @@ mod same_targets_tests {
         }
         unsafe { core::ptr::write_unaligned(rec.as_mut_ptr().add(8) as *mut p_set_rt, r) };
         rec
+    }
+
+    /// A view that sets its layers with a count of 0 takes every layer from its first on, as NVN does: a layered pass
+    /// through it (Yoshi's colour grading LUT, one instance per slice of a 32-deep 3D target) draws into all of them.
+    #[test]
+    fn a_view_of_zero_layers_takes_the_rest() {
+        let all = view_t { bits: VW_LAYERS, min_layer: 0, nlayers: 0, ..Default::default() };
+        assert_eq!(view_layers_of(32, Some(&all)), 32);
+        let from4 = view_t { bits: VW_LAYERS, min_layer: 4, nlayers: 0, ..Default::default() };
+        assert_eq!(view_layers_of(32, Some(&from4)), 28);
+        let two = view_t { bits: VW_LAYERS, min_layer: 4, nlayers: 2, ..Default::default() };
+        assert_eq!(view_layers_of(32, Some(&two)), 2);
+        let past = view_t { bits: VW_LAYERS, min_layer: 30, nlayers: 8, ..Default::default() };
+        assert_eq!(view_layers_of(32, Some(&past)), 2);
+        assert_eq!(view_layers_of(32, None), 32);
+        assert_eq!(super::super::image::view_layers(0, 0), 1);
     }
 
     /// The targets set again are the same; another texture, another view, another count or another depth target

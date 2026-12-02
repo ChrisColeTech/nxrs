@@ -191,7 +191,7 @@ device.
 - **Cause:** glyph uploads lost to page hashes taken after the upload read (PORT_PLAN M7, lane K3).
 - **Fix:** built, not yet verified in a run.
 
-### Unreal Engine scenes as flat violet triangles (open)
+### Unreal Engine scenes as flat violet triangles, then a black picture
 
 - **Symptom:** Yoshi and the Mysterious Book's in-engine scenes (the book's dialogue, the first stage) draw as a few
   huge flat triangles on violet; the movies and menus are fine, so it looks stuck in its opening.
@@ -206,12 +206,14 @@ device.
   device-local pools, written by compute), through an aligned scratch buffer when the start is unaligned; forms no
   frame sampled for 600 frames are freed. Its pool is resolved before the upload buffer's lock is taken (the other
   way round deadlocked the translation lanes 6 s into the first 3D scene).
-- **Still open:** the scene now renders (the G-buffer and the lit HDR target show Chapter 1's book and the beach,
-  pass dump in `build/play/20261202-052848-yoshi9-copy`), the dialogue runs to "+ Main Menu" at 58.6 fps, but the
-  presented picture is black: Unreal's tonemap pass (`edd037e72278a043`) writes 0 or 255 for nearly every pixel,
-  and its 32x32x32 colour LUT (made by `e3baced0564ece06` + geometry shader `502dcf1ce20751aa` +
-  `7131adf038949acb`, one layer per instance) reads back with blue near its maximum in slice 0. Next: whether the
-  LUT's layers reach their slices, and what the tonemap's exposure input holds on the GPU.
+- Then the presented picture was black: Unreal's tonemap pass (`edd037e72278a043`) wrote 0 or 255 for nearly every
+  pixel. Its 32x32x32 colour LUT is drawn one instance per depth slice (`e3baced0564ece06` + geometry shader
+  `502dcf1ce20751aa` writing the layer + `7131adf038949acb`) through a view that sets layers (0, 0), and a count
+  of 0 was taken as one layer: every instance landed in slice 0 (the last, blue at its maximum, won) and the other
+  slices stayed empty. NVN takes 0 as every layer from the first on (nxnative `att_layers`, which found the same
+  black LUT on Pokémon Legends: Z-A). **Fix:** `image::view_layers` (attachments, the 3D attachment view and
+  sampled views); the picture shows from the title through Chapter 1's page (`build/play/20261202-061105-yoshi3-fix`).
+  Pass dumps of a 3D target now read every slice, stacked in one picture.
 
 ### Cyan kart shadow (open)
 
