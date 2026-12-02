@@ -48,6 +48,24 @@ fn the_hid_script_lands_in_successive_ring_entries() {
     assert_eq!(host.input_applied().len(), 3);
 }
 
+/// Senran Kagura 2 (0x13DF50) asks for 0x0016 at boot, breaks on a failed result, then copies
+/// words 2-5 and the low half of word 6 and divides by positive - negative on each axis
+#[test]
+fn the_gyroscope_calibration_answers_three_axes_of_hardware_points() {
+    let host = Host::new(staged("hid-gyro"), parse_input("").unwrap());
+    let process = process();
+    let reply = hid::command(&host, &process, TLS, &request(0x0016, vec![], vec![]));
+    assert_eq!(reply.words.len(), 6, "result + 18 bytes in five words");
+    assert_eq!(reply.translate, 0);
+    assert_eq!(reply.words[0], R_OK);
+    let bytes: Vec<u8> = reply.words[1..].iter().flat_map(|word| word.to_le_bytes()).collect();
+    let points: Vec<i16> = bytes[..18].chunks(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+    for axis in points.chunks(3) {
+        assert_eq!(axis, [0, 6700, -6700], "Azahar's hardware-approximate points");
+    }
+    assert_eq!(&bytes[18..], [0, 0], "the padding after the struct");
+}
+
 #[test]
 fn a_config_block_lands_in_the_mapped_buffer_and_unknown_ones_are_refused() {
     let host = Host::new(staged("cfg"), Vec::new());
