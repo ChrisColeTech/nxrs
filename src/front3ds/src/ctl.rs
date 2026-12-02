@@ -129,7 +129,24 @@ fn threads(r: &Running) -> String {
     let rows = (0..r.process.thread_count())
         .map(|i| (i, r.process.thread_pc(i), r.process.thread_exited(i), r.process.waiting_of(i).map(|w| format!("{w:?}"))))
         .collect::<Vec<_>>();
-    format_threads(&rows)
+    // each line gains the thread's svc trace and budget: a loop of svcs shows a growing count
+    let lines = format_threads(&rows);
+    lines
+        .lines()
+        .enumerate()
+        .map(|(i, line)| match (r.process.thread_svc(i), r.process.thread_pc(i)) {
+            (Some(svc), Some((_, budget, _))) => format!("{line} | {} | budget {budget}\n", svc_suffix(svc)),
+            _ => format!("{line}\n"),
+        })
+        .collect()
+}
+
+/// a thread's svc trace: the last svc (its IPC header for 0x32), where, inside it or back, and
+/// the count
+pub fn svc_suffix((number, site, header, inside, count): (u32, u32, u32, bool, u64)) -> String {
+    let ipc = if number == 0x32 { format!(" header {header:#010x}") } else { String::new() };
+    let now = if inside { "inside" } else { "returned" };
+    format!("last svc {number:#04x}{ipc} at {site:#x} ({now}), svcs {count}")
 }
 
 /// one line a thread: index, pc (and Thumb), and what it waits on / whether it ended
@@ -212,6 +229,11 @@ mod tests {
             "thread 0: pc 0x002a7b28, Object\nthread 1: pc 0x00000100 thumb, running\nthread 2: not started, ended\n"
         );
         assert_eq!(format_threads(&[]), "no guest threads yet\n");
+        assert_eq!(
+            svc_suffix((0x32, 0x2ea7d8, 0x0026_0000, true, 41)),
+            "last svc 0x32 header 0x00260000 at 0x2ea7d8 (inside), svcs 41"
+        );
+        assert_eq!(svc_suffix((0x22, 0x2c93f0, 0, false, 7)), "last svc 0x22 at 0x2c93f0 (returned), svcs 7");
         assert_eq!(ledger(&[("cecd:u".into(), 3)]), "[3x] cecd:u\n");
     }
 

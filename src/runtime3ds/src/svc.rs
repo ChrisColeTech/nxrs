@@ -84,13 +84,22 @@ pub fn dispatch(process: &Process3ds, state: &mut ThreadState, number: u32) {
     // an svc is an exception: the kernel's return clears the local monitor (CLREX), and a
     // blocking one lets other threads run, so a reservation never survives it
     state.ctx.exclusive = 0;
+    let trace = &state.svc_trace;
+    trace.number.store(number, Ordering::Relaxed);
+    trace.site.store(state.ctx.r[15], Ordering::Relaxed);
+    let header = if number == 0x32 { process.memory.read32(state.ctx.tls.wrapping_add(0x80)) } else { 0 };
+    trace.header.store(header, Ordering::Relaxed);
+    trace.count.fetch_add(1, Ordering::Relaxed);
+    trace.inside.store(true, Ordering::Relaxed);
     let slot = HANDLERS.get((number & 0xFF) as usize).map(handler_of).flatten();
     if let Some(f) = slot {
         if f(process, &mut state.ctx, number) {
+            state.svc_trace.inside.store(false, Ordering::Relaxed);
             return;
         }
     }
     kernel(process, state, number);
+    state.svc_trace.inside.store(false, Ordering::Relaxed);
     process.note_svc(number, state.ctx.r[0]);
 }
 

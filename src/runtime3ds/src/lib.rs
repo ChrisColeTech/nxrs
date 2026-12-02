@@ -462,6 +462,24 @@ impl Process3ds {
         Some((state.ctx.r[15], state.ctx.budget, state.ctx.thumb))
     }
 
+    /// a thread's svc trace for the control pipe: (last svc, its call site, its IPC header,
+    /// inside it now, svcs made in all); None while it has not started
+    pub fn thread_svc(&self, index: usize) -> Option<(u32, u32, u32, bool, u64)> {
+        let kernel = self.kernel.lock().unwrap();
+        let thread = kernel.threads.get(index).and_then(|t| t.as_ref())?;
+        let run = thread.state.lock().unwrap();
+        let state = run.state?;
+        // safe: the state stays at its heap address for the thread's whole life
+        let trace = unsafe { &(*state).svc_trace };
+        Some((
+            trace.number.load(Ordering::Relaxed),
+            trace.site.load(Ordering::Relaxed),
+            trace.header.load(Ordering::Relaxed),
+            trace.inside.load(Ordering::Relaxed),
+            trace.count.load(Ordering::Relaxed),
+        ))
+    }
+
     /// the svcs the code answered itself, added up from the settles
     pub fn apply_settled(&self, state: &mut ThreadState, settled: hostfast::Settled) {
         self.stats.ticks_answered_in_place.fetch_add(settled.ticks_answered as u64, Ordering::Relaxed);
