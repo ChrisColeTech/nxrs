@@ -21,6 +21,9 @@ pub const R_INVALID: u32 = 0xD8E0_07EE;
 pub const R_OK: u32 = 0;
 /// 3dbrew: the handle does not name an object of the expected kind
 pub const R_INVALID_HANDLE: u32 = 0xD8E0_07F7;
+/// Result(OutOfRange 1021, Kernel 1, InvalidArgument 7, Permanent 27): Azahar's
+/// `ResultOutOfRangeKernel`, SetTimer's answer to a negative delay
+pub const R_OUT_OF_RANGE: u32 = 0xD8E0_07FD;
 /// the id GetProcessId answers for the one process this host runs
 pub const PROCESS_ID: u32 = 1;
 
@@ -293,16 +296,22 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
         0x19 => {
             ctx.r[0] = if process.clear_event(ctx.r[0]) { R_OK } else { R_STUB };
         }
-        // timers: the table answers them as never-due objects with a clock that sleeps
+        // timers (Azahar `timer.cpp`): CreateTimer r1 = reset type -> r1 handle
         0x1A => {
             let handle = process.create_timer(ctx.r[1]);
             ctx.r[1] = handle;
             ctx.r[0] = R_OK;
         }
-        0x1B | 0x1C | 0x1D => {
-            process.gap(&format!("svc {number:#04x} timer op at {:#x}", ctx.r[15]));
-            ctx.r[0] = R_STUB;
+        // SetTimer: r0 handle, initial ns in r2:r3, interval ns in r1:r4 (the user-side wrapper
+        // loads the stacked interval into r1 and r4, Senran Kagura 2's at 0x107854)
+        0x1B => {
+            let initial = (ctx.r[2] as u64 | (ctx.r[3] as u64) << 32) as i64;
+            let interval = (ctx.r[1] as u64 | (ctx.r[4] as u64) << 32) as i64;
+            ctx.r[0] = process.set_timer(ctx.r[0], initial, interval);
         }
+        // CancelTimer / ClearTimer: r0 handle
+        0x1C => ctx.r[0] = process.cancel_timer(ctx.r[0]),
+        0x1D => ctx.r[0] = process.clear_timer(ctx.r[0]),
         // CreateMemoryBlock / MapMemoryBlock / UnmapMemoryBlock: shared memory blocks
         0x1E => {
             let handle = process.create_memory_block(ctx.r[1], ctx.r[2]);
