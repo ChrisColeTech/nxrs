@@ -201,12 +201,17 @@ device.
   translator's wrapped 1D fetch, a 2D read of 16384-texel rows, which the replay answered with the zero stand-in
   because a buffer texture has no image.
 - **Fix:** VK_EXT_texel_buffer_alignment's single-texel offset rule (`TexelAlign`); a buffer texture sampled as 2D is
-  bound as a linear 2D texture of 16384-texel rows over its memory (`Gpu::buffer_rows_view`, as the reference host's
-  `tbuf_as_2d`). Still open: with both, the stage draws mostly black with violet noise
-  (`build/play/20261202-045515-yoshi6-rows`). The rows are an image uploaded from the guest's copy of the memory;
-  if the game's compute passes write that scene data on the GPU, the upload misses those writes. The reference
-  host aliases the buffer itself (a linear texture over the same memory, with an aligned copy when the offset is
-  unaligned).
+  bound as a 2D texture of 16384-texel rows (`Gpu::buffer_rows_view`, as the reference host's `tbuf_as_2d`),
+  copied on the GPU from the pool's own buffer by every submission that samples it (its scene data is in
+  device-local pools, written by compute), through an aligned scratch buffer when the start is unaligned; forms no
+  frame sampled for 600 frames are freed. Its pool is resolved before the upload buffer's lock is taken (the other
+  way round deadlocked the translation lanes 6 s into the first 3D scene).
+- **Still open:** the scene now renders (the G-buffer and the lit HDR target show Chapter 1's book and the beach,
+  pass dump in `build/play/20261202-052848-yoshi9-copy`), the dialogue runs to "+ Main Menu" at 58.6 fps, but the
+  presented picture is black: Unreal's tonemap pass (`edd037e72278a043`) writes 0 or 255 for nearly every pixel,
+  and its 32x32x32 colour LUT (made by `e3baced0564ece06` + geometry shader `502dcf1ce20751aa` +
+  `7131adf038949acb`, one layer per instance) reads back with blue near its maximum in slice 0. Next: whether the
+  LUT's layers reach their slices, and what the tonemap's exposure input holds on the GPU.
 
 ### Cyan kart shadow (open)
 
