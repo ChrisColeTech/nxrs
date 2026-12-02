@@ -140,7 +140,7 @@ impl DspHost {
                 let dsp = self.dsp.lock().unwrap();
                 let s = dsp.stats;
                 process.say(format!(
-                    "dsp: {} frames ({} submitted by the title, {} with sound, {} with a voice, at most {} voices, {} enables, {} buffers started); voices {}",
+                    "dsp: {} frames ({} submitted by the title, {} with sound, {} with a voice, at most {} voices, {} enables, {} buffers started, {} dropped (last at {:#x})); voices {}",
                     s.frames,
                     s.title_frames,
                     s.frames_with_sound,
@@ -148,6 +148,8 @@ impl DspHost {
                     s.max_voices,
                     s.enables,
                     s.buffers_started,
+                    dsp::source::DROPPED.load(Ordering::Relaxed),
+                    dsp::source::LAST_DROPPED.load(Ordering::Relaxed),
                     dsp.voices_summary()
                 ));
             }

@@ -18,6 +18,11 @@ pub const PCM16: u16 = 1;
 pub const ADPCM: u16 = 2;
 
 const ONE: u64 = 1 << 24;
+
+/// buffers dropped because no memory backs their address (the boot log's DSP line), and the
+/// last such address
+pub static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_DROPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// PCM samples read from guest memory per fetch
 const CHUNK: u32 = 256;
 
@@ -353,6 +358,8 @@ impl Source {
         }
         let mut probe = [0u8; 1];
         if !bus.read_phys(buffer.address, &mut probe) {
+            DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LAST_DROPPED.store(buffer.address, std::sync::atomic::Ordering::Relaxed);
             // an address no memory backs: the buffer is dropped (Azahar logs and moves on)
             return true;
         }
