@@ -2209,6 +2209,19 @@ pub fn cube_twin_fits(
         && !matches!(kind, Kind::Depth | Kind::DepthStencil | Kind::Stencil)
 }
 
+/// The layers a view takes when it sets its layers (`nvnTextureViewSetLayers(min, n)`): `n` of the `rest` the texture
+/// has from `min` on, and every one of them for `n` = 0, as NVN does (nxnative `att_layers` / `tex_fit`). Taking 0 as
+/// one layer drew a layered pass into one slice: Yoshi and the Mysterious Book builds its 32x32x32 colour grading LUT
+/// one instance per depth slice through a view of layers (0, 0), all 32 landed in slice 0 and the tonemap went black.
+pub(super) fn view_layers(n: u16, rest: u32) -> u32 {
+    let rest = rest.max(1);
+    if n == 0 {
+        rest
+    } else {
+        (n as u32).min(rest)
+    }
+}
+
 fn view_type(t: i32) -> vk::ImageViewType {
     match t {
         target::T1D => vk::ImageViewType::TYPE_1D,
@@ -3490,7 +3503,7 @@ impl Gpu {
             }
             if v.bits & VW_LAYERS != 0 {
                 base_layer = v.min_layer as u32;
-                nlayers = (v.nlayers as u32).max(1);
+                nlayers = view_layers(v.nlayers, im.layers.saturating_sub(base_layer));
             }
             if v.bits & VW_TARGET != 0 {
                 ty = view_type(v.target as i32);
@@ -3518,11 +3531,11 @@ impl Gpu {
                 ty = vk::ImageViewType::TYPE_2D_ARRAY;
                 let depth = (im.extent.depth >> base_level).max(1);
                 let (first, n) = match v.filter(|v| v.bits & VW_LAYERS != 0) {
-                    Some(v) => (v.min_layer as u32, (v.nlayers as u32).max(1)),
-                    None => (0, depth),
+                    Some(v) => (v.min_layer as u32, v.nlayers),
+                    None => (0, 0),
                 };
                 base_layer = first.min(depth - 1);
-                nlayers = n.min(depth - base_layer);
+                nlayers = view_layers(n, depth - base_layer);
             }
         }
         if ty == vk::ImageViewType::TYPE_2D && nlayers > 1 {
