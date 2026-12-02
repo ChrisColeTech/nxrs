@@ -655,6 +655,19 @@ impl Process3ds {
         if let Some(tls) = tls {
             free_tls_slot(&mut kernel.tls_used, tls);
         }
+        // a thread is a wait object signaled once it is dead (Azahar `Thread::Stop` ->
+        // `WakeupAllWaitingThreads`, `Thread::ShouldWait` = status != Dead): every thread
+        // waiting on one of its handles wakes, and its wait takes it (`acquire_in`)
+        let handles: Vec<u32> = kernel
+            .handles
+            .iter()
+            .filter(|(_, object)| **object == Object::Thread(index))
+            .map(|(handle, _)| *handle)
+            .collect();
+        drop(kernel);
+        for handle in handles {
+            self.wake_mutex_waiters(handle);
+        }
     }
 
     fn thread_of(&self, index: usize) -> Option<Arc<GuestThread>> {
@@ -704,6 +717,11 @@ impl Process3ds {
             Object::Thread(index) => Some(kernel.threads.get(*index).and_then(|t| t.as_ref()).map_or(0, |t| t.id)),
             _ => None,
         }
+    }
+
+    /// the current priority of the thread in slot `index` (0x30 for a slot without a thread)
+    pub fn thread_of_index_priority(&self, index: usize) -> i32 {
+        self.thread_of(index).map_or(0x30, |t| t.priority.load(Ordering::Relaxed))
     }
 
     pub fn priority_of(&self, handle: u32) -> Option<i32> {
@@ -842,14 +860,16 @@ impl Process3ds {
     fn signal_in(kernel: &mut Kernel, handle: u32, index: usize) {
         let reset = kernel.events[index].reset;
         let waiters = Self::waiters_on(kernel, handle);
-        let wake: Vec<Arc<GuestThread>> = if reset == 0 {
+        let wake: Vec<(Arc<GuestThread>, u32)> = if reset == 0 {
             waiters.into_iter().take(1).collect()
         } else {
             waiters
         };
-        for thread in &wake {
+        for (thread, waited_on) in &wake {
             let mut run = thread.state.lock().unwrap();
-            run.woke_by = Some(handle);
+            // the handle this waiter holds for the object (a copy a service handed out is
+            // another handle to the same event)
+            run.woke_by = Some(*waited_on);
             run.waiting = Waiting::None;
             drop(run);
             thread.wake.notify_all();
@@ -864,20 +884,27 @@ impl Process3ds {
     }
 
     /// the threads waiting on `handle` right now, highest priority (lowest number) first, then
-    /// by thread order
-    fn waiters_on(kernel: &Kernel, handle: u32) -> Vec<Arc<GuestThread>> {
-        let mut waiters: Vec<Arc<GuestThread>> = kernel
+    /// by thread order. A wait counts through any handle to the same kernel object (a handle
+    /// copied by DuplicateHandle or by an IPC reply's copy descriptor names the same object);
+    /// each waiter comes with the handle it waits through.
+    fn waiters_on(kernel: &Kernel, handle: u32) -> Vec<(Arc<GuestThread>, u32)> {
+        let object = kernel.handles.get(&handle).copied();
+        let names = |h: u32| h == handle || (object.is_some() && kernel.handles.get(&h).copied() == object);
+        let mut waiters: Vec<(Arc<GuestThread>, u32)> = kernel
             .threads
             .iter()
             .flatten()
-            .filter(|thread| {
+            .filter_map(|thread| {
                 let run = thread.state.lock().unwrap();
-                matches!(run.waiting, Waiting::Object { objects, count, .. } if objects[..count].contains(&handle))
-                    && run.woke_by.is_none()
+                if run.woke_by.is_some() {
+                    return None;
+                }
+                let Waiting::Object { objects, count, .. } = run.waiting else { return None };
+                let waited_on = objects[..count].iter().copied().find(|&h| names(h))?;
+                Some((thread.clone(), waited_on))
             })
-            .cloned()
             .collect();
-        waiters.sort_by_key(|thread| thread.priority.load(Ordering::Relaxed));
+        waiters.sort_by_key(|(thread, _)| thread.priority.load(Ordering::Relaxed));
         waiters
     }
 
@@ -1028,14 +1055,14 @@ impl Process3ds {
     /// `ResumeHighestPriorityThread`): wakes up to `count` threads waiting at the address,
     /// highest priority first; a negative count wakes them all. Only threads still waiting there
     /// are in the list (a timed-out waiter takes itself out), so a stale entry never wakes a
-    /// thread that is now waiting on something else.
-    pub fn arbitrate_signal(&self, handle: u32, address: u32, count: u32) {
+    /// thread that is now waiting on something else. Answers how many threads it woke.
+    pub fn arbitrate_signal(&self, handle: u32, address: u32, count: u32) -> usize {
         let mut kernel = self.kernel.lock().unwrap();
         let index = match kernel.handles.get(&handle) {
             Some(Object::Arbiter(index)) => *index,
-            _ => return,
+            _ => return 0,
         };
-        let Some(slots) = kernel.arbiters[index].waiters.get(&address).cloned() else { return };
+        let Some(slots) = kernel.arbiters[index].waiters.get(&address).cloned() else { return 0 };
         let mut waiting: Vec<(i32, usize, Arc<GuestThread>)> = slots
             .iter()
             .filter_map(|&slot| {
@@ -1061,6 +1088,7 @@ impl Process3ds {
         if let Some(list) = kernel.arbiters[index].waiters.get_mut(&address) {
             list.retain(|slot| live.contains(slot) && !woken.contains(slot));
         }
+        woken.len()
     }
 
     /// svc ArbitrateAddress wait forms (3dbrew `Multi-threading` §ArbitrateAddress, Azahar

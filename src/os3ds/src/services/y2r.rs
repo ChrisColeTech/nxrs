@@ -245,8 +245,12 @@ pub fn command(host: &Host, process: &Process3ds, _tls: u32, request: &Request) 
             } as u32)
         }
         GET_TRANSFER_END_EVENT => {
+            // the reply copies the service's event to the title (Azahar `PushCopyObjects`): a
+            // new handle each call, so the title can close an older copy without losing the
+            // event (Senran Kagura 2 fetches it again after its intro movie and closes the first)
             let event = completion_event(host, process);
-            Reply::new(vec![R_OK, 0, event], 2)
+            let copy = process.duplicate_handle(event, 0).unwrap_or(event);
+            Reply::new(vec![R_OK, 0, copy], 2)
         }
         SET_SENDING_Y | SET_SENDING_U | SET_SENDING_V | SET_SENDING_YUYV | SET_RECEIVING => {
             let buffer = Buffer::from_words(request);

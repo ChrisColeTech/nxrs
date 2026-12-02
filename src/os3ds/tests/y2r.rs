@@ -130,3 +130,24 @@ fn line_counts_and_widths_out_of_range_are_refused_as_the_reference_refuses_them
     let coefficients = y2r::command(&host, &process, TLS, &request(y2r::GET_STANDARD_COEFFICIENT, vec![1], vec![]));
     assert_eq!(coefficients.words[1], 0x0193_0100, "Rec. 709's c0 and c1");
 }
+
+/// GetTransferEndEvent copies the service's event to the title (Azahar `PushCopyObjects`): each
+/// call is a new handle, closing an older copy leaves the newer one working, and a conversion
+/// signals the event through every copy. Senran Kagura 2 fetches the event again after its intro
+/// movie, closes its first copy and then clears the new one (err:f when both were one handle).
+#[test]
+fn every_transfer_end_event_reply_is_a_new_copy_of_one_event() {
+    let host = Host::new(staged("y2r-copies"), Vec::new());
+    let process = process();
+    write_frame(&process);
+    configure(&host, &process, y2r::RGBA8 as u32, y2r::LINEAR as u32, WIDTH * 4, 0);
+    let first = send(&host, &process, y2r::GET_TRANSFER_END_EVENT, vec![])[2];
+    let second = send(&host, &process, y2r::GET_TRANSFER_END_EVENT, vec![])[2];
+    assert_ne!(first, second, "each reply is its own handle");
+    assert!(process.close_handle(first));
+    assert!(process.clear_event(second), "the newer copy is still an event after the older one closed");
+    send(&host, &process, y2r::SET_TRANSFER_END_INTERRUPT, vec![1]);
+    send(&host, &process, y2r::START_CONVERSION, vec![]);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(process.try_acquire(second, 0), "the conversion signaled the event the copy names");
+}

@@ -512,6 +512,22 @@ impl Source {
         s
     }
 
+    /// `id:format/buffer@position+queued` while enabled (the boot log's voice line)
+    pub fn summary(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let (buffer, position, length) =
+            self.playing.as_ref().map(|p| (p.buffer.id, p.pos, p.buffer.length)).unwrap_or((0, 0, 0));
+        Some(format!(
+            "{}:{}{}/{buffer}@{position}of{length}+{}",
+            self.id,
+            ["pcm8", "pcm16", "adpcm", "?"][(self.format & 3) as usize],
+            if self.stereo { "s" } else { "" },
+            self.queue.len()
+        ))
+    }
+
     pub fn playing_id(&self) -> Option<u16> {
         self.playing.as_ref().map(|p| p.buffer.id)
     }

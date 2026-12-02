@@ -129,10 +129,26 @@ impl DspHost {
         let mut resampler = dsp::mixer::Resampler::new(dsp::shared::RATE, nxos::media::sink::RATE);
         let mut next = Instant::now();
         let mut tag = 0u64;
+        let mut ticks = 0u64;
         while !process.stopped() {
             next += FRAME;
             let (frame, interrupts) = self.dsp.lock().unwrap().tick(&bus);
             self.raise(process, &interrupts);
+            ticks += 1;
+            if ticks % 1024 == 0 {
+                // about every 5 s: what the voices did, for the boot log
+                let dsp = self.dsp.lock().unwrap();
+                let s = dsp.stats;
+                process.say(format!(
+                    "dsp: {} frames ({} with sound, {} with a voice, at most {} voices, {} buffers started); voices {}",
+                    s.frames,
+                    s.frames_with_sound,
+                    s.voice_frames,
+                    s.max_voices,
+                    s.buffers_started,
+                    dsp.voices_summary()
+                ));
+            }
             if let Some(frame) = frame {
                 stream.append_i16(tag, &resampler.push(&frame));
                 tag += 1;

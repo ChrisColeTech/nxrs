@@ -197,6 +197,16 @@ impl Dsp {
         self.state = State::Sleeping;
     }
 
+    /// the enabled voices, one `id:format/buffer@position+queued` entry each, for the boot log
+    pub fn voices_summary(&self) -> String {
+        let list: Vec<String> = self.sources.iter().filter_map(|s| s.summary()).collect();
+        if list.is_empty() {
+            "none enabled".into()
+        } else {
+            list.join(" ")
+        }
+    }
+
     pub fn readable(&self, pipe: usize) -> usize {
         self.pipes.get(pipe).map(|p| p.len()).unwrap_or(0)
     }
