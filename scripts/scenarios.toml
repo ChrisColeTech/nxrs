@@ -735,3 +735,32 @@ steps = ["wait 20", "shot boot", "press A ; 4", "shot profiles", "press A ; 3 * 
          "shot flower", "press A ; 3 * 10", "shot habitat", "wait 10", "shot habitat 2", "press LRight~3 ; 4",
          "shot walk right", "press A ; 2 * 3", "shot jump", "press LLeft~3 ; 4", "shot walk left", "wait 20",
          "shot end"]
+
+[yoshi-play]
+title = "Yoshi and the Mysterious Book"
+about = "the yoshi route into the first habitat, then ~3.5 min played: every direction, the camera turned, jumps"
+# As the owner plays (YOSHI4, 2026-12-02): the library entry with its own settings file, minutes in the habitat,
+# a shot every 5-7 s while moving, the same route every run so before and after compare. Its slow frames, worst
+# frame, pipeline-lookup time and stand-ins are compared with the owner's log.
+seconds = 620
+window = [330, 600]
+steps = ["wait 20", "shot boot", "press A ; 4", "shot profiles", "press A ; 3 * 4", "shot prologue",
+         "wait 125", "shot dialogue", "press A ; 2.5 * 12", "shot dialogue 2", "press A ; 2.5 * 12",
+         "shot dialogue 3", "press A ; 2.5 * 12", "shot page", "press LLeft~0.4 ; 2", "press LDown~0.25 ; 2",
+         "shot flower", "press A ; 3 * 10", "shot habitat", "wait 6", "shot h00 still",
+         "press LRight~4 ; 4.5", "shot h01 right", "press LRight+A~2 ; 2.5", "shot h02 right jump",
+         "press LUp~3 ; 3.5", "shot h03 up", "press RRight~1.5 ; 2", "shot h04 cam right",
+         "press LDown~3 ; 3.5", "shot h05 down", "press RLeft~3 ; 3.5", "shot h06 cam left",
+         "press LLeft~5 ; 5.5", "shot h07 left", "press A ; 1 * 3", "shot h08 jumps",
+         "press LRight~6 ; 6.5", "shot h09 far right", "press LRight+A~3 ; 3.5", "shot h10 far right jump",
+         "press LUp~4 ; 4.5", "shot h11 far up", "press RRight~3 ; 3.5", "shot h12 cam right",
+         "press LRight~5 ; 5.5", "shot h13 right", "press LDown~5 ; 5.5", "shot h14 far down",
+         "press RLeft~1.5 ; 2", "press LLeft~6 ; 6.5", "shot h15 left", "press LLeft+A~3 ; 3.5",
+         "shot h16 left jump", "press LUp~5 ; 5.5", "shot h17 up", "press RUp~1 ; 1.5", "press RDown~1 ; 1.5",
+         "shot h18 cam tilt", "press LRight~8 ; 8.5", "shot h19 farther right", "press LRight+A~4 ; 4.5",
+         "shot h20 right jump", "press LDown~4 ; 4.5", "shot h21 down", "press RRight~4 ; 4.5",
+         "shot h22 cam around", "press LLeft~8 ; 8.5", "shot h23 back left", "press A ; 1 * 3",
+         "shot h24 jumps", "press LUp~6 ; 6.5", "shot h25 far up", "press RLeft~4 ; 4.5", "shot h26 cam back",
+         "press LDown~6 ; 6.5", "shot h27 far down", "press LRight~10 ; 10", "shot h28 run right",
+         "press LRight+A~4 ; 4.5", "shot h29 run jump", "press LLeft~10 ; 10", "shot h30 run left",
+         "press LUp~4 ; 4.5", "shot h31 up", "press LDown~4 ; 4.5", "shot h32 down", "wait 5", "shot end"]

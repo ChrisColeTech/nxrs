@@ -1,0 +1,52 @@
+#version 450
+// NVN2's DLSS stand-in (`vk::taau`): a temporal upscale of the game's jittered input. Each output pixel takes the
+// current input colour (bilinear at its place in the input rectangle) and the history (the previous output) at the place
+// the game's motion vector moves it to, the history clamped to the current colour's 3x3 neighbourhood (so what was
+// uncovered does not trail), blended 1:9 current:history; a history reset, or a place off the history, takes the current
+// colour alone. Unreal turns its own temporal anti-aliasing off under DLSS: without this the jitter and dithered masks
+// show raw.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D color;   // linear
+layout(set = 0, binding = 1) uniform sampler2D motion;  // read with texelFetch
+layout(set = 0, binding = 2) uniform sampler2D hist;    // linear, the previous output
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst;
+// inr: input rectangle (base x, base y, width, height) in the colour texture; mvr: motion rectangle base (x, y) and
+// motion vector scale (x, y); outr: output size (w, h), jitter (x, y) in input pixels; misc: reset (0/1), weight of the
+// current colour, 0, 0
+layout(push_constant) uniform PC { vec4 inr; vec4 mvr; vec4 outr; vec4 misc; } pc;
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= int(pc.outr.x) || o.y >= int(pc.outr.y)) return;
+    vec2 insz = pc.inr.zw;
+    vec2 uv = (vec2(o) + 0.5) / pc.outr.xy;
+    vec2 pin = uv * insz;
+    vec2 csz = vec2(textureSize(color, 0));
+    vec3 cur = textureLod(color, (pc.inr.xy + pin) / csz, 0.0).rgb;
+    ivec2 i = ivec2(floor(pin));
+    ivec2 hi = ivec2(insz) - 1;
+    vec3 mn = vec3(1e30), mx = vec3(-1e30);
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec3 c = texelFetch(color, ivec2(pc.inr.xy) + clamp(i + ivec2(x, y), ivec2(0), hi), 0).rgb;
+            mn = min(mn, c);
+            mx = max(mx, c);
+        }
+    }
+    // the vectors at the input's resolution in input pixels (misc.z = 1), or at the output's in output pixels
+    vec2 puv;
+    if (pc.misc.z > 0.5) {
+        vec2 mv = texelFetch(motion, ivec2(pc.mvr.xy) + clamp(i, ivec2(0), hi), 0).xy * pc.mvr.zw;
+        puv = uv + mv / insz;
+    } else {
+        ivec2 ohi = ivec2(pc.outr.xy) - 1;
+        vec2 mv = texelFetch(motion, ivec2(pc.mvr.xy) + clamp(o, ivec2(0), ohi), 0).xy * pc.mvr.zw;
+        puv = uv + mv / pc.outr.xy;
+    }
+    float a = pc.misc.y;
+    if (pc.misc.x > 0.5 || any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0)))) a = 1.0;
+    vec3 h = clamp(textureLod(hist, puv, 0.0).rgb, mn, mx);
+    vec3 r = mix(h, cur, a);
+    if (any(isnan(r)) || any(isinf(r))) r = cur;
+    imageStore(dst, o, vec4(r, 1.0));
+}

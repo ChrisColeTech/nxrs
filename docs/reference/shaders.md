@@ -177,6 +177,37 @@ nxshaders coverage <out dir> <used>...       which keys a game used were found a
 - **Cause:** whole pipelines compiled at first draw.
 - **Fix:** pipeline libraries (above); the first-entry stutter of a first run is not fully fixed (PORT_PLAN G-lane).
 
+### Draw-time variants never prewarmed
+
+- **Symptom:** Yoshi and the Mysterious Book stutters and pops in on every entry into a place, run after run: frames
+  of 130-290 ms with `pipeline lookups` 145-200 ms and 97-194 pipelines made in one frame, though the key file
+  knows them (`prewarm: 282 of 788 pipelines ... (506 without their shaders)`).
+- **Cause:** a pipeline key names a draw's effective modules, and the variants a draw picks before its key (vertex
+  input classes matched to the fetch formats, blend / alpha test, storage-format emulation, a compute program's
+  first-store split) live in no shader folder, so the prewarm skipped every key that named one.
+- **Fix:** each such variant's recipe (base key, kind, tag) goes into `<data>\shader-variants.tsv` beside the key
+  file (`shader::note_recipe`); the prewarm makes a missing shader again from its recipe (`Library::remake`), and a
+  recipe whose rewrite now gives another key is not used. Link-time variants (`link_io`) are made from the key
+  itself. The first run after the change records the recipes; Yoshi's next run prewarmed 802 of 802, and no
+  pipeline was made in any slow frame (pipeline lookups at most 1.0 ms a frame, against 152-281 ms),
+  `build/play/20261202-094042-yoshi4-boot2`. Tests: `recipe_tests`.
+
+### A shader keyed from code the game had not finished writing
+
+- **Symptom:** one draw a frame skipped for a whole run (`[RED] live shader cd17eb2ef29e654e: translated 0, failed 1`,
+  its json: `Ampere instruction 000 at 0x980 ... is not implemented`; `skipped: no shader` 32,004 in Yoshi and the
+  Mysterious Book's habitat), in one run of three.
+- **Cause:** a program's stage keys are taken once, at SetShaders (or the first bind); the code area read then had
+  zeros from 0x980, so the key named code that never existed, and nothing keyed it again.
+- **Fix:** a stage whose key's live translation failed is keyed again from its code at a bind, at most every 250 ms
+  (`prog::rekey_due`), from the control section as the game holds it now and as kept at SetShaders; the key the
+  library has wins, else the game's own if it differs; it replaces the old one (logged: `failed to translate; its
+  code now keys as`) and goes to the live translator when the library lacks it. Tests:
+  `a_failed_stage_is_keyed_again_now_and_then`, `the_key_follows_the_code_written_since`.
+- **Not yet seen in a run:** the failure is timing-dependent (boots 5, 6 and 8 of YOSHI4 had one each, with other
+  keys: `cd17eb2ef29e654e`, `6691a6f4f534fb9d` / `1ed41bf534a11233`, and `2ff1ff4a4cd8dee1` "the shader's stage
+  cannot be told", 7,428 draws skipped at the dialogue); the re-key was built after them.
+
 ### Draws skipped while their shader is translated
 
 - **Symptom:** Mario Kart 8 Deluxe's race stays black after the course loads.

@@ -1788,9 +1788,13 @@ pub fn prewarm(g: &'static Gpu, threads: usize) -> PrewarmReport {
             if g.pipes.map.lock().unwrap().contains_key(&k) {
                 continue;
             }
-            // Persisted pipeline keys may name runtime-generated variants. Their one-way hashes are not base-library
-            // requirements; the owning draw recreates them after its base modules and state are known.
-            if pipeline_shader_keys(&k).iter().any(|s| !g.shaders.has(s)) {
+            // Persisted pipeline keys name the draw-time variants (vertex input classes, blend / alpha test, storage
+            // emulation): those are made again from their recorded recipes (`shader::Library::remake`); a key whose
+            // shaders are neither in the library nor remade is skipped.
+            if pipeline_shader_keys(&k)
+                .iter()
+                .any(|s| !g.shaders.has(s) && g.shaders.remake(g.dev(), s).is_none())
+            {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }

@@ -215,11 +215,68 @@ device.
   sampled views); the picture shows from the title through Chapter 1's page (`build/play/20261202-061105-yoshi3-fix`).
   Pass dumps of a 3D target now read every slice, stacked in one picture. The game then enters the first habitat
   (Yoshi walks and jumps at 60 fps, `build/play/20261202-064911-yoshi3-habitat`).
-- **Still open, the magnifier's lens:** its picture is a 336x336 scene capture of the habitat. Its G-buffer is right
-  (pass dump at 240 s: the base colour target shows the habitat's plants and ground), but what the lens shows is
-  flat brown or blocky colour noise with white columns, different from run to run, so the fault is after the
-  base pass (its lighting or composite passes, 82..106 of that frame), likely a read of something stale. The
-  "You now stand inside..." text box in the habitat also shows rows of noise.
+- **The lens (YOSHI4):** Mr. E's monocle is drawn by pixel shader `562faa13ee891acb` in the translucent pass
+  (refracting the scene-colour copy). Its scene capture (336x336 targets, a 333x333 output) is not what it samples,
+  and it does not alias any texture it samples. The blocky noise came from a streamed texture it samples (a
+  1024x1024 R8 made mid-game, 3.7% of its image's blocks in its storage): see the next entries.
+
+### Black objects from buffer textures at scrubbed slots
+
+- **Symptom:** Yoshi and the Mysterious Book's dialogue shows the Yoshis as black silhouettes in one run and coloured
+  in another; black flowers in the background; "a placeholder with nothing registered: a zero stand-in is bound"
+  for hundreds of texture IDs (owner's log: 199,264 placeholder binds in 152 s; YOSHI4 boot 1: 683,921).
+- **Cause:** when a texture's image goes, its pool slots are marked placeholders and bound to the zero stand-in
+  (`scrub_slots`). `note_tex` cleared the mark at a new registration; `note_buf_tex` did not, so a slot reused for a
+  buffer texture stayed a placeholder, and `tex_view` answered the zero stand-in before it reached the buffer's 2D
+  rows. Unreal's vertex factories read their scene data that way, so whichever objects got a reused ID read zeros.
+- **Fix:** `note_buf_tex` clears the mark. 0 placeholder binds and 0 stand-in lines in the next run; the Yoshis and
+  flowers coloured (`build/play/20261202-094042-yoshi4-boot2`). Test: `a_buffer_texture_replaces_a_placeholder`.
+
+### Streamed textures' new levels kept out
+
+- **Symptom:** blocky multicolour noise on some surfaces of Yoshi and the Mysterious Book (the blue Yoshi's skin,
+  Mr. E's monocle, the habitat's hedge tops), with `CPU write kept out of GPU-written texture ser... 1024x1024x1 fmt
+  0x4b: 640 of 1367 KB written`. Texture dumps (`NXGFX_DUMP_TEX`): the image of such a texture holds none of its
+  storage's blocks (0% and 3.7%; every other dumped texture 100%).
+- **Cause:** a GPU-written texture keeps out CPU writes smaller than half its storage. Unreal's texture streamer
+  makes a new texture, copies the resident levels into it on the GPU, and then writes the finer levels from the CPU
+  (nxnative's *GPU copies into textures uploaded from their storage*, the same streamer); the copy made it
+  GPU-written, and level 0, written in parts of 640 and 384 KB, was kept out.
+- **Fix:** an image remembers whether every GPU write into it was a copy (`Image::copy_only`, `tex_gpu_copied` from
+  the B2T / T2T copies). A CPU write into such an image uploads the levels it overlaps from the storage alone
+  (`written_levels`, `levels_due`); the copied levels stay. A render target, clear or storage write ends it. This
+  holds whatever share of the storage the write covers (`cpu_write_path`): first it applied only below half, and a
+  larger write (level 0 of a 4096x4096 BC5 at once, 73% of its storage) took the whole-texture upload, which put the
+  storage's stale bytes over the copied levels: the foreground ground red and green speckled in one run of two
+  (`build/play/20261202-110607-yoshi4-boot9-final`, shot 27). Tests: `a_cpu_write_names_the_levels_it_covers`,
+  `a_large_write_into_a_copy_only_image_takes_the_level_path`. Next run (`build/play/20261202-100529-yoshi4-boot5`): 8 such uploads
+  (BC5 / BC1 / BC3 levels of streamed 1024² to 4096² textures), every CPU-filled texture dumped at the dialogue
+  holds its storage's blocks (54 of 54), the habitat's arch and trunks show their leaf texture instead of checker
+  blocks, the "You now stand inside..." text box is clean, the monocle shows fine speckles instead of blocks and
+  white columns.
+
+### Unreal's DLSS drawn as a plain upscale
+
+- **Symptom:** the first habitat of Yoshi and the Mysterious Book looks aliased and dithered: hard contours on the
+  ground, a dark dithered band along the path's edge, speckled foliage and monocle.
+- **Cause:** the game renders the habitat at 960x540 and calls `nvnCommandBufferEvaluateDlss` to 1920x1080 (log:
+  `DLSS network 1920x1080, method 0 (input 1/2)`); with DLSS on, Unreal turns its own temporal anti-aliasing off and
+  leaves dithered masks and jittered samples to DLSS's temporal accumulation. The replay's `op::DLSS` draws a
+  filtered blit (`DLSS evaluation: 960x540 -> 1920x1080 as a filtered upscale`), so nothing accumulates.
+- **Reference:** nxnative runs MetalFX's temporal scaler over colour, depth and motion vectors with the jitter, the
+  history reset and the bias mask as its reactive mask (its rendering.md, *NVN2's DLSS on MetalFX*).
+- **Fix:** a temporal upscale stands in for the network (`vk::taau`, `shaders/dlss_taau.comp`; `NXGFX_DLSS_TEMPORAL=0`
+  the blit): the record carries the motion vectors, their base and scale, the jitter, the history reset and the
+  network's flags; each output pixel blends the current colour (bilinear in the input rectangle) 1:9 with the
+  history at the place its motion vector names, the history clamped to the current colour's 3x3 neighbourhood; a
+  reset, a new output size or a place off the history takes the current colour alone; the result (an RGBA16F
+  history of the output's size, two used in turn) is blitted into the game's output. The motion vectors are read at
+  the output's resolution unless the network has NGX's `MVLowRes` flag (2): Yoshi's network flags are 0x48 and its
+  vectors a 1920x1080 RG16F texture, read at input coordinates first, which smeared the ground in blocks
+  (`build/play/20261202-102209-yoshi4-boot6-taau`). With them at the output's resolution the habitat's ground,
+  path and foliage are smooth and stay so while the camera turns (`build/play/20261202-103926-yoshi4-boot8-taau2`).
+  Not done: the jitter is not taken out of the current colour (a slight softness), the bias mask and the depth
+  (dilated vectors at edges) are not used, nor the pre-exposure. Tests: `taau::tests`.
 
 ### Cyan kart shadow (open)
 

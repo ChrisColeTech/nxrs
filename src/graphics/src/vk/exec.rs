@@ -3087,8 +3087,23 @@ fn target_image(
     vk::Extent3D,
     vk::SampleCountFlags,
 )> {
+    target_image_as(g, sub, t, false)
+}
+
+/// `target_image`; `copy`: the write is a copy into the texture (`tex_gpu_copied`).
+fn target_image_as(
+    g: &Gpu,
+    sub: &mut Sub,
+    t: &tex_t,
+    copy: bool,
+) -> Option<(
+    vk::Image,
+    format::TexFormat,
+    vk::Extent3D,
+    vk::SampleCountFlags,
+)> {
     let mut imgs = super::gate::lock(&g.images, 2);
-    let serial = target_set_up(g, &mut imgs, sub, t)?;
+    let serial = target_set_up_as(g, &mut imgs, sub, t, copy)?;
     let im = imgs.by_serial.get(&serial)?;
     Some((im.image, im.tf, im.extent, im.samples))
 }
@@ -3097,10 +3112,24 @@ fn target_image(
 /// GPU-owned, prepared in the upload command buffer when new). A caller that goes on to that image's view does so under
 /// the same hold (`attach_view_layers`).
 fn target_set_up(g: &Gpu, imgs: &mut super::image::Images, sub: &mut Sub, t: &tex_t) -> Option<u64> {
+    target_set_up_as(g, imgs, sub, t, false)
+}
+
+fn target_set_up_as(
+    g: &Gpu,
+    imgs: &mut super::image::Images,
+    sub: &mut Sub,
+    t: &tex_t,
+    copy: bool,
+) -> Option<u64> {
     // (the image a later segment's takeover holds now, when this use comes first in the stream: audit M1)
     let serial = g.ensure_target(imgs, t)?;
     g.prepare_image(imgs, serial, sub);
-    g.tex_gpu_written(imgs, serial);
+    if copy {
+        g.tex_gpu_copied(imgs, serial);
+    } else {
+        g.tex_gpu_written(imgs, serial);
+    }
     static WB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *WB.get_or_init(|| std::env::var("NXGFX_TEX_WB").as_deref() == Ok("1"))
         && t.l.size <= 512 << 10
@@ -12104,7 +12133,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
             let (row, img_rows, bytes) = buffer_layout(&t, &c.r, strides);
             let view = (c.has_view != 0).then_some(c.view);
             let img = if opc == op::COPY_B2T {
-                target_image(g, sub, &t).map(|x| (x.0, x.1))
+                target_image_as(g, sub, &t, true).map(|x| (x.0, x.1))
             } else {
                 source_image(g, sub, &t).map(|x| (x.0, x.1))
             };
@@ -12177,7 +12206,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
             let Some((si, stf, _)) = source_image(g, sub, &s) else {
                 return true;
             };
-            let Some((di, dtf, dsize, _)) = target_image(g, sub, &d) else {
+            let Some((di, dtf, dsize, _)) = target_image_as(g, sub, &d, true) else {
                 return true;
             };
             let (ssl, soff, sext) = region_copy(&s, (c.has_sv != 0).then_some(&c.sv), &c.sr, &stf);
@@ -12659,7 +12688,7 @@ fn emit_op3(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
             };
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                crate::vklog!("DLSS evaluation: {}x{} -> {}x{} as a filtered upscale (no DLSS network on this GPU path)", d.iw, d.ih, d.ow, d.oh);
+                crate::vklog!("DLSS evaluation: {}x{} -> {}x{} (no DLSS network on this GPU path: the temporal stand-in `taau` with motion vectors {}, else a filtered upscale)", d.iw, d.ih, d.ow, d.oh, if d.has & 4 != 0 { "given" } else { "not given" });
             }
             let (iw, ih) = (
                 if d.iw > 0 { d.iw } else { sext.width as i32 },
@@ -12669,6 +12698,82 @@ fn emit_op3(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                 if d.ow > 0 { d.ow } else { dext.width as i32 },
                 if d.oh > 0 { d.oh } else { dext.height as i32 },
             );
+            // the temporal stand-in (`taau`): the game's motion vectors and history reset, images at their own size
+            if d.has & 4 != 0
+                && super::taau::on()
+                && img_scale(g, d.color.serial) == 1.0
+                && img_scale(g, d.out.serial) == 1.0
+            {
+                if let Some((mi, mtf, mext)) = source_image(g, sub, &d.motion) {
+                    static SAID_MV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !SAID_MV.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::vklog!(
+                            "DLSS motion vectors: ser{} {}x{} {:?} at base {:?}, scale {:?}, jitter {:?}, network flags {:#x} (at the {} resolution); colour ser{} {:?} base {:?}",
+                            d.motion.serial, mext.width, mext.height, mtf.vk, d.mbase, d.mv, d.jitter,
+                            d.flags, if d.flags & super::taau::MV_LOW_RES != 0 { "input's" } else { "output's" },
+                            d.color.serial, stf.vk, d.cbase
+                        );
+                    }
+                    let e = super::taau::Eval {
+                        cbase: d.cbase,
+                        isize: [iw.min(sext.width as i32), ih.min(sext.height as i32)],
+                        mbase: d.mbase,
+                        mv: d.mv,
+                        jitter: d.jitter,
+                        osize: [
+                            ow.min(dext.width as i32 - d.obase[0]),
+                            oh.min(dext.height as i32 - d.obase[1]),
+                        ],
+                        reset: d.reset != 0,
+                        mv_low_res: d.flags & super::taau::MV_LOW_RES != 0,
+                    };
+                    if let Some(h) = super::taau::record(g, sub, (si, stf.vk), (mi, mtf.vk), &e) {
+                        let sl = vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        };
+                        let r = vk::ImageBlit {
+                            src_subresource: sl,
+                            src_offsets: [
+                                vk::Offset3D::default(),
+                                vk::Offset3D {
+                                    x: e.osize[0],
+                                    y: e.osize[1],
+                                    z: 1,
+                                },
+                            ],
+                            dst_subresource: sl,
+                            dst_offsets: [
+                                vk::Offset3D {
+                                    x: d.obase[0],
+                                    y: d.obase[1],
+                                    z: 0,
+                                },
+                                vk::Offset3D {
+                                    x: d.obase[0] + e.osize[0],
+                                    y: d.obase[1] + e.osize[1],
+                                    z: 1,
+                                },
+                            ],
+                        };
+                        unsafe {
+                            dev.cmd_blit_image(
+                                sub.main,
+                                h,
+                                vk::ImageLayout::GENERAL,
+                                di,
+                                vk::ImageLayout::GENERAL,
+                                &[r],
+                                vk::Filter::NEAREST,
+                            )
+                        };
+                        barrier(g, sub);
+                        return true;
+                    }
+                }
+            }
             let asp = super::image::upload_aspect(&stf);
             let sl = vk::ImageSubresourceLayers {
                 aspect_mask: asp,

@@ -428,6 +428,20 @@ mod registration_boundary_tests {
         assert_ne!(t.view_version(5), a, "a buffer texture there");
     }
 
+    /// A slot scrubbed to the zero stand-in when its image went, then registered as a buffer texture: the buffer
+    /// texture is what it names (its rows are bound), not the placeholder.
+    #[test]
+    fn a_buffer_texture_replaces_a_placeholder() {
+        let t = cpu_tables();
+        t.note_tex(7, 88, None);
+        t.mark_placeholder(7);
+        assert!(t.placeholder_at(7));
+        // SAFETY: a plain-data texture record, all zeros
+        t.note_buf_tex(7, unsafe { core::mem::zeroed() });
+        assert!(!t.placeholder_at(7), "the buffer texture's registration ends the placeholder");
+        assert!(t.tex_at(7).is_none() && t.buf_tex_at(7).is_some());
+    }
+
     /// A recycled snapshot of generation G gets exactly the writes made at G or later; once the log has dropped
     /// writes of G, the whole shadow.
     #[test]
@@ -782,6 +796,10 @@ impl Tables {
     pub fn note_buf_tex(&self, id: i32, t: crate::nvn::obj::tex_t) {
         let mut i = self.inner.lock().unwrap();
         i.bump_registration(id);
+        // a slot scrubbed when its earlier image went is no placeholder now: the buffer texture is what it names (a
+        // kept mark bound the zero stand-in in place of its rows: Yoshi and the Mysterious Book's scene data read as
+        // zeros, "a placeholder with nothing registered", 684k binds in one run, black objects)
+        i.placeholders.remove(&id);
         i.tex_del(id);
         i.tex_versions.remove(&id);
         i.storage_tex.remove(&id);
