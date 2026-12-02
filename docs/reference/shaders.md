@@ -177,6 +177,21 @@ nxshaders coverage <out dir> <used>...       which keys a game used were found a
 - **Cause:** whole pipelines compiled at first draw.
 - **Fix:** pipeline libraries (above); the first-entry stutter of a first run is not fully fixed (PORT_PLAN G-lane).
 
+### Draw-time variants never prewarmed
+
+- **Symptom:** Yoshi and the Mysterious Book stutters and pops in on every entry into a place, run after run: frames
+  of 130-290 ms with `pipeline lookups` 145-200 ms and 97-194 pipelines made in one frame, though the key file
+  knows them (`prewarm: 282 of 788 pipelines ... (506 without their shaders)`).
+- **Cause:** a pipeline key names a draw's effective modules, and the variants a draw picks before its key (vertex
+  input classes matched to the fetch formats, blend / alpha test, storage-format emulation, a compute program's
+  first-store split) live in no shader folder, so the prewarm skipped every key that named one.
+- **Fix:** each such variant's recipe (base key, kind, tag) goes into `<data>\shader-variants.tsv` beside the key
+  file (`shader::note_recipe`); the prewarm makes a missing shader again from its recipe (`Library::remake`), and a
+  recipe whose rewrite now gives another key is not used. Link-time variants (`link_io`) are made from the key
+  itself. The first run after the change records the recipes; Yoshi's next run prewarmed 802 of 802, and no
+  pipeline was made in any slow frame (pipeline lookups at most 1.0 ms a frame, against 152-281 ms),
+  `build/play/20261202-094042-yoshi4-boot2`. Tests: `recipe_tests`.
+
 ### Draws skipped while their shader is translated
 
 - **Symptom:** Mario Kart 8 Deluxe's race stays black after the course loads.

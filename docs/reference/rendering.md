@@ -215,11 +215,53 @@ device.
   sampled views); the picture shows from the title through Chapter 1's page (`build/play/20261202-061105-yoshi3-fix`).
   Pass dumps of a 3D target now read every slice, stacked in one picture. The game then enters the first habitat
   (Yoshi walks and jumps at 60 fps, `build/play/20261202-064911-yoshi3-habitat`).
-- **Still open, the magnifier's lens:** its picture is a 336x336 scene capture of the habitat. Its G-buffer is right
-  (pass dump at 240 s: the base colour target shows the habitat's plants and ground), but what the lens shows is
-  flat brown or blocky colour noise with white columns, different from run to run, so the fault is after the
-  base pass (its lighting or composite passes, 82..106 of that frame), likely a read of something stale. The
-  "You now stand inside..." text box in the habitat also shows rows of noise.
+- **The lens (YOSHI4):** Mr. E's monocle is drawn by pixel shader `562faa13ee891acb` in the translucent pass
+  (refracting the scene-colour copy). Its scene capture (336x336 targets, a 333x333 output) is not what it samples,
+  and it does not alias any texture it samples. The blocky noise came from a streamed texture it samples (a
+  1024x1024 R8 made mid-game, 3.7% of its image's blocks in its storage): see the next entries.
+
+### Black objects from buffer textures at scrubbed slots
+
+- **Symptom:** Yoshi and the Mysterious Book's dialogue shows the Yoshis as black silhouettes in one run and coloured
+  in another; black flowers in the background; "a placeholder with nothing registered: a zero stand-in is bound"
+  for hundreds of texture IDs (owner's log: 199,264 placeholder binds in 152 s; YOSHI4 boot 1: 683,921).
+- **Cause:** when a texture's image goes, its pool slots are marked placeholders and bound to the zero stand-in
+  (`scrub_slots`). `note_tex` cleared the mark at a new registration; `note_buf_tex` did not, so a slot reused for a
+  buffer texture stayed a placeholder, and `tex_view` answered the zero stand-in before it reached the buffer's 2D
+  rows. Unreal's vertex factories read their scene data that way, so whichever objects got a reused ID read zeros.
+- **Fix:** `note_buf_tex` clears the mark. 0 placeholder binds and 0 stand-in lines in the next run; the Yoshis and
+  flowers coloured (`build/play/20261202-094042-yoshi4-boot2`). Test: `a_buffer_texture_replaces_a_placeholder`.
+
+### Streamed textures' new levels kept out
+
+- **Symptom:** blocky multicolour noise on some surfaces of Yoshi and the Mysterious Book (the blue Yoshi's skin,
+  Mr. E's monocle, the habitat's hedge tops), with `CPU write kept out of GPU-written texture ser... 1024x1024x1 fmt
+  0x4b: 640 of 1367 KB written`. Texture dumps (`NXGFX_DUMP_TEX`): the image of such a texture holds none of its
+  storage's blocks (0% and 3.7%; every other dumped texture 100%).
+- **Cause:** a GPU-written texture keeps out CPU writes smaller than half its storage. Unreal's texture streamer
+  makes a new texture, copies the resident levels into it on the GPU, and then writes the finer levels from the CPU
+  (nxnative's *GPU copies into textures uploaded from their storage*, the same streamer); the copy made it
+  GPU-written, and level 0, written in parts of 640 and 384 KB, was kept out.
+- **Fix:** an image remembers whether every GPU write into it was a copy (`Image::copy_only`, `tex_gpu_copied` from
+  the B2T / T2T copies). A CPU write into such an image uploads the levels it overlaps from the storage alone
+  (`written_levels`, `levels_due`); the copied levels stay. A render target, clear or storage write ends it. Test:
+  `a_cpu_write_names_the_levels_it_covers`. Next run (`build/play/20261202-100529-yoshi4-boot5`): 8 such uploads
+  (BC5 / BC1 / BC3 levels of streamed 1024² to 4096² textures), every CPU-filled texture dumped at the dialogue
+  holds its storage's blocks (54 of 54), the habitat's arch and trunks show their leaf texture instead of checker
+  blocks, the "You now stand inside..." text box is clean, the monocle shows fine speckles instead of blocks and
+  white columns.
+
+### Unreal's DLSS drawn as a plain upscale (open)
+
+- **Symptom:** the first habitat of Yoshi and the Mysterious Book looks aliased and dithered: hard contours on the
+  ground, a dark dithered band along the path's edge, speckled foliage and monocle.
+- **Cause:** the game renders the habitat at 960x540 and calls `nvnCommandBufferEvaluateDlss` to 1920x1080 (log:
+  `DLSS network 1920x1080, method 0 (input 1/2)`); with DLSS on, Unreal turns its own temporal anti-aliasing off and
+  leaves dithered masks and jittered samples to DLSS's temporal accumulation. The replay's `op::DLSS` draws a
+  filtered blit (`DLSS evaluation: 960x540 -> 1920x1080 as a filtered upscale`), so nothing accumulates.
+- **Reference:** nxnative runs MetalFX's temporal scaler over colour, depth and motion vectors with the jitter, the
+  history reset and the bias mask as its reactive mask (its rendering.md, *NVN2's DLSS on MetalFX*). Not ported: a
+  temporal scaler on Vulkan (FSR 2-style, or NVIDIA's own DLSS on RTX GPUs) is the next step.
 
 ### Cyan kart shadow (open)
 
