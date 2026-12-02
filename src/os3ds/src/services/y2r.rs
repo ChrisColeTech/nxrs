@@ -102,12 +102,15 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    fn from_words(request: &Request) -> Buffer {
+    /// the transfer unit and the gap are 16-bit (Azahar `ConversionBuffer`: `u16 transfer_unit`,
+    /// `u16 gap`, filled from the request's u32 words): titles leave garbage in the high half
+    /// (Senran Kagura 2 sends gap 0xFFFF0070, a 0x70-byte gap)
+    pub fn from_words(request: &Request) -> Buffer {
         Buffer {
             address: request.word(0),
             image_size: request.word(1),
-            transfer_unit: request.word(2),
-            gap: request.word(3),
+            transfer_unit: request.word(2) & 0xFFFF,
+            gap: request.word(3) & 0xFFFF,
         }
     }
 }

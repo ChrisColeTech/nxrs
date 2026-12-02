@@ -131,6 +131,30 @@ fn line_counts_and_widths_out_of_range_are_refused_as_the_reference_refuses_them
     assert_eq!(coefficients.words[1], 0x0193_0100, "Rec. 709's c0 and c1");
 }
 
+/// The transfer unit and the gap are 16-bit (Azahar `ConversionBuffer`): a gap word with garbage
+/// in its high half (Senran Kagura 2 sends 0xFFFF0070 and 0xFFFF0A80) is its low half. As u32
+/// the receiving units went ~4 GB on (mod 2^32: 52 KB back) and overwrote the title's heap.
+#[test]
+fn the_high_half_of_a_gap_word_is_ignored() {
+    let host = Host::new(staged("y2r-gap16"), Vec::new());
+    let process = process();
+    write_frame(&process);
+    process.memory.write_bytes(DST, &[0xEE; 2048]);
+    configure(&host, &process, y2r::RGBA8 as u32, y2r::LINEAR as u32, WIDTH * 4, 0xFFFF_0040);
+    send(&host, &process, y2r::START_CONVERSION, vec![]);
+    let pixel = |x: u32, y: u32| {
+        let mut p = [0u8; 4];
+        process.memory.read_bytes(DST + y * 128 + x * 4, &mut p);
+        p
+    };
+    assert_eq!(pixel(0, 0), [0xFF, 255, 255, 255], "line 0 in place");
+    assert_eq!(pixel(15, 7), [0xFF, 128, 129, 128], "line 7 one 0x40 gap per line further");
+    let mut gap = [0u8; 64];
+    process.memory.read_bytes(DST + 64, &mut gap);
+    assert!(gap.iter().all(|&b| b == 0xEE), "the 0x40-byte gap is skipped");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+}
+
 /// GetTransferEndEvent copies the service's event to the title (Azahar `PushCopyObjects`): each
 /// call is a new handle, closing an older copy leaves the newer one working, and a conversion
 /// signals the event through every copy. Senran Kagura 2 fetches the event again after its intro
