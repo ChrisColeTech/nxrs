@@ -1898,6 +1898,21 @@ struct CubeTwin {
     copied_sub: Option<u64>,
 }
 
+/// A buffer texture's 2D form (`Gpu::buffer_rows_view`): its image and view, the scratch buffer an unaligned start is
+/// copied through, the upload buffer that last copied it and the frame that last sampled it.
+struct TbufRows {
+    image: vk::Image,
+    alloc: Option<Allocation>,
+    view: vk::ImageView,
+    scratch: Option<(vk::Buffer, Allocation)>,
+    copied_sub: Option<u64>,
+    used_frame: u64,
+}
+
+/// The 2D forms by (memory, texels, format); a form no frame sampled for this long goes when a new one is made.
+static TBUF_ROWS: Mutex<Option<HashMap<(u64, u32, i32), TbufRows>>> = Mutex::new(None);
+const TBUF_ROWS_KEEP_FRAMES: u64 = 600;
+
 /// What a twin holds (`Gpu::cube_twin_view`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TwinKind {
@@ -5193,40 +5208,242 @@ impl Gpu {
 
     /// A buffer texture sampled through a 2D read: the translator turns a 1D integer fetch it cannot type (a 1D
     /// texture or a texture buffer, which only the descriptor tells) into a 2D read of rows of `TBUF_ROW` texels
-    /// (x & 0x3FFF, x >> 14), so the buffer's texels are viewed as a linear 2D texture of such rows over the same
-    /// memory (the reference translator's host does the same: `tbuf_as_2d`). Unreal Engine 5's vertex factories read
-    /// their scene data so (Yoshi and the Mysterious Book: IDs 278/279 in nearly every vertex shader). None when
+    /// (x & 0x3FFF, x >> 14), so the buffer's texels are given as a 2D texture of such rows (the reference
+    /// translator's host does the same: `tbuf_as_2d`). Unreal Engine 5's vertex factories read their scene data so
+    /// (Yoshi and the Mysterious Book: IDs 278/279 in nearly every vertex shader). The rows are copied on the GPU
+    /// from the buffer's own memory (the pool's Vulkan buffer, which holds what the game's compute passes wrote; a
+    /// device-local pool has no CPU copy at all) by every submission that samples them, in its upload buffer, through
+    /// an aligned scratch buffer when the start is not texel aligned (`tbuf_rows_copy` in the reference). None when
     /// the buffer has no such form; the caller binds the zero stand-in then.
     pub fn buffer_rows_view(&self, sub: &mut Sub, b: &tex_t) -> Option<vk::ImageView> {
         let (bpb, bw, bh) = layout::fmt_bpb(b.d.format);
-        if bw != 1 || bh != 1 || b.mem.is_null() {
+        let tf = format::tex_format(b.d.format)?;
+        if bw != 1 || bh != 1 || b.mem.is_null() || tf.expand3 != 0 {
             return None;
         }
-        let (w, mut h, row) = tbuf_rows(b.d.width as u64, bpb)?;
-        // a last row running past the memory pool is cut (reads past the texels are undefined anyway)
+        let mut texels = b.d.width as u64;
+        // texels past the memory pool are cut (reads past the buffer are undefined anyway)
         let room = super::mem::room(b.mem as u64);
-        while h > 1 && room != 0 && row as u64 * h as u64 > room {
-            h -= 1;
+        if room != 0 {
+            texels = texels.min(room / bpb as u64);
         }
-        let mut t = *b;
-        t.d.target = target::T2D;
-        t.d.width = w;
-        t.d.height = h;
-        t.d.depth = 1;
-        t.d.levels = 1;
-        t.d.samples = 0;
-        t.d.stride = row;
-        t.d.pkg_layout = 0;
-        t.d.flags = (t.d.flags as u32 & !tex_flags::IMAGE | tex_flags::LINEAR) as i32;
-        t.l = layout::tex_layout(&t.d);
-        t.serial = tbuf_rows_serial(b.mem as u64, b.d.width, b.d.format);
-        let mut imgs = super::gate::lock(&self.images, 2);
-        if !self.ensure_image(&mut imgs, &t) {
+        let (w, h, _) = tbuf_rows(texels, bpb)?;
+        let bytes = texels * bpb as u64;
+        let key = (b.mem as u64, b.d.width, b.d.format);
+        let frame = super::present::frames();
+        let mut all = TBUF_ROWS.lock().unwrap();
+        let m = all.get_or_insert_with(HashMap::new);
+        let need_copy = m.get(&key).is_none_or(|r| r.copied_sub != Some(sub.pre_serial));
+        if !super::gate::pass_pre(need_copy) {
             return None;
         }
-        self.prepare_image(&mut imgs, t.serial, sub);
-        let im = imgs.by_serial.get_mut(&t.serial)?;
-        self.image_view(im, None, false)
+        let _pre = super::gate::pre_lock();
+        if !m.contains_key(&key) {
+            // forms no submission sampled for a while go (a game registers new buffer textures as it streams)
+            let old: Vec<_> = m
+                .iter()
+                .filter(|(_, r)| frame > r.used_frame + TBUF_ROWS_KEEP_FRAMES)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in old {
+                if let Some(r) = m.remove(&k) {
+                    self.drop_tbuf_rows(r);
+                }
+            }
+            let r = self.make_tbuf_rows(sub, tf.vk, w, h, bytes)?;
+            if m.is_empty() {
+                crate::vklog!(
+                    "a buffer texture read by wrapped 1D fetches: given as {w}x{h} rows of {TBUF_ROW} texels ({texels} texels of format {:#x} at {:#x}; first case)",
+                    b.d.format,
+                    b.mem as u64
+                );
+            }
+            m.insert(key, r);
+        }
+        let r = m.get_mut(&key)?;
+        r.used_frame = frame;
+        if r.copied_sub != Some(sub.pre_serial) {
+            let (buf, off, _) = super::mem::resolve(self, sub, b.mem as u64, bytes)?;
+            self.copy_tbuf_rows(r, sub.pre, buf, off, texels, bpb);
+            r.copied_sub = Some(sub.pre_serial);
+        }
+        Some(r.view)
+    }
+
+    fn make_tbuf_rows(
+        &self,
+        sub: &mut Sub,
+        fmt: vk::Format,
+        w: u32,
+        h: u32,
+        bytes: u64,
+    ) -> Option<TbufRows> {
+        let ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(fmt)
+            .extent(vk::Extent3D {
+                width: w,
+                height: h,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = match unsafe { self.dev().create_image(&ci, None) } {
+            Ok(i) => i,
+            Err(e) => {
+                crate::log::red_once(&format!("vkCreateImage (buffer texture rows {w}x{h} {fmt:?}): {e}"));
+                return None;
+            }
+        };
+        let req = unsafe { self.dev().get_image_memory_requirements(image) };
+        let a = self.alloc.lock().unwrap().allocate(&AllocationCreateDesc {
+            name: "buffer texture rows",
+            requirements: req,
+            location: MemoryLocation::GpuOnly,
+            linear: false,
+            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+        });
+        let Ok(a) = a else {
+            unsafe { self.dev().destroy_image(image, None) };
+            return None;
+        };
+        if unsafe { self.dev().bind_image_memory(image, a.memory(), a.offset()) }.is_err() {
+            unsafe { self.dev().destroy_image(image, None) };
+            let _ = self.alloc.lock().unwrap().free(a);
+            return None;
+        }
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let vci = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(fmt)
+            .subresource_range(range);
+        let Ok(view) = (unsafe { self.dev().create_image_view(&vci, None) }) else {
+            unsafe { self.dev().destroy_image(image, None) };
+            let _ = self.alloc.lock().unwrap().free(a);
+            return None;
+        };
+        // the scratch buffer an unaligned start is copied through
+        let scratch = match self.buffer(
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+            "buffer texture rows scratch",
+        ) {
+            Ok(s) => s.alloc.map(|alloc| (s.buf, alloc)),
+            Err(_) => None,
+        };
+        // into GENERAL, the layout every texture image is kept in
+        let bar = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .image(image)
+            .subresource_range(range)];
+        unsafe {
+            self.dev().cmd_pipeline_barrier2(
+                sub.pre,
+                &vk::DependencyInfo::default().image_memory_barriers(&bar),
+            )
+        };
+        Some(TbufRows {
+            image,
+            alloc: Some(a),
+            view,
+            scratch,
+            copied_sub: None,
+            used_frame: 0,
+        })
+    }
+
+    /// The rows from the buffer's memory: straight, or through the scratch buffer when `off` is not texel aligned.
+    fn copy_tbuf_rows(
+        &self,
+        r: &TbufRows,
+        cb: vk::CommandBuffer,
+        buf: vk::Buffer,
+        off: u64,
+        texels: u64,
+        bpb: u32,
+    ) {
+        let bytes = texels * bpb as u64;
+        super::queue::full_barrier(self, cb);
+        let (src, base) = if tbuf_copy_aligned(off, bpb) {
+            (buf, off)
+        } else {
+            let Some((scratch, _)) = r.scratch.as_ref() else {
+                crate::log::red_once("buffer texture rows: an unaligned start and no scratch buffer: the rows keep their last copy");
+                return;
+            };
+            let c = [vk::BufferCopy {
+                src_offset: off,
+                dst_offset: 0,
+                size: bytes,
+            }];
+            unsafe { self.dev().cmd_copy_buffer(cb, buf, *scratch, &c) };
+            super::queue::full_barrier(self, cb);
+            (*scratch, 0)
+        };
+        let regions: Vec<vk::BufferImageCopy> = tbuf_copy_regions(texels, bpb, base)
+            .into_iter()
+            .map(|(o, y, rows, n)| vk::BufferImageCopy {
+                buffer_offset: o,
+                buffer_row_length: if rows > 1 { TBUF_ROW } else { 0 },
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D {
+                    x: 0,
+                    y: y as i32,
+                    z: 0,
+                },
+                image_extent: vk::Extent3D {
+                    width: n,
+                    height: rows,
+                    depth: 1,
+                },
+            })
+            .collect();
+        unsafe {
+            self.dev().cmd_copy_buffer_to_image(
+                cb,
+                src,
+                r.image,
+                vk::ImageLayout::GENERAL,
+                &regions,
+            )
+        };
+        super::queue::full_barrier(self, cb);
+    }
+
+    fn drop_tbuf_rows(&self, r: TbufRows) {
+        self.defer_image_free(Box::new(move |g: &Gpu| unsafe {
+            g.dev().destroy_image_view(r.view, None);
+            g.dev().destroy_image(r.image, None);
+            if let Some(a) = r.alloc {
+                let _ = g.alloc.lock().unwrap().free(a);
+            }
+            if let Some((b, a)) = r.scratch {
+                g.dev().destroy_buffer(b, None);
+                let _ = g.alloc.lock().unwrap().free(a);
+            }
+        }));
     }
 
     /// Texel buffer descriptors (uniform, storage) over 64 KB of zeros: a buffer texture whose memory is gone.
@@ -6792,20 +7009,56 @@ pub fn tbuf_rows(n: u64, bpb: u32) -> Option<(u32, u32, u32)> {
     Some((w, h as u32, w * bpb))
 }
 
-/// The host serial of a buffer texture's 2D form: one per (memory, texels, format), so descriptors the game registers
-/// again over the same memory share it; the top bit keeps it apart from the game's texture serials (a counter).
-pub fn tbuf_rows_serial(mem: u64, n: u32, format: i32) -> u64 {
-    let h = mem
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .rotate_left(17)
-        ^ (n as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ (format as u32 as u64) << 40;
-    1 << 63 | h >> 1
+/// The copies that fill a buffer texture's 2D form from `texels` texels of `bpb` bytes starting at buffer offset
+/// `base`: (buffer offset, first row, rows, texels a row). Whole rows of `TBUF_ROW` texels in one copy, a last short
+/// row in another; one short row alone when the buffer is smaller than a row.
+pub fn tbuf_copy_regions(texels: u64, bpb: u32, base: u64) -> Vec<(u64, u32, u32, u32)> {
+    let full = (texels / TBUF_ROW as u64) as u32;
+    let rest = (texels % TBUF_ROW as u64) as u32;
+    let mut out = Vec::new();
+    if full > 0 {
+        out.push((base, 0, full, TBUF_ROW));
+    }
+    if rest > 0 {
+        out.push((base + full as u64 * TBUF_ROW as u64 * bpb as u64, full, 1, rest));
+    }
+    out
+}
+
+/// Whether a buffer-to-image copy may start at buffer offset `off` for texels of `bpb` bytes (a multiple of the texel
+/// size and of 4); otherwise the bytes go through an aligned scratch buffer first, as the reference host's
+/// `tbuf_rows_copy` does for its unaligned pool offsets.
+pub fn tbuf_copy_aligned(off: u64, bpb: u32) -> bool {
+    bpb != 0 && off % bpb as u64 == 0 && off % 4 == 0
 }
 
 #[cfg(test)]
 mod tbuf_rows_tests {
-    use super::{tbuf_rows, tbuf_rows_serial, TBUF_ROW};
+    use super::{tbuf_copy_aligned, tbuf_copy_regions, tbuf_rows, TBUF_ROW};
+
+    #[test]
+    fn row_copies_cover_whole_rows_and_a_short_last_one() {
+        assert_eq!(tbuf_copy_regions(100, 16, 0x40), vec![(0x40, 0, 1, 100)]);
+        assert_eq!(
+            tbuf_copy_regions(40_000, 16, 0),
+            vec![(0, 0, 2, TBUF_ROW), (2 * TBUF_ROW as u64 * 16, 2, 1, 40_000 - 2 * TBUF_ROW)]
+        );
+        assert_eq!(
+            tbuf_copy_regions(2 * TBUF_ROW as u64, 4, 8),
+            vec![(8, 0, 2, TBUF_ROW)]
+        );
+        assert!(tbuf_copy_regions(0, 4, 0).is_empty());
+    }
+
+    #[test]
+    fn unaligned_starts_go_through_scratch() {
+        // Yoshi's scene data: 8 bytes past a 16-byte boundary, 16-byte texels
+        assert!(!tbuf_copy_aligned(0x2098d8, 16));
+        assert!(tbuf_copy_aligned(0x2098d8, 8));
+        assert!(tbuf_copy_aligned(0x2098e0, 16));
+        assert!(!tbuf_copy_aligned(0x2, 2));
+        assert!(!tbuf_copy_aligned(0x10, 0));
+    }
 
     #[test]
     fn buffer_textures_become_rows_of_16384_texels() {
@@ -6820,15 +7073,6 @@ mod tbuf_rows_tests {
         assert_eq!(tbuf_rows(0, 16), None);
         assert_eq!(tbuf_rows(10, 0), None);
         assert_eq!(tbuf_rows(TBUF_ROW as u64 * TBUF_ROW as u64 + 1, 4), None);
-    }
-
-    #[test]
-    fn row_forms_share_a_serial_by_memory_and_stay_apart_from_game_serials() {
-        let a = tbuf_rows_serial(0xd91e_e000, 4096, 0x26);
-        assert_eq!(a, tbuf_rows_serial(0xd91e_e000, 4096, 0x26));
-        assert_ne!(a, tbuf_rows_serial(0xd91e_f000, 4096, 0x26));
-        assert_ne!(a, tbuf_rows_serial(0xd91e_e000, 2048, 0x26));
-        assert!(a >> 63 == 1);
     }
 }
 
