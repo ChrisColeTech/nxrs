@@ -213,7 +213,13 @@ device.
   slices stayed empty. NVN takes 0 as every layer from the first on (nxnative `att_layers`, which found the same
   black LUT on Pokémon Legends: Z-A). **Fix:** `image::view_layers` (attachments, the 3D attachment view and
   sampled views); the picture shows from the title through Chapter 1's page (`build/play/20261202-061105-yoshi3-fix`).
-  Pass dumps of a 3D target now read every slice, stacked in one picture.
+  Pass dumps of a 3D target now read every slice, stacked in one picture. The game then enters the first habitat
+  (Yoshi walks and jumps at 60 fps, `build/play/20261202-064911-yoshi3-habitat`).
+- **Still open, the magnifier's lens:** its picture is a 336x336 scene capture of the habitat. Its G-buffer is right
+  (pass dump at 240 s: the base colour target shows the habitat's plants and ground), but what the lens shows is
+  flat brown or blocky colour noise with white columns, different from run to run, so the fault is after the
+  base pass (its lighting or composite passes, 82..106 of that frame), likely a read of something stale. The
+  "You now stand inside..." text box in the habitat also shows rows of noise.
 
 ### Cyan kart shadow (open)
 
