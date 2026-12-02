@@ -5191,6 +5191,44 @@ impl Gpu {
         )
     }
 
+    /// A buffer texture sampled through a 2D read: the translator turns a 1D integer fetch it cannot type (a 1D
+    /// texture or a texture buffer, which only the descriptor tells) into a 2D read of rows of `TBUF_ROW` texels
+    /// (x & 0x3FFF, x >> 14), so the buffer's texels are viewed as a linear 2D texture of such rows over the same
+    /// memory (the reference translator's host does the same: `tbuf_as_2d`). Unreal Engine 5's vertex factories read
+    /// their scene data so (Yoshi and the Mysterious Book: IDs 278/279 in nearly every vertex shader). None when
+    /// the buffer has no such form; the caller binds the zero stand-in then.
+    pub fn buffer_rows_view(&self, sub: &mut Sub, b: &tex_t) -> Option<vk::ImageView> {
+        let (bpb, bw, bh) = layout::fmt_bpb(b.d.format);
+        if bw != 1 || bh != 1 || b.mem.is_null() {
+            return None;
+        }
+        let (w, mut h, row) = tbuf_rows(b.d.width as u64, bpb)?;
+        // a last row running past the memory pool is cut (reads past the texels are undefined anyway)
+        let room = super::mem::room(b.mem as u64);
+        while h > 1 && room != 0 && row as u64 * h as u64 > room {
+            h -= 1;
+        }
+        let mut t = *b;
+        t.d.target = target::T2D;
+        t.d.width = w;
+        t.d.height = h;
+        t.d.depth = 1;
+        t.d.levels = 1;
+        t.d.samples = 0;
+        t.d.stride = row;
+        t.d.pkg_layout = 0;
+        t.d.flags = (t.d.flags as u32 & !tex_flags::IMAGE | tex_flags::LINEAR) as i32;
+        t.l = layout::tex_layout(&t.d);
+        t.serial = tbuf_rows_serial(b.mem as u64, b.d.width, b.d.format);
+        let mut imgs = super::gate::lock(&self.images, 2);
+        if !self.ensure_image(&mut imgs, &t) {
+            return None;
+        }
+        self.prepare_image(&mut imgs, t.serial, sub);
+        let im = imgs.by_serial.get_mut(&t.serial)?;
+        self.image_view(im, None, false)
+    }
+
     /// Texel buffer descriptors (uniform, storage) over 64 KB of zeros: a buffer texture whose memory is gone.
     fn texel_dummy(
         &self,
@@ -6735,6 +6773,65 @@ fn write_storage(
 
 /// `NXGFX_TEX_TRACE=1` (diagnostics): the last events of each texture object's registration and image (registered,
 /// taken from the lazy list, made, finalized, released, evicted, taken over), printed with a zero stand-in line.
+/// Texels in one row of a buffer texture's 2D form (`Gpu::buffer_rows_view`): the translator's wrapped 1D fetch
+/// reads texel x at (x & 0x3FFF, x >> 14).
+pub const TBUF_ROW: u32 = 16384;
+
+/// A buffer texture of `n` texels of `bpb` bytes as 2D rows of `TBUF_ROW` texels: (width, height, bytes a row). The
+/// rows lie back to back in the buffer, as the wrapped coordinate assumes; one short row when `n` is smaller. None
+/// for no texels, or more rows than a 2D image may have.
+pub fn tbuf_rows(n: u64, bpb: u32) -> Option<(u32, u32, u32)> {
+    if n == 0 || bpb == 0 {
+        return None;
+    }
+    let w = n.min(TBUF_ROW as u64) as u32;
+    let h = n.div_ceil(TBUF_ROW as u64);
+    if h > TBUF_ROW as u64 {
+        return None;
+    }
+    Some((w, h as u32, w * bpb))
+}
+
+/// The host serial of a buffer texture's 2D form: one per (memory, texels, format), so descriptors the game registers
+/// again over the same memory share it; the top bit keeps it apart from the game's texture serials (a counter).
+pub fn tbuf_rows_serial(mem: u64, n: u32, format: i32) -> u64 {
+    let h = mem
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .rotate_left(17)
+        ^ (n as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (format as u32 as u64) << 40;
+    1 << 63 | h >> 1
+}
+
+#[cfg(test)]
+mod tbuf_rows_tests {
+    use super::{tbuf_rows, tbuf_rows_serial, TBUF_ROW};
+
+    #[test]
+    fn buffer_textures_become_rows_of_16384_texels() {
+        // one short row
+        assert_eq!(tbuf_rows(100, 16), Some((100, 1, 1600)));
+        // full rows back to back: texel x is at (x & 0x3fff, x >> 14)
+        assert_eq!(tbuf_rows(40_000, 16), Some((TBUF_ROW, 3, TBUF_ROW * 16)));
+        assert_eq!(
+            tbuf_rows(TBUF_ROW as u64, 4),
+            Some((TBUF_ROW, 1, TBUF_ROW * 4))
+        );
+        assert_eq!(tbuf_rows(0, 16), None);
+        assert_eq!(tbuf_rows(10, 0), None);
+        assert_eq!(tbuf_rows(TBUF_ROW as u64 * TBUF_ROW as u64 + 1, 4), None);
+    }
+
+    #[test]
+    fn row_forms_share_a_serial_by_memory_and_stay_apart_from_game_serials() {
+        let a = tbuf_rows_serial(0xd91e_e000, 4096, 0x26);
+        assert_eq!(a, tbuf_rows_serial(0xd91e_e000, 4096, 0x26));
+        assert_ne!(a, tbuf_rows_serial(0xd91e_f000, 4096, 0x26));
+        assert_ne!(a, tbuf_rows_serial(0xd91e_e000, 2048, 0x26));
+        assert!(a >> 63 == 1);
+    }
+}
+
 pub mod textrace {
     use std::collections::HashMap;
     use std::sync::Mutex;
