@@ -912,6 +912,104 @@ pub(super) fn legacy_shader_key(key: &ShaderKey) -> ShaderKey {
         .unwrap_or(*key)
 }
 
+/// How a draw-time variant was made: the module it came from and the kind and tag `Library::variant` was given.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Recipe {
+    pub base: ShaderKey,
+    pub what: u8,
+    pub tag: Vec<u32>,
+}
+
+/// Variant kinds a draw or dispatch picks before its pipeline key is made, so the key file names the variant's key:
+/// 3 blend / alpha test, 4 vertex input classes, 5 storage-format emulation, 6 a compute program's first-store split.
+/// (1 and 2 are `link_io`'s, made again from the key file's own key by the prewarm.)
+const RECIPE_KINDS: [u8; 4] = [3, 4, 5, 6];
+/// The recipe file beside the pipeline key file.
+pub const RECIPE_FILE: &str = "shader-variants.tsv";
+
+struct Recipes {
+    map: HashMap<ShaderKey, Recipe>,
+    file: Option<std::fs::File>,
+}
+
+/// The recipes of the variants made in this and earlier runs. A pipeline key names a draw's effective modules, and a
+/// variant is in no shader folder: without its recipe the next run's prewarm skips the key and the pipeline is made at
+/// its first draw (Yoshi and the Mysterious Book: 506 of 788 keys skipped, then 97-125 pipelines made in one frame
+/// on entering the habitat, 126-131 ms).
+static RECIPES: std::sync::LazyLock<Mutex<Recipes>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Recipes {
+        map: HashMap::new(),
+        file: None,
+    })
+});
+
+fn hex_key(h: &str) -> Option<ShaderKey> {
+    if h.len() != 16 {
+        return None;
+    }
+    let mut k = [0u8; 8];
+    for (i, b) in k.iter_mut().enumerate() {
+        *b = u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(k)
+}
+
+/// A recipe file line: `variant <tab> base <tab> kind <tab> tag words, comma-separated`.
+pub(super) fn recipe_line(key: &ShaderKey, r: &Recipe) -> String {
+    let tag: Vec<String> = r.tag.iter().map(|w| w.to_string()).collect();
+    format!("{}\t{}\t{}\t{}", key_hex(key), key_hex(&r.base), r.what, tag.join(","))
+}
+
+pub(super) fn parse_recipe_line(l: &str) -> Option<(ShaderKey, Recipe)> {
+    let mut f = l.trim_end_matches(['\r', '\n']).split('\t');
+    let key = hex_key(f.next()?)?;
+    let base = hex_key(f.next()?)?;
+    let what = f.next()?.parse().ok()?;
+    let tag = match f.next()? {
+        "" => Vec::new(),
+        t => t.split(',').map(|w| w.parse().ok()).collect::<Option<Vec<u32>>>()?,
+    };
+    Some((key, Recipe { base, what, tag }))
+}
+
+/// Reads the recipe file in `dir` (the pipeline key file's folder) and appends new recipes to it from now on.
+pub fn set_recipe_dir(dir: &std::path::Path) {
+    let path = dir.join(RECIPE_FILE);
+    let mut r = RECIPES.lock().unwrap();
+    for l in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+        if let Some((k, rec)) = parse_recipe_line(l) {
+            r.map.insert(k, rec);
+        }
+    }
+    let _ = std::fs::create_dir_all(dir);
+    r.file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+}
+
+fn note_recipe(key: ShaderKey, base: &ShaderKey, what: u8, tag: &[u32]) {
+    use std::io::Write;
+    if !RECIPE_KINDS.contains(&what) {
+        return;
+    }
+    let rec = Recipe {
+        base: *base,
+        what,
+        tag: tag.to_vec(),
+    };
+    let mut r = RECIPES.lock().unwrap();
+    if r.map.get(&key) == Some(&rec) {
+        return;
+    }
+    let line = recipe_line(&key, &rec);
+    r.map.insert(key, rec);
+    if let Some(f) = r.file.as_mut() {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn recipe_of(key: &ShaderKey) -> Option<Recipe> {
+    RECIPES.lock().unwrap().map.get(key).cloned()
+}
+
 pub(super) fn note_variant_key(key: ShaderKey, base: &ShaderKey, what: u8, tag: &[u32]) {
     let mut aliases = LEGACY_VARIANTS.lock().unwrap();
     let old_base = aliases.get(base).copied().unwrap_or(*base);
@@ -1173,6 +1271,71 @@ impl Library {
         built
     }
 
+    /// A variant an earlier run made at a draw, made again from its recorded recipe (the prewarm's modules for a key
+    /// file entry that names it); kept under its key, so `has` and `get` find it. None when there is no recipe, its
+    /// base cannot be had, or the rewrite now gives another key (the recipe's rewrite changed: a stale key).
+    pub fn remake(&self, dev: &ash::Device, key: &ShaderKey) -> Option<Arc<Module>> {
+        self.remake_at(dev, key, 4)
+    }
+
+    fn remake_at(&self, dev: &ash::Device, key: &ShaderKey, depth: u32) -> Option<Arc<Module>> {
+        if let Some(Some(m)) = self.modules.lock().unwrap().get(key) {
+            return Some(m.clone());
+        }
+        let r = recipe_of(key)?;
+        let base = if self.has(&r.base) {
+            self.get(dev, &r.base)?
+        } else if depth > 0 {
+            self.remake_at(dev, &r.base, depth - 1)?
+        } else {
+            return None;
+        };
+        let made = match r.what {
+            3 => self.fragment_variant(dev, &base, *r.tag.first()? != 0, *r.tag.get(1)? != 0),
+            4 => {
+                let inputs = r
+                    .tag
+                    .chunks_exact(2)
+                    .map(|c| {
+                        let kind = match c[1] {
+                            0 => InKind::Float,
+                            1 => InKind::Uint,
+                            2 => InKind::Sint,
+                            _ => return None,
+                        };
+                        Some((c[0], kind))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                self.with_vertex_inputs(dev, &base, &inputs)
+            }
+            5 => {
+                use super::storemu::Emul;
+                let binds = r
+                    .tag
+                    .chunks_exact(2)
+                    .map(|c| {
+                        let e = match c[1] {
+                            1 => Emul::Rgb9e5,
+                            2 => Emul::Bits32,
+                            _ => return None,
+                        };
+                        Some((c[0], e))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                self.with_storage_emulation(dev, &base, &binds)
+            }
+            6 => self
+                .first_store_parts(dev, &base)
+                .map(|(_, first, rest)| if r.tag == [1] { first } else { rest }),
+            _ => None,
+        }?;
+        if made.key != *key {
+            return None;
+        }
+        self.modules.lock().unwrap().insert(*key, Some(made.clone()));
+        Some(made)
+    }
+
     /// Module `m` (the stage before the pixel shader) with outputs added for the varyings `add` its pixel shader reads
     /// and it never writes (`shaders::link::add_outputs`: (0, 0, 0, 1)); made once per (module, varyings).
     pub fn with_outputs(
@@ -1378,6 +1541,7 @@ impl Library {
             let module = unsafe { dev.create_shader_module(&ci, None) }.ok()?;
             let key = variant_key(&m.key, what, tag, &w);
             note_variant_key(key, &m.key, what, tag);
+            note_recipe(key, &m.key, what, tag);
             Some(Arc::new(Module {
                 key,
                 stage: m.stage,
@@ -1654,6 +1818,52 @@ mod variant_identity_tests {
             BASE,
             "original shader keys stay unchanged"
         );
+    }
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+
+    #[test]
+    fn recipe_lines_round_trip() {
+        let r = Recipe {
+            base: [0xab, 1, 2, 3, 4, 5, 6, 0xff],
+            what: 4,
+            tag: vec![2, 1, 5, 2],
+        };
+        let k = [9u8; 8];
+        let l = recipe_line(&k, &r);
+        assert_eq!(l, "0909090909090909\tab010203040506ff\t4\t2,1,5,2");
+        assert_eq!(parse_recipe_line(&l), Some((k, r)));
+        let empty = Recipe { base: [1; 8], what: 6, tag: vec![] };
+        assert_eq!(parse_recipe_line(&recipe_line(&k, &empty)), Some((k, empty)));
+        assert_eq!(parse_recipe_line("zz\t00\t4\t1"), None);
+    }
+
+    /// A draw-time variant's recipe outlives the run: the next run's prewarm finds it in the key file's folder and
+    /// can make the key file's variant pipelines again instead of skipping them (Yoshi: 506 of 788 skipped). The
+    /// link-time kinds (1, 2) are not recorded: the prewarm's `link_io` makes them from the key itself.
+    #[test]
+    fn draw_variant_recipes_persist_beside_the_key_file() {
+        let dir = std::env::temp_dir().join(format!("nxgfx-recipes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_recipe_dir(&dir);
+        let (v, base) = ([0x71; 8], [0x72; 8]);
+        note_recipe(v, &base, 4, &[3, 1]);
+        note_recipe(v, &base, 4, &[3, 1]);
+        note_recipe([0x73; 8], &base, 1, &[0, 0, 0, 4]);
+        let text = std::fs::read_to_string(dir.join(RECIPE_FILE)).unwrap();
+        assert_eq!(text.lines().count(), 1, "one line per new recipe, none for link kinds: {text}");
+        RECIPES.lock().unwrap().map.clear();
+        set_recipe_dir(&dir);
+        assert_eq!(
+            recipe_of(&v),
+            Some(Recipe { base, what: 4, tag: vec![3, 1] })
+        );
+        assert_eq!(recipe_of(&[0x73; 8]), None);
+        RECIPES.lock().unwrap().file = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
