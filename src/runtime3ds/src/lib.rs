@@ -1041,6 +1041,16 @@ impl Process3ds {
         handle
     }
 
+    /// the base address and size a memory block handle was created with (svc CreateMemoryBlock;
+    /// base 0 for a block a service made)
+    pub fn memory_block(&self, handle: u32) -> Option<(u32, u32)> {
+        let kernel = self.kernel.lock().unwrap();
+        match kernel.handles.get(&handle) {
+            Some(Object::MemBlock(index)) => kernel.blocks.get(*index).copied(),
+            _ => None,
+        }
+    }
+
     pub fn create_arbiter(&self) -> u32 {
         let mut kernel = self.kernel.lock().unwrap();
         let index = kernel.arbiters.len();

@@ -168,6 +168,22 @@ pub struct AptState {
     /// the application's last ReplySleepQuery answer (0 reject, 1 accept, 2 later), which the
     /// applet manager consults when the system asks to sleep (3DS-W5b)
     pub sleep_reply: Option<u32>,
+    /// the parameter waiting for its destination's ReceiveParameter (Azahar `next_parameter`);
+    /// the application starts with a Wakeup from APT. `parameter_pending` mirrors it.
+    pub next_parameter: Option<AptParameter>,
+    /// the library applet prepared or running (Azahar's LibraryApplet slot, HLE applets only)
+    pub library: Option<crate::services::swkbd::LibraryApplet>,
+}
+
+/// an APT message parameter (Azahar `MessageParameter`)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AptParameter {
+    pub sender: u32,
+    pub destination: u32,
+    pub signal: u32,
+    /// a handle (0 for none)
+    pub object: u32,
+    pub buffer: Vec<u8>,
 }
 
 impl Default for AptState {
@@ -182,6 +198,8 @@ impl Default for AptState {
             last_signaled: 0,
             parameter_pending: true,
             sleep_reply: None,
+            next_parameter: Some(AptParameter { sender: 0, destination: 0x300, signal: 1, object: 0, buffer: Vec::new() }),
+            library: None,
         }
     }
 }
