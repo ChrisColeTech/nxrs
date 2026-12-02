@@ -263,5 +263,26 @@ class Report(unittest.TestCase):
         self.assertEqual(struct.unpack('>II', head[16:24]), (2 * play_report.CELL_W, 270 + 26))
 
 
+class Harness(unittest.TestCase):
+    def test_a_game_ends_with_a_killed_harness(self):
+        # a stand-in harness binds a stand-in game to itself, then is killed the hard way (no finally, no cleanup)
+        import subprocess, time
+        code = ('import subprocess, sys, time; sys.path.insert(0, %r); import play; '
+                'g = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]); '
+                'job = play.bind_to_harness(g.pid); print(g.pid, job is not None, flush=True); time.sleep(60)'
+                % str(Path(play.__file__).parent))
+        harness = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, text=True)
+        pid, bound = harness.stdout.readline().split()
+        self.assertEqual(bound, 'True')
+        self.assertIsNone(play.exit_code(int(pid)))
+        harness.kill()  # TerminateProcess of the harness alone (taskkill /T would take the game's tree too)
+        harness.wait(10)
+        for _ in range(50):
+            if play.exit_code(int(pid)) is not None:
+                break
+            time.sleep(.1)
+        self.assertIsNotNone(play.exit_code(int(pid)), 'the game outlived its harness')
+
+
 if __name__ == '__main__':
     unittest.main()
