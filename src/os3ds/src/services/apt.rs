@@ -20,6 +20,7 @@ pub const RECEIVE_PARAMETER: u32 = 0x000D;
 pub const GLANCE_PARAMETER: u32 = 0x000E;
 pub const CANCEL_PARAMETER: u32 = 0x000F;
 pub const GET_PREPARATION_STATE: u32 = 0x0013;
+pub const PREPARE_TO_START_LIBRARY_APPLET: u32 = 0x0018;
 pub const SET_PREPARATION_STATE: u32 = 0x0014;
 pub const REPLY_SLEEP_QUERY: u32 = 0x003E;
 pub const REPLY_SLEEP_NOTIFICATION_COMPLETE: u32 = 0x003F;
@@ -216,10 +217,37 @@ pub fn command(host: &Host, process: &Process3ds, tls: u32, request: &Request) -
         CHECK_NEW_3DS => Reply::new(vec![R_OK, 0], 0),
         GET_APPLICATION_RUNNING_MODE => Reply::new(vec![R_OK, 0], 0),
         IS_STANDARD_MEMORY_LAYOUT => Reply::new(vec![R_OK, 1], 0),
+        PREPARE_TO_START_LIBRARY_APPLET => {
+            // 3dbrew APT:PrepareToStartLibraryApplet (0x00180040): AppID. Starting a library
+            // applet needs the applet manager (Azahar `AppletManager::PrepareToStartLibraryApplet`
+            // -> an HLE applet such as the software keyboard, its parameter exchange and its UI);
+            // none is built, so the request stops here by name
+            let applet = request.word(0);
+            host.gap(format!(
+                "apt: PrepareToStartLibraryApplet {applet:#x} ({}): library applets are not built",
+                library_applet_name(applet)
+            ));
+            Reply::err(R_INVALID_CMD)
+        }
         other => {
             host.gap(format!("apt: command {other:#010x} not implemented"));
             Reply::err(R_INVALID_CMD)
         }
+    }
+}
+
+/// the library applets' names (Azahar `AppletId`)
+pub fn library_applet_name(applet: u32) -> &'static str {
+    match applet {
+        0x401 => "the software keyboard",
+        0x402 => "the Mii selector",
+        0x404 => "Pnote",
+        0x405 => "Snote",
+        0x406 => "the error display",
+        0x407 => "the eShop (mint)",
+        0x408 => "the Circle Pad Pro calibration (extrapad)",
+        0x409 => "the memo library",
+        _ => "an unknown applet",
     }
 }
 
@@ -290,6 +318,17 @@ mod tests {
         assert_eq!(reply.words[0], R_OK);
         assert_eq!(host.state.lock().unwrap().apt.sleep_reply, Some(1));
         assert!(host.gaps().is_empty(), "{:?}", host.gaps());
+    }
+
+    /// Senran Kagura 2 starts the software keyboard after New Game; the stop names the applet
+    #[test]
+    fn a_library_applet_start_stops_by_name() {
+        let host = Host::new(std::env::temp_dir(), Vec::new());
+        let (_memory, process) = process();
+        let reply = command(&host, &process, 0, &request(PREPARE_TO_START_LIBRARY_APPLET, vec![0x401]));
+        assert_eq!(reply.words[0], R_INVALID_CMD);
+        let gaps = host.gaps();
+        assert!(gaps[0].0.contains("0x401 (the software keyboard)"), "{gaps:?}");
     }
 
     #[test]
