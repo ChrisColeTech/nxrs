@@ -5229,6 +5229,10 @@ impl Gpu {
         }
         let (w, h, _) = tbuf_rows(texels, bpb)?;
         let bytes = texels * bpb as u64;
+        // the pool's buffer first, with no lock of this layer held: `resolve` takes the pools' lock and may record a
+        // first-use upload under the upload buffer's lock, which a holder of that lock must never wait for (the lock
+        // order `gate::pre_lock` names; taken the other way round it stopped Yoshi's first 3D scene for good)
+        let (buf, off, _) = super::mem::resolve(self, sub, b.mem as u64, bytes)?;
         let key = (b.mem as u64, b.d.width, b.d.format);
         let frame = super::present::frames();
         let mut all = TBUF_ROWS.lock().unwrap();
@@ -5263,7 +5267,6 @@ impl Gpu {
         let r = m.get_mut(&key)?;
         r.used_frame = frame;
         if r.copied_sub != Some(sub.pre_serial) {
-            let (buf, off, _) = super::mem::resolve(self, sub, b.mem as u64, bytes)?;
             self.copy_tbuf_rows(r, sub.pre, buf, off, texels, bpb);
             r.copied_sub = Some(sub.pre_serial);
         }
