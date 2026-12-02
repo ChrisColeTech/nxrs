@@ -223,6 +223,44 @@ mod view_evidence_tests {
     }
 }
 
+/// Whether an upload whose level mask is `mask` (`Image::levels_due`, 0: every level) takes `level`.
+fn level_due(mask: u32, level: u32) -> bool {
+    mask == 0 || level < 32 && mask & (1 << level) != 0
+}
+
+/// The levels of texture `t` (a bit per level, in every layer) that the CPU-written ranges `dirty` overlap; 0 when
+/// its levels cannot be told apart in its storage (one level, a linear or packaged layout).
+fn written_levels(t: &tex_t, dirty: &[(u64, u64)]) -> u32 {
+    let levels = t.d.levels.clamp(1, 32);
+    if levels < 2 || layout::level_offset(&t.d, 1) == 0 {
+        return 0;
+    }
+    let layer = t.l.layer_size.max(1);
+    let bounds: Vec<(u64, u64)> = (0..levels)
+        .map(|l| {
+            let end = if l + 1 < levels {
+                layout::level_offset(&t.d, l + 1)
+            } else {
+                layer
+            };
+            (layout::level_offset(&t.d, l), end)
+        })
+        .collect();
+    let lo = t.mem as u64;
+    let mut mask = 0u32;
+    for k in 0..t.l.layers.max(1) as u64 {
+        let base = lo + k * layer;
+        for &(a, n) in dirty {
+            for (l, &(s, e)) in bounds.iter().enumerate() {
+                if a < base + e && a + n > base + s {
+                    mask |= 1 << l;
+                }
+            }
+        }
+    }
+    mask
+}
+
 pub struct Image {
     pub tex: tex_t,
     pub image: vk::Image,
@@ -263,6 +301,12 @@ pub struct Image {
     pub alias_of: Option<u64>,
     /// counts the GPU writes of the texture (a write-back lands only if no later GPU write came)
     pub gpu_seq: u64,
+    /// every GPU write since the texture became GPU-written was a copy into it (`tex_gpu_copied`): a CPU write is then
+    /// the newest content of the levels it covers, uploaded alone (`levels_due`). Unreal's texture streamer makes a
+    /// texture with more levels, copies the resident levels into it on the GPU and writes the finer ones from the CPU.
+    pub copy_only: bool,
+    /// the levels the next upload from storage takes, a bit per level (0: every level)
+    pub levels_due: u32,
 }
 unsafe impl Send for Image {}
 
@@ -378,6 +422,8 @@ mod creation_provenance_tests {
             scale: 1.0,
             alias_of: None,
             gpu_seq: 4,
+            copy_only: false,
+            levels_due: 0,
         }
     }
 
@@ -716,6 +762,50 @@ mod merge_tests {
 }
 
 #[cfg(test)]
+mod copy_only_tests {
+    use super::*;
+    use crate::tex::layout::{level_offset, tex_layout, TexDesc};
+
+    /// Unreal's streamed texture: a CPU write of level 0 only (in parts smaller than half the storage) names level 0,
+    /// a write into the tail names the small levels, and an upload with that mask takes those levels alone.
+    #[test]
+    fn a_cpu_write_names_the_levels_it_covers() {
+        let d = TexDesc {
+            target: 1,
+            format: 0x4b, // BC5
+            width: 1024,
+            height: 1024,
+            depth: 1,
+            levels: 11,
+            ..Default::default()
+        };
+        // SAFETY: tex_t is plain data (repr(C) integers and raw pointers); all zero is a valid value.
+        let mut t: tex_t = unsafe { std::mem::zeroed() };
+        t.d = d;
+        t.l = tex_layout(&d);
+        t.mem = 0x10_0000 as _;
+        let lo = 0x10_0000u64;
+        let l1 = level_offset(&d, 1);
+        assert_eq!(l1, 1 << 20, "level 0 of a 1024x1024 BC5 is 1 MB");
+        // the owner's log: 640 KB, then 384 KB, both inside level 0
+        assert_eq!(written_levels(&t, &[(lo, 640 << 10)]), 1);
+        assert_eq!(written_levels(&t, &[(lo + (640 << 10), 384 << 10)]), 1);
+        // a write over the end of level 0 and the start of level 1
+        assert_eq!(written_levels(&t, &[(lo + l1 - 16, 32)]), 0b11);
+        // the last level
+        let last = level_offset(&d, 10);
+        assert_eq!(written_levels(&t, &[(lo + last, 16)]), 1 << 10);
+        assert_eq!(written_levels(&t, &[(lo - 4096, 4096)]), 0, "a write before the texture");
+        // one level: nothing to tell apart
+        let one = TexDesc { levels: 1, ..d };
+        t.d = one;
+        t.l = tex_layout(&one);
+        assert_eq!(written_levels(&t, &[(lo, 16)]), 0);
+        assert!(level_due(0, 5) && level_due(1, 0) && !level_due(1, 1) && level_due(1 << 10, 10));
+    }
+}
+
+#[cfg(test)]
 mod decode_in_tests {
     use super::*;
     use crate::tex::deswizzle::{geom, swizzle};
@@ -806,6 +896,8 @@ mod decode_in_tests {
             scale: 1.0,
             alias_of: None,
             gpu_seq: 0,
+            copy_only: false,
+            levels_due: 0,
         };
         assert!(ahead_fits(&a, &im));
         assert_eq!(page_hashes(a.lo, a.lo + a.size), a.hashes, "the storage as it was read");
@@ -2604,6 +2696,8 @@ impl Gpu {
                     hashed_early: false,
                     alias_of: None,
                     gpu_seq: 0,
+                    copy_only: false,
+                    levels_due: 0,
                     scale: 1.0,
                 });
             }
@@ -2669,6 +2763,8 @@ impl Gpu {
             scale,
             alias_of: None,
             gpu_seq: 0,
+            copy_only: false,
+            levels_due: 0,
         })
     }
 
@@ -3092,6 +3188,8 @@ impl Gpu {
             scale: o.scale,
             alias_of: Some(owner),
             gpu_seq: 0,
+            copy_only: false,
+            levels_due: 0,
         })
     }
 
@@ -4330,6 +4428,8 @@ impl Gpu {
                 scale: im.scale,
                 alias_of: None,
                 gpu_seq: 0,
+                copy_only: false,
+                levels_due: 0,
             };
             im.extent = ext;
             im.scale = s;
@@ -4533,6 +4633,8 @@ impl Gpu {
                 scale: im.scale,
                 alias_of: None,
                 gpu_seq: 0,
+                copy_only: false,
+                levels_due: 0,
             };
             life_log(&im.tex, || {
                 format!("made again with storage use: {}", img_desc(im))
@@ -4748,6 +4850,8 @@ impl Gpu {
                 scale: im.scale,
                 alias_of: None,
                 gpu_seq: 0,
+                copy_only: false,
+                levels_due: 0,
             };
             textrace::ev(serial, || "moved out of a sparse pool arena (MEM7)".to_string());
             super::arena::note_moved(bytes);
@@ -5074,6 +5178,18 @@ impl Gpu {
     }
 
     /// The GPU writes a texture: its storage no longer holds its content.
+    /// As `tex_gpu_written`, for a copy into the texture: it stays `copy_only` while every GPU write into it is a copy.
+    pub fn tex_gpu_copied(&self, imgs: &mut Images, serial: u64) {
+        let was = imgs
+            .by_serial
+            .get(&serial)
+            .map(|im| !im.gpu_owned || im.copy_only);
+        self.tex_gpu_written(imgs, serial);
+        if let (Some(true), Some(im)) = (was, imgs.by_serial.get_mut(&serial)) {
+            im.copy_only = im.gpu_owned;
+        }
+    }
+
     pub fn tex_gpu_written(&self, imgs: &mut Images, serial: u64) {
         let Some(im) = imgs.by_serial.get_mut(&serial) else {
             return;
@@ -5085,6 +5201,8 @@ impl Gpu {
         }
         im.gpu_owned = true;
         im.needs_upload = false;
+        im.levels_due = 0;
+        im.copy_only = false;
         im.gpu_seq += 1;
         // the texture objects sharing its image
         let (image, at) = (im.image, im.tex.mem as u64);
@@ -5769,6 +5887,26 @@ impl Gpu {
                             continue;
                         }
                     }
+                    // a texture the GPU wrote only by copies: the levels the CPU wrote are its newest content, uploaded
+                    // from the storage; the copied ones stay (Unreal's streamer copies the resident levels into a new
+                    // texture and writes the finer ones from the CPU: Yoshi and the Mysterious Book's level 0 of
+                    // streamed BC5 normal maps written in two parts of 640 and 384 KB, each kept out below)
+                    if covered > 0 && im.gpu_owned && im.copy_only && covered * 2 < hi - lo {
+                        let mask = written_levels(&im.tex, dirty);
+                        if mask != 0 {
+                            static SAID: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                                let d = &im.tex.d;
+                                crate::vklog!("CPU write into texture ser{s} {}x{}x{} fmt {:#x} at {lo:#x}, which the GPU wrote only by copies: levels {mask:#x} uploaded from its storage, the copied ones kept", d.width, d.height, d.depth, d.format);
+                            }
+                            im.levels_due |= mask;
+                            im.needs_upload = true;
+                            im.rewrites += 1;
+                            super::viewfast::bump(s);
+                            continue;
+                        }
+                    }
                     if covered > 0 && im.gpu_owned && covered * 2 < hi - lo {
                         // (diagnosis, lane K2: MKW's menu text misses letters) a CPU write the GPU-written texture keeps
                         static N: std::sync::atomic::AtomicU32 =
@@ -5791,6 +5929,8 @@ impl Gpu {
                             }
                             im.gpu_owned = false;
                         }
+                        // the whole texture from its storage
+                        im.levels_due = 0;
                         im.needs_upload = true;
                         super::viewfast::bump(s);
                     }
@@ -6089,7 +6229,12 @@ impl Gpu {
         if phase == 1 {
             return;
         }
-        if im.needs_upload && !im.gpu_owned && !im.tex.mem.is_null() {
+        // a GPU-written texture uploads only the levels a CPU write gave it (`copy_only`, `levels_due`)
+        if !im.gpu_owned {
+            // its storage is all of its content again
+            im.levels_due = 0;
+        }
+        if im.needs_upload && (!im.gpu_owned || im.levels_due != 0) && !im.tex.mem.is_null() {
             let t0 = std::time::Instant::now();
             // Hash before reading the upload, including the first content of images that the GPU can write.
             // image_begin_submit already took the baseline for its decode-ahead reads.
@@ -6117,6 +6262,7 @@ impl Gpu {
             }
         }
         im.needs_upload = false;
+        im.levels_due = 0;
     }
 
     fn upload_from_storage(&self, im: &mut Image, sub: &mut Sub) {
@@ -6171,6 +6317,9 @@ impl Gpu {
         let mut copies = Vec::new();
         for layer in 0..im.layers {
             for level in 0..im.levels {
+                if !level_due(im.levels_due, level) {
+                    continue;
+                }
                 let gl = if d.target == target::T3D { 0 } else { layer };
                 let Some((buf, off, _)) = crate::tex::deswizzle_gpu::record(
                     self,
@@ -6232,6 +6381,9 @@ impl Gpu {
     fn record_parts(&self, im: &Image, sub: &mut Sub, parts: Vec<Part>) {
         let mut copies = Vec::new();
         for p in parts {
+            if !level_due(im.levels_due, p.level) {
+                continue;
+            }
             if let Some((abw, abh, srgb)) = im.tf.astc {
                 crate::tex::astc::record(
                     self, sub, &p.data, p.lw, p.lh, p.slices, abw, abh, srgb, im.bc7, im.image,

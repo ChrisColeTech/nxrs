@@ -3087,8 +3087,23 @@ fn target_image(
     vk::Extent3D,
     vk::SampleCountFlags,
 )> {
+    target_image_as(g, sub, t, false)
+}
+
+/// `target_image`; `copy`: the write is a copy into the texture (`tex_gpu_copied`).
+fn target_image_as(
+    g: &Gpu,
+    sub: &mut Sub,
+    t: &tex_t,
+    copy: bool,
+) -> Option<(
+    vk::Image,
+    format::TexFormat,
+    vk::Extent3D,
+    vk::SampleCountFlags,
+)> {
     let mut imgs = super::gate::lock(&g.images, 2);
-    let serial = target_set_up(g, &mut imgs, sub, t)?;
+    let serial = target_set_up_as(g, &mut imgs, sub, t, copy)?;
     let im = imgs.by_serial.get(&serial)?;
     Some((im.image, im.tf, im.extent, im.samples))
 }
@@ -3097,10 +3112,24 @@ fn target_image(
 /// GPU-owned, prepared in the upload command buffer when new). A caller that goes on to that image's view does so under
 /// the same hold (`attach_view_layers`).
 fn target_set_up(g: &Gpu, imgs: &mut super::image::Images, sub: &mut Sub, t: &tex_t) -> Option<u64> {
+    target_set_up_as(g, imgs, sub, t, false)
+}
+
+fn target_set_up_as(
+    g: &Gpu,
+    imgs: &mut super::image::Images,
+    sub: &mut Sub,
+    t: &tex_t,
+    copy: bool,
+) -> Option<u64> {
     // (the image a later segment's takeover holds now, when this use comes first in the stream: audit M1)
     let serial = g.ensure_target(imgs, t)?;
     g.prepare_image(imgs, serial, sub);
-    g.tex_gpu_written(imgs, serial);
+    if copy {
+        g.tex_gpu_copied(imgs, serial);
+    } else {
+        g.tex_gpu_written(imgs, serial);
+    }
     static WB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *WB.get_or_init(|| std::env::var("NXGFX_TEX_WB").as_deref() == Ok("1"))
         && t.l.size <= 512 << 10
@@ -12104,7 +12133,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
             let (row, img_rows, bytes) = buffer_layout(&t, &c.r, strides);
             let view = (c.has_view != 0).then_some(c.view);
             let img = if opc == op::COPY_B2T {
-                target_image(g, sub, &t).map(|x| (x.0, x.1))
+                target_image_as(g, sub, &t, true).map(|x| (x.0, x.1))
             } else {
                 source_image(g, sub, &t).map(|x| (x.0, x.1))
             };
@@ -12177,7 +12206,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
             let Some((si, stf, _)) = source_image(g, sub, &s) else {
                 return true;
             };
-            let Some((di, dtf, dsize, _)) = target_image(g, sub, &d) else {
+            let Some((di, dtf, dsize, _)) = target_image_as(g, sub, &d, true) else {
                 return true;
             };
             let (ssl, soff, sext) = region_copy(&s, (c.has_sv != 0).then_some(&c.sv), &c.sr, &stf);
