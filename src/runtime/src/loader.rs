@@ -5,6 +5,13 @@
 //! with the `HOST_OVERRIDE` rule on top: a host function registered under a symbol's name replaces that symbol in
 //! every GOT/GLOB_DAT/ABS64 of every module, also where a module defines it. An import nothing provides binds to a stub
 //! that names it when called (an UNIMPL report) instead of failing the load.
+//!
+//! TLS relocations (DTPMOD64, DTPREL64, TPREL64, TLSDESC) are left as the image has them, as Horizon's rtld leaves
+//! them (its RELA pass applies ABS64/ABS32, COPY, GLOB_DAT and RELATIVE, its JMPREL pass JUMP_SLOT, and skips every
+//! other type): the SDK resolves them when the module's DT_INIT calls `__nnmusl_init_dso`, whose musl-style pass
+//! takes exactly the types `0x404..=0x407` and writes a TLSDESC slot as {`__tlsdesc_static`, offset} or
+//! {`__tlsdesc_dynamic`, index}. A module with TLS relocations that does not import `__nnmusl_init_dso` has nobody
+//! to resolve them, and fails the load.
 
 use crate::mem::{self, Space, ST_CODE, ST_CODEDATA};
 use std::collections::HashMap;
@@ -14,6 +21,11 @@ const R_AARCH64_ABS64: u32 = 257;
 const R_AARCH64_GLOB_DAT: u32 = 1025;
 const R_AARCH64_JUMP_SLOT: u32 = 1026;
 const R_AARCH64_RELATIVE: u32 = 1027;
+/// R_AARCH64_TLS_DTPMOD64 .. R_AARCH64_TLSDESC (1028..=1031): the SDK's own pass resolves them
+const R_AARCH64_TLS_FIRST: u32 = 1028;
+const R_AARCH64_TLSDESC: u32 = 1031;
+/// the SDK function a module's DT_INIT calls to resolve its TLS relocations
+const SDK_TLS_RESOLVER: &str = "__nnmusl_init_dso";
 
 const DT_NULL: u64 = 0;
 const DT_HASH: u64 = 4;
@@ -370,6 +382,8 @@ impl Loaded {
 #[derive(Debug, Default, Clone)]
 pub struct BindReport {
     pub relocations: usize,
+    /// TLS relocations left in place for the SDK's `__nnmusl_init_dso`
+    pub tls_for_sdk: usize,
     pub host_bound: Vec<String>,
     pub unresolved: Vec<String>,
 }
@@ -454,6 +468,7 @@ pub fn relocate(mods: &[Loaded]) -> Result<BindReport, String> {
     let mut rep = BindReport::default();
     let mut cache: HashMap<String, Option<u64>> = HashMap::new();
     for m in mods {
+        let sdk_resolves_tls = m.dynamic.syms.iter().any(|s| s.name == SDK_TLS_RESOLVER);
         for r in &m.dynamic.relocs {
             let at = m.base + r.off;
             if r.off + 8 > m.size {
@@ -464,6 +479,17 @@ pub fn relocate(mods: &[Loaded]) -> Result<BindReport, String> {
             }
             let v = match r.typ {
                 R_AARCH64_NONE => continue,
+                R_AARCH64_TLS_FIRST..=R_AARCH64_TLSDESC if sdk_resolves_tls => {
+                    rep.tls_for_sdk += 1;
+                    continue;
+                }
+                t @ R_AARCH64_TLS_FIRST..=R_AARCH64_TLSDESC => {
+                    return Err(format!(
+                        "{}: TLS relocation type {t} at {:#x}, but the module does not import {SDK_TLS_RESOLVER}, \
+                         which resolves them",
+                        m.name, r.off
+                    ))
+                }
                 R_AARCH64_RELATIVE => m.base.wrapping_add(r.addend as u64),
                 R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT => {
                     let s = m
@@ -751,6 +777,47 @@ pub(crate) mod tests {
             vec![base + 0x40, base + 0x10, next + 0x40, next + 0x10]
         );
         assert_eq!(loaded[0].initializers(false).unwrap(), vec![base + 0x40]);
+    }
+
+    /// Yoshi and the Mysterious Book's subsdk0 has one TLSDESC (1031) at 0x1197b0 and imports
+    /// `__nnmusl_init_dso`, which its DT_INIT calls: the slot stays as the image has it (as Horizon's rtld leaves it)
+    /// for the SDK to write. Without the import nobody would resolve it, and the load fails by name.
+    #[test]
+    fn tls_relocations_are_left_to_the_sdk_that_resolves_them() {
+        let mut img = tiny_image(
+            &[],
+            &[
+                (SDK_TLS_RESOLVER, R_AARCH64_JUMP_SLOT),
+                ("tls_slot", R_AARCH64_TLSDESC),
+            ],
+        );
+        img[0x2010..0x2018].copy_from_slice(&0x5EED_u64.to_le_bytes());
+        let base = 0x7B_2000_0000u64;
+        let space = Space::new(
+            mem::Range {
+                base,
+                size: 0x40_0000,
+            },
+            0x7E_0000_0000,
+            false,
+        )
+        .unwrap();
+        let (_, rep) = load(&space, &[("subsdk0".into(), base, 0, nso(&img))]).unwrap();
+        assert_eq!(rep.tls_for_sdk, 1);
+        assert_eq!(rep.relocations, 2, "RELATIVE + JUMP_SLOT");
+        let slot = unsafe { *((base + 0x2010) as *const u64) };
+        assert_eq!(slot, 0x5EED, "the TLSDESC slot is the SDK's to write");
+
+        let alone = tiny_image(&[], &[("tls_slot", R_AARCH64_TLSDESC)]);
+        let err = load(
+            &space,
+            &[("lonely".into(), base + 0x20_0000, 0, nso(&alone))],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("TLS relocation type 1031") && err.contains(SDK_TLS_RESOLVER),
+            "{err}"
+        );
     }
 
     #[test]
