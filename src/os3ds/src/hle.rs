@@ -147,6 +147,7 @@ pub fn service_named(name: &str) -> Option<Service> {
         "news:s" | "news:u" => Service::Misc("news"),
         "ndm:u" => Service::Misc("ndm:u"),
         "ir:rst" | "ir:USER" | "ir:u" => Service::Misc("ir"),
+        "nim:aoc" => Service::Misc("nim:aoc"),
         "nwm::UDS" => Service::Uds,
         "am:app" => Service::Am,
         _ => return None,

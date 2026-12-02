@@ -1,8 +1,8 @@
-//! misc: the small services a title may only open (mic, cam, boss, frd, news, ndm, ir). ndm:u's
-//! daemon controls answer: there are no network daemons headless, so suspending, resuming or
-//! overriding them has nothing to change (3dbrew `NDM Services`). frd:u's and boss:U's library
-//! handshakes answer (3DS-MOON). Every other command is refused with a gap line naming it (plan
-//! §4's "defer/refuse" rows).
+//! misc: the small services a title may only open (mic, cam, boss, frd, news, ndm, ir, nim:aoc).
+//! ndm:u's daemon controls answer: there are no network daemons headless, so suspending, resuming
+//! or overriding them has nothing to change (3dbrew `NDM Services`). frd:u's, boss:U's and
+//! nim:aoc's library handshakes answer (3DS-MOON; nim:aoc for Senran Kagura 2). Every other
+//! command is refused with a gap line naming it (plan §4's "defer/refuse" rows).
 
 use crate::hle::{Host, Reply, Request, R_INVALID_CMD, R_OK};
 use runtime3ds::Process3ds;
@@ -18,6 +18,11 @@ pub const FRD_SET_CLIENT_SDK_VERSION: u32 = 0x0032;
 /// boss:U InitializeSession (0x00010082: program id, process-id descriptor), the BOSS library's
 /// handshake (3dbrew `BOSSU:InitializeSession`)
 pub const BOSS_INITIALIZE_SESSION: u32 = 0x0001;
+/// nim:aoc Initialize (0x00210000), the add-on-content shop library's handshake. Senran Kagura 2
+/// sends it right after opening the service at boot and throws a failure to err:f. Azahar
+/// registers nim:aoc with no handlers and answers every command 0 (`ReportUnimplementedFunction`);
+/// here only this handshake answers, and the shop's commands (they need the eShop) are refused
+pub const NIM_AOC_INITIALIZE: u32 = 0x0021;
 /// frd:u GetMyFriendKey (0x00050000 -> result, FriendKey: id, unknown, u64 friend code)
 pub const FRD_GET_MY_FRIEND_KEY: u32 = 0x0005;
 /// frd:u GetMyPresence (0x00080000 -> result, static buffer 0 holding MyPresence, 0x12C bytes)
@@ -77,7 +82,7 @@ pub fn command(
     }
     let handshake = matches!(
         (name, request.cmd),
-        ("frd:u", FRD_SET_CLIENT_SDK_VERSION) | ("boss:U", BOSS_INITIALIZE_SESSION)
+        ("frd:u", FRD_SET_CLIENT_SDK_VERSION) | ("boss:U", BOSS_INITIALIZE_SESSION) | ("nim:aoc", NIM_AOC_INITIALIZE)
     );
     if handshake {
         host.say(format!("{name}: handshake {:#06x} ({:#x})", request.cmd, request.word(0)));

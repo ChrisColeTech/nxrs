@@ -94,6 +94,29 @@ fn am_app_opens_and_answers_that_no_add_on_content_is_installed() {
     assert_eq!(reply_word(&process, 1), am::R_INVALID_TID_IN_LIST);
 }
 
+/// Senran Kagura 2 opens nim:aoc after am:app and sends Initialize (0x00210000); a failure of
+/// either goes to err:f. The shop's own commands stay refused by name
+#[test]
+fn nim_aoc_opens_and_answers_its_initialize_handshake_only() {
+    use os3ds::services::misc;
+    let host = Host::new(staged("nim-aoc"), Vec::new());
+    let process = process();
+    let srv_session = host.connect("srv:").unwrap();
+    let [a, b] = name_words("nim:aoc");
+    write_request(&process, srv::GET_SERVICE_HANDLE, &[a, b, 7, 0], &[]);
+    assert!(host.send_sync(&process, TLS, 0, 0, srv_session));
+    assert_eq!(reply_word(&process, 1), R_OK, "nim:aoc is registered");
+    let nim = reply_word(&process, 3);
+    write_request(&process, misc::NIM_AOC_INITIALIZE, &[], &[]);
+    assert!(host.send_sync(&process, TLS, 0, 0, nim));
+    assert_eq!(reply_word(&process, 1), R_OK);
+    // ListContentSetsEx (0x0009) is the shop's
+    write_request(&process, 0x0009, &[], &[]);
+    assert!(host.send_sync(&process, TLS, 0, 0, nim));
+    assert_eq!(reply_word(&process, 1), R_INVALID_CMD);
+    assert!(host.gaps().iter().any(|(line, _)| line.contains("nim:aoc: command 0x0009")));
+}
+
 #[test]
 fn enable_notification_hands_out_one_semaphore() {
     let host = Host::new(staged("srv-notify"), Vec::new());
