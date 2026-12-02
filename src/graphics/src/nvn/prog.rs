@@ -89,6 +89,18 @@ struct ProgKeys {
     key: [Option<ShaderKey>; 6],
     /// the control bytes of a stage keyed later (its code area was in no pool yet at SetShaders)
     ctl: [Option<Vec<u8>>; 6],
+    /// when a stage whose key failed to translate was last keyed again (`rekey_due`)
+    rekeyed: [Option<std::time::Instant>; 6],
+}
+
+/// How often a stage whose shader failed to translate is keyed again from its code.
+const REKEY_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether a stage is keyed again from its code now: its key's live translation failed (the code may have been read
+/// before the game had written all of it: Yoshi and the Mysterious Book's `cd17eb2ef29e654e`, zeros from 0x980, one
+/// draw a frame skipped for the rest of the run), at most every `REKEY_EVERY`.
+fn rekey_due(failed: bool, last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    failed && last.is_none_or(|t| now.duration_since(t) >= REKEY_EVERY)
 }
 static KEYS: Mutex<Option<HashMap<u64, ProgKeys>>> = Mutex::new(None);
 
@@ -112,6 +124,47 @@ pub unsafe fn prog_stage_keys(p: &prog_t) -> [Option<ShaderKey>; 6] {
                 {
                     live_if_missing(&k, &sd);
                 }
+                // the control section kept: the game may free it once SetShaders returns, and a re-key reads it
+                if rec.ctl[i].is_none() && !sd.control.is_null() {
+                    let n = ctl_lens(sd.control).0;
+                    rec.ctl[i] = Some(core::slice::from_raw_parts(sd.control, n).to_vec());
+                }
+            }
+        } else if let Some(k) = rec.key[i] {
+            let now = std::time::Instant::now();
+            if rekey_due(crate::vk::live::failed(&k), rec.rekeyed[i], now) {
+                rec.rekeyed[i] = Some(now);
+                // the control section as the game holds it now (it may have been written after SetShaders too) and
+                // as kept then; the one whose key the library has, else the game's own if it keys differently
+                let live = p.sd[i];
+                let mut kept = live;
+                if let Some(c) = &rec.ctl[i] {
+                    kept.control = c.as_ptr();
+                }
+                let has = |k: &ShaderKey| crate::vk::Gpu::try_get().is_some_and(|g| g.shaders.has(k));
+                let cands: Vec<(ShaderKey, NVNshaderData)> = [live, kept]
+                    .into_iter()
+                    .filter_map(|sd| shader_key(&sd, false).map(|k2| (k2, sd)))
+                    .filter(|(k2, _)| *k2 != k)
+                    .collect();
+                let pick = cands
+                    .iter()
+                    .find(|(k2, _)| has(k2))
+                    .or(cands.first())
+                    .copied();
+                if let Some((k2, sd)) = pick {
+                    crate::vklog!(
+                        "shader {} failed to translate; its code now keys as {}: that one is used",
+                        key_hex(&k),
+                        key_hex(&k2)
+                    );
+                    rec.key[i] = Some(k2);
+                    if sd.data != 0
+                        && crate::vk::mem::addr_known(sd.data, ctl_lens(sd.control).1 as u64)
+                    {
+                        live_if_missing(&k2, &sd);
+                    }
+                }
             }
         }
     }
@@ -127,7 +180,7 @@ pub fn restore_prog_keys(serial: u64, keys: [Option<ShaderKey>; 6]) {
             serial,
             ProgKeys {
                 key: keys,
-                ctl: Default::default(),
+                ..Default::default()
             },
         );
 }
@@ -175,6 +228,37 @@ mod tests {
         };
         assert_eq!(unsafe { prog_keys(&p) }, vec![key]);
     }
+
+    /// A stage whose shader failed to translate is keyed again, at most every `REKEY_EVERY`; a working one never.
+    #[test]
+    fn a_failed_stage_is_keyed_again_now_and_then() {
+        let t0 = std::time::Instant::now();
+        assert!(rekey_due(true, None, t0));
+        assert!(!rekey_due(true, Some(t0), t0 + REKEY_EVERY / 2));
+        assert!(rekey_due(true, Some(t0), t0 + REKEY_EVERY));
+        assert!(!rekey_due(false, None, t0));
+    }
+
+    /// The key follows the code: code read before the game wrote all of it (zeros at its end, Yoshi's
+    /// `cd17eb2ef29e654e`) keys differently from the whole code, so keying again finds the library's shader.
+    #[test]
+    fn the_key_follows_the_code_written_since() {
+        let mut ctl = [0u8; NVN2_KEY_CTL];
+        ctl[0..4].copy_from_slice(&0x9876_1234u32.to_le_bytes());
+        ctl[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+        ctl[0x44..0x48].copy_from_slice(&0x100u32.to_le_bytes());
+        let mut code = vec![0u8; 0x100];
+        code[..0x80].fill(0x5a);
+        // SAFETY: plain data; the control section and code area are the buffers above
+        let mut sd: NVNshaderData = unsafe { core::mem::zeroed() };
+        sd.control = ctl.as_ptr();
+        sd.data = code.as_ptr() as u64;
+        let partial = unsafe { shader_key(&sd, false) }.unwrap();
+        code[0x80..].fill(0xa5);
+        let whole = unsafe { shader_key(&sd, false) }.unwrap();
+        assert_ne!(partial, whole);
+        assert_eq!(unsafe { shader_key(&sd, false) }, Some(whole), "the same code keys the same");
+    }
 }
 
 nvn_fns! {
@@ -211,7 +295,8 @@ nvn_fns! {
             if let Some(k) = rec.key[i] {
                 live_if_missing(&k, s);
             }
-            if rec.key[i].is_none() && !s.control.is_null() {
+            // kept for a stage keyed later and for a re-key (`rekey_due`): the game may free the control section
+            if !s.control.is_null() {
                 // nctl covers what ctl_lens reads again (+0x704 / +0x44)
                 let (nctl, _) = ctl_lens(s.control);
                 rec.ctl[i] = Some(core::slice::from_raw_parts(s.control, nctl).to_vec());
