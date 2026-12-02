@@ -85,6 +85,9 @@ struct Event3ds {
     signaled: bool,
     /// 0 oneshot, 1 sticky, 2 pulse (3dbrew ResetType)
     reset: u32,
+    /// a timer's arming: SetTimer and CancelTimer bump it, and a firing thread armed under an
+    /// older value leaves without signaling (events keep 0)
+    generation: u64,
 }
 
 struct Semaphore3ds {
@@ -186,6 +189,10 @@ pub struct Process3ds {
     began: std::time::Instant,
     /// host threads that have returned (the boot waits for them before it reports)
     finished: AtomicU64,
+    /// armed timers' firing threads still running (the boot waits for them too)
+    timer_threads: AtomicU64,
+    /// rung when a timer is set again or cancelled, so its old firing thread leaves at once
+    timer_bell: (Mutex<()>, std::sync::Condvar),
 }
 
 // safe: the process is shared with the guest threads through the ThreadStates; everything
@@ -279,6 +286,8 @@ impl Process3ds {
             core: thread::Core::default(),
             began: std::time::Instant::now(),
             finished: AtomicU64::new(0),
+            timer_threads: AtomicU64::new(0),
+            timer_bell: (Mutex::new(()), std::sync::Condvar::new()),
         }
     }
 
@@ -451,6 +460,24 @@ impl Process3ds {
         // safe: the state stays at its heap address for the thread's whole life
         let state = unsafe { &*state };
         Some((state.ctx.r[15], state.ctx.budget, state.ctx.thumb))
+    }
+
+    /// a thread's svc trace for the control pipe: (last svc, its call site, its IPC header,
+    /// inside it now, svcs made in all); None while it has not started
+    pub fn thread_svc(&self, index: usize) -> Option<(u32, u32, u32, bool, u64)> {
+        let kernel = self.kernel.lock().unwrap();
+        let thread = kernel.threads.get(index).and_then(|t| t.as_ref())?;
+        let run = thread.state.lock().unwrap();
+        let state = run.state?;
+        // safe: the state stays at its heap address for the thread's whole life
+        let trace = unsafe { &(*state).svc_trace };
+        Some((
+            trace.number.load(Ordering::Relaxed),
+            trace.site.load(Ordering::Relaxed),
+            trace.header.load(Ordering::Relaxed),
+            trace.inside.load(Ordering::Relaxed),
+            trace.count.load(Ordering::Relaxed),
+        ))
     }
 
     /// the svcs the code answered itself, added up from the settles
@@ -786,7 +813,7 @@ impl Process3ds {
     pub fn create_event(&self, reset: u32) -> u32 {
         let mut kernel = self.kernel.lock().unwrap();
         let index = kernel.events.len();
-        kernel.events.push(Event3ds { signaled: false, reset });
+        kernel.events.push(Event3ds { signaled: false, reset, generation: 0 });
         let handle = kernel.next_handle;
         kernel.next_handle += 1;
         kernel.handles.insert(handle, Object::Event(index));
@@ -804,8 +831,17 @@ impl Process3ds {
             Some(Object::Event(index)) => *index,
             _ => return false,
         };
+        Self::signal_in(&mut kernel, handle, index);
+        true
+    }
+
+    /// signals the event or timer at `events[index]` (handle `handle`) by its reset type. A timer
+    /// follows the same rules (Azahar `Timer::Signal` + `Timer::WakeupAllWaitingThreads`: every
+    /// waiter is resumed while the object stays available, a one-shot timer is consumed by the
+    /// wait it satisfies, a pulse timer never stays signaled)
+    fn signal_in(kernel: &mut Kernel, handle: u32, index: usize) {
         let reset = kernel.events[index].reset;
-        let waiters = Self::waiters_on(&kernel, handle);
+        let waiters = Self::waiters_on(kernel, handle);
         let wake: Vec<Arc<GuestThread>> = if reset == 0 {
             waiters.into_iter().take(1).collect()
         } else {
@@ -825,7 +861,6 @@ impl Process3ds {
             2 => false,
             _ => true,
         };
-        true
     }
 
     /// the threads waiting on `handle` right now, highest priority (lowest number) first, then
@@ -856,14 +891,117 @@ impl Process3ds {
         true
     }
 
-    pub fn create_timer(&self, _reset: u32) -> u32 {
+    /// svc CreateTimer (r1 = reset type: 0 one-shot, 1 sticky, 2 pulse), unsignaled and unarmed
+    pub fn create_timer(&self, reset: u32) -> u32 {
         let mut kernel = self.kernel.lock().unwrap();
         let index = kernel.events.len();
-        kernel.events.push(Event3ds { signaled: false, reset: 1 });
+        kernel.events.push(Event3ds { signaled: false, reset, generation: 0 });
         let handle = kernel.next_handle;
         kernel.next_handle += 1;
         kernel.handles.insert(handle, Object::Timer(index));
         handle
+    }
+
+    /// bumps a timer's arming (cancelling any armed firing), and wakes its old firing thread so
+    /// it leaves; the new generation, or `None` when `handle` is not a timer
+    fn rearm_timer(&self, handle: u32) -> Option<u64> {
+        let generation = {
+            let mut kernel = self.kernel.lock().unwrap();
+            let Some(Object::Timer(index)) = kernel.handles.get(&handle).copied() else { return None };
+            kernel.events[index].generation += 1;
+            kernel.events[index].generation
+        };
+        let _bell = self.timer_bell.0.lock().unwrap();
+        self.timer_bell.1.notify_all();
+        Some(generation)
+    }
+
+    /// signals the timer if it is still armed as `generation`; false once it was set again,
+    /// cancelled or closed
+    fn fire_timer(&self, handle: u32, generation: u64) -> bool {
+        let mut kernel = self.kernel.lock().unwrap();
+        let Some(Object::Timer(index)) = kernel.handles.get(&handle).copied() else { return false };
+        if kernel.events[index].generation != generation {
+            return false;
+        }
+        Self::signal_in(&mut kernel, handle, index);
+        true
+    }
+
+    fn timer_armed(&self, handle: u32, generation: u64) -> bool {
+        let kernel = self.kernel.lock().unwrap();
+        matches!(kernel.handles.get(&handle), Some(Object::Timer(index)) if kernel.events[*index].generation == generation)
+    }
+
+    /// svc SetTimer (Azahar `SVC::SetTimer`, `Timer::Set`): a negative delay is out of range; a
+    /// set cancels the previous arming; an initial delay of 0 signals at once, otherwise the timer
+    /// signals after `initial` ns, then every `interval` ns when `interval` is not 0. Delays are
+    /// on the guest's clock, whose nanoseconds are host nanoseconds (3DS-W5b, as the waits)
+    pub fn set_timer(&self, handle: u32, initial: i64, interval: i64) -> u32 {
+        if initial < 0 || interval < 0 {
+            return svc::R_OUT_OF_RANGE;
+        }
+        let Some(generation) = self.rearm_timer(handle) else { return svc::R_INVALID_HANDLE };
+        let first = if initial == 0 {
+            self.fire_timer(handle, generation);
+            if interval == 0 {
+                return svc::R_OK;
+            }
+            interval as u64
+        } else {
+            initial as u64
+        };
+        self.timer_threads.fetch_add(1, Ordering::AcqRel);
+        let process_ptr = self as *const Process3ds as usize;
+        let spawned = std::thread::Builder::new()
+            .name(format!("timer-{handle:#x}"))
+            .spawn(move || timer_main(process_ptr, handle, generation, first, interval as u64))
+            .is_ok();
+        if !spawned {
+            self.timer_threads.fetch_sub(1, Ordering::AcqRel);
+            self.gap(&format!("timer {handle:#x}: no host thread could be started to fire it"));
+            return svc::R_STUB;
+        }
+        svc::R_OK
+    }
+
+    /// signals event `handle` after `delay` on the guest clock, unless `still_wanted` says no by
+    /// then (a service's completion interrupt, e.g. y2r's transfer end); the boot waits for it
+    pub fn signal_event_after(&self, handle: u32, delay: std::time::Duration, still_wanted: Box<dyn Fn() -> bool + Send>) {
+        self.timer_threads.fetch_add(1, Ordering::AcqRel);
+        let process_ptr = self as *const Process3ds as usize;
+        let spawned = std::thread::Builder::new()
+            .name(format!("event-{handle:#x}"))
+            .spawn(move || {
+                // safe: start() waits for timer_threads to drain before the process goes away
+                let process: &Process3ds = unsafe { &*(process_ptr as *const Process3ds) };
+                std::thread::sleep(delay);
+                if !process.stopped() && still_wanted() {
+                    process.signal_event(handle);
+                }
+                process.timer_threads.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_ok();
+        if !spawned {
+            self.timer_threads.fetch_sub(1, Ordering::AcqRel);
+            self.gap(&format!("event {handle:#x}: no host thread could be started to signal it"));
+        }
+    }
+
+    /// svc CancelTimer: the armed firing is dropped; the signaled state stays as it is
+    pub fn cancel_timer(&self, handle: u32) -> u32 {
+        match self.rearm_timer(handle) {
+            Some(_) => svc::R_OK,
+            None => svc::R_INVALID_HANDLE,
+        }
+    }
+
+    /// svc ClearTimer: unsignaled; the arming stays
+    pub fn clear_timer(&self, handle: u32) -> u32 {
+        let mut kernel = self.kernel.lock().unwrap();
+        let Some(Object::Timer(index)) = kernel.handles.get(&handle).copied() else { return svc::R_INVALID_HANDLE };
+        kernel.events[index].signaled = false;
+        svc::R_OK
     }
 
     pub fn create_memory_block(&self, base: u32, size: u32) -> u32 {
@@ -1132,13 +1270,13 @@ pub fn system_ticks(elapsed: std::time::Duration) -> u64 {
 fn acquire_in(kernel: &mut Kernel, handle: u32, thread: usize) -> bool {
     let Some(object) = kernel.handles.get(&handle).copied() else { return false };
     match object {
-        Object::Event(index) => {
+        Object::Event(index) | Object::Timer(index) => {
             let event = &mut kernel.events[index];
             if !event.signaled {
                 return false;
             }
             if event.reset != 1 {
-                // one-shot and pulse events are consumed by the wait they satisfy
+                // one-shot and pulse events and timers are consumed by the wait they satisfy
                 event.signaled = false;
             }
             true
@@ -1163,9 +1301,41 @@ fn acquire_in(kernel: &mut Kernel, handle: u32, thread: usize) -> bool {
         Object::Thread(index) => {
             kernel.threads.get(index).and_then(|t| t.as_ref()).is_none_or(|t| t.state.lock().unwrap().exited)
         }
-        Object::Timer(index) => kernel.events[index].signaled,
         _ => false,
     }
+}
+
+/// an armed timer's firing thread: waits for the due time on the host clock (the guest's
+/// nanoseconds), signals, and repeats every `interval` ns for a periodic timer. It leaves when
+/// the timer is set again, cancelled or closed, or when the boot stops; the boot waits for it
+/// (`timer_threads`), so the process outlives it
+fn timer_main(process_ptr: usize, handle: u32, generation: u64, first: u64, interval: u64) {
+    // safe: start() waits for timer_threads to drain before the process goes away
+    let process: &Process3ds = unsafe { &*(process_ptr as *const Process3ds) };
+    let mut due = std::time::Instant::now().checked_add(std::time::Duration::from_nanos(first));
+    loop {
+        let mut bell = process.timer_bell.0.lock().unwrap();
+        let ready = loop {
+            if process.stopped() || !process.timer_armed(handle, generation) {
+                break false;
+            }
+            let now = std::time::Instant::now();
+            // a delay past the clock's range never comes due: wait for a cancel or the stop
+            let wait = match due {
+                Some(due) if now >= due => break true,
+                Some(due) => (due - now).min(std::time::Duration::from_millis(10)),
+                None => std::time::Duration::from_millis(10),
+            };
+            bell = process.timer_bell.1.wait_timeout(bell, wait).unwrap().0;
+        };
+        drop(bell);
+        if !ready || !process.fire_timer(handle, generation) || interval == 0 {
+            break;
+        }
+        // the next period counts from when this one was due (Azahar subtracts the lateness)
+        due = due.and_then(|due| due.checked_add(std::time::Duration::from_nanos(interval)));
+    }
+    process.timer_threads.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// the host thread's loop for one guest thread: slices, parks, exits; the boot waits on the
@@ -1292,7 +1462,7 @@ pub fn start(process: &Process3ds, program_id: u64, entry: u32, stack_top: u32, 
     let mut last_report = std::time::Instant::now();
     loop {
         let total = process.kernel.lock().unwrap().threads.len() as u64;
-        if process.finished.load(Ordering::Acquire) >= total {
+        if process.finished.load(Ordering::Acquire) >= total && process.timer_threads.load(Ordering::Acquire) == 0 {
             break;
         }
         if last_report.elapsed() >= std::time::Duration::from_secs(1) {

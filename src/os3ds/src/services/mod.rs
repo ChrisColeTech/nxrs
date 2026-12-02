@@ -1,5 +1,6 @@
 //! the 3DS services, one module each: plain command dispatch keyed by the IPC command id
 
+pub mod am;
 pub mod apt;
 pub mod cfg;
 pub mod cro;

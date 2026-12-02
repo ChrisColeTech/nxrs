@@ -105,6 +105,20 @@ pub struct ThreadState {
     pub vfp: Box<[u32; 32]>,
     pub fpscr: u32,
     pub ctx: Context,
+    /// the svcs this thread made through the host, for the control pipe's `threads`: the last
+    /// one's number, call site and IPC header (svc 0x32), whether the thread is inside it now,
+    /// and how many it made in all (a count that keeps growing while the pc stays put is a loop
+    /// of svcs; a still one with the thread "running" is a loop in the code, or a host call)
+    pub svc_trace: SvcTrace,
+}
+
+#[derive(Default)]
+pub struct SvcTrace {
+    pub number: std::sync::atomic::AtomicU32,
+    pub site: std::sync::atomic::AtomicU32,
+    pub header: std::sync::atomic::AtomicU32,
+    pub inside: std::sync::atomic::AtomicBool,
+    pub count: std::sync::atomic::AtomicU64,
 }
 
 // safe: the process outlives every thread (start() joins them), and nothing moves a ThreadState
@@ -119,6 +133,7 @@ impl ThreadState {
             vfp: Box::new([0u32; 32]),
             fpscr: 0,
             ctx: plain_context(tls),
+            svc_trace: SvcTrace::default(),
         });
         state.ctx.vfp = state.vfp.as_mut_ptr();
         state.ctx.fpscr = &mut state.fpscr;

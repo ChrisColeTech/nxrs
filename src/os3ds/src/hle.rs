@@ -119,6 +119,8 @@ pub enum Service {
     Soc,
     /// nwm::UDS, local wireless (a console with no peers)
     Uds,
+    /// am:app, installed add-on content (none installed)
+    Am,
     /// a handshake-only service (mic/cam/boss/news/ndm/ir), named for the log
     Misc(&'static str),
 }
@@ -145,7 +147,9 @@ pub fn service_named(name: &str) -> Option<Service> {
         "news:s" | "news:u" => Service::Misc("news"),
         "ndm:u" => Service::Misc("ndm:u"),
         "ir:rst" | "ir:USER" | "ir:u" => Service::Misc("ir"),
+        "nim:aoc" => Service::Misc("nim:aoc"),
         "nwm::UDS" => Service::Uds,
+        "am:app" => Service::Am,
         _ => return None,
     })
 }
@@ -327,6 +331,8 @@ pub struct State {
     pub fs_priority: u32,
     /// nwm::UDS: the connection-status event and whether the session is initialized
     pub uds: crate::services::nwm::UdsState,
+    /// y2r: the conversion's configuration, flags and transfer-end event
+    pub y2r: crate::services::y2r::Y2rState,
 }
 
 impl State {
@@ -351,6 +357,7 @@ impl State {
             ro: Default::default(),
             fs_priority: 0,
             uds: Default::default(),
+            y2r: Default::default(),
         }
     }
 
@@ -538,6 +545,10 @@ impl Reply {
         Reply { words: vec![R_OK], translate: 0 }
     }
     pub fn err(code: u32) -> Reply {
+        Reply { words: vec![code], translate: 0 }
+    }
+    /// a result-only reply, success or the refusal's code
+    pub fn err_or_ok(code: u32) -> Reply {
         Reply { words: vec![code], translate: 0 }
     }
     pub fn new(words: Vec<u32>, translate: usize) -> Reply {
@@ -1048,6 +1059,7 @@ fn dispatch(
         Service::Soc => services::soc::command(host, process, tls, request),
         Service::Misc(name) => services::misc::command(host, process, tls, name, request),
         Service::Uds => services::nwm::command(host, process, tls, request),
+        Service::Am => services::am::command(host, process, tls, request),
     }
 }
 
