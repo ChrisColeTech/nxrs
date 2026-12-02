@@ -431,10 +431,11 @@ pub fn load(exefs: &Path, modules: Vec<Module>) -> Result<Process, String> {
         .map(|m| format!("{} {:#x}+{:#x}", m.name, m.base, m.size))
         .collect();
     crate::rt::log(&format!(
-        "loaded {}; {} lifted functions; {} relocations; host-bound imports: {}{}",
+        "loaded {}; {} lifted functions; {} relocations ({} TLS left to the SDK); host-bound imports: {}{}",
         names.join(", "),
         table.functions,
         rep.relocations,
+        rep.tls_for_sdk,
         if rep.host_bound.is_empty() {
             "none".into()
         } else {
