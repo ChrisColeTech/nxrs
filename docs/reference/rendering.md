@@ -251,7 +251,7 @@ device.
   blocks, the "You now stand inside..." text box is clean, the monocle shows fine speckles instead of blocks and
   white columns.
 
-### Unreal's DLSS drawn as a plain upscale (open)
+### Unreal's DLSS drawn as a plain upscale
 
 - **Symptom:** the first habitat of Yoshi and the Mysterious Book looks aliased and dithered: hard contours on the
   ground, a dark dithered band along the path's edge, speckled foliage and monocle.
@@ -260,8 +260,19 @@ device.
   leaves dithered masks and jittered samples to DLSS's temporal accumulation. The replay's `op::DLSS` draws a
   filtered blit (`DLSS evaluation: 960x540 -> 1920x1080 as a filtered upscale`), so nothing accumulates.
 - **Reference:** nxnative runs MetalFX's temporal scaler over colour, depth and motion vectors with the jitter, the
-  history reset and the bias mask as its reactive mask (its rendering.md, *NVN2's DLSS on MetalFX*). Not ported: a
-  temporal scaler on Vulkan (FSR 2-style, or NVIDIA's own DLSS on RTX GPUs) is the next step.
+  history reset and the bias mask as its reactive mask (its rendering.md, *NVN2's DLSS on MetalFX*).
+- **Fix:** a temporal upscale stands in for the network (`vk::taau`, `shaders/dlss_taau.comp`; `NXGFX_DLSS_TEMPORAL=0`
+  the blit): the record carries the motion vectors, their base and scale, the jitter, the history reset and the
+  network's flags; each output pixel blends the current colour (bilinear in the input rectangle) 1:9 with the
+  history at the place its motion vector names, the history clamped to the current colour's 3x3 neighbourhood; a
+  reset, a new output size or a place off the history takes the current colour alone; the result (an RGBA16F
+  history of the output's size, two used in turn) is blitted into the game's output. The motion vectors are read at
+  the output's resolution unless the network has NGX's `MVLowRes` flag (2): Yoshi's network flags are 0x48 and its
+  vectors a 1920x1080 RG16F texture, read at input coordinates first, which smeared the ground in blocks
+  (`build/play/20261202-102209-yoshi4-boot6-taau`). With them at the output's resolution the habitat's ground,
+  path and foliage are smooth and stay so while the camera turns (`build/play/20261202-103926-yoshi4-boot8-taau2`).
+  Not done: the jitter is not taken out of the current colour (a slight softness), the bias mask and the depth
+  (dilated vectors at edges) are not used, nor the pre-exposure. Tests: `taau::tests`.
 
 ### Cyan kart shadow (open)
 

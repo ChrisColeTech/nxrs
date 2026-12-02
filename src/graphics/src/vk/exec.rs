@@ -12688,7 +12688,7 @@ fn emit_op3(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
             };
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                crate::vklog!("DLSS evaluation: {}x{} -> {}x{} as a filtered upscale (no DLSS network on this GPU path)", d.iw, d.ih, d.ow, d.oh);
+                crate::vklog!("DLSS evaluation: {}x{} -> {}x{} (no DLSS network on this GPU path: the temporal stand-in `taau` with motion vectors {}, else a filtered upscale)", d.iw, d.ih, d.ow, d.oh, if d.has & 4 != 0 { "given" } else { "not given" });
             }
             let (iw, ih) = (
                 if d.iw > 0 { d.iw } else { sext.width as i32 },
@@ -12698,6 +12698,82 @@ fn emit_op3(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                 if d.ow > 0 { d.ow } else { dext.width as i32 },
                 if d.oh > 0 { d.oh } else { dext.height as i32 },
             );
+            // the temporal stand-in (`taau`): the game's motion vectors and history reset, images at their own size
+            if d.has & 4 != 0
+                && super::taau::on()
+                && img_scale(g, d.color.serial) == 1.0
+                && img_scale(g, d.out.serial) == 1.0
+            {
+                if let Some((mi, mtf, mext)) = source_image(g, sub, &d.motion) {
+                    static SAID_MV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !SAID_MV.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::vklog!(
+                            "DLSS motion vectors: ser{} {}x{} {:?} at base {:?}, scale {:?}, jitter {:?}, network flags {:#x} (at the {} resolution); colour ser{} {:?} base {:?}",
+                            d.motion.serial, mext.width, mext.height, mtf.vk, d.mbase, d.mv, d.jitter,
+                            d.flags, if d.flags & super::taau::MV_LOW_RES != 0 { "input's" } else { "output's" },
+                            d.color.serial, stf.vk, d.cbase
+                        );
+                    }
+                    let e = super::taau::Eval {
+                        cbase: d.cbase,
+                        isize: [iw.min(sext.width as i32), ih.min(sext.height as i32)],
+                        mbase: d.mbase,
+                        mv: d.mv,
+                        jitter: d.jitter,
+                        osize: [
+                            ow.min(dext.width as i32 - d.obase[0]),
+                            oh.min(dext.height as i32 - d.obase[1]),
+                        ],
+                        reset: d.reset != 0,
+                        mv_low_res: d.flags & super::taau::MV_LOW_RES != 0,
+                    };
+                    if let Some(h) = super::taau::record(g, sub, (si, stf.vk), (mi, mtf.vk), &e) {
+                        let sl = vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        };
+                        let r = vk::ImageBlit {
+                            src_subresource: sl,
+                            src_offsets: [
+                                vk::Offset3D::default(),
+                                vk::Offset3D {
+                                    x: e.osize[0],
+                                    y: e.osize[1],
+                                    z: 1,
+                                },
+                            ],
+                            dst_subresource: sl,
+                            dst_offsets: [
+                                vk::Offset3D {
+                                    x: d.obase[0],
+                                    y: d.obase[1],
+                                    z: 0,
+                                },
+                                vk::Offset3D {
+                                    x: d.obase[0] + e.osize[0],
+                                    y: d.obase[1] + e.osize[1],
+                                    z: 1,
+                                },
+                            ],
+                        };
+                        unsafe {
+                            dev.cmd_blit_image(
+                                sub.main,
+                                h,
+                                vk::ImageLayout::GENERAL,
+                                di,
+                                vk::ImageLayout::GENERAL,
+                                &[r],
+                                vk::Filter::NEAREST,
+                            )
+                        };
+                        barrier(g, sub);
+                        return true;
+                    }
+                }
+            }
             let asp = super::image::upload_aspect(&stf);
             let sl = vk::ImageSubresourceLayers {
                 aspect_mask: asp,

@@ -23,6 +23,15 @@ pub struct p_dlss {
     pub oh: i32,
     pub cbase: [i32; 2],
     pub obase: [i32; 2],
+    /// the motion vectors (`has` bit 4) and their rectangle's base, scale, the jitter and the history reset, for the
+    /// replay's temporal stand-in (`vk::taau`)
+    pub motion: tex_t,
+    pub mbase: [i32; 2],
+    pub mv: [f32; 2],
+    pub jitter: [f32; 2],
+    pub reset: u32,
+    /// the network's flags (NGX's: 2 motion vectors at the input's resolution, else at the output's)
+    pub flags: u32,
 }
 
 unsafe fn pr<'a>(p: *const NVNdlssParameters) -> &'a mut dlss_params_t {
@@ -121,6 +130,13 @@ nvn_fns! {
         r.oh = net.b.h;
         r.cbase = pa.base[DLSS_COLOR];
         r.obase = pa.base[DLSS_OUTPUT];
+        let mt = pa.tex[DLSS_MOTION];
+        if !mt.is_null() { r.motion = *mt; r.has |= 4; }
+        r.mbase = pa.base[DLSS_MOTION];
+        r.mv = pa.mv;
+        r.jitter = pa.jitter;
+        r.reset = pa.reset as u32;
+        r.flags = net.b.flags;
     }
 
     // ---------- network ----------
