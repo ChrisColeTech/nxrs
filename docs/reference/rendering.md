@@ -191,6 +191,23 @@ device.
 - **Cause:** glyph uploads lost to page hashes taken after the upload read (PORT_PLAN M7, lane K3).
 - **Fix:** built, not yet verified in a run.
 
+### Unreal Engine scenes as flat violet triangles (open)
+
+- **Symptom:** Yoshi and the Mysterious Book's in-engine scenes (the book's dialogue, the first stage) draw as a few
+  huge flat triangles on violet; the movies and menus are fine, so it looks stuck in its opening.
+- **Cause:** two bindings of buffer textures. (1) Its buffer textures start 8 bytes past a 16-byte boundary and the
+  replay held texel buffer views to the legacy `minTexelBufferOffsetAlignment`, binding none ("[RED] buffer texture
+  at an offset Vulkan cannot view"). (2) Its vertex factories read their scene data (IDs 278/279) through the
+  translator's wrapped 1D fetch, a 2D read of 16384-texel rows, which the replay answered with the zero stand-in
+  because a buffer texture has no image.
+- **Fix:** VK_EXT_texel_buffer_alignment's single-texel offset rule (`TexelAlign`); a buffer texture sampled as 2D is
+  bound as a linear 2D texture of 16384-texel rows over its memory (`Gpu::buffer_rows_view`, as the reference host's
+  `tbuf_as_2d`). Still open: with both, the stage draws mostly black with violet noise
+  (`build/play/20261202-045515-yoshi6-rows`). The rows are an image uploaded from the guest's copy of the memory;
+  if the game's compute passes write that scene data on the GPU, the upload misses those writes. The reference
+  host aliases the buffer itself (a linear texture over the same memory, with an aligned copy when the offset is
+  unaligned).
+
 ### Cyan kart shadow (open)
 
 - **Symptom:** the karts' shadow blob in Mario Kart 8 Deluxe is cyan instead of dark.
