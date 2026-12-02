@@ -119,6 +119,8 @@ pub enum Service {
     Soc,
     /// nwm::UDS, local wireless (a console with no peers)
     Uds,
+    /// am:app, installed add-on content (none installed)
+    Am,
     /// a handshake-only service (mic/cam/boss/news/ndm/ir), named for the log
     Misc(&'static str),
 }
@@ -146,6 +148,7 @@ pub fn service_named(name: &str) -> Option<Service> {
         "ndm:u" => Service::Misc("ndm:u"),
         "ir:rst" | "ir:USER" | "ir:u" => Service::Misc("ir"),
         "nwm::UDS" => Service::Uds,
+        "am:app" => Service::Am,
         _ => return None,
     })
 }
@@ -1048,6 +1051,7 @@ fn dispatch(
         Service::Soc => services::soc::command(host, process, tls, request),
         Service::Misc(name) => services::misc::command(host, process, tls, name, request),
         Service::Uds => services::nwm::command(host, process, tls, request),
+        Service::Am => services::am::command(host, process, tls, request),
     }
 }
 
