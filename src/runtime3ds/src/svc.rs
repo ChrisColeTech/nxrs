@@ -115,7 +115,7 @@ pub fn dispatch(process: &Process3ds, state: &mut ThreadState, number: u32) {
     trace.header.store(header, Ordering::Relaxed);
     let nth = trace.count.fetch_add(1, Ordering::Relaxed);
     trace.inside.store(true, Ordering::Relaxed);
-    if traced_thread() == Some(state.thread) && (nth < 400 || nth % 20_000 == 0) {
+    if traced_thread() == Some(state.thread) && (nth < 400 || nth.is_multiple_of(20_000)) {
         let r = &state.ctx.r;
         process.say(format!(
             "svc trace thread {} #{nth}: svc {number:#04x} r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x} site {:#x} lr {:#x}",
@@ -388,7 +388,7 @@ fn kernel(process: &Process3ds, state: &mut ThreadState, number: u32) {
             match kind {
                 // SIGNAL
                 0 => {
-                    let woken = process.arbitrate_signal(handle, address, value as u32);
+                    let woken = process.arbitrate_signal(handle, address, value);
                     let priority = process.thread_of_index_priority(me);
                     ctx.budget -= no_wake_signal_cost(woken, priority);
                     ctx.r[0] = R_OK;

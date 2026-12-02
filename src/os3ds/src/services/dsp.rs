@@ -140,11 +140,13 @@ impl DspHost {
                 let dsp = self.dsp.lock().unwrap();
                 let s = dsp.stats;
                 process.say(format!(
-                    "dsp: {} frames ({} with sound, {} with a voice, at most {} voices, {} buffers started); voices {}",
+                    "dsp: {} frames ({} submitted by the title, {} with sound, {} with a voice, at most {} voices, {} enables, {} buffers started); voices {}",
                     s.frames,
+                    s.title_frames,
                     s.frames_with_sound,
                     s.voice_frames,
                     s.max_voices,
+                    s.enables,
                     s.buffers_started,
                     dsp.voices_summary()
                 ));

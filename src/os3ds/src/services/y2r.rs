@@ -192,6 +192,8 @@ pub struct Y2rState {
     pub transfer_end_interrupt: bool,
     pub dithering_weights: [u32; 8],
     pub completion_event: Option<u32>,
+    /// the last conversion shape the boot log named (buffers left out)
+    pub logged_shape: Option<Conversion>,
     pub busy: Arc<AtomicBool>,
     /// bumped by every start and stop, so a stopped conversion's late completion is dropped
     pub generation: Arc<AtomicU64>,
@@ -364,6 +366,31 @@ fn start_conversion(host: &Host, process: &Process3ds) -> Reply {
         let state = host.state.lock().unwrap();
         (state.y2r.conversion, state.y2r.busy.clone(), state.y2r.generation.clone())
     };
+    {
+        // the boot log names each new shape of conversion (formats, sizes, buffers) once
+        let mut state = host.state.lock().unwrap();
+        let none = Buffer::default();
+        let shape = Conversion { src_y: none, src_u: none, src_v: none, src_yuyv: none, dst: none, ..conversion };
+        if state.y2r.logged_shape != Some(shape) {
+            state.y2r.logged_shape = Some(shape);
+            drop(state);
+            host.say(format!(
+                "y2r: StartConversion in {} out {} rotation {} alignment {} {}x{} alpha {:#x}; y {:x?} u {:x?} v {:x?} yuyv {:x?} -> {:x?}",
+                conversion.input_format,
+                conversion.output_format,
+                conversion.rotation,
+                conversion.block_alignment,
+                conversion.input_line_width,
+                conversion.input_lines,
+                conversion.alpha,
+                conversion.src_y,
+                conversion.src_u,
+                conversion.src_v,
+                conversion.src_yuyv,
+                conversion.dst
+            ));
+        }
+    }
     if let Err(why) = convert(process, conversion) {
         host.gap(format!("y2r: StartConversion refused: {why}"));
         return Reply::err(R_OUT_OF_RANGE);

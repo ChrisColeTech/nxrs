@@ -58,6 +58,11 @@ pub struct Stats {
     pub voice_frames: u64,
     pub max_voices: usize,
     pub buffers_started: u64,
+    /// voices that went from disabled to enabled
+    pub enables: u64,
+    /// frames in which the title had submitted a new region (its frame counter moved)
+    pub title_frames: u64,
+    pub last_counter: u16,
 }
 
 impl Stats {
@@ -261,6 +266,11 @@ impl Dsp {
         bus.read(REGION1, &mut regions[1]);
         let counter = |r: &Vec<u8>| shared::u16_at(r, shared::FRAME_COUNTER);
         let ri = shared::read_region(counter(&regions[0]), counter(&regions[1]));
+        let newest = counter(&regions[ri]);
+        if newest != self.stats.last_counter {
+            self.stats.last_counter = newest;
+            self.stats.title_frames += 1;
+        }
         let (read_base, write_base) = if ri == 0 { (REGION0, REGION1) } else { (REGION1, REGION0) };
         let [r0, r1] = &mut regions;
         let (read, write) = if ri == 0 { (r0, r1) } else { (r1, r0) };
@@ -273,6 +283,7 @@ impl Dsp {
             let config = &read[at..at + shared::SOURCE_CONFIG_SIZE];
             let coeffs = &read[shared::ADPCM_COEFFS + i * 32..shared::ADPCM_COEFFS + i * 32 + 32];
             let before = source.playing_id();
+            let was_enabled = source.enabled;
             let (parsed, status) = source.tick(bus, config, coeffs);
             if parsed.clear_dirty {
                 bus.write(read_base + (at + shared::src::DIRTY) as u32, &[0; 4]);
@@ -282,6 +293,9 @@ impl Dsp {
             }
             if source.playing_id().is_some() && source.playing_id() != before {
                 self.stats.buffers_started += 1;
+            }
+            if source.enabled && !was_enabled {
+                self.stats.enables += 1;
             }
             if source.enabled {
                 voices += 1;
