@@ -5125,7 +5125,8 @@ impl Gpu {
             return None;
         }
         let (buf, off, _) = super::mem::resolve(self, sub, t.mem as u64, n)?;
-        if off % self.d.props.limits.min_texel_buffer_offset_alignment != 0 {
+        let align = self.d.caps.texel_align.offset_alignment(storage, bpb as u64);
+        if off % align != 0 {
             crate::log::red_once(&format!(
                 "buffer texture at an offset Vulkan cannot view ({off:#x})"
             ));
@@ -5174,7 +5175,8 @@ impl Gpu {
             return None;
         }
         let (buf, off, _) = super::mem::resolve(self, sub, t.mem as u64, n)?;
-        if off % self.d.props.limits.min_texel_buffer_offset_alignment != 0 {
+        let align = self.d.caps.texel_align.offset_alignment(storage, bpb as u64);
+        if off % align != 0 {
             crate::log::red_once(&format!(
                 "buffer texture at an offset Vulkan cannot view ({off:#x})"
             ));
