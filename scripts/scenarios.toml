@@ -717,3 +717,18 @@ about = "any title (use --exe): boot, two pictures"
 seconds = 60
 window = [20, 50]
 steps = ["wait 20", "shot boot", "wait 25", "shot later"]
+
+[yoshi]
+title = "Yoshi and the Mysterious Book"
+about = "title, A on the profile cards, A skips the prologue movie, A through the book's dialogue, walk"
+# The title's background movie loops (~70 s) until A. The profile screen opens on "Add User" (A makes a profile
+# through the user creator) and A starts the prologue movie (~123 s; A every 3 s did not skip it in
+# build/play/20261202-034050-yoshi2). The book's dialogue ("Who's there? Is someone reading my pages?") then
+# takes A per line, and the first stage shows "+ Main Menu" with the stick moving the view.
+seconds = 420
+window = [300, 400]
+steps = ["wait 20", "shot boot", "press A ; 4", "shot profiles", "press A ; 3 * 4", "shot prologue",
+         "wait 125", "shot dialogue", "press A ; 2.5 * 12", "shot dialogue 2", "press A ; 2.5 * 12",
+         "shot dialogue 3", "press A ; 2.5 * 12", "shot dialogue 4", "press LUp~3 ; 4", "shot walk",
+         "press LRight~3 ; 4", "shot walk right", "press A ; 2 * 5", "shot jump", "press LLeft~3 ; 4",
+         "shot walk left", "wait 30", "shot later", "press LRight~5 ; 6", "shot end"]

@@ -94,6 +94,42 @@ pub struct Caps {
     pub robust_buffer_access2: bool,
     /// VK_EXT_robustness2 robustImageAccess2 is enabled for this device
     pub robust_image_access2: bool,
+    /// what a texel buffer view's offset must be a multiple of
+    pub texel_align: TexelAlign,
+}
+
+/// The rule for a texel buffer view's offset (VkBufferViewCreateInfo, and the address of a texel buffer descriptor).
+/// Without VK_EXT_texel_buffer_alignment's feature (`relaxed` false) it is `minTexelBufferOffsetAlignment`; with it,
+/// that limit no longer applies and the offset is a multiple of `<uniform|storage>TexelBufferOffsetAlignmentBytes`,
+/// or, where the device reports `...SingleTexelAlignment`, of the lesser of that and the size of one texel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TexelAlign {
+    pub legacy: u64,
+    pub relaxed: bool,
+    pub uniform_bytes: u64,
+    pub uniform_single: bool,
+    pub storage_bytes: u64,
+    pub storage_single: bool,
+}
+
+impl TexelAlign {
+    /// The alignment a view's offset needs, for a storage (else uniform) texel buffer of `texel_bytes` a texel.
+    pub fn offset_alignment(&self, storage: bool, texel_bytes: u64) -> u64 {
+        if !self.relaxed {
+            return self.legacy.max(1);
+        }
+        let (bytes, single) = if storage {
+            (self.storage_bytes, self.storage_single)
+        } else {
+            (self.uniform_bytes, self.uniform_single)
+        };
+        let a = if single && texel_bytes > 0 {
+            bytes.min(texel_bytes)
+        } else {
+            bytes
+        };
+        a.max(1)
+    }
 }
 
 pub struct Device {
@@ -343,7 +379,8 @@ impl Device {
         }
         let mut dexts: Vec<*const core::ffi::c_char> =
             required.iter().map(|n| n.as_ptr()).collect();
-        let optional: [&CStr; 22] = [
+        let optional: [&CStr; 23] = [
+            ash::ext::texel_buffer_alignment::NAME,
             ash::ext::robustness2::NAME,
             ash::ext::device_address_binding_report::NAME,
             ash::nv::device_diagnostic_checkpoints::NAME,
@@ -391,6 +428,7 @@ impl Device {
         let mut f_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let mut f_abr = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
         let mut f_r2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut f_tba = vk::PhysicalDeviceTexelBufferAlignmentFeaturesEXT::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
@@ -414,7 +452,8 @@ impl Device {
             .push_next(&mut f_rq)
             .push_next(&mut f_fault)
             .push_next(&mut f_abr)
-            .push_next(&mut f_r2);
+            .push_next(&mut f_r2)
+            .push_next(&mut f_tba);
         unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
         let base = f2.features;
         let abr = addr_report
@@ -555,6 +594,24 @@ impl Device {
                 && qfams[qfam as usize]
                     .queue_flags
                     .contains(vk::QueueFlags::SPARSE_BINDING),
+            texel_align: {
+                let mut a = TexelAlign {
+                    legacy: props.limits.min_texel_buffer_offset_alignment,
+                    ..Default::default()
+                };
+                if has(ash::ext::texel_buffer_alignment::NAME) && f_tba.texel_buffer_alignment != 0
+                {
+                    let mut tp = vk::PhysicalDeviceTexelBufferAlignmentProperties::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut tp);
+                    unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+                    a.relaxed = true;
+                    a.uniform_bytes = tp.uniform_texel_buffer_offset_alignment_bytes;
+                    a.uniform_single = tp.uniform_texel_buffer_offset_single_texel_alignment != 0;
+                    a.storage_bytes = tp.storage_texel_buffer_offset_alignment_bytes;
+                    a.storage_single = tp.storage_texel_buffer_offset_single_texel_alignment != 0;
+                }
+                a
+            },
             ..Default::default()
         };
         if has(ash::ext::external_memory_host::NAME) {
@@ -758,6 +815,14 @@ impl Device {
                 |&n| unsafe { CStr::from_ptr(n) } != ash::ext::device_address_binding_report::NAME,
             );
         }
+        let mut e_tba = vk::PhysicalDeviceTexelBufferAlignmentFeaturesEXT::default()
+            .texel_buffer_alignment(true);
+        if !caps.texel_align.relaxed {
+            dexts.retain(
+                |&n| unsafe { CStr::from_ptr(n) } != ash::ext::texel_buffer_alignment::NAME,
+            );
+        }
+        crate::vklog!("texel buffer offsets: {:?}", caps.texel_align);
         let mut e_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
             .acceleration_structure(true);
         let mut e_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
@@ -811,6 +876,9 @@ impl Device {
         }
         if caps.xfb {
             dci = dci.push_next(&mut e_xfb);
+        }
+        if caps.texel_align.relaxed {
+            dci = dci.push_next(&mut e_tba);
         }
         if caps.rt {
             dci = dci.push_next(&mut e_as).push_next(&mut e_rq);
@@ -945,7 +1013,40 @@ pub fn desc_size(
 
 #[cfg(test)]
 mod tests {
-    use super::{robustness_policy, Robustness};
+    use super::{robustness_policy, Robustness, TexelAlign};
+
+    /// Yoshi and the Mysterious Book's buffer textures start 8 bytes past a 16-byte boundary (0x2098d8): legal with
+    /// the extension's single-texel rule for 4- and 8-byte texels, never under the legacy 16-byte limit.
+    #[test]
+    fn texel_offsets_follow_the_texel_buffer_alignment_rule() {
+        let legacy = TexelAlign {
+            legacy: 16,
+            ..Default::default()
+        };
+        assert_eq!(legacy.offset_alignment(false, 8), 16);
+        assert_ne!(0x2098d8 % legacy.offset_alignment(false, 8), 0);
+        let nv = TexelAlign {
+            legacy: 16,
+            relaxed: true,
+            uniform_bytes: 16,
+            uniform_single: true,
+            storage_bytes: 16,
+            storage_single: true,
+        };
+        assert_eq!(nv.offset_alignment(false, 8), 8);
+        assert_eq!(nv.offset_alignment(true, 4), 4);
+        assert_eq!(nv.offset_alignment(false, 16), 16);
+        assert_eq!(0x2098d8 % nv.offset_alignment(false, 8), 0);
+        let no_single = TexelAlign {
+            uniform_single: false,
+            storage_single: false,
+            uniform_bytes: 64,
+            storage_bytes: 32,
+            ..nv
+        };
+        assert_eq!(no_single.offset_alignment(false, 4), 64);
+        assert_eq!(no_single.offset_alignment(true, 4), 32);
+    }
 
     const NVIDIA: u32 = 0x10de;
     const OTHER: u32 = 0x1002;

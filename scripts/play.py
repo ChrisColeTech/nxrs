@@ -74,6 +74,47 @@ def kill(pid):
     subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
 
 
+class _JobBasic(ctypes.Structure):
+    _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
+                ('SchedulingClass', wintypes.DWORD)]
+
+
+class _JobExtended(ctypes.Structure):
+    _fields_ = [('BasicLimitInformation', _JobBasic), ('IoInfo', ctypes.c_uint64 * 6),
+                ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
+                ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+
+K32.CreateJobObjectW.restype = wintypes.HANDLE
+K32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+K32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+K32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+
+
+def bind_to_harness(pid):
+    """Put the game (and the processes it starts) in a job that ends with this harness, however the harness ends:
+    a harness that died mid-run (exit code 1, no traceback: build/play/20261202-031757-yoshi1) left the game
+    running on the shared GPU. The job's handle is returned and kept open for the harness's life; the OS closes it
+    when the harness process goes, which ends every process in the job (KILL_ON_JOB_CLOSE). None if it fails."""
+    job = K32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = _JobExtended()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    h = K32.OpenProcess(0x0101, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    ok = bool(h) and K32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) and \
+        K32.AssignProcessToJobObject(job, h)
+    if h:
+        K32.CloseHandle(h)
+    if not ok:
+        K32.CloseHandle(job)
+        return None
+    return job
+
+
 def pipe(pid, line, timeout=10.0):
     """One control command (one line per connection); the reply text. TimeoutError when none comes."""
     out = {}
@@ -310,7 +351,8 @@ def start(a, sc, name):
     with (folder / 'run.log').open('wb') as log:
         proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent, env=env)
     run.pid = run.root = proc.pid
-    run.note(started=str(exe), pid=proc.pid)
+    run.job = bind_to_harness(proc.pid)  # kept open until this process ends: the game cannot outlive the harness
+    run.note(started=str(exe), pid=proc.pid, bound_to_harness=run.job is not None)
     try:
         outcome, code = run.watch(proc)
     except KeyboardInterrupt:

@@ -4622,13 +4622,28 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
     if probe {
         crate::vklog!("storage probe ID {id}: ZERO storage stand-in, writes do not reach the registered texture");
     }
+    // a buffer texture read through the translator's wrapped 1D fetch (a 2D read): its texels as 2D rows
+    if !storage && want == target::T2D && g.tables.tex_at(id).is_none() {
+        if let Some(b) = g.tables.buf_tex_at(id) {
+            if let Some(view) = g.buffer_rows_view(sub, &b) {
+                return view;
+            }
+        }
+    }
     note_stand_in(id, want, storage, || match g.tables.tex_at(id) {
         Some((serial, _)) => format!(
             "its slot names texture ser{serial}, which has no image now ({}){}",
             g.images.lock().unwrap().whereabouts(serial),
             super::image::textrace::dump(serial)
         ),
-        None => "nothing is registered there".to_string(),
+        None => match g.tables.buf_tex_at(id) {
+            // registered with target BUFFER: a texel buffer, which a shader sampling it as an image cannot read
+            Some(t) => format!(
+                "a buffer texture is registered there (format {:#x}, {} texels at {:#x}), not an image",
+                t.d.format, t.d.width, t.mem as u64
+            ),
+            None => "nothing is registered there".to_string(),
+        },
     });
     dummy_view(g, sub, want, storage)
 }
