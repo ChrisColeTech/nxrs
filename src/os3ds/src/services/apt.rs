@@ -24,6 +24,8 @@ pub const GET_PREPARATION_STATE: u32 = 0x0013;
 pub const PREPARE_TO_START_LIBRARY_APPLET: u32 = 0x0018;
 pub const SEND_PARAMETER: u32 = 0x000C;
 pub const START_LIBRARY_APPLET: u32 = 0x001E;
+pub const SEND_CAPTURE_BUFFER_INFO: u32 = 0x0040;
+pub const RECEIVE_CAPTURE_BUFFER_INFO: u32 = 0x0041;
 
 /// Azahar's APT results (`ErrCodes::ParameterPresent` = 2 and `ErrorDescription::AlreadyExists`
 /// = 1020 with Applet / InvalidState / Status; NotFound = 1018 with Applet / NotFound / Status)
@@ -271,7 +273,44 @@ pub fn command(host: &Host, process: &Process3ds, tls: u32, request: &Request) -
                 }
             }
         }
-        CANCEL_PARAMETER => Reply::ok(),
+        CANCEL_PARAMETER => {
+            // Azahar `CancelParameter`: words check sender, sender AppID, check receiver,
+            // receiver AppID; the pending parameter is dropped when it matches. Answers whether
+            // it was (Senran Kagura 2 cancels the keyboard's callback Message after glancing at
+            // it, then sends its verdict)
+            let (check_sender, sender) = (request.word(0) & 0xFF != 0, request.word(1));
+            let (check_receiver, receiver) = (request.word(2) & 0xFF != 0, request.word(3));
+            let mut state = host.state.lock().unwrap();
+            let cancelled = state.apt.next_parameter.as_ref().is_some_and(|p| {
+                (!check_sender || p.sender == sender) && (!check_receiver || p.destination == receiver)
+            });
+            if cancelled {
+                state.apt.next_parameter = None;
+                state.apt.parameter_pending = false;
+            }
+            Reply::new(vec![R_OK, cancelled as u32], 0)
+        }
+        SEND_CAPTURE_BUFFER_INFO => {
+            // Azahar `SendCaptureBufferInfo`: word size; translate: the static buffer
+            let size = request.word(0) as usize;
+            let address = request.translated.get(1).copied().unwrap_or(0);
+            let mut info = vec![0u8; size.min(0x100)];
+            if address != 0 {
+                process.memory.read_bytes(address, &mut info);
+            }
+            host.state.lock().unwrap().apt.capture_buffer_info = info;
+            Reply::ok()
+        }
+        RECEIVE_CAPTURE_BUFFER_INFO => {
+            // Azahar `ReceiveCaptureBufferInfo`: word size -> the real size and the info in the
+            // receiving thread's static buffer 0
+            let size = request.word(0) as usize;
+            let info = host.state.lock().unwrap().apt.capture_buffer_info.clone();
+            let real = info.len().min(size);
+            let buffer = process.memory.read32(tls.wrapping_add(0x184));
+            process.memory.write_bytes(buffer, &info[..real]);
+            Reply::new(vec![R_OK, real as u32, ((size as u32) << 14) | 2, buffer], 2)
+        }
         GET_PREPARATION_STATE => {
             let preparation = host.state.lock().unwrap().apt.preparation;
             Reply::new(vec![R_OK, preparation], 0)
@@ -544,6 +583,52 @@ mod tests {
         memory.read_bytes(text_at, &mut text);
         assert_eq!(&text, b"P\0l\0a\0y\0e\0r\0\0\0");
         assert_eq!(command(&host, &process, tls, &request(IS_REGISTERED, vec![0x401])).words, vec![R_OK, 0], "the slot is free again");
+    }
+
+    /// a keyboard whose title checks the text itself (Senran Kagura 2): the Message with the
+    /// config comes first; the title glances at it, cancels it (CancelParameter answers 1 and
+    /// the slot is empty) and sends its verdict (OK), then WakeupByExit follows
+    #[test]
+    fn the_title_checks_the_keyboard_text_through_a_message() {
+        // SAFETY: tests in this binary read NXOS_SWKBD only through the keyboard
+        unsafe { std::env::set_var("NXOS_SWKBD", "auto") };
+        let host = Host::new(std::env::temp_dir(), Vec::new());
+        let (memory, process) = process();
+        let tls = 0x0800_0000;
+        let receive_at = 0x0800_1000;
+        memory.write32(tls + 0x184, receive_at);
+        let init = command(&host, &process, tls, &request(INITIALIZE, vec![0x300, 0]));
+        let parameter_event = init.words[3];
+        command(&host, &process, tls, &request(RECEIVE_PARAMETER, vec![0x300, 0x1000]));
+        command(&host, &process, tls, &request(PREPARE_TO_START_LIBRARY_APPLET, vec![0x401]));
+        let text_memory = process.create_memory_block(0x0801_0000, 0x1000);
+        let config_at = 0x0800_3000;
+        let mut config = vec![0u8; swkbd::CONFIG_SIZE];
+        config[4] = 1;
+        config[0x18] = 1 << 5; // the callback filter
+        config[0x20] = 15;
+        config[0x120..0x124].copy_from_slice(&u32::MAX.to_le_bytes());
+        memory.write_bytes(config_at, &config);
+        let start = with_translate(START_LIBRARY_APPLET, vec![0x401, 0x400], vec![0x10, text_memory, (0x400 << 14) | 2, config_at]);
+        assert_eq!(command(&host, &process, tls, &start).words[0], R_OK);
+        let began = std::time::Instant::now();
+        while !process.try_acquire(parameter_event, 0) {
+            assert!(began.elapsed().as_secs() < 5, "no Message: {:?}", host.gaps());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let glance = command(&host, &process, tls, &request(GLANCE_PARAMETER, vec![0x300, 0x1000]));
+        assert_eq!((glance.words[1], glance.words[2]), (0x401, swkbd::SIGNAL_MESSAGE));
+        let cancel = command(&host, &process, tls, &request(CANCEL_PARAMETER, vec![0, 0, 1, 0x300]));
+        assert_eq!(cancel.words, vec![R_OK, 1], "the Message for 0x300 is cancelled");
+        // the verdict: the config back with callback_result 0 (OK)
+        let mut verdict = vec![0u8; 0x400];
+        memory.read_bytes(receive_at, &mut verdict);
+        verdict[0x14C..0x150].copy_from_slice(&0u32.to_le_bytes());
+        memory.write_bytes(config_at, &verdict);
+        let send = with_translate(SEND_PARAMETER, vec![0x300, 0x401, swkbd::SIGNAL_MESSAGE, 0x400], vec![0, 0, (0x400 << 14) | 2, config_at]);
+        assert_eq!(command(&host, &process, tls, &send).words[0], R_OK, "no parameter is left to block it");
+        let exit = command(&host, &process, tls, &request(RECEIVE_PARAMETER, vec![0x300, 0x1000]));
+        assert_eq!((exit.words[1], exit.words[2]), (0x401, swkbd::SIGNAL_WAKEUP_BY_EXIT));
     }
 
     #[test]

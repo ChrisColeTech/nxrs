@@ -173,6 +173,8 @@ pub struct AptState {
     pub next_parameter: Option<AptParameter>,
     /// the library applet prepared or running (Azahar's LibraryApplet slot, HLE applets only)
     pub library: Option<crate::services::swkbd::LibraryApplet>,
+    /// the capture-buffer info the application last sent (SendCaptureBufferInfo)
+    pub capture_buffer_info: Vec<u8>,
 }
 
 /// an APT message parameter (Azahar `MessageParameter`)
@@ -200,6 +202,7 @@ impl Default for AptState {
             sleep_reply: None,
             next_parameter: Some(AptParameter { sender: 0, destination: 0x300, signal: 1, object: 0, buffer: Vec::new() }),
             library: None,
+            capture_buffer_info: Vec::new(),
         }
     }
 }
