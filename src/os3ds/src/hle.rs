@@ -331,6 +331,8 @@ pub struct State {
     pub fs_priority: u32,
     /// nwm::UDS: the connection-status event and whether the session is initialized
     pub uds: crate::services::nwm::UdsState,
+    /// y2r: the conversion's configuration, flags and transfer-end event
+    pub y2r: crate::services::y2r::Y2rState,
 }
 
 impl State {
@@ -355,6 +357,7 @@ impl State {
             ro: Default::default(),
             fs_priority: 0,
             uds: Default::default(),
+            y2r: Default::default(),
         }
     }
 
@@ -542,6 +545,10 @@ impl Reply {
         Reply { words: vec![R_OK], translate: 0 }
     }
     pub fn err(code: u32) -> Reply {
+        Reply { words: vec![code], translate: 0 }
+    }
+    /// a result-only reply, success or the refusal's code
+    pub fn err_or_ok(code: u32) -> Reply {
         Reply { words: vec![code], translate: 0 }
     }
     pub fn new(words: Vec<u32>, translate: usize) -> Reply {

@@ -947,6 +947,29 @@ impl Process3ds {
         svc::R_OK
     }
 
+    /// signals event `handle` after `delay` on the guest clock, unless `still_wanted` says no by
+    /// then (a service's completion interrupt, e.g. y2r's transfer end); the boot waits for it
+    pub fn signal_event_after(&self, handle: u32, delay: std::time::Duration, still_wanted: Box<dyn Fn() -> bool + Send>) {
+        self.timer_threads.fetch_add(1, Ordering::AcqRel);
+        let process_ptr = self as *const Process3ds as usize;
+        let spawned = std::thread::Builder::new()
+            .name(format!("event-{handle:#x}"))
+            .spawn(move || {
+                // safe: start() waits for timer_threads to drain before the process goes away
+                let process: &Process3ds = unsafe { &*(process_ptr as *const Process3ds) };
+                std::thread::sleep(delay);
+                if !process.stopped() && still_wanted() {
+                    process.signal_event(handle);
+                }
+                process.timer_threads.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_ok();
+        if !spawned {
+            self.timer_threads.fetch_sub(1, Ordering::AcqRel);
+            self.gap(&format!("event {handle:#x}: no host thread could be started to signal it"));
+        }
+    }
+
     /// svc CancelTimer: the armed firing is dropped; the signaled state stays as it is
     pub fn cancel_timer(&self, handle: u32) -> u32 {
         match self.rearm_timer(handle) {
