@@ -4628,7 +4628,14 @@ fn tex_view_uncached(g: &Gpu, sub: &mut Sub, id: i32, ty: u32, storage: bool) ->
             g.images.lock().unwrap().whereabouts(serial),
             super::image::textrace::dump(serial)
         ),
-        None => "nothing is registered there".to_string(),
+        None => match g.tables.buf_tex_at(id) {
+            // registered with target BUFFER: a texel buffer, which a shader sampling it as an image cannot read
+            Some(t) => format!(
+                "a buffer texture is registered there (format {:#x}, {} texels at {:#x}), not an image",
+                t.d.format, t.d.width, t.mem as u64
+            ),
+            None => "nothing is registered there".to_string(),
+        },
     });
     dummy_view(g, sub, want, storage)
 }
