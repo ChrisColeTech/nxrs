@@ -31,9 +31,7 @@ fn entry(app: &App) -> Option<String> {
 
 /// A psxrs-build in `dir`; an `old` one has no `relink`.
 fn engine(dir: &str, old: bool) -> String {
-    let exe = format!("{dir}/psxrs-build{}", std::env::consts::EXE_SUFFIX);
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::copy(FAKE, &exe).unwrap();
+    let exe = fake_as(dir, "psxrs-build");
     if old {
         write(&format!("{dir}/old"), b"");
     }

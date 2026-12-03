@@ -14,19 +14,11 @@ use std::time::{Duration, Instant};
 
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 
-/// The fake engine copied into `dir` as `name` (its answers follow the name).
-fn copy_fake(dir: &str, name: &str) -> String {
-    std::fs::create_dir_all(dir).unwrap();
-    let exe = format!("{dir}/{name}{EXE}");
-    std::fs::copy(FAKE, &exe).unwrap();
-    exe
-}
-
 #[test]
 fn nxrs_found_is_ready_without_engine_json_or_a_contract_answer() {
     let (_t, dir) = tmp();
     let engine = format!("{dir}/engine dev/target/release");
-    let exe = copy_fake(&engine, "nxrs-build");
+    let exe = fake_as(&engine, "nxrs-build");
     // the fake's `contract` sleeps a minute: a probe would hold find() for its whole limit
     let start = Instant::now();
     let t = Toolchain::find(&engine, "");
@@ -61,9 +53,9 @@ fn nxrs_found_is_ready_without_engine_json_or_a_contract_answer() {
 fn psxrs_is_found_by_variable_then_choice_then_release_folder() {
     let (_t, dir) = tmp();
     let (a, b, c) = (
-        copy_fake(&format!("{dir}/env"), "psxrs-build"),
-        copy_fake(&format!("{dir}/chosen"), "psxrs-build"),
-        copy_fake(&format!("{dir}/psxrs-engine"), "psxrs-build"),
+        fake_as(&format!("{dir}/env"), "psxrs-build"),
+        fake_as(&format!("{dir}/chosen"), "psxrs-build"),
+        fake_as(&format!("{dir}/psxrs-engine"), "psxrs-build"),
     );
     let bundled = format!("{dir}/psxrs-engine");
     let nowhere = format!("{dir}/nowhere");
@@ -79,7 +71,7 @@ fn psxrs_is_found_by_variable_then_choice_then_release_folder() {
 fn psxrs_status_says_found_runs_and_checks() {
     let (_t, dir) = tmp();
     let limit = Duration::from_secs(10);
-    let ok = copy_fake(&format!("{dir}/a"), "psxrs-build");
+    let ok = fake_as(&format!("{dir}/a"), "psxrs-build");
     let s = psxrs::check(&ok, limit);
     assert!(s.found() && s.problem().is_empty());
     assert!(
@@ -88,7 +80,7 @@ fn psxrs_status_says_found_runs_and_checks() {
         s.status()
     );
     // a program that answers another doctor (the fake as nxrs-build: one check fails)
-    let other = copy_fake(&format!("{dir}/b"), "other");
+    let other = fake_as(&format!("{dir}/b"), "other");
     assert!(
         psxrs::check(&other, limit)
             .status()
@@ -115,7 +107,7 @@ fn psxrs_status_says_found_runs_and_checks() {
 fn psxrs_choice_is_saved_by_the_flag_and_left_out_when_empty() {
     let (_t, dir) = tmp();
     let lib = fixture(&dir);
-    let exe = copy_fake(&format!("{dir}/dev"), "psxrs-build");
+    let exe = fake_as(&format!("{dir}/dev"), "psxrs-build");
     let out = nxrs(
         &format!("{dir}/data"),
         &["--library", &lib, "--psxrs-build", &exe, "--nxrs-doctor"],
@@ -144,7 +136,7 @@ fn a_psxrs_source_is_imported_built_and_kept_off_the_web() {
     let mut app = app_with(&dir, vec![]);
     app.lib.output_root = format!("{dir}/out");
     app.tools.psxrs = psxrs::check(
-        &copy_fake(&format!("{dir}/px"), "psxrs-build"),
+        &fake_as(&format!("{dir}/px"), "psxrs-build"),
         Duration::from_secs(10),
     );
     assert!(app.import_source(&source, false, ""));

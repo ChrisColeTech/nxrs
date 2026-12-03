@@ -160,9 +160,19 @@ struct Session {
 
 struct Sessions {
     slots: Vec<Option<Arc<Mutex<Session>>>>,
+    /// The slot after the last one handed out: free slots are reused round-robin from here.
+    next: usize,
 }
 
-static SESSIONS: Mutex<Sessions> = Mutex::new(Sessions { slots: Vec::new() });
+/// Slots handed out before closed ones are reused. A closed handle is not given to the next session
+/// (as the kernel's handle table does, by generation), so a stale handle answers invalid instead of
+/// reaching a session someone else opened since.
+const SESSION_SLOTS: usize = 0x1_0000;
+
+static SESSIONS: Mutex<Sessions> = Mutex::new(Sessions {
+    slots: Vec::new(),
+    next: 0,
+});
 
 type Factory = fn() -> Box<dyn Service>;
 static REGISTRY: Mutex<Vec<(String, Factory)>> = Mutex::new(Vec::new());
@@ -190,10 +200,17 @@ fn new_session(obj: Obj, domain: bool) -> u32 {
         next: 2,
         domain,
     }));
-    let i = s.slots.iter().position(|x| x.is_none()).unwrap_or_else(|| {
+    let n = s.slots.len();
+    let free = if n < SESSION_SLOTS {
+        None
+    } else {
+        (s.next..n).chain(0..s.next).find(|&k| s.slots[k].is_none())
+    };
+    let i = free.unwrap_or_else(|| {
         s.slots.push(None);
-        s.slots.len() - 1
+        n
     });
+    s.next = i + 1;
     s.slots[i] = Some(sess);
     SESSION_BASE + i as u32
 }
@@ -641,6 +658,18 @@ mod tests {
         assert_eq!(resp.result, R_NOT_REGISTERED);
         assert!(close(sub) && !is_session(sub));
         assert_eq!(process(sub, &mut [0u8; 0x100]), R_INVALID_HANDLE);
+    }
+
+    /// A closed handle is not the next session's: used again, it answers invalid.
+    #[test]
+    fn a_closed_handle_is_not_handed_out_again() {
+        let a = open(Box::new(Counter(0)));
+        assert!(close(a));
+        let b = open(Box::new(Counter(0)));
+        assert_ne!(a, b);
+        assert!(!is_session(a) && is_session(b));
+        assert_eq!(process(a, &mut [0u8; 0x100]), R_INVALID_HANDLE);
+        assert!(close(b));
     }
 
     /// A name nobody registered: refused for a Switch program; a Switch 2 program gets the catch-all, whose command 0
