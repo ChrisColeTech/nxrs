@@ -26,6 +26,14 @@ pub fn write(path: &str, bytes: &[u8]) {
     std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
 }
+/// a 4x4 JPEG, as a Switch package's control icon is
+pub fn jpeg() -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(4, 4, image::Rgb([200, 30, 30]))
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .unwrap();
+    out.into_inner()
+}
 pub fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }

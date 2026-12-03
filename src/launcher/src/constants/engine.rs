@@ -41,6 +41,14 @@ pub const ENV_DATA_DIR: &str = "NXRS_DATA_DIR";
 pub const ENV_KEYS: &str = "NXRS_PROD_KEYS";
 /// The 3DS dumps (`.3ds`, `.cia`, `.cxi`, `.app`): their card comes from `nxrs-build smdh`.
 pub const SUFFIXES_3DS: [&str; 4] = ["3ds", "cia", "cxi", "app"];
+/// The Switch packages whose card comes from `nxrs-build icon` (a NUP has no control icon: the call
+/// says so and the game is added without a cover).
+pub const SUFFIXES_SWITCH: [&str; 3] = ["nsp", "xci", "nup"];
+/// The Switch packages that need prod.keys to be read or built: adding or building one without
+/// keys opens Keys > Install keys first.
+pub const SUFFIXES_KEYED: [&str; 2] = ["nsp", "xci"];
+/// `nxrs-build icon` prints the package's title on this line.
+pub const ICON_TITLE: &str = "TITLE\t";
 /// `nxrs-build smdh` writes a 3DS source's SMDH into `<temp>\nxrs-cards\<entry id>.smdh`; adding
 /// the game copies it into the artwork folder.
 pub const CARDS_FOLDER: &str = "nxrs-cards";

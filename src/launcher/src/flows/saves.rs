@@ -5,7 +5,7 @@ use super::{Action, App};
 use crate::constants::{engine as e, words_contexts as c, words_library as l};
 use crate::model::fill::fill;
 use crate::model::path_text::{join, native, parent};
-use crate::services::pickers::{self, Pick};
+use crate::services::pickers::Pick;
 use crate::services::{data_dir, files, kept_saves, keys, platform};
 
 /// "1.4 GB", "312 MB".
@@ -84,8 +84,24 @@ impl App {
         self.save();
     }
 
+    /// Adding or building an NSP/XCI without keys: Keys > Install keys, as the menu runs it, in a
+    /// window (a command-line verb asks nothing). True when keys are installed afterwards; false
+    /// when the picker was cancelled or the file refused (its message already shown).
+    pub(super) fn ask_for_keys(&mut self) -> bool {
+        if self.tools.keys_exist() {
+            return true;
+        }
+        if !self.interactive {
+            return false;
+        }
+        self.install_keys();
+        // the toolchain is found again on a worker; the card or build right after needs the keys now
+        self.tools.keys = self.lib.keys_path.clone();
+        self.tools.keys_exist()
+    }
+
     pub fn install_keys(&mut self) {
-        let Some(source) = pickers::file(&Pick {
+        let Some(source) = (self.pick_file)(&Pick {
             title: l::PICK_KEYS,
             filter: Some(l::KEYS_FILTER),
             start: "",

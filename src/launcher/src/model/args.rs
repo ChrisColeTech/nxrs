@@ -98,6 +98,11 @@ pub fn smdh(source: &str, out: &str) -> Vec<String> {
     vec!["smdh".into(), native(source), "--out".into(), native(out)]
 }
 
+/// `icon <source> --out <file>`: a Switch package's control icon (a JPEG) and title for its card
+pub fn icon(source: &str, out: &str) -> Vec<String> {
+    vec!["icon".into(), native(source), "--out".into(), native(out)]
+}
+
 pub const DOCTOR: &str = "doctor";
 /// psxrs-build lists its verbs; the launcher looks for `RELINK` there.
 pub const CONTRACT: &str = "contract";

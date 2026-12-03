@@ -13,6 +13,7 @@ use crate::model::path_text::{display, ends_with_ci, file_name, parent};
 use crate::model::play::effective_button_layout;
 use crate::model::web_build::web_dir;
 use crate::services::jobs::{Job, Spec, open_build_log};
+use crate::services::source_card::needs_keys;
 use crate::services::{files, sources};
 
 impl App {
@@ -35,6 +36,12 @@ impl App {
         };
         let mut build = game.clone();
         build.button_layout = effective_button_layout(&game, &self.lib.button_layout);
+        // an NSP/XCI without keys opens Keys > Install keys; cancelled, nothing starts
+        let ask = self.interactive && self.build.is_none() && !self.tools.keys_exist();
+        let keyed = ask && needs_keys(&game.source) && self.build_problem(&game).is_empty();
+        if keyed && !self.ask_for_keys() {
+            return;
+        }
         if let Err(err) = self.start_build_job(build, web) {
             self.outcomes.push(Outcome::Smoke(false));
             self.message(

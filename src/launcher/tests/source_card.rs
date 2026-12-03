@@ -1,6 +1,7 @@
 //! A 3DS source's card: at import the fake engine's `smdh` hands over the dump's SMDH (the entry
 //! takes its title and icon, copied into the artwork folder); after a build an entry without a
-//! cover takes the build's `control.smdh`. A Switch source asks nothing.
+//! cover takes the build's `control.smdh`. A Switch package's card comes from the fake's `icon`
+//! (its control icon, a JPEG, and its title); a NUP has no icon and is added without a cover.
 
 mod common;
 
@@ -67,6 +68,39 @@ fn a_3ds_source_gets_its_smdh_title_and_card_at_import() {
             .lines
             .iter()
             .any(|l| l.contains("carries no SMDH icon"))
+    );
+}
+
+#[test]
+fn a_switch_package_gets_its_control_icon_and_title_at_import() {
+    let (_t, dir) = tmp();
+    let source = format!("{dir}/games/Super Mario Galaxy 2 [0100FD8022DAA000][v1.0.0][Base].nsp");
+    write(&source, b"PFS0");
+    write(&format!("{source}.icon"), &jpeg());
+    write(
+        &format!("{source}.title"),
+        "Super Mario Galaxy 2".as_bytes(),
+    );
+    let mut app = app_with(&dir, vec![]);
+    assert!(app.import_source(&source, false, ""));
+    let g = &app.lib.games[0];
+    assert_eq!(g.title, "Super Mario Galaxy 2");
+    assert!(g.cover.starts_with(&app.artwork_folder()), "{}", g.cover);
+    assert!(g.cover.ends_with("-cover.jpg"), "{}", g.cover);
+    let img = artwork_decode::decode(&g.cover).unwrap();
+    assert_eq!((img.width(), img.height()), (4, 4));
+
+    // a NUP holds no control icon: the file name, no art, and the console line saying why
+    let nup = format!("{dir}/games/Star Fox.nup");
+    write(&nup, b"NUP\x01");
+    assert!(app.import_source(&nup, false, ""));
+    let g = app.lib.games.iter().find(|g| g.source == nup).unwrap();
+    assert_eq!((g.title.as_str(), g.cover.as_str()), ("Star Fox", ""));
+    assert!(
+        app.console
+            .lines
+            .iter()
+            .any(|l| l.contains("Star Fox.nup") && l.contains("carries no control icon"))
     );
 }
 

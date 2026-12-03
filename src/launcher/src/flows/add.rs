@@ -64,11 +64,16 @@ impl App {
             self.selected = g.id.clone();
             return true;
         }
-        // a 3DS dump's card: its SMDH's icon and title, read by nxrs-build; a psxrs source's: its
-        // title, title ID and icon, read by psxrs-build (found now if the start-up search has not
-        // answered yet)
-        if (source_card::is_3ds(source) || game.psxrs()) && !self.tools_checked {
+        // a 3DS dump's card: its SMDH's icon and title, read by nxrs-build; a Switch package's: its
+        // control icon and title, read by nxrs-build (an NSP/XCI without keys asks for them
+        // first); a psxrs source's: its title, title ID and icon, read by psxrs-build (found now if
+        // the start-up search has not answered yet)
+        let switch = source_card::is_switch(source);
+        if (source_card::is_3ds(source) || switch || game.psxrs()) && !self.tools_checked {
             self.refresh_tools_now();
+        }
+        if switch && source_card::needs_keys(source) && self.tools.can_build() {
+            self.ask_for_keys();
         }
         match source_card::card(&self.tools, source, &game.id) {
             Some(Ok(card)) => {

@@ -1,7 +1,7 @@
 //! Answers like nxrs-build (contract v2) for the process and CLI tests, as the Qt test binary did:
 //! `contract` (never answers), `doctor` (one check fails, running.rs), `update-info` (all but
 //! "other game" are 1.1.1), `dlc sync` (all but "refused" listed), `build`, `shader-xlate`,
-//! `relink` (relink.rs), `pad-bridge`, `smdh` (card.rs); copied as `psxrs-build`: psxrs.rs.
+//! `relink` (relink.rs), `pad-bridge`, `smdh`, `icon` (card.rs); copied as `psxrs-build`: psxrs.rs.
 //! `FAKE_LINES`, `FAKE_SLEEP_MS`, `FAKE_FAIL`, `FAKE_CHILD` shape a build (stream, cancel tests).
 
 use std::io::Write;
@@ -189,6 +189,7 @@ fn main() {
         Some("relink") => relink::relink(&args),
         Some("shader-xlate") => shader_xlate(&args),
         Some("smdh") => card::smdh(&args),
+        Some("icon") => card::icon(&args),
         Some("pad-bridge") => running::pad_bridge(),
         Some("sleep") => running::sleep(),
         _ => 2,

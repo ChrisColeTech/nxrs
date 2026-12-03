@@ -70,7 +70,7 @@ Paths are relative to `D:\Projects\RecompLauncher`. `lib` = `src/launcher/librar
 
 | ID | Feature | Source |
 |---|---|---|
-| B-01 | Preconditions in order: one build at a time; XCI needs nxrs; engine can build; NSP/XCI need prod.keys; source valid; chosen update exists and keys present; build folder creatable | `BuildManager::start` |
+| B-01 | Preconditions in order: one build at a time; XCI needs nxrs; engine can build; NSP/XCI need prod.keys (owner, 2026-12-03: in the window, missing keys open the existing Keys > Install keys picker instead of the refusal; installed, the build starts as if Build had just been pressed; cancelled, nothing starts and no box appears; a command-line verb is still refused; the same picker opens when an NSP/XCI is added without keys, before its card is read: `tests/keys_prompt.rs`); source valid; chosen update exists and keys present; build folder creatable | `BuildManager::start` |
 | B-02 | Start: output name re-normalized; effective controller layout resolved into the copy; play settings captured; `buildIncomplete = true` saved; console cleared, "Source: / Output:" header; dock shown and titled | `Window::startBuild` |
 | B-03 | `<buildDir>\<name>.build.log` truncated, header `nxrs build · <ISO>` / `SwitchRecomp build · <ISO>`, every byte appended, final detail line | `BuildManager::start`, `readOutput`, `complete` |
 | B-04 | Line handling: split on `\n`, trimmed, UTF-8; `@` lines not shown; `@progress\t<stage>\t<done>\t<total>` mapped to labels (open, analyze, translate, compile, link, shaders, data); v1 regex `(?:C generated:\|compiled)\s+(\d+)/(\d+)`, `Analyzing`, `Linking`, `RomFS:`; `DLC: this package also holds add-on content` | `parseLine` |
