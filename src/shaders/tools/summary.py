@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summary of nxshaders prebuild folders: per game, shaders found / translated / failed / spirv-val clean and the time
+"""Summary of nxshaders prebuild folders: per game, shaders found / translated / failed / ok and the time
 taken (from <id>.log beside each folder), the reasons for failures, and the SPIR-V capabilities over all outputs (the
 device features the graphics module must enable).
 
@@ -40,7 +40,7 @@ def main():
             c = ln.rstrip('\n').split('\t')
             st[c[4]] += 1
             stages[c[1]] += 1
-            if c[4] in ('failed', 'invalid', 'skipped'):
+            if c[4] in ('failed', 'skipped'):
                 j = json.load(open(os.path.join(d, 'spv', c[0] + '.json'), encoding='utf-8'))
                 why[(c[4], re.sub(r'0x[0-9a-fA-F]+|\d+', 'N', j.get('why', ''))[:110])] += 1
             elif c[4] == 'ok':
@@ -54,8 +54,8 @@ def main():
         t = dict(re.findall(r'(\w+)=([\d.]+)', res))
         found = sum(st.values())
         print(f"{gid}: found {found} translated {found - st['failed'] - st['skipped']} failed {st['failed']} skipped {st['skipped']} "
-              f"spirv-val clean {st['ok']} invalid {st['invalid']}; scan {t.get('scan_s')} s translate {t.get('translate_s')} s "
-              f"validate {t.get('validate_s')} s total {t.get('total_s')} s; stages {dict(stages)}")
+              f"ok {st['ok']}; scan {t.get('scan_s')} s translate {t.get('translate_s')} s "
+              f"total {t.get('total_s')} s; stages {dict(stages)}")
         for (s, w), n in why.most_common():
             print(f"    {n} {s}: {w}")
     print('capabilities over all valid outputs:')

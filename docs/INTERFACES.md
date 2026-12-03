@@ -470,7 +470,7 @@ presented texture at the game's resolution (crop applied, NVN's bottom-up rows t
   `game_dynamic_resolution`. Control commands it registers (`nxgfx::register_controls`, called by os's bind):
   `shot [path]`, `a2c 0|1`, `pcache`, `gfx`.
 - Live shaders: a key the shader folder lacks is translated at run time into `<shaders>/live/<key>/` by
-  `shaders::prebuild::translate_one` (needs `dmsh_xlate.exe` and `spirv-val.exe` as the build does).
+  `shaders::prebuild::translate_one` (needs `dmsh_xlate.exe` as the build does).
 - `nxgfx::vk::counters::set_guest_clock(fn() -> ns)`: the guest clock counter reports are brought to (os: `svc::guest_ns`).
 - **Answers to lane I (rev 4, round 2):** `nxgfx::vk::shot::set_frame_sink(fps, Some(fn(bgra, w, h)))`: the presented
   picture read back in the present's own submission at most `fps` times a second and handed over on the completion
@@ -1442,8 +1442,8 @@ processes, 8 scan threads, the update its package holds):
 - `shaders::prebuild_data(data, &Options, say)`: for the build. Reads `<data>/exefs/*`, the RomFS the data folder's
   marker names (`translator::package::open_data_dir`) and the add-on content installed there (`dlc::read_manifest` /
   `title_romfs`; call it after `dlc install`), writes **`<data>/shaders/`**. Needs `dmsh_xlate.exe` (beside the
-  binary in `tools\`, `build\tools\dmsh_xlate\`, or `NXSHADERS_XLATE`) and `spirv-val.exe` (`NXSHADERS_SPIRV_VAL`,
-  `VULKAN_SDK`, `C:\VulkanSDK\1.3.268.0`). A rebuild reuses every output whose inputs and tools are unchanged.
+  binary in `tools\`, `build\tools\dmsh_xlate\`, or `NXSHADERS_XLATE`); no `spirv-val` (the build-time validation
+  step was removed, owner 2026-12-03). A rebuild reuses every output whose inputs and tools are unchanged.
 - `shaders::prebuild(game, out_dir, &Options, say)` (opens a folder / NSP / NUP itself) and
   `shaders::prebuild_game(&exefs_files, &romfs, out_dir, &Options, say)` (a game already open).
 - CLI for testing: `nxshaders prebuild <game> --out <dir> [--jobs 4]`.
@@ -1452,7 +1452,7 @@ processes, 8 scan threads, the update its package holds):
 
 | File | What |
 |---|---|
-| `manifest.tsv` | `#` lines (layout, translator chain, counts), a header, then per key: `key stage translated_as arch status spv_bytes source`. `status`: `ok` (spirv-val clean), `invalid` (refused by spirv-val; do not load), `failed` (no SPIR-V; `why` in its json), `library` (an NVN2 ray-tracing module: translated as part of the game's one `rt_library`, see below; no `.spv` of its own) |
+| `manifest.tsv` | `#` lines (layout, translator chain, counts), a header, then per key: `key stage translated_as arch status spv_bytes source`. `status`: `ok` (translated; not validated at build time since 2026-12-03), `failed` (no SPIR-V; `why` in its json), `skipped` (a ray-tracing module the job could not be made for), `invalid` (only in folders from older builds, which ran spirv-val; the runtime refuses it and the next build translates it again), `library` (an NVN2 ray-tracing module: translated as part of the game's one `rt_library`, see below; no `.spv` of its own) |
 | `spv/<key>.spv` | SPIR-V 1.3, entry point `main`, valid for `--target-env vulkan1.3` |
 | `spv/<key>.json` | the reflection below; written after the `.spv`, so a key is ready when its json exists with `status: ok` |
 | `pairs.tsv` | `vertex-or-mesh key, pixel key, var or prog`: stages of one program variation (pipeline prewarm) |
@@ -2613,7 +2613,8 @@ version, platform; on Linux `requires`: the system packages), the engine librari
 `libnxrt.a`; Windows `nxfront.lib` / `nxrt.lib` + `gnu/`), `tools/dmsh_xlate(.exe)`, `tools/spirv-val(.exe)`,
 `LICENSES/`. The launcher's package-release.py makes the same `nxrs-engine/` folder. **shaders (lane G4, a lookup only):**
 `Tools::find` now also takes `spirv-val` from `tools/` beside nxrs-build (as it already did `dmsh_xlate`), so a bundle
-needs no Vulkan SDK. ci.yml `linux` job: release build, `dmsh_xlate` built from nxnative e4b0d9b (`NXNATIVE_XLATE`;
+needs no Vulkan SDK. **2026-12-03 (owner):** the build-time spirv-val step is gone, and with it `--spirv-val`,
+`tools/spirv-val(.exe)` in the bundle and its lookup in `Tools::find`. ci.yml `linux` job: release build, `dmsh_xlate` built from nxnative e4b0d9b (`NXNATIVE_XLATE`;
 checked out with `core.autocrlf true`, which gives the Windows tool's `--source-sha` e11dc43d4ddc5b58: an LF checkout
 gives fe842711268600f0, a different shader-cache identity for byte-identical SPIR-V), packaged, unpacked elsewhere and
 checked (`contract`, `doctor`, `dmsh_xlate --source-sha`), uploaded as the artifact `nxrs-engine-linux-x64`. x86-64 only.

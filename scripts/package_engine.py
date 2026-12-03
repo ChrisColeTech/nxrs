@@ -3,7 +3,7 @@
 --nxrs-engine makes the same layout), as one archive.
 
     py -I scripts/package_engine.py --target <cargo release dir> [--gnu <gnullvm release dir>] --xlate <dmsh_xlate>
-                                    --spirv-val <spirv-val> [--out dist] [--platform linux|windows] [--arch x64|arm64]
+                                    [--out dist] [--platform linux|windows] [--arch x64|arm64]
 
 nxrs-engine/
   nxrs-build(.exe)              the CLI the launcher runs (contract v2)
@@ -12,7 +12,6 @@ nxrs-engine/
   nxfront.lib, nxrt.lib         Windows: the MSVC engine; gnu/ the gnullvm one (llvm-mingw ships beside, by the launcher)
   libnxfront3ds.a, nxfront3ds.lib   beside each of those: the engine a 3DS game's code links
   tools/dmsh_xlate(.exe)        the shader translator nxrs-build runs during a build
-  tools/spirv-val(.exe)         the SPIR-V validator it runs over the translated shaders
   LICENSES/                     the engine's third-party licenses
 Output: <out>/nxrs-engine-<platform>-<arch>.tar.gz (Linux) or .zip (Windows), and a .sha256 beside it. <arch> is the
 machine's (--arch overrides): x64 everywhere, arm64 on Linux too (the runtime's assembly boundary - guest calls, fibers,
@@ -70,9 +69,9 @@ def main():
         sys.exit(f'--arch {arch}: the engine is built for windows-x64, linux-x64 and linux-arm64')
     target = Path(arg('--target', ROOT / 'target/release'))
     out = Path(arg('--out', ROOT / 'dist'))
-    xlate, spirv = arg('--xlate'), arg('--spirv-val')
-    if not xlate or not spirv:
-        sys.exit('--xlate <dmsh_xlate> and --spirv-val <spirv-val> are required (a build translates and validates shaders)')
+    xlate = arg('--xlate')
+    if not xlate:
+        sys.exit('--xlate <dmsh_xlate> is required (a build translates shaders)')
     stage = out / 'stage'
     shutil.rmtree(stage, ignore_errors=True)
     eng = stage / 'nxrs-engine'
@@ -90,7 +89,6 @@ def main():
             # the windows crate's import library the gnullvm engine links (windows_x86_64_gnullvm's lib/)
             put(arg('--windows-lib', ROOT / 'build/tools/gnu-libs/libwindows.0.52.0.a'), eng / 'gnu/libwindows.0.52.0.a')
     put(xlate, eng / 'tools' / f'dmsh_xlate{exe}', True)
-    put(spirv, eng / 'tools' / f'spirv-val{exe}', True)
     shutil.copytree(ROOT / 'LICENSES', eng / 'LICENSES')
     # the contract the CLI answers, asked of the copy in the bundle (it runs on this platform)
     answer = subprocess.run([str(eng / f'nxrs-build{exe}'), 'contract'], capture_output=True, text=True, timeout=60).stdout

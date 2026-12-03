@@ -27,7 +27,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Find, translate, validate and write a game's shaders.
+    /// Find, translate and write a game's shaders.
     Prebuild {
         game: PathBuf,
         #[arg(long)]
@@ -163,8 +163,8 @@ fn main() {
             match prebuild(&game, &out, &opts, &say) {
                 Ok(r) => {
                     println!(
-                        "RESULT found={} translated={} reused={} failed={} skipped={} rt_in_library={} valid={} invalid={} scan_problems={} conflicts={} pairs={} files={} read_mb={:.0} scan_s={:.1} translate_s={:.1} validate_s={:.1} total_s={:.1}",
-                        r.found, r.translated, r.reused, r.failed, r.skipped, r.in_library, r.valid, r.invalid, r.scan_problems, r.conflicts, r.pairs, r.files, r.bytes_read as f64 / 1e6, r.scan_seconds, r.translate_seconds, r.validate_seconds, r.total_seconds
+                        "RESULT found={} translated={} reused={} failed={} skipped={} rt_in_library={} scan_problems={} conflicts={} pairs={} files={} read_mb={:.0} scan_s={:.1} translate_s={:.1} total_s={:.1}",
+                        r.found, r.translated, r.reused, r.failed, r.skipped, r.in_library, r.scan_problems, r.conflicts, r.pairs, r.files, r.bytes_read as f64 / 1e6, r.scan_seconds, r.translate_seconds, r.total_seconds
                     );
                     println!("RESULT stages {:?}", r.by_stage);
                 }
@@ -271,7 +271,10 @@ fn main() {
                 ..Options::default()
             };
             match shaders::prebuild_data(&data, &opts, &say) {
-                Ok(r) => println!("RESULT found={} translated={} reused={} failed={} valid={} invalid={} total_s={:.1}", r.found, r.translated, r.reused, r.failed, r.valid, r.invalid, r.total_seconds),
+                Ok(r) => println!(
+                    "RESULT found={} translated={} reused={} failed={} total_s={:.1}",
+                    r.found, r.translated, r.reused, r.failed, r.total_seconds
+                ),
                 Err(e) => {
                     eprintln!("nxshaders: {e}");
                     std::process::exit(1)

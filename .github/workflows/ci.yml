@@ -174,7 +174,7 @@ jobs:
         if: env.ON_MAIN == 'true'
         run: |
           python3 -I scripts/package_engine.py --platform linux --target target/release \
-            --xlate build/tools/dmsh_xlate-linux/dmsh_xlate --spirv-val "$(command -v spirv-val)" --out dist
+            --xlate build/tools/dmsh_xlate-linux/dmsh_xlate --out dist
           # the bundle as a player gets it: unpacked elsewhere, it answers the contract and runs its checks
           mkdir -p ~/bundle && tar -xzf dist/nxrs-engine-linux-x64.tar.gz -C ~/bundle
           ~/bundle/nxrs-engine/nxrs-build contract
@@ -265,7 +265,7 @@ jobs:
         if: env.ON_MAIN == 'true'
         run: |
           python3 -I scripts/package_engine.py --platform linux --arch arm64 --target target/release \
-            --xlate build/tools/dmsh_xlate-linux/dmsh_xlate --spirv-val "$(command -v spirv-val)" --out dist
+            --xlate build/tools/dmsh_xlate-linux/dmsh_xlate --out dist
           mkdir -p ~/bundle && tar -xzf dist/nxrs-engine-linux-arm64.tar.gz -C ~/bundle
           ~/bundle/nxrs-engine/nxrs-build contract
           ~/bundle/nxrs-engine/nxrs-build doctor || true

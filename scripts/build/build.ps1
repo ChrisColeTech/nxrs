@@ -6,9 +6,9 @@
   nxrt.lib, and the same engine for x86_64-pc-windows-gnullvm with the bundled llvm-mingw) and of the
   launcher (src/launcher, its own workspace, building into the same target/), and assembles dist/nxrs as
   a release is laid out:
-    nxrs.exe                 the launcher (vcruntime140*.dll, msvcp140.dll beside it, nxrs-build and spirv-val)
+    nxrs.exe                 the launcher (vcruntime140*.dll, msvcp140.dll beside it, nxrs-build and dmsh_xlate)
     nxrs-engine/             nxrs-build.exe, engine.json (its contract), nxfront.lib + nxrt.lib, nxfront3ds.lib
-                             (what 3DS games link), tools/ (dmsh_xlate, spirv-val), gnu/ (libnxfront.a,
+                             (what 3DS games link), tools/ (dmsh_xlate), gnu/ (libnxfront.a,
                              libnxfront3ds.a, libnxrt.a, libwindows.0.52.0.a)
     toolchain/llvm-mingw/    the compiler and linker games are built with on a machine without Visual
                              Studio (x86_64 only: the other targets, lldb, clangd and Python are left out)
@@ -40,9 +40,7 @@ $dist = Join-Path $root 'dist\nxrs'
 
 # Validate packaging prerequisites before doing compiler work.
 $xlate = Join-Path $root 'build\tools\dmsh_xlate\dmsh_xlate.exe'
-$spirv = if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Bin\spirv-val.exe' } else { '' }
 if (-not (Test-Path $xlate)) { throw "missing $xlate (the shader translator a build runs)" }
-if (-not $spirv -or -not (Test-Path $spirv)) { throw 'missing spirv-val: install the Vulkan SDK (VULKAN_SDK)' }
 $llvm = if ($LlvmMingw) { $LlvmMingw } else { Join-Path $root 'build\tools\llvm-mingw' }
 if (-not $SkipGnu -and -not (Test-Path (Join-Path $llvm 'bin\clang.exe'))) {
     throw "missing $llvm\bin\clang.exe: unpack llvm-mingw-20261104-ucrt-x86_64.zip (github.com/mstorsjo/llvm-mingw) there, or pass -SkipGnu"
@@ -86,11 +84,9 @@ try {
     }
 } finally { Pop-Location }
 
-# the tools a build runs: the shader translator and the SPIR-V validator
+# the tool a build runs: the shader translator
 $xlate = Join-Path $root 'build\tools\dmsh_xlate\dmsh_xlate.exe'
-$spirv = if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Bin\spirv-val.exe' } else { '' }
 if (-not (Test-Path $xlate)) { throw "missing $xlate (the shader translator a build runs)" }
-if (-not $spirv -or -not (Test-Path $spirv)) { throw 'missing spirv-val: install the Vulkan SDK (VULKAN_SDK)' }
 
 # dist/nxrs is built in place: the old one goes only now, after every compile has succeeded (nothing runs from it:
 # checked above)
@@ -100,9 +96,8 @@ New-Item -ItemType Directory -Force (Join-Path $engine 'tools') | Out-Null
 Copy-Item (Join-Path $release 'nxrs.exe') $dist
 foreach ($file in 'nxrs-build.exe', 'nxfront.lib', 'nxfront3ds.lib', 'nxrt.lib') { Copy-Item (Join-Path $release $file) $engine }
 Copy-Item $xlate (Join-Path $engine 'tools')
-Copy-Item $spirv (Join-Path $engine 'tools')
 
-# the Visual C++ runtime that nxrs.exe, nxrs-build.exe and spirv-val.exe load (VCRUNTIME140, MSVCP140), app-local
+# the Visual C++ runtime that nxrs.exe, nxrs-build.exe and tools\ load (VCRUNTIME140, MSVCP140), app-local
 # beside each: Windows has the UCRT but not this, and a PC without the Visual C++ Redistributable must run them
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

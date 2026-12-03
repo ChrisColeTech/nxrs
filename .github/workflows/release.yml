@@ -46,12 +46,12 @@ jobs:
           Move-Item "C:\llvm-mingw-dl\$name" build\tools\llvm-mingw
           & build\tools\llvm-mingw\bin\clang.exe --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Vulkan SDK (spirv-val, glslangValidator)
+      - name: Vulkan SDK (glslangValidator)
         shell: pwsh
         run: |
           Invoke-WebRequest https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe -OutFile vulkan-sdk.exe
           Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList '--root','C:\VulkanSDK','--accept-licenses','--default-answer','--confirm-command','install'
-          if (-not (Test-Path C:\VulkanSDK\Bin\spirv-val.exe)) { throw 'Vulkan SDK install failed' }
+          if (-not (Test-Path C:\VulkanSDK\Bin\glslangValidator.exe)) { throw 'Vulkan SDK install failed' }
           "VULKAN_SDK=C:\VulkanSDK" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "NXGFX_GLSLANG=C:\VulkanSDK\Bin\glslangValidator.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - uses: actions/setup-dotnet@v4
@@ -143,7 +143,7 @@ jobs:
       - name: Package nxrs/ (launcher + nxrs-engine/)
         run: |
           python3 -I scripts/package_engine.py --platform linux --target target/release \
-            --xlate build/tools/dmsh_xlate-linux/dmsh_xlate --spirv-val "$(command -v spirv-val)" --out dist
+            --xlate build/tools/dmsh_xlate-linux/dmsh_xlate --out dist
           mkdir -p stage/nxrs
           tar -xzf dist/nxrs-engine-linux-x64.tar.gz -C stage/nxrs
           cp target/release/nxrs stage/nxrs/

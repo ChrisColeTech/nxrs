@@ -2665,8 +2665,7 @@ mod tests {
             c.line("shaders: translated 11608 of 11608 (44 a second)"),
             Some((11609, 11609))
         );
-        assert_eq!(c.line("shaders: 11609 found, 11608 translated (1 reused), 0 failed, 0 skipped, 1 valid, 0 invalid; 263 s"), None);
-        assert_eq!(c.line("shaders: validated 3 of 9"), None);
+        assert_eq!(c.line("shaders: 11609 found, 11608 translated (1 reused), 0 failed, 0 skipped; 263 s"), None);
     }
 
     #[test]

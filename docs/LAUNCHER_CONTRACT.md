@@ -262,7 +262,7 @@ native live translator is given, at most 4 MiB). The launcher's server runs `nxr
 (contract v2: the body on stdin, fixed arguments, working directory nxrs-build's folder, 120 s limit) with the
 nxrs-build it builds with (Play in browser: the toolchain's; `--serve-web`: `NXRS_BUILD`, the release's
 `nxrs-engine\`, beside the launcher). nxrs-build translates it exactly as a native run's live translator does
-(`translate_one`: dmsh_xlate, fixes, spirv-val, the profile's facts) into `<data>\shaders\live\<key>\`, prints the key
+(`translate_one`: dmsh_xlate, fixes, the profile's facts) into `<data>\shaders\live\<key>\`, prints the key
 and exits 0, or prints the reason on stderr and exits 1. Answers: `200` `u32 LE spv length | spv | json` (also when
 `live\<key>\spv\` already holds both files: nothing is run); `400` a key that is not 16 hex digits or a body that is
 not a request; `404` no such build; `413` a body over 4 MiB, refused unread (connection closed); `422` the
@@ -339,7 +339,7 @@ nxrs-engine\nxrs-build.exe, engine.json
 nxrs-engine\nxfront.lib, nxrt.lib                       MSVC engine (used when Visual Studio + a clang are installed)
 nxrs-engine\gnu\libnxfront.a, libnxrt.a, libwindows.0.52.0.a   gnullvm engine
 toolchain\llvm-mingw\                                   x86_64 part of llvm-mingw (no Visual Studio needed)
-vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll      beside nxrs.exe, nxrs-build.exe and tools\spirv-val.exe
+vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll      beside nxrs.exe, nxrs-build.exe and tools\dmsh_xlate.exe
 legal\licenses\nxrs-engine\                             the engine's LICENSES\
 ```
 

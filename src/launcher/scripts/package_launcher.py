@@ -70,8 +70,7 @@ def unpack_engine(source, temp):
 
 def check_engine(engine, platform):
     """nxrs-build answering this launcher's contract, its engine.json, one complete set of libraries, the tools."""
-    for name in (exe('nxrs-build', platform), 'engine.json', exe('tools/dmsh_xlate', platform),
-                 exe('tools/spirv-val', platform)):
+    for name in (exe('nxrs-build', platform), 'engine.json', exe('tools/dmsh_xlate', platform)):
         if not (engine / name).is_file():
             sys.exit(f'the engine bundle lacks {name}')
     info = json.loads((engine / 'engine.json').read_text())
