@@ -9,6 +9,7 @@ pub mod data_dir;
 pub mod dlc_files;
 pub mod files;
 pub mod font_files;
+pub mod gpu_log;
 pub mod ini_file;
 pub mod jobs;
 pub mod kept_saves;

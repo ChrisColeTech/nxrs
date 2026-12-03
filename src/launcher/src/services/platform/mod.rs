@@ -83,7 +83,8 @@ pub fn report_panics() {
             .location()
             .map(|l| format!(" ({}:{})", l.file(), l.line()))
             .unwrap_or_default();
-        fatal(&format!("The launcher stopped: {what}{at}"));
+        let text = format!("The launcher stopped: {what}{at}");
+        fatal(&super::gpu_log::explain(&text));
     }));
 }
 
