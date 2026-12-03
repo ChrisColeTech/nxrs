@@ -45,9 +45,6 @@ pub fn card_state(
     }
     let can_build = !other_build && tools_ready && f.source_available;
     if f.has_build {
-        if f.source_offline() {
-            return state(m::PLAY, w::OFFLINE, false, true);
-        }
         return state(m::PLAY, w::READY, true, false);
     }
     if f.update_pending {
@@ -77,8 +74,6 @@ pub fn status_for(f: &Facts, demo: bool, building: bool, running: bool) -> &'sta
         w::BUILDING
     } else if running {
         w::RUNNING
-    } else if f.has_build && f.source_offline() {
-        w::OFFLINE
     } else if f.update_pending {
         w::UPDATE_CHANGED_LIST
     } else if f.has_build {

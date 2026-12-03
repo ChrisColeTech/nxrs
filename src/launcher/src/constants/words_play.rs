@@ -1,7 +1,5 @@
 //! What Play, Stop, folders and saves say (`window.cpp`, `library.cpp`).
 
-pub const OFFLINE_TITLE: &str = "Source unavailable";
-pub const OFFLINE: &str = "Reconnect the drive containing the source package, or update the source in Properties and rebuild.";
 pub const NO_SETTINGS: &str = "Cannot save game settings";
 pub const NOT_LAUNCHED: &str = "Could not launch";
 pub const LAUNCHED: &str = "Game launched";

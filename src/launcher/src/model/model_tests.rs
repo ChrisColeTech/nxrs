@@ -46,10 +46,7 @@ fn search_and_filters_combine() {
         source: "P:/Bananza.nup".into(),
         ..Game::default()
     };
-    let f = Facts {
-        in_place: true,
-        ..Facts::default()
-    };
+    let f = Facts::default();
     let mut filter = LibraryFilter {
         text: "BANAN".into(),
         state: 2,
@@ -76,7 +73,6 @@ fn search_and_filters_combine() {
 fn per_card_action_targets_correct_operation() {
     let f = Facts {
         source_available: true,
-        in_place: true,
         ..Facts::default()
     };
     let s = card_state(&f, false, false, false, true);
@@ -87,15 +83,14 @@ fn per_card_action_targets_correct_operation() {
     assert!(s.action == "Stop" && s.action_enabled);
     let s = card_state(&f, false, true, true, true);
     assert!(s.action == "Cancel build" && s.action_enabled);
-    // one "Source offline" rule for the card and the list: any in-place package
-    let offline = Facts {
+    // a built game plays whether or not its package is there
+    let built = Facts {
         has_build: true,
-        in_place: true,
         ..Facts::default()
     };
-    let s = card_state(&offline, false, false, false, true);
-    assert!(s.status == "Source offline" && !s.action_enabled && s.needs_attention);
-    assert_eq!(status_for(&offline, false, false, false), "Source offline");
+    let s = card_state(&built, false, false, false, true);
+    assert!(s.status == "Ready to play" && s.action_enabled && !s.needs_attention);
+    assert_eq!(status_for(&built, false, false, false), "Ready to play");
     let pending = Facts {
         update_pending: true,
         source_available: true,
