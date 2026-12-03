@@ -82,8 +82,9 @@ pub fn show(ui: &mut Ui, app: &mut App, win: &mut ListWindow) -> Reply {
         ""
     };
     let lines = [empty, pending.as_str()];
-    // only Build now waits for the game's own build or run to end
-    let can_build = !pending.is_empty() && !app.busy(&win.game_id);
+    // Build now: the version chosen isn't built yet (never built, or built with another update);
+    // only it waits for the game's own build or run to end
+    let can_build = !app.facts_of(&win.game_id).has_build && !app.busy(&win.game_id);
     let buttons = Buttons {
         add: w::ADD,
         add_tip: w::ADD_TIP,
