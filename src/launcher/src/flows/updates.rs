@@ -53,9 +53,10 @@ impl App {
         let status = self
             .probe_busy()
             .then(|| (w::BUSY_RUNNING.to_string(), false));
+        // the list can change while the game builds or runs: only Build now waits (the running build
+        // recorded the version it builds when it started)
         self.surfaces.push(Surface::Updates(ListWindow {
             game_id: id.clone(),
-            locked: self.busy(&id),
             status,
             ..ListWindow::default()
         }));
@@ -72,7 +73,7 @@ impl App {
             );
             return false;
         };
-        if self.busy(&id) || self.probe_busy() {
+        if self.probe_busy() {
             self.update_report(crate::constants::words_dlc::BUSY_TITLE, w::BUSY, true);
             return false;
         }
@@ -123,7 +124,7 @@ impl App {
     }
 
     pub fn remove_update_packages(&mut self, id: &str, packages: &[String]) {
-        if self.busy(id) || self.probe_busy() {
+        if self.probe_busy() {
             return self.update_report(crate::constants::words_dlc::BUSY_TITLE, w::BUSY, true);
         }
         let Some(g) = self.lib.find_mut(id) else {
@@ -168,9 +169,6 @@ impl App {
     }
 
     pub fn set_update_choice(&mut self, id: &str, choice: &str) {
-        if self.busy(id) {
-            return self.update_report(crate::constants::words_dlc::BUSY_TITLE, w::BUSY_RUN, true);
-        }
         let Some(g) = self.lib.find_mut(id) else {
             return;
         };

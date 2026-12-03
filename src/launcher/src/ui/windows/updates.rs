@@ -13,14 +13,8 @@ use crate::ui::theme;
 use crate::ui::widgets::select;
 use egui::Ui;
 
-pub fn hint(empty: bool, locked: bool) -> &'static str {
-    if locked {
-        w::HINT_LOCKED
-    } else if empty {
-        w::HINT_EMPTY
-    } else {
-        w::HINT_SOME
-    }
+pub fn hint(empty: bool) -> &'static str {
+    if empty { w::HINT_EMPTY } else { w::HINT_SOME }
 }
 
 fn version_row(ui: &mut Ui, app: &mut App, win: &ListWindow, editable: bool) {
@@ -57,8 +51,8 @@ pub fn show(ui: &mut Ui, app: &mut App, win: &mut ListWindow) -> Reply {
         };
     };
     let busy = app.probe_busy();
-    let editable = !win.locked && !busy;
-    let tip = hint(game.updates.is_empty(), false);
+    let editable = !busy;
+    let tip = hint(game.updates.is_empty());
     crate::ui::widgets::page::group(ui, crate::ui::widgets::rail::Icon::Updates, "Updates", tip);
     version_row(ui, app, win, editable);
     ui.add_space(4.0);
@@ -82,18 +76,19 @@ pub fn show(ui: &mut Ui, app: &mut App, win: &mut ListWindow) -> Reply {
     };
     let pending = app.update_pending_text(&game);
     // the state stays in view; how the list works is in the heading's info mark
-    let locked = if win.locked { w::HINT_LOCKED } else { "" };
     let empty = if game.updates.is_empty() {
         w::LIST_EMPTY
     } else {
         ""
     };
-    let lines = [locked, empty, pending.as_str()];
+    let lines = [empty, pending.as_str()];
+    // only Build now waits for the game's own build or run to end
+    let can_build = !pending.is_empty() && !app.busy(&win.game_id);
     let buttons = Buttons {
         add: w::ADD,
         add_tip: w::ADD_TIP,
         remove_tip: w::REMOVE_TIP,
-        build: Some((w::BUILD_NOW, w::BUILD_NOW_TIP, !pending.is_empty())),
+        build: Some((w::BUILD_NOW, w::BUILD_NOW_TIP, can_build)),
         lines: &lines,
     };
     let pressed = list_window::show(

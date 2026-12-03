@@ -3,8 +3,7 @@
 pub const CANNOT_INSTALL: &str = "Cannot install the update";
 pub const CANNOT_REMOVE: &str = "Cannot remove the update";
 pub const CANNOT_CHOOSE: &str = "Cannot choose the update";
-pub const BUSY: &str = "Wait for this game's build, run or update check to finish first.";
-pub const BUSY_RUN: &str = "Wait for this game's build or run to finish first.";
+pub const BUSY: &str = "Wait for the update check to finish first.";
 pub const ALREADY_TITLE: &str = "Update already installed";
 pub const ALREADY: &str = "Those packages are already on this game's update list.";
 pub const NEEDS_KEYS: &str = "Installing an update needs prod.keys. Use Keys > Install keys first.";
@@ -46,7 +45,6 @@ pub const BUILD_NOW_TIP: &str = "Build the game again with the version chosen ab
 pub const LIST_NAME: &str = "Installed updates";
 pub const PICKER: &str = "Add update";
 pub const FILTER: (&str, &[&str]) = ("Game updates", &["nsp", "xci", "nca"]);
-pub const HINT_LOCKED: &str = "Updates cannot be changed while the game is running or building.";
 /// The list's state under it when nothing is installed (how to add is in the heading's info mark).
 pub const LIST_EMPTY: &str = "No update is installed for this game.";
 pub const HINT_EMPTY: &str = "No update is installed for this game. Click Add update… or drop files here: NSP, XCI or NCA, several at once. The game itself has to be an NSP package; a package that holds another game's update is refused.";

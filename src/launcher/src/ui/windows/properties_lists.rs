@@ -72,7 +72,8 @@ pub fn dlc(ui: &mut Ui, app: &App, draft: &mut PropertiesDraft) {
 
 pub fn updates(ui: &mut Ui, app: &App, draft: &mut PropertiesDraft) {
     let p = theme::of(ui.ctx());
-    let locked = draft.locked || app.probe_busy();
+    // the list can change while the game builds or runs (the build recorded its version)
+    let locked = app.probe_busy();
     let mut state = draft.game.clone();
     state.updates = draft.updates.clone();
     let rows = app.update_rows(&state);
@@ -110,8 +111,6 @@ pub fn updates(ui: &mut Ui, app: &App, draft: &mut PropertiesDraft) {
     state.updates = draft.updates.clone();
     let note = if state.updates.is_empty() {
         u::PANEL_EMPTY.to_string()
-    } else if locked {
-        u::HINT_LOCKED.to_string()
     } else {
         app.update_pending_text(&state)
     };
