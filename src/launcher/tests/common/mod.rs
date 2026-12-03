@@ -22,6 +22,23 @@ pub fn tmp() -> (tempfile::TempDir, String) {
     let p = from_native(&t.path().to_string_lossy());
     (t, p)
 }
+/// The fake engine placed in `dir` as `name` (its answers follow the name and its folder). On Unix
+/// a hard link, never a copy: a copy is open for writing while it is written, a sibling test's
+/// child forked in that moment keeps the descriptor until it execs, and running the copy then
+/// fails with ETXTBSY ("Text file busy", Linux CI 2026-12-03). A link is never opened for writing.
+/// One placed there before is replaced.
+pub fn fake_as(dir: &str, name: &str) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    let exe = format!("{dir}/{name}{}", std::env::consts::EXE_SUFFIX);
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&exe);
+        std::fs::hard_link(FAKE, &exe).unwrap();
+    }
+    #[cfg(not(unix))]
+    std::fs::copy(FAKE, &exe).unwrap();
+    exe
+}
 pub fn write(path: &str, bytes: &[u8]) {
     std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
