@@ -1,5 +1,5 @@
 //! The translator, `dmsh_xlate` (nxnative's tool on Ryujinx's shader translator, built as a native executable), run
-//! as several processes at once over batches of jobs; and `spirv-val` over what it writes.
+//! as several processes at once over batches of jobs.
 //!
 //! `dmsh_xlate <jobs.json> <out dir>` writes `<key>.spv` and `<key>.res.json` per job and prints
 //! `[RED] <key>: <reason>` for each it refuses. A batch whose process dies or hangs is split and run again, so one
@@ -41,29 +41,21 @@ fn command(exe: &Path) -> Command {
     c
 }
 
-/// The tools' file names: `dmsh_xlate.exe` / `spirv-val.exe` on Windows, without the extension elsewhere.
+/// The tool's file name: `dmsh_xlate.exe` on Windows, without the extension elsewhere.
 const XLATE: &str = if cfg!(windows) {
     "dmsh_xlate.exe"
 } else {
     "dmsh_xlate"
 };
-const SPIRV_VAL: &str = if cfg!(windows) {
-    "spirv-val.exe"
-} else {
-    "spirv-val"
-};
 
-/// Where the tools are: `dmsh_xlate.exe` (built from nxnative's source into build/tools/dmsh_xlate) and the Vulkan
-/// SDK's `spirv-val.exe`.
+/// Where the tool is: `dmsh_xlate.exe` (built from nxnative's source into build/tools/dmsh_xlate).
 #[derive(Clone, Debug)]
 pub struct Tools {
     pub xlate: PathBuf,
-    pub spirv_val: PathBuf,
 }
 
 impl Tools {
-    /// `NXSHADERS_XLATE` / `NXSHADERS_SPIRV_VAL`, else beside this executable (`tools/`), else the repository's
-    /// build/tools and the Vulkan SDK (`VULKAN_SDK`, else C:\VulkanSDK\1.3.268.0).
+    /// `NXSHADERS_XLATE`, else beside this executable (`tools/`), else the repository's build/tools.
     pub fn find() -> Result<Tools, String> {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -100,37 +92,8 @@ impl Tools {
             .into_iter()
             .find(|p| p.is_file())
             .ok_or(if cfg!(windows) { "dmsh_xlate.exe not found (set NXSHADERS_XLATE, or build it: src/shaders/tools/build_dmsh_xlate.ps1)" } else { "dmsh_xlate not found (set NXSHADERS_XLATE, or build it: src/shaders/tools/build_dmsh_xlate.sh)" })?;
-        let mut sv: Vec<PathBuf> = vec![];
-        if let Ok(p) = std::env::var("NXSHADERS_SPIRV_VAL") {
-            sv.push(p.into());
-        }
-        // a release's nxrs-engine/tools/ (scripts/package_engine.py, the launcher's package-release.py)
-        if let Some(d) = &exe_dir {
-            sv.push(d.join("tools").join(SPIRV_VAL));
-        }
-        if let Ok(p) = std::env::var("VULKAN_SDK") {
-            sv.push(Path::new(&p).join("Bin").join(SPIRV_VAL));
-            sv.push(Path::new(&p).join("bin").join(SPIRV_VAL));
-        }
-        if cfg!(windows) {
-            sv.push(PathBuf::from(r"C:\VulkanSDK\1.3.268.0\Bin\spirv-val.exe"));
-        } else {
-            // the distribution's SPIRV-Tools (spirv-tools on Debian / Ubuntu / Fedora / Arch)
-            if let Some(p) = std::env::var_os("PATH").and_then(|p| {
-                std::env::split_paths(&p)
-                    .map(|d| d.join(SPIRV_VAL))
-                    .find(|p| p.is_file())
-            }) {
-                sv.push(p);
-            }
-        }
-        let spirv_val = sv
-            .into_iter()
-            .find(|p| p.is_file())
-            .ok_or(if cfg!(windows) { "spirv-val.exe not found (set NXSHADERS_SPIRV_VAL or VULKAN_SDK)" } else { "spirv-val not found (install spirv-tools, or set NXSHADERS_SPIRV_VAL or VULKAN_SDK)" })?;
         Ok(Tools {
             xlate: dunce(xlate),
-            spirv_val,
         })
     }
 
@@ -304,52 +267,4 @@ fn run_batch(tools: &Tools, b: &[Work], out: &Path, n: usize, timeout: Duration)
             ))
         }
     }
-}
-
-/// `spirv-val --target-env vulkan1.3` over each file, `jobs` at a time → path → the validator's first message (None
-/// when valid).
-pub fn validate(
-    tools: &Tools,
-    files: &[PathBuf],
-    jobs: usize,
-    progress: &(dyn Fn(usize, usize) + Sync),
-) -> HashMap<PathBuf, Option<String>> {
-    let next = AtomicUsize::new(0);
-    let res: Mutex<HashMap<PathBuf, Option<String>>> = Mutex::new(HashMap::new());
-    let done = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..jobs.max(1) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(f) = files.get(i) else { break };
-                let r = command(&tools.spirv_val)
-                    .args(["--target-env", "vulkan1.3"])
-                    .arg(f)
-                    .output();
-                let v = match r {
-                    Ok(o) if o.status.success() => None,
-                    Ok(o) => {
-                        let msg = String::from_utf8_lossy(&o.stderr).to_string()
-                            + &String::from_utf8_lossy(&o.stdout);
-                        Some(
-                            msg.lines()
-                                .find(|l| l.contains("error"))
-                                .unwrap_or(msg.lines().next().unwrap_or("invalid"))
-                                .trim()
-                                .chars()
-                                .take(300)
-                                .collect(),
-                        )
-                    }
-                    Err(e) => Some(format!("spirv-val did not run: {e}")),
-                };
-                res.lock().unwrap().insert(f.clone(), v);
-                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                if d % 500 == 0 || d == files.len() {
-                    progress(d, files.len());
-                }
-            });
-        }
-    });
-    res.into_inner().unwrap()
 }

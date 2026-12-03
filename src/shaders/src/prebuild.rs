@@ -66,8 +66,6 @@ pub struct Report {
     pub in_library: usize,
     /// Jobs that took answers from the profile's translation facts (`facts`).
     pub with_facts: usize,
-    pub valid: usize,
-    pub invalid: usize,
     pub scan_problems: usize,
     pub conflicts: usize,
     pub pairs: usize,
@@ -75,7 +73,6 @@ pub struct Report {
     pub bytes_read: u64,
     pub scan_seconds: f64,
     pub translate_seconds: f64,
-    pub validate_seconds: f64,
     pub total_seconds: f64,
     pub chain: String,
 }
@@ -101,31 +98,52 @@ fn write_atomic(p: &Path, data: &[u8]) -> std::io::Result<()> {
 fn job_identity(chain: &str, json: &Map<String, Value>, code: &[u8], mesh_version: &str) -> String {
     let mut json = json.clone();
     json.remove("code");
-    sha_hex(&[chain.as_bytes(), crate::fixes::VERSION.as_bytes(), mesh_version.as_bytes(),
-        REFLECTION.as_bytes(), serde_json::to_string(&json).unwrap().as_bytes(), code])
+    sha_hex(&[
+        chain.as_bytes(),
+        crate::fixes::VERSION.as_bytes(),
+        mesh_version.as_bytes(),
+        REFLECTION.as_bytes(),
+        serde_json::to_string(&json).unwrap().as_bytes(),
+        code,
+    ])
 }
 
 /// The actual prebuild hit decision, before the Rust mesh wrapper is invoked.
 fn cached_status(previous: &Value, job_sha: &str, spv_len: usize) -> Option<String> {
     if previous.get("job_sha").and_then(Value::as_str) != Some(job_sha)
-        || previous.get("layout").and_then(Value::as_str) != Some(LAYOUT) { return None; }
-    let status = previous.get("status").and_then(Value::as_str).unwrap_or("?");
-    (status != "ok" || spv_len > 0).then(|| status.to_string())
+        || previous.get("layout").and_then(Value::as_str) != Some(LAYOUT)
+    {
+        return None;
+    }
+    let status = previous
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    reusable(status, spv_len).then(|| status.to_string())
 }
 
-fn mesh_stage_output(bytes: &[u8], info: &Value, set: u32) -> Result<(Vec<u8>, crate::mesh::Info), String> {
+/// A previous output this build takes as it is: not an `ok` that lost its `.spv`, and not `invalid` (the mark of the
+/// removed build-time spirv-val step, which the runtime refuses: translated again, it is published `ok`).
+fn reusable(status: &str, spv_len: usize) -> bool {
+    status != "invalid" && (status != "ok" || spv_len > 0)
+}
+
+fn mesh_stage_output(
+    bytes: &[u8],
+    info: &Value,
+    set: u32,
+) -> Result<(Vec<u8>, crate::mesh::Info), String> {
     crate::mesh::Info::from_json(info)
         .and_then(|i| crate::mesh::to_stage(bytes, &i, set).map(|s| (s, i)))
 }
 
-fn publish_outcome(outcome: &Result<(), String>, validation: Option<String>,
-    load: impl FnOnce() -> Vec<u8>) -> (&'static str, Option<String>, Vec<u8>) {
+fn publish_outcome(
+    outcome: &Result<(), String>,
+    load: impl FnOnce() -> Vec<u8>,
+) -> (&'static str, Option<String>, Vec<u8>) {
     match outcome {
         Err(e) => ("failed", Some(e.clone()), Vec::new()),
-        Ok(()) => match validation {
-            None => ("ok", None, load()),
-            Some(e) => ("invalid", Some(e), load()),
-        },
+        Ok(()) => ("ok", None, load()),
     }
 }
 
@@ -441,17 +459,17 @@ pub fn translate_one(ctl: &[u8], code: &[u8], out_dir: &Path) -> Result<String, 
         ..Default::default()
     };
     let r = build_from_scan(rep, &out_dir.join(&key), &opts, &|_| {}, Instant::now())?;
-    if r.valid == 1 {
+    if r.failed == 0 && r.translated + r.reused == 1 {
         Ok(key)
     } else {
         Err(format!(
-            "translated {}, failed {}, invalid {}",
-            r.translated, r.failed, r.invalid
+            "translated {}, reused {}, failed {}",
+            r.translated, r.reused, r.failed
         ))
     }
 }
 
-/// Shaders the last build's lists found valid and the new ones do not: (key, stage, status before, status now).
+/// Shaders the last build's lists found ok and the new ones do not: (key, stage, status before, status now).
 /// Manifests are `key stage translated_as arch status ...` rows (`#` lines and the header left out); a key the new
 /// build no longer lists is not a regression (the game changed). nxnative's `shader_regressions.py`.
 pub fn regressions(old: &str, new: &str) -> Vec<(String, String, String, String)> {
@@ -541,7 +559,15 @@ pub fn build_from_scan(
         }
         write_atomic(&out_dir.join("problems.txt"), probs.as_bytes())
             .map_err(|e| io(out_dir, e))?;
-        let mut m = format!("# {LAYOUT}\n# chain {}\n# found {} translated {} reused {} failed {} skipped {} valid {} invalid {}\n", report.chain, report.found, report.translated, report.reused, report.failed, report.skipped, report.valid, report.invalid);
+        let mut m = format!(
+            "# {LAYOUT}\n# chain {}\n# found {} translated {} reused {} failed {} skipped {}\n",
+            report.chain,
+            report.found,
+            report.translated,
+            report.reused,
+            report.failed,
+            report.skipped
+        );
         m += "key\tstage\ttranslated_as\tarch\tstatus\tspv_bytes\tsource\n";
         for r in manifest_rows {
             m += r;
@@ -550,7 +576,7 @@ pub fn build_from_scan(
         if !opts.scan_only {
             if let Ok(old) = std::fs::read_to_string(out_dir.join("manifest.tsv")) {
                 let reg = regressions(&old, &m);
-                let mut t = String::from("# key\tstage\tbefore\tnow (shaders valid in the previous build that are not now)\n");
+                let mut t = String::from("# key\tstage\tbefore\tnow (shaders ok in the previous build that are not now)\n");
                 for (k, st, a, b) in &reg {
                     say(&format!("[RED] shader regression: {k} ({st}) was {a} in the previous build, {b} now"));
                     t += &format!("{k}\t{st}\t{a}\t{b}\n");
@@ -743,10 +769,8 @@ pub fn build_from_scan(
                 .unwrap_or(0);
             if let Some(st) = cached_status(&p, &job_sha, spv_len) {
                 report.reused += 1;
-                match st.as_str() {
-                    "ok" => report.valid += 1,
-                    "invalid" => report.invalid += 1,
-                    _ => report.failed += 1,
+                if st != "ok" {
+                    report.failed += 1;
                 }
                 rows.insert(s.key.clone(), row(s, Some(&j), &st, spv_len));
                 continue;
@@ -781,7 +805,10 @@ pub fn build_from_scan(
         match prev.filter(|p| {
             p.get("job_sha").and_then(Value::as_str) == Some(&job_sha)
                 && p.get("layout").and_then(Value::as_str) == Some(LAYOUT)
-                && (spv_len > 0 || p.get("status").and_then(Value::as_str) != Some("ok"))
+                && reusable(
+                    p.get("status").and_then(Value::as_str).unwrap_or("?"),
+                    spv_len,
+                )
         }) {
             Some(p) => {
                 let st = p
@@ -790,10 +817,8 @@ pub fn build_from_scan(
                     .unwrap_or("?")
                     .to_string();
                 report.reused += 1;
-                match st.as_str() {
-                    "ok" => report.valid += 1,
-                    "invalid" => report.invalid += 1,
-                    _ => report.failed += 1,
+                if st != "ok" {
+                    report.failed += 1;
                 }
                 rows.insert(j.key.clone(), row(sh, Some(&j), &st, spv_len));
             }
@@ -907,22 +932,6 @@ pub fn build_from_scan(
         outcomes.insert(k, Err(format!("mesh stage: {e}")));
     }
 
-    // validate what was written
-    let t2 = Instant::now();
-    let spvs: Vec<PathBuf> = outcomes
-        .iter()
-        .filter(|(_, o)| o.is_ok())
-        .map(|(k, _)| xl_dir.join(format!("{k}.spv")))
-        .collect();
-    say(&format!(
-        "shaders: validating {} with spirv-val",
-        spvs.len()
-    ));
-    let val = xlate::validate(&tools, &spvs, opts.jobs * 2, &|d, t| {
-        say(&format!("shaders: validated {d} of {t}"))
-    });
-    report.validate_seconds = t2.elapsed().as_secs_f64();
-
     // publish: <key>.spv, then <key>.json (a reader takes a shader once its json is there)
     for (key, outcome) in &outcomes {
         let (j, job_sha) = &jobs[key];
@@ -932,13 +941,11 @@ pub fn build_from_scan(
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(json!({}));
-        let (status, why, spv) = publish_outcome(outcome,
-            val.get(&xl_dir.join(format!("{key}.spv"))).cloned().flatten(),
-            || std::fs::read(xl_dir.join(format!("{key}.spv"))).unwrap_or_default());
-        match status {
-            "ok" => report.valid += 1,
-            "invalid" => report.invalid += 1,
-            _ => report.failed += 1,
+        let (status, why, spv) = publish_outcome(outcome, || {
+            std::fs::read(xl_dir.join(format!("{key}.spv"))).unwrap_or_default()
+        });
+        if status != "ok" {
+            report.failed += 1;
         }
         let mut r = reflection(j, &chain, job_sha, &spv, &res, status, why.as_deref());
         if j.stage == Stage::Rt {
@@ -972,8 +979,13 @@ pub fn build_from_scan(
     write_atomic(&out_dir.join("LAYOUT"), format!("{LAYOUT}\n").as_bytes())
         .map_err(|e| io(out_dir, e))?;
     say(&format!(
-        "shaders: {} found, {} translated ({} reused), {} failed, {} skipped, {} valid, {} invalid; {:.0} s",
-        report.found, report.translated, report.reused, report.failed, report.skipped, report.valid, report.invalid, report.total_seconds
+        "shaders: {} found, {} translated ({} reused), {} failed, {} skipped; {:.0} s",
+        report.found,
+        report.translated,
+        report.reused,
+        report.failed,
+        report.skipped,
+        report.total_seconds
     ));
     Ok(report)
 }
@@ -985,12 +997,21 @@ mod regression_tests {
     fn task_compute_fixture() -> Vec<u8> {
         let mut words = vec![0x07230203u32, 0x00010000, 0, 10, 0];
         for (op, operands) in [
-            (17, vec![1]), (14, vec![0, 1]),
+            (17, vec![1]),
+            (14, vec![0, 1]),
             (15, vec![5, 1, u32::from_le_bytes(*b"main"), 0]),
-            (16, vec![1, 17, 32, 1, 1]), (19, vec![2]), (21, vec![3, 32, 0]),
-            (43, vec![3, 4, 4096]), (28, vec![5, 3, 4]), (32, vec![6, 4, 5]),
-            (59, vec![6, 7, 4]), (33, vec![8, 2]), (54, vec![2, 1, 0, 8]),
-            (248, vec![9]), (253, vec![]), (56, vec![]),
+            (16, vec![1, 17, 32, 1, 1]),
+            (19, vec![2]),
+            (21, vec![3, 32, 0]),
+            (43, vec![3, 4, 4096]),
+            (28, vec![5, 3, 4]),
+            (32, vec![6, 4, 5]),
+            (59, vec![6, 7, 4]),
+            (33, vec![8, 2]),
+            (54, vec![2, 1, 0, 8]),
+            (248, vec![9]),
+            (253, vec![]),
+            (56, vec![]),
         ] {
             words.push(((operands.len() as u32 + 1) << 16) | op);
             words.extend(operands);
@@ -1015,25 +1036,44 @@ mod regression_tests {
             if payload == 4096 {
                 let (output, _) = stage.unwrap();
                 assert!(!output.is_empty());
-                let (status, why, published) = publish_outcome(&Ok(()), None, || output);
-                assert_eq!(status, "ok"); assert!(why.is_none()); assert!(!published.is_empty());
+                let (status, why, published) = publish_outcome(&Ok(()), || output);
+                assert_eq!(status, "ok");
+                assert!(why.is_none());
+                assert!(!published.is_empty());
             } else {
-                let error = stage.err().expect("oversized live prefix must fail on a cache miss");
+                let error = stage
+                    .err()
+                    .expect("oversized live prefix must fail on a cache miss");
                 assert!(error.contains("4097"));
                 let outcome = Err(format!("mesh stage: {error}"));
-                let (status, why, published) = publish_outcome(&outcome, None,
-                    || panic!("failed admission must not load/re-publish old successful SPIR-V"));
-                assert_eq!(status, "failed"); assert!(why.unwrap().contains("4097"));
+                let (status, why, published) = publish_outcome(&outcome, || {
+                    panic!("failed admission must not load/re-publish old successful SPIR-V")
+                });
+                assert_eq!(status, "failed");
+                assert!(why.unwrap().contains("4097"));
                 assert!(published.is_empty()); // production publication removes this stale .spv
             }
         }
     }
 
+    /// A translated shader is published `ok` (no build-time validation); an `invalid` an older build left (its
+    /// spirv-val step, removed) is translated again rather than reused, so it is published `ok` too.
     #[test]
-    fn a_shader_valid_before_and_failed_now_is_a_regression() {
+    fn a_translation_is_published_ok_and_an_old_invalid_is_not_reused() {
+        let (status, why, spv) = publish_outcome(&Ok(()), || vec![3, 2, 0x23, 7]);
+        assert_eq!((status, why, spv.len()), ("ok", None, 4));
+        let old =
+            json!({"job_sha": "s", "layout": LAYOUT, "status": "invalid", "why": "spirv-val"});
+        assert!(cached_status(&old, "s", 128).is_none());
+        let failed = json!({"job_sha": "s", "layout": LAYOUT, "status": "failed"});
+        assert_eq!(cached_status(&failed, "s", 0).as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn a_shader_ok_before_and_failed_now_is_a_regression() {
         let h = "# nxshaders 1\nkey\tstage\ttranslated_as\tarch\tstatus\tspv_bytes\tsource\n";
         let old = format!("{h}aa\tps\tps\tmaxwell\tok\t10\tx\nbb\tvs\tvs\tmaxwell\tok\t10\tx\ncc\tcs\tcs\tmaxwell\tfailed\t0\tx\ndd\tps\tps\tmaxwell\tok\t1\tx\n");
-        let new = format!("{h}aa\tps\tps\tmaxwell\tok\t10\tx\nbb\tvs\tvs\tmaxwell\tinvalid\t10\tx\ncc\tcs\tcs\tmaxwell\tfailed\t0\tx\nee\tps\tps\tmaxwell\tfailed\t0\tx\n");
+        let new = format!("{h}aa\tps\tps\tmaxwell\tok\t10\tx\nbb\tvs\tvs\tmaxwell\tfailed\t0\tx\ncc\tcs\tcs\tmaxwell\tfailed\t0\tx\nee\tps\tps\tmaxwell\tfailed\t0\tx\n");
         let r = super::regressions(&old, &new);
         assert_eq!(
             r,
@@ -1041,7 +1081,7 @@ mod regression_tests {
                 "bb".to_string(),
                 "vs".to_string(),
                 "ok".to_string(),
-                "invalid".to_string()
+                "failed".to_string()
             )]
         );
     }

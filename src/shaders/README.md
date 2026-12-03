@@ -16,7 +16,8 @@ Credits and licenses: the repository's [README](../../README.md#credits-and-lice
 4. **Fix** what Vulkan needs and the translator leaves out (`fixes.rs`: storage image read / write without format
    capabilities; a size query's missing depth / layer component read as 1 on a texture typed 2D for want of a
    per-game type answer; a fetch / read with a computed `Offset`, which Vulkan allows on gathers only, gets the offset
-   added to its coordinate, a constant one becomes `ConstOffset`), then **validate** each module with the Vulkan SDK's `spirv-val --target-env vulkan1.3`.
+   added to its coordinate, a constant one becomes `ConstOffset`). Each translated module is published `ok`; the build
+   no longer runs `spirv-val` over them (owner, 2026-12-03; the verification table below is from when it did).
    NVN2 task and mesh shaders become Vulkan task / mesh modules around the translated kernel (`mesh.rs`,
    `VK_EXT_mesh_shader`); every ray-tracing module of the game is linked into one library (`rt.rs`), translated as one
    compute kernel that traces with ray queries.
@@ -50,7 +51,7 @@ Credits and licenses: the repository's [README](../../README.md#credits-and-lice
 | `formats/zbic.rs`, `formats/nso.rs` | ZBIC (Switch 2 NSO segments; the decoder is `translator::loader::zbic`, shared with the build); NSO images |
 | `scan.rs` | the whole game in parallel work items (files, Trinity pack groups, CPK entry ranges, Unreal pak file groups, IoStore chunks, RE Engine PAK entries, RDB files, LINKDATA / dvdbnd / data.arc entries, code modules) |
 | `job.rs` | translator jobs: VertexA/B merge, c1, NVN2 compute c0 layout and stage banks, task / mesh stage memory, facts |
-| `xlate.rs`, `fixes.rs`, `reflect.rs`, `prebuild.rs` | the translator and spirv-val driven in parallel, SPIR-V edits, binding reflection, the build step; `prebuild::translate_one` is the live translator the graphics layer calls for a shader the build did not find |
+| `xlate.rs`, `fixes.rs`, `reflect.rs`, `prebuild.rs` | the translator driven in parallel, SPIR-V edits, binding reflection, the build step; `prebuild::translate_one` is the live translator the graphics layer calls for a shader the build did not find |
 | `bin/nxshaders.rs` | the CLI: `prebuild`, `prebuild-data`, `stage`, `export`, `coverage` |
 | `tools/` | `build_dmsh_xlate.ps1` + `dmsh_xlate.patch` (the Vulkan target, a descriptor set per stage); `crosscheck_sm86.py` |
 

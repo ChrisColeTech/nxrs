@@ -395,7 +395,7 @@ NXRT_PROBE_EVERY	switch	registers' frame chain; then the instruction runs on. `N
 NXRT_PROBE_LIMIT	switch	true count), `NXRT_PROBE_LIMIT=N` at most N printed per probe (20 by default; 0 no limit).	src/runtime/src/rt.rs
 NXRT_TRACE	diagnostic	`NXRT_TRACE=svc,host,sjlj,thread,load` (or `all`).	src/runtime/src/rt.rs
 NXSHADERS_NRO_DIR	path	own): NXSHADERS_NRO_DIR, scanned like main	src/shaders/src/scan.rs
-NXSHADERS_SPIRV_VAL	switch	its paired pixel shaders made per-primitive and checked with spirv-val (`NXSHADERS_SPIRV_VAL`).	src/shaders/src/link.rs, src/shaders/src/mesh.rs, src/shaders/src/xlate.rs
+NXSHADERS_SPIRV_VAL	test	its paired pixel shaders made per-primitive and checked with spirv-val (`NXSHADERS_SPIRV_VAL`).	src/shaders/src/link.rs, src/shaders/src/mesh.rs
 NXSHADERS_TEST_BUILD	test	On a real build (`NXSHADERS_TEST_BUILD=<shader folder>`, opt-in): every mesh shader with per-primitive outputs,	src/shaders/src/mesh.rs
 NXSHADERS_TEST_CULL_SPV	test		src/shaders/src/link.rs
-NXSHADERS_XLATE	switch	`NXSHADERS_XLATE` / `NXSHADERS_SPIRV_VAL`, else beside this executable (`tools/`), else the repository's	src/shaders/src/xlate.rs
+NXSHADERS_XLATE	switch	`NXSHADERS_XLATE`, else beside this executable (`tools/`), else the repository's build/tools.	src/shaders/src/xlate.rs

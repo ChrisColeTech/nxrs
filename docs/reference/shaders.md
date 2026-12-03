@@ -12,7 +12,7 @@ The translator is `dmsh_xlate`: nxnative's tool over Ryujinx's shader translator
 | `src/shaders/src/formats/` | container readers, by content, never by name |
 | `src/shaders/src/scan.rs` | a whole game: ExeFS modules + RomFS (update applied) + DLC, in parallel, one copy per key |
 | `src/shaders/src/job.rs` | a shader to a translator job (Maxwell or Ampere code, c1, facts) |
-| `src/shaders/src/xlate.rs` | `dmsh_xlate` processes over batches, then `spirv-val` |
+| `src/shaders/src/xlate.rs` | `dmsh_xlate` processes over batches |
 | `src/shaders/src/fixes.rs`, `link.rs`, `mesh.rs`, `rt.rs` | SPIR-V edits; NVN2 task / mesh and ray-tracing stages |
 | `src/shaders/src/facts.rs`, `census.rs`, `reflect.rs` | per-game answers; LOD-clamp census; binding reflection |
 | `src/shaders/src/prebuild.rs` | the whole build step and its manifest |
@@ -62,17 +62,18 @@ PORT_PLAN S-lane: 184k shaders over 7 games, 0 failed.
    and rerun, so one crashing shader costs only itself. Refusals print `[RED] <key>: <reason>`.
 5. Edit (`fixes.rs`): storage-image without-format capabilities, size-query components for textures assumed 2D, and
    variable texel-fetch offsets folded into coordinates.
-6. Validate with `spirv-val` for Vulkan 1.3; write the manifest.
+6. Publish each translated shader as `ok` and write the manifest. There is no build-time `spirv-val` step (owner,
+   2026-12-03: a refused shader was still saved, nobody could act on it, and it cost build time); a cached `invalid`
+   from an older build is translated again.
 
-Tools are found at `NXSHADERS_XLATE` / `NXSHADERS_SPIRV_VAL`, else beside the binary (`tools\`), else the repository's
-build folder. A rebuild reuses every output whose inputs and tools are unchanged. The build never fails on shaders:
+The translator is found at `NXSHADERS_XLATE`, else beside the binary (`tools\`), else the repository's build folder. A rebuild reuses every output whose inputs and tools are unchanged. The build never fails on shaders:
 a failure is a warning and the live translator covers the game ([packing.md](packing.md#the-build)).
 
 Output (`<data>\shaders\`, layout `nxshaders 1`):
 
 | File | What |
 |---|---|
-| `manifest.tsv` | per key: stage, translated as, arch, status (`ok`, `invalid`, `failed`, `library`), size, source |
+| `manifest.tsv` | per key: stage, translated as, arch, status (`ok`, `failed`, `skipped`, `library`), size, source |
 | `spv/<key>.spv` | SPIR-V 1.3, entry `main` |
 | `spv/<key>.json` | reflection: bindings, execution model, transform feedback, the fixes applied, `status`; written after the `.spv` |
 
@@ -127,7 +128,7 @@ Applied by graphics when a module meets the device and its partner stage; files 
 ## Shaders compiled at run time
 
 - **Live translator** (`vk::live`): a shader whose key is not in `<data>\shaders` is translated on a thread of its own
-  into `<data>\shaders\live\<key>\` with the same translator, fixes and validation (`NXGFX_LIVE=0` off,
+  into `<data>\shaders\live\<key>\` with the same translator and fixes (`NXGFX_LIVE=0` off,
   `NXGFX_LIVE_JOBS` 4). A draw whose shaders are pending waits once per set of programs, at most
   `NXGFX_SHADER_WAIT_MS` (3000; 0 skips at once), capped per frame by `NXGFX_SHADER_WAIT_FRAME_MS` (1500).
 - **Games with their own GLSL compiler**: the compile is the game's; `NXOS_GLSLC_CAPTURE=<dir>` saves each output as
