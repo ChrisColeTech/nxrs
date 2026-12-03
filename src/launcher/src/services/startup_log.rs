@@ -8,8 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// A launcher started by cargo (`cargo test`, `cargo run`, and the launchers those tests start, which
+/// inherit cargo's environment) writes its own file, so a test run never replaces the log of the
+/// user's launcher (the record of how its last start or crash went).
 fn path() -> std::path::PathBuf {
-    std::env::temp_dir().join("nxrs-startup.log")
+    let name = if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+        "nxrs-startup-cargo.log"
+    } else {
+        "nxrs-startup.log"
+    };
+    std::env::temp_dir().join(name)
 }
 
 /// One step: appended with the time; the first of a run truncates the file.
