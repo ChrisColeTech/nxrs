@@ -9,6 +9,7 @@ use crate::model::facts::Facts;
 use crate::model::library::Library;
 use crate::services::jobs::Notify;
 use crate::services::library_file::Store;
+use crate::services::pickers::{self, Pick};
 use crate::services::toolchain::Toolchain;
 use crate::services::web_serve::WebServer;
 use std::collections::{BTreeMap, HashMap};
@@ -61,6 +62,8 @@ pub struct App {
     pub artwork_epoch: u64,
     /// serves web builds to the browser; started at the first Play in browser
     pub(super) web_server: Option<WebServer>,
+    /// the system's file picker Install keys opens (a test answers it instead)
+    pub pick_file: fn(&Pick) -> Option<String>,
 }
 
 impl App {
@@ -102,6 +105,7 @@ impl App {
             scroll_to_selected: true,
             artwork_epoch: 0,
             web_server: None,
+            pick_file: pickers::file,
         }
     }
 }

@@ -152,6 +152,9 @@ fn meta_nca(
 fn control_nca(title_id: u64, display: &str, key: [u8; 16]) -> Vec<u8> {
     let mut nacp = vec![0u8; 0x4000];
     nacp[0x3060..0x3060 + display.len()].copy_from_slice(display.as_bytes());
+    // the AmericanEnglish name entry left empty: the title is the first non-empty one (BritishEnglish here)
+    let name = format!("Synthetic Game {display}");
+    nacp[0x300..0x300 + name.len()].copy_from_slice(name.as_bytes());
     let icon = [b"\xff\xd8icon".as_slice(), display.as_bytes()].concat();
     let image = romfs_image(&[("control.nacp", &nacp), ("icon_AmericanEnglish.dat", &icon)]);
     let mut sec = vec![0u8; 0x200];
@@ -527,6 +530,47 @@ fn combined_package_applies_its_update_per_read() {
     let names: Vec<String> = b.romfs.walk().into_iter().map(|x| x.0).collect();
     assert_eq!(names, ["file.bin", "gone.bin", "keep.bin"]);
     assert_eq!(b.romfs.read_file("file.bin").unwrap(), b"test");
+}
+
+/// The card at add (`nxrs-build icon`): the control files alone, chosen as a build chooses them (the applied
+/// update's, the base's with --no-update), from an NSP and an XCI; the icon and title a build would stage.
+#[test]
+fn control_files_alone_as_a_build_reads_them() {
+    let (_t, keys) = setup("control");
+    let fx = Fixture::new();
+    let pkg = _t.0.join("game.nsp");
+    write_pfs(&pkg, &[fx.base(false), fx.update(GAME)]);
+    let all: Vec<(String, Vec<u8>)> = [fx.base(false), fx.update(GAME)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let refs: Vec<(&str, &[u8])> = all
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    let xci = _t.0.join("game.xci");
+    std::fs::write(&xci, build_xci(&refs, true)).unwrap();
+    for source in [&pkg, &xci] {
+        let c = super::open_control(source, &opts(&keys, UpdateChoice::Embedded)).unwrap();
+        let built = open_game(source, &opts(&keys, UpdateChoice::Embedded)).unwrap();
+        assert_eq!(super::control_icon(&c), super::control_icon(&built.control));
+        assert_eq!(super::control_icon(&c).unwrap(), b"\xff\xd8icon1.2.3");
+        let title = super::nacp_title(&c["control.nacp"]);
+        assert_eq!(title.as_deref(), Some("Synthetic Game 1.2.3"));
+        let base = super::open_control(source, &opts(&keys, UpdateChoice::None)).unwrap();
+        assert_eq!(super::control_icon(&base).unwrap(), b"\xff\xd8icon1.0.0");
+    }
+    // the first icon_* when there is no AmericanEnglish one; none without icons; a NACP without names has no title
+    let mut c = std::collections::BTreeMap::new();
+    c.insert("icon_Japanese.dat".to_string(), b"jp".to_vec());
+    c.insert("icon_French.dat".to_string(), b"fr".to_vec());
+    assert_eq!(super::control_icon(&c).unwrap(), b"fr");
+    c.retain(|n, _| !n.starts_with("icon_"));
+    assert!(super::control_icon(&c).is_none());
+    assert_eq!(super::nacp_title(&[0u8; 0x4000]), None);
+    // without keys the package cannot be read: the reason, as a build gives it
+    let missing = _t.0.join("no.keys");
+    assert!(super::open_control(&pkg, &opts(&missing, UpdateChoice::Embedded)).is_err());
 }
 
 /// A card image (XCI) as the game's own package, with and without the key area, holding the game and its update.

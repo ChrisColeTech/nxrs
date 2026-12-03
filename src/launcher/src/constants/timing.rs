@@ -9,7 +9,7 @@ pub const PSXRS_CHECK_MS: u64 = 10_000;
 pub const PSXRS_CONTRACT_MS: u64 = 3_000;
 /// `psxrs-build info --icon` (a psxrs source's card at import) may take this long.
 pub const PSXRS_INFO_MS: u64 = 20_000;
-/// `nxrs-build smdh` (a 3DS source's card at import) may take this long.
+/// `nxrs-build smdh` / `icon` (a 3DS dump's or Switch package's card at import) may take this long.
 pub const SMDH_MS: u64 = 20_000;
 /// `nxrs-build doctor` may take this long.
 pub const DOCTOR_MS: u64 = 60_000;

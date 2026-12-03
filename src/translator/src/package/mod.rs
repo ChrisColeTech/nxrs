@@ -6,6 +6,7 @@
 //! | Call | What |
 //! |---|---|
 //! | [`open_game`] | a dumped folder, an `.nsp` (plain, encrypted, combined 1G+1U(+1D)), an `.xci` or a `.nup`, with an [`UpdateChoice`]: ExeFS, RomFS, version, control data, add-on hint |
+//! | [`open_control`], [`control_icon`], [`nacp_title`] | a source's control files alone (the launcher's card at add: `nxrs-build icon`), the icon a build stages, the title |
 //! | [`Game::write_data`] | stage a build's data folder: `exefs/`, the RomFS extracted into `romfs/` (or its image `romfs.bin`) with its record `romfs.source`, `control.nacp` and icon |
 //! | [`extract`] | a [`RomFs`] written out as a folder or an image |
 //! | [`open_data_dir`] | what the runtime calls at start: the game's [`RomFs`] from its data folder |
@@ -326,6 +327,45 @@ pub fn open_game(input: &Path, opts: &OpenOptions) -> Result<Game> {
     }
 }
 
+/// The icon a build stages from a package's control files: `icon_AmericanEnglish.dat`, else the first `icon_*` (a
+/// JPEG).
+pub fn control_icon(control: &BTreeMap<String, Vec<u8>>) -> Option<&Vec<u8>> {
+    control.get("icon_AmericanEnglish.dat").or_else(|| {
+        control
+            .iter()
+            .find(|(n, _)| n.starts_with("icon_"))
+            .map(|(_, b)| b)
+    })
+}
+
+/// A control.nacp's title: the first non-empty name of its sixteen language entries (0x300 bytes each, the name in
+/// the first 0x200; AmericanEnglish first), as the front end titles the game's window.
+pub fn nacp_title(nacp: &[u8]) -> Option<String> {
+    (0..16).find_map(|i| {
+        let name = nacp.get(i * 0x300..i * 0x300 + 0x200)?;
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let title = String::from_utf8_lossy(&name[..end]).trim().to_string();
+        (!title.is_empty()).then_some(title)
+    })
+}
+
+/// A source's control files (control.nacp, the icons) as a build reads them, without its code or RomFS: an NSP or
+/// XCI is opened with the keys and the update `opts.update` chooses, as [`open_game`] does, and only the control
+/// data is kept. A NUP holds no control section (its table of contents has ExeFS and RomFS trees only), so it has
+/// none, as a build of it has none.
+pub fn open_control(input: &Path, opts: &OpenOptions) -> Result<BTreeMap<String, Vec<u8>>> {
+    let path = io::abspath(input);
+    match detect(&path)? {
+        Detected::Nsp => {
+            let keys = keys::Keys::load(&keys::keys_path(opts.keys.as_deref())?)?;
+            Ok(app::Package::open(&path, &keys, &opts.update)?.control)
+        }
+        Detected::Nup => Ok(BTreeMap::new()),
+        Detected::Folder => Ok(folder::control(&path)),
+        Detected::Nro => Ok(open_game(&path, opts)?.control),
+    }
+}
+
 /// An ExeFS name that is safe as a file in the data folder on Windows: no separators or drive
 /// colon, not `.` / `..`, no trailing dot or space (Windows drops them), and not a reserved device name (CON, PRN,
 /// AUX, NUL, COM1-9, LPT1-9, with or without an extension).
@@ -391,15 +431,7 @@ impl Game {
             }
         }
         self.write_romfs(datadir, say, progress)?;
-        let icons: Vec<&String> = self
-            .control
-            .keys()
-            .filter(|n| n.starts_with("icon_"))
-            .collect();
-        let icon = self
-            .control
-            .get("icon_AmericanEnglish.dat")
-            .or_else(|| icons.first().map(|n| &self.control[*n]));
+        let icon = control_icon(&self.control);
         for (name, blob) in [
             ("control.nacp", self.control.get("control.nacp")),
             ("icon_AmericanEnglish.dat", icon),

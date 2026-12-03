@@ -25,6 +25,7 @@
 //! Exit codes: 0 done, 1 failed (the reason on stderr, or the UPDATE / DLC error lines), 2 bad arguments.
 
 mod card3ds;
+mod cardnx;
 mod cc;
 mod cheats;
 mod fpsfind;
@@ -525,6 +526,16 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Write a Switch package's control icon (the JPEG a build stages) to --out, opening the package
+    /// as a build does (with the keys) and reading its control files only; prints `ICON\t<out>` and
+    /// `TITLE\t<title>` (control.nacp).
+    Icon {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        keys: Option<PathBuf>,
+    },
     /// Translate one shader a web build's page asked for (stdin: u32 LE ctl length, ctl, code) into
     /// <shaders>\live\<key>\ as a native run's live translator does; prints the key.
     ShaderXlate { shaders: PathBuf },
@@ -614,6 +625,7 @@ const SUBCOMMANDS: &[&str] = &[
     "doctor",
     "contract",
     "smdh",
+    "icon",
     "shader-xlate",
     "pad-bridge",
     "a32-info",
@@ -636,6 +648,13 @@ fn run_v2(args: Vec<String>) -> i32 {
             0
         }
         Cmd::Smdh { input, out } => match card3ds::smdh(&input, &out) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                1
+            }
+        },
+        Cmd::Icon { input, out, keys } => match cardnx::icon(&input, &out, keys) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("{e:#}");
