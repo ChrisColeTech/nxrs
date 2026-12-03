@@ -26,11 +26,15 @@ pub fn tmp() -> (tempfile::TempDir, String) {
 /// a hard link, never a copy: a copy is open for writing while it is written, a sibling test's
 /// child forked in that moment keeps the descriptor until it execs, and running the copy then
 /// fails with ETXTBSY ("Text file busy", Linux CI 2026-12-03). A link is never opened for writing.
+/// One placed there before is replaced.
 pub fn fake_as(dir: &str, name: &str) -> String {
     std::fs::create_dir_all(dir).unwrap();
     let exe = format!("{dir}/{name}{}", std::env::consts::EXE_SUFFIX);
     #[cfg(unix)]
-    std::fs::hard_link(FAKE, &exe).unwrap();
+    {
+        let _ = std::fs::remove_file(&exe);
+        std::fs::hard_link(FAKE, &exe).unwrap();
+    }
     #[cfg(not(unix))]
     std::fs::copy(FAKE, &exe).unwrap();
     exe
