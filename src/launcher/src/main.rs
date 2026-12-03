@@ -13,6 +13,7 @@ fn main() {
     // run from a terminal, the command-line verbs print there
     nxrs_launcher::services::platform::attach_console();
     nxrs_launcher::services::platform::report_panics();
+    nxrs_launcher::services::gpu_log::forward_log();
     let code = match nxrs_launcher::cli::parse_from(std::env::args_os()) {
         Ok(options) => nxrs_launcher::cli::run(options),
         Err(e) => {

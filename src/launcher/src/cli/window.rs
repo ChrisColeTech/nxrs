@@ -67,6 +67,9 @@ pub fn run(path: &str, o: &Options) -> i32 {
         native,
         Box::new(move |cc| {
             crate::services::startup_log::note("window created");
+            if let Some(rs) = &cc.wgpu_render_state {
+                watch_device(rs);
+            }
             let ctx = cc.egui_ctx.clone();
             let notify: crate::services::jobs::Notify = Arc::new(move || ctx.request_repaint());
             let mut app = probe;
@@ -101,6 +104,17 @@ pub fn run(path: &str, o: &Options) -> i32 {
         (Ok(()), false, Ok(code)) if *code == 2 => 2,
         _ => 0,
     }
+}
+
+/// The adapter the window draws with, and a lost device with the driver's reason, in the startup log.
+fn watch_device(rs: &eframe::egui_wgpu::RenderState) {
+    let i = rs.adapter.get_info();
+    let backend = format!("{:?}", i.backend);
+    let bus = i.device_pci_bus_id;
+    crate::services::gpu_log::adapter(&backend, &i.name, &i.driver, &i.driver_info, &bus);
+    rs.device.set_device_lost_callback(|reason, message| {
+        crate::services::gpu_log::lost(&format!("{reason:?}"), &message);
+    });
 }
 
 /// The shell, and the exit code `--screenshot` ends with.

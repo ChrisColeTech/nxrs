@@ -2301,6 +2301,7 @@ dependencies = [
  "embed-resource",
  "image",
  "libc",
+ "log",
  "open",
  "raw-window-handle",
  "regex",
