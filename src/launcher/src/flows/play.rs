@@ -13,10 +13,6 @@ impl App {
         if self.demo || !f.playable() || self.busy(&id) {
             return;
         }
-        if f.source_offline() {
-            self.message(c::PLAY, w::OFFLINE_TITLE, w::OFFLINE, true);
-            return;
-        }
         if self.dlc_busy() {
             return;
         }

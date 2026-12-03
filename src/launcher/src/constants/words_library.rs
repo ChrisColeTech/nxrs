@@ -94,7 +94,6 @@ pub const NEEDS_BUILD: &str = "Needs build";
 pub const INCOMPLETE: &str = "Build incomplete";
 pub const UPDATE_CHANGED: &str = "Update changed";
 pub const UPDATE_CHANGED_LIST: &str = "Update changed — build again";
-pub const OFFLINE: &str = "Source offline";
 pub const BUILDING: &str = "Building";
 pub const RUNNING: &str = "Running";
 pub const PREVIEW: &str = "Preview";

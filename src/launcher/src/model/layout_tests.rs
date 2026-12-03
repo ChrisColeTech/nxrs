@@ -1,5 +1,5 @@
 //! Where builds go (owner, 2026-11-26): `<source folder>\nxrs\<name>`, the old layout's folders moved
-//! there, other engines' folders never reused; a build with its own data never "Source offline".
+//! there, other engines' folders never reused; a built game plays with its package gone.
 
 use super::build_layout::{build_dir_for, migrated_build_dir, nxrs_folder_for};
 use super::card_state::{card_state, status_for};
@@ -76,20 +76,13 @@ fn other_engine_entries_get_a_folder_of_their_own() {
 }
 
 #[test]
-fn a_build_with_its_own_data_is_never_offline() {
-    // in_place: the build still reads its package (a build from before); gone: offline
-    let old = Facts {
+fn a_built_game_plays_with_its_package_gone() {
+    let built = Facts {
         has_build: true,
-        in_place: true,
         source_available: false,
         ..Facts::default()
     };
-    assert_eq!(status_for(&old, false, false, false), "Source offline");
-    let carried = Facts {
-        in_place: false,
-        ..old
-    };
-    assert_eq!(status_for(&carried, false, false, false), "Ready to play");
-    let s = card_state(&carried, false, false, false, true);
+    assert_eq!(status_for(&built, false, false, false), "Ready to play");
+    let s = card_state(&built, false, false, false, true);
     assert!(s.action == "Play" && s.action_enabled && !s.needs_attention);
 }

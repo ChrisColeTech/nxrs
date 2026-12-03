@@ -80,18 +80,15 @@ fn import_checks_all_artifacts() {
     g.source = format!("{dir}/Missing.nup");
     g.built_source = native(&g.source);
     assert!(has_build(&g));
-    // the build carries its data (no in-place marker): it plays with its package gone
+    // a built game plays with its package gone, an in-place marker from an older build or not
     let carried = card_state(&facts(&g), false, false, false, true);
     assert!(carried.action_enabled && carried.status == "Ready to play");
-    // a build from before reads its package in place: offline while it is gone
     write(
         &format!("{dir}/My Game_data/{}", e::ROMFS_NUP),
         b"P:/x/Missing.nup\n",
     );
-    let offline = card_state(&facts(&g), false, false, false, true);
-    assert!(
-        !offline.action_enabled && offline.needs_attention && offline.status == "Source offline"
-    );
+    let old = card_state(&facts(&g), false, false, false, true);
+    assert!(old.action_enabled && !old.needs_attention && old.status == "Ready to play");
     g.source = "another.nup".into();
     assert!(!has_build(&g));
 }

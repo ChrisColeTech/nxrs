@@ -3,7 +3,7 @@
 use super::files::{is_dir, is_file, read_at};
 use crate::constants::engine as e;
 use crate::model::facts::Facts;
-use crate::model::game::{Game, in_place_package, same_token};
+use crate::model::game::{Game, same_token};
 use crate::model::path_text::{join, same_path};
 
 /// Its executable, code module and data folder are there (a psxrs build: its player, and the
@@ -47,8 +47,6 @@ pub fn facts(g: &Game) -> Facts {
         has_build: has_build(g),
         update_pending: update_pending(g),
         source_available: source_available(g),
-        // only a build made before the build carried its data reads its package while it plays
-        in_place: in_place_package(&g.source) && super::markers::reads_in_place(&g.data_dir()),
         build_incomplete: g.build_incomplete,
         web_build: super::web_serve::can_serve(g),
         relinkable: has_link_record(g),

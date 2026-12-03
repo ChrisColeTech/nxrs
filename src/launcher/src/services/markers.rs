@@ -40,14 +40,6 @@ pub fn source_of_build(data_dir: &str) -> String {
     }
 }
 
-/// The build reads its data from its source while it plays (an in-place marker: a build made before
-/// the build carried its data). A build with its own copy plays with the source gone.
-pub fn reads_in_place(data_dir: &str) -> bool {
-    [e::ROMFS_NUP, e::ROMFS_NSP, e::ROMFS_DIR]
-        .iter()
-        .any(|m| is_file(&join(data_dir, m)))
-}
-
 /// The build was made with an update of its own package (its record names it) but the entry does
 /// not say so: the update joins the list and counts as built. True when the game changed.
 pub fn adopt_built_update(game: &mut Game) -> bool {

@@ -163,7 +163,7 @@ fn discover_nsp_build_and_preserve_library() {
     std::fs::remove_file(&source).unwrap();
     assert_eq!(
         card_state(&facts(&library.games[1]), false, false, false, true).status,
-        "Source offline"
+        "Ready to play"
     );
     std::fs::remove_file(game.code_module()).unwrap();
     assert!(!has_build(&library.games[1]));

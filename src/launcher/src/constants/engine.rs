@@ -113,4 +113,3 @@ pub const ROMFS_SOURCE: &str = "romfs.source";
 /// The in-place markers of builds made before the build carried its data (read from the package).
 pub const ROMFS_NUP: &str = "romfs.nup";
 pub const ROMFS_NSP: &str = "romfs.nsp";
-pub const ROMFS_DIR: &str = "romfs.dir";
