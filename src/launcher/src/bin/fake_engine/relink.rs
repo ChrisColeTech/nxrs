@@ -20,14 +20,11 @@ pub fn relink(args: &[String]) -> i32 {
         eprintln!("{why}");
         return 1;
     }
+    let suffix = nxrs_launcher::constants::engine::MODULE_SUFFIX;
     println!("Relinking {name}: 3 kept objects (nothing is translated or compiled)");
-    println!("Linking {name}_code.dll ...");
+    println!("Linking {name}{suffix} ...");
     println!("@progress\tlink\t0\t1");
-    let module = if cfg!(windows) {
-        format!("{name}_code.dll")
-    } else {
-        format!("{name}_code.so")
-    };
+    let module = format!("{name}{suffix}");
     let made = std::fs::write(root.join(module), b"relinked module").is_ok();
     println!("@progress\tlink\t1\t1");
     println!("@result\tok\t{name}");

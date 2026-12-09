@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use nxrs_launcher::constants::engine as suffix;
 use serde_json::json;
 
 #[test]
@@ -82,14 +83,12 @@ fn smoke_build_saves_a_ready_entry() {
 #[test]
 fn import_existing_build_without_compiling_and_screenshot() {
     let (_t, dir) = tmp();
-    let exe = format!("{dir}/Mario Kart World 180{}", std::env::consts::EXE_SUFFIX);
+    let exe = format!("{dir}/Mario Kart World 180{}", suffix::EXECUTABLE_SUFFIX);
     write(&exe, b"fixture, never execute");
-    let module = if cfg!(windows) {
-        "_code.dll"
-    } else {
-        "_code.so"
-    };
-    write(&format!("{dir}/Mario Kart World 180{module}"), b"fixture");
+    write(
+        &format!("{dir}/Mario Kart World 180{}", suffix::MODULE_SUFFIX),
+        b"fixture",
+    );
     let source = format!("{dir}/Source game 1.8.0.nsp");
     write(&source, b"PFS0");
     write(

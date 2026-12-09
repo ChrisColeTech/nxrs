@@ -97,16 +97,12 @@ fn build(args: &[String]) -> i32 {
     if args.windows(2).any(|a| a[0] == "--target" && a[1] == "web") {
         return web_build(root, &name);
     }
-    let exe = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.clone()
-    };
-    let module = if cfg!(windows) {
-        format!("{name}_code.dll")
-    } else {
-        format!("{name}_code.so")
-    };
+    // the same suffixes the launcher looks for (Windows .exe/.dll, Linux .so, macOS .dylib)
+    let exe = format!(
+        "{name}{}",
+        nxrs_launcher::constants::engine::EXECUTABLE_SUFFIX
+    );
+    let module = format!("{name}{}", nxrs_launcher::constants::engine::MODULE_SUFFIX);
     let made = std::fs::create_dir_all(root.join(format!("{name}_data"))).is_ok()
         && std::fs::create_dir_all(root.join(format!("{name}_build/gen"))).is_ok()
         && std::fs::write(root.join(&exe), b"fake build").is_ok()

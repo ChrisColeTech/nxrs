@@ -1,7 +1,7 @@
 //! The title bar row (`TitleBar`): the app glyph in the accent, File / Game / Keys / View / Help in the
 //! caption row (VS Code style), "NXRS" centred on the window (`wordmark`), the window buttons. Windows
-//! hit-tests it natively (drag, double-click, snap, Snap Layouts on the maximize button); elsewhere
-//! egui drags the window.
+//! hit-tests it natively (drag, double-click, snap, Snap Layouts on the maximize button); Linux has
+//! egui's frameless chrome; macOS keeps its native title bar, so this row is menus and wordmark only.
 
 use super::{caption, menu_draw, menu_model, wordmark};
 use crate::constants::{layout, menus};
@@ -91,7 +91,7 @@ pub fn show(ui: &mut Ui, app: &App, bar: &mut BarState) -> Option<Action> {
             Id::unique(("caption-area", area.left() as i32)),
             Sense::click_and_drag(),
         );
-        if !caption::native_caption() {
+        if !caption::native_caption() && !caption::os_draws_caption() {
             if resp.drag_started() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }

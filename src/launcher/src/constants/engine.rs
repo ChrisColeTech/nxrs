@@ -83,7 +83,9 @@ pub const EXECUTABLE_SUFFIX: &str = ".exe";
 pub const EXECUTABLE_SUFFIX: &str = "";
 #[cfg(windows)]
 pub const MODULE_SUFFIX: &str = "_code.dll";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub const MODULE_SUFFIX: &str = "_code.dylib";
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub const MODULE_SUFFIX: &str = "_code.so";
 
 /// The `@progress` stages and what the launcher calls them.

@@ -1,5 +1,6 @@
 //! Takes over the main window's caption on Windows (the native hit test keeps snapping, the shadow,
-//! Snap Layouts on Windows 11); elsewhere the window is frameless and egui moves and resizes it.
+//! Snap Layouts on Windows 11); Linux is frameless and egui moves and resizes it; macOS keeps the
+//! native title bar and traffic lights, so there is nothing to install.
 
 use crate::services::jobs::Notify;
 

@@ -1,6 +1,7 @@
 //! The operating system's own calls: which games are running, asking one to close, starting one
 //! detached, stopping a build with everything it started, and (Windows) the title bar's hit testing.
 //! The only `unsafe` code of the launcher is here: Win32 and libc calls that have no safe wrapper.
+//! Windows uses Toolhelp and job objects, Linux `/proc` and a pidfd, macOS `libproc` and SIGTERM.
 
 use crate::model::game::Game;
 use std::collections::BTreeMap;
@@ -18,12 +19,18 @@ use windows_process as sys;
 mod windows_tree;
 #[cfg(windows)]
 use windows_tree as tree;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod linux_process;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use linux_process as sys;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use linux_process as tree;
+#[cfg(target_os = "macos")]
+mod macos_process;
+#[cfg(target_os = "macos")]
+use macos_process as sys;
+#[cfg(target_os = "macos")]
+use macos_process as tree;
 
 /// A GUI program started from a terminal writes to that terminal (when its output is not already
 /// redirected): the command-line verbs' lines.
@@ -106,7 +113,7 @@ pub fn find_running_games(games: &[Game]) -> BTreeMap<String, u32> {
 }
 
 /// Re-checks that `pid` runs `executable`, then asks it to close (WM_CLOSE to its visible windows;
-/// SIGTERM on Linux). Never forces. False when nothing was asked.
+/// SIGTERM on Linux and macOS). Never forces. False when nothing was asked.
 pub fn request_close(pid: u32, executable: &str) -> bool {
     sys::request_close(pid, executable)
 }
@@ -140,7 +147,7 @@ pub fn prepare_tree(cmd: &mut Command) {
 }
 
 /// A started run that can be stopped with everything it started: a job object (Windows), a process
-/// group (Linux).
+/// group (Linux and macOS).
 pub struct ProcessTree(tree::Tree);
 impl ProcessTree {
     pub fn adopt(child: &std::process::Child) -> ProcessTree {
