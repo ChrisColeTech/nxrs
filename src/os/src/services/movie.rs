@@ -1896,6 +1896,7 @@ mod tests {
 
     /// Real clips (ffmpeg, `testdata/media`) through the movie decoder's service path, every picture checked
     /// against ffmpeg's decode.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn movie_vp9_clip_decodes_as_ffmpeg() {
         check(T_VP9, "clip_vp9.ivf", ivf_frames(&clip("clip_vp9.ivf")));

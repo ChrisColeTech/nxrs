@@ -1636,9 +1636,20 @@ pub(crate) mod tests {
         assert!(busy > 0, "{kind:?}: the decoder pushed back (3603) at least once with 72 packets submitted ahead");
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn vp9_clip_decodes_as_ffmpeg() {
         check(Kind::Vp9, "clip_vp9.ivf", ivf_frames(&clip("clip_vp9.ivf")));
+    }
+
+    /// macOS: no libvpx is linked (docs/43 P2-M10), the decoder refuses by name, and a guest
+    /// decode session of it yields no pictures — the clean refusal the game sees.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vp9_refuses_by_name() {
+        assert!(vpx::Vpx::vp9(192, 112).is_err());
+        let (_, _, eos, _) = unsafe { run(Kind::Vp9, &ivf_frames(&clip("clip_vp9.ivf"))) };
+        assert!(eos, "Vp9: end of stream still flagged on the refusal path");
     }
 
     #[cfg(not(target_os = "macos"))]
