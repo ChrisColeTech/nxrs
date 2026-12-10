@@ -554,11 +554,11 @@ pub fn start() {
         .ok();
 }
 
-/// The web: a page cannot scan Bluetooth LE on its own (Web Bluetooth needs a user prompt per device); Switch 2
-/// controllers are not looked for.
-#[cfg(target_os = "emscripten")]
+/// The web/macOS: a page cannot scan Bluetooth LE on its own (Web Bluetooth needs a user prompt per device); the
+/// macOS CoreBluetooth backend is not written yet, so Switch 2 controllers are not looked for.
+#[cfg(any(target_os = "emscripten", target_os = "macos"))]
 pub fn start() {
-    ilog!("Switch 2 controllers over Bluetooth are not looked for in a web build");
+    ilog!("Switch 2 controllers over Bluetooth are not looked for on this host yet");
 }
 
 /// Starts the watcher (once) on a thread of its own (Linux: BlueZ over the system D-Bus).

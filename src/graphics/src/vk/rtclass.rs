@@ -117,6 +117,10 @@ fn thread_cpu_ns() -> u64 {
         unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
     }
+    #[cfg(target_os = "macos")]
+    {
+        nxrt::sys::thread_cpu_seconds(nxrt::sys::current_thread()).map_or(0, |s| (s * 1e9) as u64)
+    }
     // a page cannot read a thread's CPU time: the frame-thread figures are absent on the web
     #[cfg(target_os = "emscripten")]
     {

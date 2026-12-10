@@ -744,7 +744,12 @@ fn private_mb() -> u64 {
 }
 #[cfg(target_os = "linux")]
 fn private_mb() -> u64 {
-    let (rss, swap) = nxrt::linux::process_memory();
+    let (rss, swap) = nxrt::sys::process_memory();
+    (rss + swap) >> 20
+}
+#[cfg(target_os = "macos")]
+fn private_mb() -> u64 {
+    let (rss, swap) = nxrt::sys::process_memory();
     (rss + swap) >> 20
 }
 /// The web: the linear memory's current size.

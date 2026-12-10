@@ -141,8 +141,8 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
             let mask = (1usize << n) - 1;
             unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) != 0 }
         };
-        #[cfg(target_os = "linux")]
-        let ok = nxrt::linux::limit_cpus(n);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let ok = nxrt::sys::limit_cpus(n);
         // a page cannot pin its workers to CPUs
         #[cfg(target_os = "emscripten")]
         let ok = false;

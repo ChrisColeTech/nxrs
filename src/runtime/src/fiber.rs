@@ -10,7 +10,7 @@
 #[allow(unused_imports)]
 use crate::boundary;
 use crate::cpu::Cpu;
-#[cfg(any(target_os = "linux", target_os = "emscripten"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use host::{ConvertThreadToFiberEx, CreateFiberEx, DeleteFiber, SwitchToFiber};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -251,7 +251,7 @@ unsafe fn initialize(c: *mut Cpu) {
     #[cfg(windows)]
     let entry: unsafe extern "system" fn(*mut core::ffi::c_void) =
         core::mem::transmute(crate::asm::nxrt_fiber_entry as *const () as usize);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let entry: unsafe extern "C" fn(*mut core::ffi::c_void) = crate::asm::nxrt_fiber_entry;
     #[cfg(target_os = "emscripten")]
     let entry: unsafe extern "C" fn(*mut core::ffi::c_void) = host::never_entered;
@@ -389,7 +389,10 @@ mod host {
     fn refuse() -> ! {
         crate::rt::fatal("this game uses nn::os fibers, which web builds cannot run yet (docs/35)")
     }
-    pub unsafe fn ConvertThreadToFiberEx(_p: *const core::ffi::c_void, _flags: u32) -> *mut core::ffi::c_void {
+    pub unsafe fn ConvertThreadToFiberEx(
+        _p: *const core::ffi::c_void,
+        _flags: u32,
+    ) -> *mut core::ffi::c_void {
         refuse()
     }
     pub unsafe fn CreateFiberEx(
@@ -415,10 +418,15 @@ mod host {
 /// Host fibers on Linux, with the Win32 calls' shape: a fiber is a stack of its own (mmap, a guard page below it) and
 /// the stack pointer it was left at; `nxrt_ctx_switch` (asm.rs) saves the callee-saved registers and the FP control
 /// state (FIBER_FLAG_FLOAT_SWITCH's: x86-64 MXCSR and the x87 control word, AArch64 FPCR) on the stack it leaves.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(non_snake_case)]
 mod host {
     use std::cell::Cell;
+
+    #[cfg(target_os = "linux")]
+    const MAP_STACK: i32 = libc::MAP_STACK;
+    #[cfg(target_os = "macos")]
+    const MAP_STACK: i32 = 0;
 
     pub struct HostFiber {
         sp: usize,
@@ -457,7 +465,7 @@ mod host {
             core::ptr::null_mut(),
             size,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_STACK,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | MAP_STACK,
             -1,
             0,
         );
@@ -545,13 +553,23 @@ mod host {
             "call nxrt_test_fiber_body",
             "ud2",
         );
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
         core::arch::global_asm!(
             ".globl nxrt_test_fiber_tramp",
             ".p2align 4",
             "nxrt_test_fiber_tramp:",
             "mov x0, x19",
             "bl nxrt_test_fiber_body",
+            "brk #0",
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        core::arch::global_asm!(
+            ".section __TEXT,__text,regular,pure_instructions",
+            ".globl _nxrt_test_fiber_tramp",
+            ".p2align 4",
+            "_nxrt_test_fiber_tramp:",
+            "mov x0, x19",
+            "bl _nxrt_test_fiber_body",
             "brk #0",
         );
         extern "C" {

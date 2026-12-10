@@ -115,15 +115,15 @@ pub fn install_fault_handler() {
 #[cfg(target_os = "emscripten")]
 pub fn install_fault_handler() {}
 
-/// The same on Linux: a fault hook in the runtime's SIGSEGV handler, newest first.
-#[cfg(target_os = "linux")]
+/// The same on Linux and macOS: a fault hook in the runtime's SIGSEGV handler, newest first.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn install_fault_handler() {
-    nxrt::linux::add_fault_hook(lazy_hook);
+    nxrt::sys::add_fault_hook(lazy_hook);
 }
 
-#[cfg(target_os = "linux")]
-unsafe fn lazy_hook(f: &mut nxrt::linux::Fault) -> bool {
-    f.sig == libc::SIGSEGV && first_touch(f.addr)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe fn lazy_hook(f: &mut nxrt::sys::Fault) -> bool {
+    (f.sig == libc::SIGSEGV || f.sig == libc::SIGBUS) && first_touch(f.addr)
 }
 
 pub fn get() -> &'static Memory {
@@ -134,12 +134,12 @@ pub fn try_get() -> Option<&'static Memory> {
     MEM.get()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn commit_rw(a: u64, n: u64) -> bool {
     if n == 0 {
         return true;
     }
-    if nxrt::linux::query(a).is_some() {
+    if nxrt::sys::query(a).is_some() {
         return rmem::commit(a, n);
     }
     // Outside the runtime's reservations: reserve and commit there.
@@ -291,7 +291,9 @@ impl Memory {
     /// call on Smash's 1.2 GB heap, up to 100 ms) holding the address space's lock, which stalled every write-watch
     /// scan behind it (`guest::readable`, the movie decoder's event checks: the intro movie at 10 FPS).
     pub fn mapped(&self, a: u64, n: u64) -> bool {
-        let Some(end) = a.checked_add(n.max(1)) else { return false };
+        let Some(end) = a.checked_add(n.max(1)) else {
+            return false;
+        };
         let st = self.st.lock().unwrap();
         let n = end - a;
         self.in_heap(&st, a, n)
@@ -748,12 +750,20 @@ pub(crate) mod tests {
         static M: OnceLock<&'static Memory> = OnceLock::new();
         M.get_or_init(|| {
             let mods = Range {
-                base: 0x6C_0000_0000,
+                base: if cfg!(target_os = "macos") {
+                    0x1000_0000_0000
+                } else {
+                    0x6C_0000_0000
+                },
                 size: 0x10_0000,
             };
-            let space: &'static Space = Box::leak(Box::new(
-                Space::new(mods, 0x6D_0000_0000, false).expect("space"),
-            ));
+            let kernel = if cfg!(target_os = "macos") {
+                0x1000_8000_0000
+            } else {
+                0x6D_0000_0000
+            };
+            let space: &'static Space =
+                Box::leak(Box::new(Space::new(mods, kernel, false).expect("space")));
             init(
                 space,
                 Figures {
@@ -941,9 +951,16 @@ pub(crate) mod tests {
         let m = test_memory();
         let h = m.set_heap_size(0x400_0000).unwrap();
         let a = h + 0x30_0000;
-        assert!(!rmem::readable(a, 8), "not committed before the first touch");
+        assert!(
+            !rmem::readable(a, 8),
+            "not committed before the first touch"
+        );
         assert!(m.mapped(a, 8) && crate::guest::readable(a, 8));
-        assert_eq!(unsafe { *(a as *const u64) }, 0, "the host's read commits it");
+        assert_eq!(
+            unsafe { *(a as *const u64) },
+            0,
+            "the host's read commits it"
+        );
         assert!(m.mapped(h, 0x400_0000));
         assert!(!m.mapped(h + 0x3FF_F000, 0x2000), "past the heap's size");
         assert!(!m.mapped(u64::MAX - 4, 8));

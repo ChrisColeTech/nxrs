@@ -219,12 +219,12 @@ pub fn memory_cap(pool: u64) {
 pub fn memory_cap(_pool: u64) {}
 
 /// The same cap on Linux (`linux::memory_cap`: a cgroup with memory.max, else a watchdog on the resident size).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn memory_cap(pool: u64) {
     if MEMORY_CAP.get().is_some() {
         return;
     }
-    let total = crate::linux::total_memory();
+    let total = crate::sys::total_memory();
     let mut cap = (total / 2)
         .clamp(12 << 30, 32 << 30)
         .max((pool + (8 << 30)).min(total));
@@ -239,7 +239,7 @@ pub fn memory_cap(pool: u64) {
         crate::rt::log("process memory cap: off (NXRS_MEMORY_CAP_GB=0)");
         return;
     }
-    match crate::linux::memory_cap(cap) {
+    match crate::sys::memory_cap(cap) {
         Ok(how) => crate::rt::log(&format!(
             "process memory cap: {} MB ({how}; half of the machine's {} MB, between 12 and 32 GB; NXRS_MEMORY_CAP_GB sets it, 0 = off). Past it this game stops instead of the machine",
             cap >> 20,

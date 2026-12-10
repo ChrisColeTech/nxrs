@@ -8,6 +8,10 @@ pub mod boot32;
 pub mod cheats;
 pub mod clock;
 #[cfg(target_os = "linux")]
+#[path = "desk.rs"]
+pub mod desk;
+#[cfg(target_os = "macos")]
+#[path = "desk_macos.rs"]
 pub mod desk;
 pub mod fpslock;
 pub mod fstep;

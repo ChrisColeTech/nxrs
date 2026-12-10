@@ -51,9 +51,9 @@ pub mod shot;
 pub mod sparse;
 pub mod spvfix;
 pub mod storemu;
+pub mod taau;
 pub mod tables;
 pub mod texahead;
-pub mod taau;
 pub mod upscale;
 pub mod upskip;
 pub mod uptrace;
@@ -135,7 +135,10 @@ impl Gpu {
             physical_device: d.pdev,
             debug_settings: Default::default(),
             buffer_device_address: d.caps.bda,
-            allocation_sizes: gpu_allocator::AllocationSizes::new(device_block_mb() << 20, 64 << 20),
+            allocation_sizes: gpu_allocator::AllocationSizes::new(
+                device_block_mb() << 20,
+                64 << 20,
+            ),
         })
         .map_err(|e| format!("allocator: {e}"))?;
         let layout = layout::Layout::new(&d)?;
@@ -247,7 +250,14 @@ impl Gpu {
         } else {
             0
         };
-        lost::ring::note_mem(11, addr, size, vk::Handle::as_raw(buf), self.q.last_fence(), name);
+        lost::ring::note_mem(
+            11,
+            addr,
+            size,
+            vk::Handle::as_raw(buf),
+            self.q.last_fence(),
+            name,
+        );
         Ok(Buf {
             buf,
             alloc: Some(a),
@@ -259,7 +269,13 @@ impl Gpu {
     }
 
     pub fn free_buffer(&self, b: Buf) {
-        lost::ring::note_free(1, b.addr, b.size, vk::Handle::as_raw(b.buf), self.q.last_fence());
+        lost::ring::note_free(
+            1,
+            b.addr,
+            b.size,
+            vk::Handle::as_raw(b.buf),
+            self.q.last_fence(),
+        );
         unsafe { self.dev().destroy_buffer(b.buf, None) };
         if let Some(a) = b.alloc {
             if let Some(p) = a.mapped_ptr() {
@@ -324,7 +340,11 @@ pub(crate) fn total_phys() -> u64 {
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn total_phys() -> u64 {
-    nxrt::linux::total_memory()
+    nxrt::sys::total_memory()
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn total_phys() -> u64 {
+    nxrt::sys::total_memory()
 }
 /// The web: what the page may hold, the linear memory's limit (a page cannot see the machine's memory).
 #[cfg(target_os = "emscripten")]

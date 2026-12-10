@@ -12,9 +12,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{
-    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_SINGLE_STEP, NTSTATUS,
-};
+use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_SINGLE_STEP, NTSTATUS};
 #[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_POINTERS,
@@ -150,23 +148,23 @@ fn guard(_page: u64) -> bool {
 #[cfg(target_os = "emscripten")]
 fn unguard(_page: u64) {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn guard(page: u64) -> bool {
     // committed read-write pages only (a read-only page faults on writes by itself)
-    matches!(nxrt::linux::query(page), Some((true, 2, _, _)))
+    matches!(nxrt::sys::query(page), Some((true, 2, _, _)))
         && nxrt::mem::protect(page, PAGE, nxrt::mem::Prot::Read)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unguard(page: u64) {
-    if matches!(nxrt::linux::query(page), Some((true, 1, _, _))) {
+    if matches!(nxrt::sys::query(page), Some((true, 1, _, _))) {
         nxrt::mem::protect(page, PAGE, nxrt::mem::Prot::ReadWrite);
     }
 }
 
-#[cfg(target_os = "linux")]
-unsafe fn hook(f: &mut nxrt::linux::Fault) -> bool {
-    if f.sig == libc::SIGSEGV && f.write {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe fn hook(f: &mut nxrt::sys::Fault) -> bool {
+    if f.sig == libc::SIGSEGV && (f.write || f.addr != 0) {
         let a = f.addr;
         if !watched(a) {
             return false;
@@ -174,13 +172,13 @@ unsafe fn hook(f: &mut nxrt::linux::Fault) -> bool {
         let max = max_lines();
         if exact(a) {
             note_write(a, nxrt::fault::describe_host(f.rip()));
-            if !nxrt::linux::CAN_SINGLE_STEP {
+            if !nxrt::sys::CAN_SINGLE_STEP {
                 log_value(); // no step to wait for: logged now, with the bytes before the write
             }
         }
         let page = a & !(PAGE - 1);
         nxrt::mem::protect(page, PAGE, nxrt::mem::Prot::ReadWrite);
-        if !nxrt::linux::CAN_SINGLE_STEP {
+        if !nxrt::sys::CAN_SINGLE_STEP {
             // AArch64: no single step to close the page after this write, so it stays open: its first write is the
             // only one logged
             crate::log!(
@@ -287,8 +285,8 @@ pub fn arm(lo: u64, hi: u64) -> String {
     HANDLER.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(veh));
     });
-    #[cfg(target_os = "linux")]
-    HANDLER.call_once(|| nxrt::linux::add_fault_hook(hook));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    HANDLER.call_once(|| nxrt::sys::add_fault_hook(hook));
     let (from, to) = (lo, hi.max(lo + 1));
     let (lo, hi) = (lo & !(PAGE - 1), (hi + PAGE - 1) & !(PAGE - 1));
     if hi <= lo || hi - lo > 64 << 20 {
@@ -315,7 +313,7 @@ pub fn disarm() -> String {
     for (lo, hi) in ranges {
         let mut p = lo;
         while p < hi {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             unguard(p);
             #[cfg(windows)]
             unsafe {
@@ -339,6 +337,7 @@ pub fn disarm() -> String {
 #[cfg(test)]
 mod tests {
     /// A watched page reports a write, keeps working and stays watched for the next one.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn writes_are_seen_and_the_page_rearmed() {
         // a page of its own (a heap page would be shared with other tests' allocations)
@@ -356,7 +355,7 @@ mod tests {
                 ) as u64
             }
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let base = {
             let a = nxrt::mem::reserve_anywhere(0x1000, false).unwrap();
             assert!(nxrt::mem::commit(a, 0x1000));

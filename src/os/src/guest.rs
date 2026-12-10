@@ -145,7 +145,8 @@ pub unsafe fn call(c: *mut Cpu, addr: u64, args: &[u64]) -> Option<u64> {
         let (saved, pc) = ((*c).x, (*c).pc);
         // a 64-bit host function's address (a thread entry, a callback) goes as its 32-bit token, which the A32
         // loop enters as that function; any other value must fit 32 bits
-        let window = nxrt::hostfn::HOSTFN_BASE..nxrt::hostfn::HOSTFN_BASE + nxrt::hostfn::HOSTFN_SIZE;
+        let window =
+            nxrt::hostfn::HOSTFN_BASE..nxrt::hostfn::HOSTFN_BASE + nxrt::hostfn::HOSTFN_SIZE;
         let words: Vec<u32> = args
             .iter()
             .map(|&a| {
@@ -247,7 +248,7 @@ pub fn readable(a: u64, n: u64) -> bool {
     a >= 0x1000 && (crate::mem::try_get().is_some_and(|m| m.mapped(a, n)) || host_readable(a, n))
 }
 
-#[cfg(any(target_os = "linux", target_os = "emscripten"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "emscripten"))]
 fn host_readable(a: u64, n: u64) -> bool {
     nxrt::mem::readable(a, n)
 }

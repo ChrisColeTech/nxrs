@@ -20,6 +20,12 @@ fn main() {
         linux();
         return;
     }
+    // macOS uses the same system libraries through pkg-config (Homebrew); H.264/AAC use VideoToolbox in
+    // `media/macos.rs`, but opus/vpx/dav1d are the same C decoders as Linux.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        linux();
+        return;
+    }
     // the web (docs/35): the archives here are x86-64 objects; wasm builds of libopus, libvpx and dav1d come with the
     // web build's audio and video (docs/35 W3). Until then their functions are imports of the module, which stop the
     // game with the function's name if a codec is opened.

@@ -11,15 +11,19 @@ pub mod crt;
 pub mod ff;
 #[cfg(target_os = "linux")]
 pub use ff as mf;
+pub mod annexb;
 #[cfg(windows)]
 pub mod mf;
-pub mod annexb;
 // the web: the browser's WebCodecs (H.264 in the page's media worker; AAC not wired: it refuses to open, with the
 // reason), under the same name
 #[cfg(target_os = "emscripten")]
 pub mod webcodec;
 #[cfg(target_os = "emscripten")]
 pub use webcodec as mf;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "macos")]
+pub use macos as mf;
 pub mod mic;
 pub mod opus;
 pub mod sink;

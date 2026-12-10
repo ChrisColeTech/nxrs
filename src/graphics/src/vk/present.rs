@@ -125,6 +125,18 @@ pub(crate) fn web_canvas(p: &mut Presenter) {
     p.stale = true;
 }
 
+/// The Vulkan surface of the host window (macOS: `VK_EXT_metal_surface` over the `CAMetalLayer` the front hands
+/// over in `hwnd`).
+#[cfg(target_os = "macos")]
+fn create_surface(g: &Gpu, p: &Presenter) -> Result<vk::SurfaceKHR, String> {
+    let ci = vk::MetalSurfaceCreateInfoEXT::default().layer(p.hwnd as *const _);
+    unsafe {
+        ash::ext::metal_surface::Instance::new(&g.d.entry, &g.d.instance)
+            .create_metal_surface(&ci, None)
+    }
+    .map_err(|e| format!("surface (metal): {e}"))
+}
+
 /// The Vulkan surface of the host window.
 #[cfg(windows)]
 fn create_surface(g: &Gpu, p: &Presenter) -> Result<vk::SurfaceKHR, String> {
@@ -1152,7 +1164,10 @@ mod tests {
         });
         let t0 = std::time::Instant::now();
         super::drain_presents();
-        assert!(t0.elapsed() >= std::time::Duration::from_millis(25), "returned before the present was made");
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_millis(25),
+            "returned before the present was made"
+        );
         assert_eq!(*n.lock().unwrap(), 0);
         let _ = cv;
         t.join().unwrap();

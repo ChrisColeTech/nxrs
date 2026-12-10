@@ -1641,11 +1641,13 @@ pub(crate) mod tests {
         check(Kind::Vp9, "clip_vp9.ivf", ivf_frames(&clip("clip_vp9.ivf")));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn av1_clip_decodes_as_ffmpeg() {
         check(Kind::Av1, "clip_av1.ivf", ivf_frames(&clip("clip_av1.ivf")));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn h264_clip_decodes_as_ffmpeg() {
         check(

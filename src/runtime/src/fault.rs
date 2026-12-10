@@ -293,7 +293,7 @@ pub fn install() {
 
 /// The guest function a host address belongs to: the nearest lifted function below it (the image's symbols are
 /// hidden, and generated code keeps no frame pointers, so the dispatch table is the map).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn describe_host(rip: u64) -> String {
     let Some(t) = crate::dispatch::table() else {
         return format!("{rip:#x}");
@@ -306,7 +306,7 @@ pub fn describe_host(rip: u64) -> String {
             "{rip:#x} = near lifted {} +{d:#x}",
             crate::dispatch::guest_name(g)
         ),
-        _ => match crate::linux::module_of(rip) {
+        _ => match crate::sys::module_of(rip) {
             Some((m, base)) => format!("{rip:#x} ({m}+{:#x})", rip - base),
             None => format!("{rip:#x}"),
         },
@@ -315,23 +315,23 @@ pub fn describe_host(rip: u64) -> String {
 
 /// A fault in the image the runtime is linked into (the game's code library, or a test executable), or at no module
 /// at all (a wild jump).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ours(rip: u64) -> bool {
-    match crate::linux::module_of(rip) {
+    match crate::sys::module_of(rip) {
         None => true,
         Some((_, base)) => {
-            Some(base) == crate::linux::module_of(install as *const () as u64).map(|m| m.1)
+            Some(base) == crate::sys::module_of(install as *const () as u64).map(|m| m.1)
         }
     }
 }
 
-#[cfg(target_os = "linux")]
-unsafe fn hook(f: &mut crate::linux::Fault) -> bool {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe fn hook(f: &mut crate::sys::Fault) -> bool {
     crate::boundary::guard("the crash reporter", || report(f))
 }
 
-#[cfg(target_os = "linux")]
-unsafe fn report(f: &mut crate::linux::Fault) -> bool {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe fn report(f: &mut crate::sys::Fault) -> bool {
     if f.sig == libc::SIGTRAP {
         return false;
     }
@@ -352,7 +352,7 @@ unsafe fn report(f: &mut crate::linux::Fault) -> bool {
         if std::env::var("NXRT_FOREIGN_FAULTS").is_ok_and(|v| v == "1")
             && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
         {
-            let m = crate::linux::module_of(rip)
+            let m = crate::sys::module_of(rip)
                 .map(|(m, b)| format!("{m}+{:#x}", rip - b))
                 .unwrap_or_else(|| format!("{rip:#x}"));
             let mut s = format!("fault in another module ({what}) at {m}");
@@ -363,7 +363,7 @@ unsafe fn report(f: &mut crate::linux::Fault) -> bool {
                     f.addr
                 ));
             }
-            for (n, a) in crate::linux::host_backtrace(24)
+            for (n, a) in crate::sys::host_backtrace(24)
                 .into_iter()
                 .enumerate()
                 .skip(2)
@@ -387,8 +387,8 @@ unsafe fn report(f: &mut crate::linux::Fault) -> bool {
         s.push_str(&format!(" ({kind} of {:#x})", f.addr));
     }
     s.push('\n');
-    // the frames below the signal frame: glibc's unwinder (.eh_frame) through the handler into the faulting code
-    let frames = crate::linux::host_backtrace(40);
+    // the frames below the signal frame: the C unwinder through the handler into the faulting code
+    let frames = crate::sys::host_backtrace(40);
     let at = frames
         .iter()
         .position(|&a| a == rip || a == rip + 1)
@@ -407,9 +407,9 @@ unsafe fn report(f: &mut crate::linux::Fault) -> bool {
     std::process::exit(70);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn install() {
-    crate::linux::add_fault_hook(hook);
+    crate::sys::add_fault_hook(hook);
 }
 
 /// wasm has no access faults to catch: a guest access outside the linear memory traps the module, which the page

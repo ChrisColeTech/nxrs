@@ -16,9 +16,13 @@ pub mod interp;
 pub mod kernel;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "linux")]
+pub use linux as sys;
+#[cfg(target_os = "macos")]
+pub use macos as sys;
 pub mod loader;
-#[cfg(target_os = "emscripten")]
-pub mod web;
 pub mod mem;
 pub mod patchset;
 pub mod process;
@@ -27,3 +31,9 @@ pub mod rt;
 pub mod sjlj;
 pub mod svc;
 pub mod waitacct;
+#[cfg(target_os = "emscripten")]
+pub mod web;
+
+/// The address-space tests reserve fixed windows of the one process: cargo's threads must take turns.
+#[cfg(test)]
+pub(crate) static SPACE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

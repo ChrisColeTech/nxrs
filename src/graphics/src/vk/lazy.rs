@@ -71,7 +71,10 @@ pub fn summary(frames: f64) -> String {
     let skip = SKIP_BYTES.swap(0, Ordering::Relaxed) as f64 / frames / 1048576.0;
     let t = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let (lk, tk, mk, ld, tc) = (t(&T_LOCK), t(&T_TAKE), t(&T_MAKE), t(&T_LAND), t(&T_TOUCH));
-    let (uh, rr) = (UNHELD.swap(0, Ordering::Relaxed), REREAD.swap(0, Ordering::Relaxed));
+    let (uh, rr) = (
+        UNHELD.swap(0, Ordering::Relaxed),
+        REREAD.swap(0, Ordering::Relaxed),
+    );
     format!(
         "; lazy write-back: {} pages on the device, {skip:.2} MB a frame not copied back, {n:.1} pages a frame brought back in {ms:.2} ms (completion: pool lock {lk:.2} ms, pages chosen {tk:.2}, held {mk:.2}, whole write-backs landed {ld:.2}, pages touched {tc:.2}; {uh} released at once for a CPU store, {rr} read again for a landing during the read)",
         pages()
@@ -145,7 +148,10 @@ pub fn holds_any(a: u64, n: u64) -> bool {
             .step_by(PAGE as usize)
             .any(|p| st.lazy.contains_key(&p) || st.returning.contains(&p))
     } else {
-        st.lazy.keys().chain(st.returning.iter()).any(|&p| p >= lo && p < hi)
+        st.lazy
+            .keys()
+            .chain(st.returning.iter())
+            .any(|&p| p >= lo && p < hi)
     }
 }
 
@@ -233,11 +239,15 @@ fn committed_region(p: u64) -> (u64, u64, bool) {
         return (p, p + PAGE, false);
     }
     let lo = mbi.BaseAddress as u64;
-    (lo, lo + (mbi.RegionSize as u64).max(PAGE), mbi.State == MEM_COMMIT)
+    (
+        lo,
+        lo + (mbi.RegionSize as u64).max(PAGE),
+        mbi.State == MEM_COMMIT,
+    )
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn committed_region(p: u64) -> (u64, u64, bool) {
-    let committed = match nxrt::linux::query(p) {
+    let committed = match nxrt::sys::query(p) {
         Some((committed, _, _, _)) => committed,
         None => nxrt::mem::readable(p, 1),
     };
@@ -324,7 +334,7 @@ fn protect_n(p: u64, n: u64, access: bool) {
         }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn protect_n(p: u64, n: u64, access: bool) {
     let prot = if access {
         nxrt::mem::Prot::ReadWrite
@@ -355,7 +365,7 @@ fn protect(p: u64, access: bool) -> bool {
         ) != 0
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn protect(p: u64, access: bool) -> bool {
     nxrt::mem::protect(
         p,
@@ -595,9 +605,9 @@ fn accessible(p: u64) -> bool {
     };
     n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & PAGE_NOACCESS == 0
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn accessible(p: u64) -> bool {
-    match nxrt::linux::query(p) {
+    match nxrt::sys::query(p) {
         Some((committed, prot, _, _)) => committed && prot != 0,
         None => nxrt::mem::readable(p, 1),
     }
@@ -697,7 +707,10 @@ fn read_page(g: &Gpu, buf: vk::Buffer, off: u64) -> (Vec<u8>, u64) {
         let si = [vk::SubmitInfo2::default().command_buffer_infos(&cbs)];
         super::queue::submit_raw(g, &si, r.fence);
         d.wait_for_fences(&[r.fence], true, u64::MAX).ok();
-        (core::slice::from_raw_parts(r.stage.ptr, PAGE as usize).to_vec(), upto)
+        (
+            core::slice::from_raw_parts(r.stage.ptr, PAGE as usize).to_vec(),
+            upto,
+        )
     }
 }
 
@@ -709,16 +722,16 @@ fn install() {
         unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn install() {
     if !HANDLER.swap(true, Ordering::SeqCst) {
         // newest hook first: the runtime's crash reporter must not see a lazy page's fault
-        nxrt::linux::add_fault_hook(lazy_fault);
+        nxrt::sys::add_fault_hook(lazy_fault);
     }
 }
 
-#[cfg(target_os = "linux")]
-unsafe fn lazy_fault(f: &mut nxrt::linux::Fault) -> bool {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe fn lazy_fault(f: &mut nxrt::sys::Fault) -> bool {
     f.sig == libc::SIGSEGV && bring_back(f.addr)
 }
 
@@ -759,17 +772,33 @@ mod tests {
         use super::*;
         let mut mem = vec![0u8; 2 * PAGE as usize];
         let p = (mem.as_mut_ptr() as u64 + PAGE - 1) & !(PAGE - 1);
-        let returning = |p: u64| ST.lock().unwrap().as_ref().is_some_and(|s| s.returning.contains(&p));
-        ST.lock().unwrap().get_or_insert_with(St::new).returning.insert(p);
+        let returning = |p: u64| {
+            ST.lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.returning.contains(&p))
+        };
+        ST.lock()
+            .unwrap()
+            .get_or_insert_with(St::new)
+            .returning
+            .insert(p);
         // nothing landed meanwhile: no read again, done
         assert!(!take_relanded(p, false));
         // the landing of a write-back over the page: skipped, flagged, read again before the copy
-        assert_eq!(outside(p, PAGE), Some(vec![]), "the page counts as held: nothing of it lands");
+        assert_eq!(
+            outside(p, PAGE),
+            Some(vec![]),
+            "the page counts as held: nothing of it lands"
+        );
         assert!(take_relanded(p, false), "read again before the guest copy");
         assert!(!take_relanded(p, false));
         assert!(returning(p));
         // a landing after that check (a held page's write-back skipped by make_lazy): merged at the end
-        assert!(make_lazy(&[p], vk::Buffer::null(), p, 0, p).is_empty(), "a returning page is not held");
+        assert!(
+            make_lazy(&[p], vk::Buffer::null(), p, 0, p).is_empty(),
+            "a returning page is not held"
+        );
         let b = vec![0xb0u8; PAGE as usize];
         let mut g = b.clone();
         g[..64].fill(0x6e); // the GPU's write
@@ -785,18 +814,29 @@ mod tests {
         assert_eq!(guest[1000], 0xc5, "the CPU store stays");
         assert_eq!(guest[64..1000], b[64..1000]);
         assert!(!returning(p), "done");
-        assert_eq!(outside(p, PAGE), None, "no longer held: a later landing lands");
+        assert_eq!(
+            outside(p, PAGE),
+            None,
+            "no longer held: a later landing lands"
+        );
     }
 
     /// UPSYNC2 send-back 2: a page just held that the CPU wrote before its protection is released at once.
     #[cfg(windows)]
     #[test]
     fn a_page_just_held_can_be_released() {
-        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
         let page = super::PAGE as usize;
         // SAFETY: a fresh committed page, released at the end
         unsafe {
-            let a = VirtualAlloc(core::ptr::null(), page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as u64;
+            let a = VirtualAlloc(
+                core::ptr::null(),
+                page,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            ) as u64;
             assert_ne!(a, 0);
             let fresh = super::make_lazy(&[a], ash::vk::Buffer::null(), a, 0, a);
             assert_eq!(fresh, vec![a], "newly held");
@@ -821,7 +861,9 @@ mod tests {
         unsafe {
             let a = VirtualAlloc(core::ptr::null(), 4 * page, MEM_RESERVE, PAGE_READWRITE) as u64;
             assert_ne!(a, 0);
-            assert!(!VirtualAlloc((a + page as u64) as _, page, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(
+                !VirtualAlloc((a + page as u64) as _, page, MEM_COMMIT, PAGE_READWRITE).is_null()
+            );
             let r0 = super::committed_region(a);
             assert!(!r0.2 && r0.0 <= a && r0.1 == a + page as u64);
             let r1 = super::committed_region(a + page as u64);

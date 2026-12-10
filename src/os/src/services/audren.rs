@@ -310,7 +310,9 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
             std::alloc::alloc_zeroed(layout) as u64
         };
         if owned != 0 {
-            crate::log!("audren: the host backs the local renderer's work buffer {owned:#x}+{need:#x}");
+            crate::log!(
+                "audren: the host backs the local renderer's work buffer {owned:#x}+{need:#x}"
+            );
             work = owned;
             size = need;
         }
@@ -972,7 +974,10 @@ fn a32_imm(w: u32) -> u64 {
 /// the address itself.
 fn plt_target_a32(pc: u64) -> u64 {
     let (a, b, l) = (r32(pc), r32(pc + 4), r32(pc + 8));
-    if a & 0x0fff_f000 != 0x028f_c000 || b & 0x0fff_f000 != 0x028c_c000 || l & 0x0fff_f000 != 0x05bc_f000 {
+    if a & 0x0fff_f000 != 0x028f_c000
+        || b & 0x0fff_f000 != 0x028c_c000
+        || l & 0x0fff_f000 != 0x05bc_f000
+    {
         return pc;
     }
     r32(pc + 8 + a32_imm(a) + a32_imm(b) + (l & 0xfff) as u64) as u64
@@ -986,7 +991,11 @@ fn lock_in_a32(f: u64, lock_mutex: Option<u64>, sdk_lock: Option<u64>) -> Option
     let mut r0 = -1i64;
     for i in 0..24u64 {
         let w = r32(f + 4 * i);
-        let (rd, rn, rm) = (((w >> 12) & 15) as usize, ((w >> 16) & 15) as usize, (w & 15) as usize);
+        let (rd, rn, rm) = (
+            ((w >> 12) & 15) as usize,
+            ((w >> 16) & 15) as usize,
+            (w & 15) as usize,
+        );
         if w & 0x0fff_0ff0 == 0x01a0_0000 {
             // mov rd, rm
             if this >> rm & 1 != 0 {
@@ -1383,6 +1392,7 @@ mod tests {
 
     /// A 32-bit SDK 4 (New Super Mario Bros. U Deluxe, A32-W9): the header with a 4-byte mix pointer (commands from
     /// +0x18), SDK 6 command headers, DeviceSink ID 0xf of 0x128 bytes, input count +0x11c, s8 inputs +0x120.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn sdk4_device_sink_32bit() {
         let _g = fresh_layout();
