@@ -3674,6 +3674,56 @@ fn zero_src1(f: u32) -> u32 {
 /// The alpha test applied in the pixel shader (`NXGFX_ALPHA_TEST=0` off).
 pub static A_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// The draw's blend state as color-blend attachment states and one hash (the static blend fallback): the
+/// same state the eds3 dynamic commands would set, computed here once, so the pipeline key and the
+/// dynamic site cannot drift. The write masks fold NVN's channel state with the output map exactly as
+/// `fragment_write_masks` does for the dynamic form.
+fn blend_states(qs: &QState, n: usize) -> (u64, Vec<vk::PipelineColorBlendAttachmentState>) {
+    let n = n.min(8);
+    let omap = qs.prog[1].as_ref().and_then(|m| m.omap).unwrap_or(u32::MAX);
+    let wm = fragment_write_masks(qs.chmask, omap, n);
+    let atts: Vec<vk::PipelineColorBlendAttachmentState> = (0..n)
+        .map(|i| {
+            let b = qs.blend[i];
+            // a second source the shader does not give counts as zero (nvn_mtl.m blend_zero_src1)
+            let bf = |f: u32| {
+                if i == 0 && qs.dual {
+                    blend_factor(f)
+                } else {
+                    blend_factor(zero_src1(f))
+                }
+            };
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable((qs.color.blend_en() >> i & 1) != 0)
+                .src_color_blend_factor(bf(b.get(blend_field::SRC_RGB)))
+                .dst_color_blend_factor(bf(b.get(blend_field::DST_RGB)))
+                .color_blend_op(blend_op(b.get(blend_field::EQ_RGB)))
+                .src_alpha_blend_factor(bf(b.get(blend_field::SRC_A)))
+                .dst_alpha_blend_factor(bf(b.get(blend_field::DST_A)))
+                .alpha_blend_op(blend_op(b.get(blend_field::EQ_A)))
+                .color_write_mask(wm[i])
+        })
+        .collect();
+    // FNV-1a 64 over the state's raw fields: the hash only ever names states within one process
+    let mut h: u64 = 0xcbf29ce484222325;
+    for a in &atts {
+        for v in [
+            a.blend_enable as u32,
+            a.src_color_blend_factor.as_raw() as u32,
+            a.dst_color_blend_factor.as_raw() as u32,
+            a.color_blend_op.as_raw() as u32,
+            a.src_alpha_blend_factor.as_raw() as u32,
+            a.dst_alpha_blend_factor.as_raw() as u32,
+            a.alpha_blend_op.as_raw() as u32,
+            a.color_write_mask.as_raw(),
+        ] {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    (h, atts)
+}
+
 fn blend_op(e: u32) -> vk::BlendOp {
     match e {
         2 => vk::BlendOp::SUBTRACT,
@@ -7764,6 +7814,13 @@ fn draw_setup_ex(
         );
         key.vin = layout.hash;
     }
+    // the static blend fallback: without eds3's blend trio the per-attachment blend state is part of the pipeline,
+    // so its hash is part of the key and the state is recorded for the pipeline build (MoltenVK, measured)
+    if !g.d.caps.blend_dyn {
+        let (hash, atts) = blend_states(qs, n as usize);
+        super::pipe::store_blend(hash, super::pipe::StaticBlend { atts });
+        key.blend = hash;
+    }
     let Some(pipe) = super::perf::timed(super::perf::C::PipeLookNs, || g.gfx_pipeline(&key, &mods))
     else {
         super::perf::inc(super::perf::C::DrawsSkipped);
@@ -8109,7 +8166,9 @@ fn draw_setup_ex(
                 "SetConservativeRasterEnable: VK_EXT_conservative_rasterization is unavailable",
             );
         }
-        if n > 0 {
+        // the blend state is dynamic only where the driver has eds3's trio; the static fallback has it in the
+        // pipeline that draw just bound (the key's blend hash), so there is nothing to set here
+        if caps.blend_dyn && n > 0 {
             // (fixed arrays: three heap vectors a draw on every lane before)
             let n = n.min(8);
             let en: [vk::Bool32; 8] =

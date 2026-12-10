@@ -50,6 +50,9 @@ pub struct Caps {
     /// VK_EXT_vertex_input_dynamic_state (the vertex layout set per draw); without it, the vertex input is baked into
     /// each graphics pipeline instead (the MoltenVK / KosmicKrisp static fallback, docs/43 R1).
     pub vin: bool,
+    /// extended dynamic state 3's blend trio (enable, equation, write mask per attachment); MoltenVK lacks it, so the
+    /// blend state is baked into each pipeline instead (the same static fallback, measured 2026-12-10).
+    pub blend_dyn: bool,
     pub index_u8: bool,
     pub custom_border: bool,
     pub eds3_samples: bool,
@@ -201,10 +204,36 @@ fn robustness_policy(
     }
 }
 
+/// The Vulkan loader: `ash::Entry::load` (the system's search), then the well-known Homebrew paths.
+/// A program the game itself starts (oe::ExecuteProgram's successor) can end up with a dyld search
+/// that has neither — measured: the main game loaded the loader from /usr/local/lib while its spawned
+/// successor's search listed only /usr/lib. `NXGFX_VULKAN_LIB` names it outright.
+#[cfg(not(target_os = "emscripten"))]
+fn vulkan_entry() -> Result<ash::Entry, String> {
+    if let Ok(p) = std::env::var("NXGFX_VULKAN_LIB") {
+        if !p.trim().is_empty() {
+            // SAFETY: the loader is kept for the process's lifetime; every handle made is released before exit
+            return unsafe { ash::Entry::load_from(p.trim()) }
+                .map_err(|e| format!("Vulkan loader (NXGFX_VULKAN_LIB={p}): {e}"));
+        }
+    }
+    if let Ok(entry) = unsafe { ash::Entry::load() } {
+        return Ok(entry);
+    }
+    #[cfg(target_os = "macos")]
+    for p in ["/usr/local/lib/libvulkan.dylib", "/opt/homebrew/lib/libvulkan.dylib"] {
+        // SAFETY: as above
+        if let Ok(entry) = unsafe { ash::Entry::load_from(std::path::Path::new(p)) } {
+            return Ok(entry);
+        }
+    }
+    unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))
+}
+
 impl Device {
     pub fn new() -> Result<Device, String> {
         #[cfg(not(target_os = "emscripten"))]
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
+        let entry = vulkan_entry()?;
         // the web build: the Vulkan device implemented on the page's WebGPU (crate::web)
         #[cfg(target_os = "emscripten")]
         let entry = crate::web::entry();
@@ -513,18 +542,13 @@ impl Device {
         )?;
         need(f12.runtime_descriptor_array, "runtimeDescriptorArray")?;
         need(f_dcc.depth_clip_control, "depthClipControl")?;
-        need(
-            f_eds3.extended_dynamic_state3_color_blend_enable,
-            "extendedDynamicState3ColorBlendEnable",
-        )?;
-        need(
-            f_eds3.extended_dynamic_state3_color_blend_equation,
-            "extendedDynamicState3ColorBlendEquation",
-        )?;
-        need(
-            f_eds3.extended_dynamic_state3_color_write_mask,
-            "extendedDynamicState3ColorWriteMask",
-        )?;
+        // the blend trio of VK_EXT_extended_dynamic_state3 (enable, equation, write mask): MoltenVK supports the
+        // extension but not these three, so the blend state falls back into the pipeline (the static-vin pattern,
+        // docs/43 R1) — `caps.blend_dyn` is the dynamic form's switch
+        let blend_dyn = has(ash::ext::extended_dynamic_state3::NAME)
+            && f_eds3.extended_dynamic_state3_color_blend_enable != 0
+            && f_eds3.extended_dynamic_state3_color_blend_equation != 0
+            && f_eds3.extended_dynamic_state3_color_write_mask != 0;
 
         let caps_eds3 = f_eds3;
         let robustness = robustness_policy(
@@ -542,6 +566,7 @@ impl Device {
                 && f_div.vertex_attribute_instance_rate_divisor != 0,
             vin: has(ash::ext::vertex_input_dynamic_state::NAME)
                 && f_vin.vertex_input_dynamic_state != 0,
+            blend_dyn,
             index_u8: has(ash::ext::index_type_uint8::NAME) && f_u8.index_type_uint8 != 0,
             custom_border: has(ash::ext::custom_border_color::NAME)
                 && f_cb.custom_border_colors != 0,
@@ -746,9 +771,9 @@ impl Device {
             .extended_dynamic_state2_logic_op(caps.logic_op_dyn)
             .extended_dynamic_state2_patch_control_points(caps.patch_dyn);
         let mut e_eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
-            .extended_dynamic_state3_color_blend_enable(true)
-            .extended_dynamic_state3_color_blend_equation(true)
-            .extended_dynamic_state3_color_write_mask(true)
+            .extended_dynamic_state3_color_blend_enable(caps.blend_dyn)
+            .extended_dynamic_state3_color_blend_equation(caps.blend_dyn)
+            .extended_dynamic_state3_color_write_mask(caps.blend_dyn)
             .extended_dynamic_state3_rasterization_samples(caps.eds3_samples)
             .extended_dynamic_state3_sample_mask(caps.eds3_sample_mask)
             .extended_dynamic_state3_depth_clip_negative_one_to_one(caps.eds3_clip_neg)

@@ -37,6 +37,38 @@ pub struct GfxKey {
     /// VK_EXT_vertex_input_dynamic_state (docs/43 R1): the layout is then baked into the pipeline. Not persisted to the
     /// key file (the disk keys are vin 0), so `vin` changes nothing on Windows/Linux.
     pub vin: u64,
+    /// the blend state's hash (0 = dynamic blend, set per draw). Non-zero only where the driver lacks eds3's blend
+    /// trio (MoltenVK): enable, equation and write mask are then baked into the pipeline, one variant per state.
+    pub blend: u64,
+}
+
+/// A static blend state (`GfxKey::blend` names it): the color-blend attachment states the pipeline bakes, one
+/// attachment per render target, exactly what the eds3 dynamic commands would have set per draw.
+#[derive(Clone, Default)]
+pub struct StaticBlend {
+    pub atts: Vec<vk::PipelineColorBlendAttachmentState>,
+}
+
+/// The static blend states the draw path recorded, by their hash (`GfxKey::blend`).
+static BLEND_STATES: Mutex<Option<HashMap<u64, Arc<StaticBlend>>>> = Mutex::new(None);
+
+/// Records a static blend state for `hash` (kept if first, so the pipeline builders share one copy).
+pub fn store_blend(hash: u64, blend: StaticBlend) {
+    BLEND_STATES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(hash)
+        .or_insert_with(|| Arc::new(blend));
+}
+
+/// The static blend state for `hash`, or `None` (hash 0 / dynamic blend / never recorded).
+pub fn blend_of(hash: u64) -> Option<Arc<StaticBlend>> {
+    BLEND_STATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&hash).cloned())
 }
 
 /// A static vertex input layout (`GfxKey::vin` names it): the classic binding/attribute descriptions and the divisor
@@ -253,10 +285,12 @@ fn dynamic_states(g: &Gpu, tess: bool, mesh: bool) -> Vec<vk::DynamicState> {
         D::RASTERIZER_DISCARD_ENABLE,
         D::DEPTH_BIAS_ENABLE,
         D::PRIMITIVE_RESTART_ENABLE,
-        D::COLOR_BLEND_ENABLE_EXT,
-        D::COLOR_BLEND_EQUATION_EXT,
-        D::COLOR_WRITE_MASK_EXT,
     ];
+    // the blend trio is dynamic state only where the driver has eds3's blend features; without it the blend state is
+    // baked into each pipeline (the static fallback, the same pattern as the vertex input)
+    if c.blend_dyn {
+        v.extend([D::COLOR_BLEND_ENABLE_EXT, D::COLOR_BLEND_EQUATION_EXT, D::COLOR_WRITE_MASK_EXT]);
+    }
     // the vertex input is dynamic state only where the driver has VK_EXT_vertex_input_dynamic_state; without it the
     // layout is baked into each pipeline (the static fallback, docs/43 R1)
     if c.vin {
@@ -796,12 +830,21 @@ fn build_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Result<vk::Pipeline, 
         .rasterization_samples(samples_flag(k.samples))
         .sample_mask(&mask);
     let ds = vk::PipelineDepthStencilStateCreateInfo::default();
-    let att: Vec<vk::PipelineColorBlendAttachmentState> = (0..k.ncolor)
-        .map(|_| {
-            vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
-        })
-        .collect();
+    // the static blend fallback: without eds3's blend trio the attachment states are in the pipeline
+    let blend_hold = if g.d.caps.blend_dyn {
+        None
+    } else {
+        blend_of(k.blend)
+    };
+    let att: Vec<vk::PipelineColorBlendAttachmentState> = match blend_hold.as_deref() {
+        Some(blend) => blend.atts.clone(),
+        None => (0..k.ncolor)
+            .map(|_| {
+                vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)
+            })
+            .collect(),
+    };
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
     let dyns = dynamic_states(g, tess, mesh);
     let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
@@ -1025,12 +1068,23 @@ fn link_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Option<vk::Pipeline> {
             key.extend_from_slice(&c.to_le_bytes());
         }
         key.extend_from_slice(&k.depth.to_le_bytes());
-        let att: Vec<vk::PipelineColorBlendAttachmentState> = (0..k.ncolor)
-            .map(|_| {
-                vk::PipelineColorBlendAttachmentState::default()
-                    .color_write_mask(vk::ColorComponentFlags::RGBA)
-            })
-            .collect();
+        // the static blend fallback: without eds3's blend trio the attachment states are in this part, and the
+        // state's hash joins the part's key so the states do not share one pipeline
+        let blend_hold = if g.d.caps.blend_dyn {
+            None
+        } else {
+            blend_of(k.blend)
+        };
+        key.extend_from_slice(&k.blend.to_le_bytes());
+        let att: Vec<vk::PipelineColorBlendAttachmentState> = match blend_hold.as_deref() {
+            Some(blend) => blend.atts.clone(),
+            None => (0..k.ncolor)
+                .map(|_| {
+                    vk::PipelineColorBlendAttachmentState::default()
+                        .color_write_mask(vk::ColorComponentFlags::RGBA)
+                })
+                .collect(),
+        };
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
         let mut r = ri();
         let ci = vk::GraphicsPipelineCreateInfo::default()
