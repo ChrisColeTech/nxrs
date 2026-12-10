@@ -879,7 +879,9 @@ fn doctor() -> i32 {
     let gnu = cc::use_gnu();
     out::line(&format!(
         "     toolchain: {} (NXRS_TOOLCHAIN=msvc|gnu decides)",
-        if cfg!(target_os = "linux") {
+        if cfg!(target_os = "macos") {
+            "clang + ld for aarch64-apple-darwin, the engine's libnxfront.a / libnxrt.a"
+        } else if cfg!(target_os = "linux") {
             if cfg!(target_arch = "aarch64") {
                 "clang + ld.lld for aarch64-unknown-linux-gnu, the engine's libnxfront.a / libnxrt.a"
             } else {
@@ -911,7 +913,7 @@ fn doctor() -> i32 {
             },
             Err(_) => check(false, "linker: no clang to drive ld.lld".into()),
         }
-    } else if !gnu {
+    } else if !gnu && !cfg!(target_os = "macos") {
         check(
             cc::have_visual_studio(),
             "Visual Studio C++ build tools (the MSVC libraries)".into(),
@@ -931,6 +933,14 @@ fn doctor() -> i32 {
     }
     if cfg!(target_os = "linux") {
         linux_checks(&mut check);
+    } else if cfg!(target_os = "macos") {
+        // the loader the game's .app loads at run time: /usr/local/lib or the LunarG SDK's (dlopen's
+        // default search); the drivers (MoltenVK, KosmicKrisp) are ICDs the loader finds itself
+        check(
+            !unsafe { libc::dlopen(c"libvulkan.dylib".as_ptr(), libc::RTLD_NOW) }.is_null()
+                || !unsafe { libc::dlopen(c"libvulkan.1.dylib".as_ptr(), libc::RTLD_NOW) }.is_null(),
+            "Vulkan loader (libvulkan.dylib)".into(),
+        );
     } else {
         let sys = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
@@ -1092,11 +1102,19 @@ fn vulkan_devices() -> Result<Vec<(String, u32, String, bool)>> {
         let entry =
             ash::Entry::load().map_err(|e| anyhow!("the Vulkan loader does not load: {e}"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        // MoltenVK and KosmicKrisp are portability drivers: without VK_KHR_portability_enumeration the
+        // loader hides them and create_instance fails with VK_ERROR_INCOMPATIBLE_DRIVER on macOS
+        #[cfg(target_os = "macos")]
+        let exts = [ash::khr::portability_enumeration::NAME.as_ptr()];
+        #[cfg(target_os = "macos")]
+        let ci = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&exts)
+            .flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        #[cfg(not(target_os = "macos"))]
+        let ci = vk::InstanceCreateInfo::default().application_info(&app);
         let inst = entry
-            .create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app),
-                None,
-            )
+            .create_instance(&ci, None)
             .map_err(|e| anyhow!("no Vulkan instance: {e}"))?;
         let mut out = vec![];
         for pd in inst.enumerate_physical_devices().unwrap_or_default() {
