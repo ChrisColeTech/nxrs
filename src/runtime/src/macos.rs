@@ -341,18 +341,19 @@ pub fn protect(addr: u64, n: u64, prot: u8) -> bool {
     ok
 }
 
-/// Raises the maximum protection first, then the current one (Darwin's `mprotect` cannot exceed the maximum,
-/// and a lowered maximum would otherwise make a later commit fail with EINVAL).
+/// Sets the current protection of [addr, addr+n). Darwin's `mach_vm_protect` cannot set a permission above the
+/// mapping's maximum; the reservation's maximum is read-write, and the guest's pages are only ever no-access, read or
+/// read-write (the translated code runs from the code dylib, never from here), so only the current protection changes
+/// — lowering to read for a module's text/rodata and raising back to read-write for its data always fits under the
+/// maximum. The maximum is never touched: raising it above the reservation's was refused (W^X), and lowering it below
+/// a later commit would make that commit fail.
 fn set_prot(addr: u64, n: u64, prot: u32) -> bool {
     // The host page is 16 KiB on Apple Silicon; a 4 KiB guest range is widened to it, and the guest's finer
     // 4 KiB state stays in PSTATE (over-permission is harmless; the guest never touches the neighbour).
     const HOST: u64 = 0x4000;
     let (a, e) = (addr & !(HOST - 1), (addr + n + HOST - 1) & !(HOST - 1));
     // SAFETY: inside a mapping of ours
-    unsafe {
-        mach_vm_protect(mach_task_self_, a, e - a, 1, prot) == KERN_SUCCESS
-            && mach_vm_protect(mach_task_self_, a, e - a, 0, prot) == KERN_SUCCESS
-    }
+    unsafe { mach_vm_protect(mach_task_self_, a, e - a, 0, prot) == KERN_SUCCESS }
 }
 
 /// Zeroed host memory (populated at first touch), for the runtime's own tables.
