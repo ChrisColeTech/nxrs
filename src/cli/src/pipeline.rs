@@ -1247,7 +1247,11 @@ fn build_a32(
     std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
     let base = outdir.join(&name);
     let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
-    let (exe, dll, data) = (with(".exe"), with(&format!("_code.{}", dll_ext())), with("_data"));
+    let (exe, dll, data) = (
+        with(exe_ext()),
+        with(&format!("_code.{}", dll_ext())),
+        with("_data"),
+    );
     if !a.no_build {
         check_writable(&[&exe, &dll])?;
     }
@@ -1432,6 +1436,14 @@ fn build_a32(
     timings.push(("shaders", shader_secs));
     timings.push(("total", t_all.elapsed().as_secs_f64()));
     out.say(&format!("Built {}", exe.display()));
+    // macOS: the same `.app` bundle as a 64-bit build (the launcher and the player resolve it there)
+    #[cfg(target_os = "macos")]
+    {
+        let ini = with(".ini");
+        let (exe, data) = package_macos(&name, &outdir, &exe, &dll, &data, &ini)?;
+        return Ok(Built { exe, data, timings });
+    }
+    #[allow(unreachable_code)]
     Ok(Built { exe, data, timings })
 }
 
@@ -2404,7 +2416,11 @@ fn package_macos(
     ini: &Path,
 ) -> Result<(PathBuf, PathBuf)> {
     let bundle = outdir.join(format!("{name}.app"));
-    let macos_dir = bundle.join("Contents").join("MacOS");
+    // assembled as `<name>.app.tmp` and swapped in whole: a rebuild's rename cannot replace the
+    // previous bundle's non-empty folders (os error 66), and a half-moved bundle would mix builds
+    let staging = outdir.join(format!("{name}.app.tmp"));
+    let _ = std::fs::remove_dir_all(&staging);
+    let macos_dir = staging.join("Contents").join("MacOS");
     std::fs::create_dir_all(&macos_dir)
         .with_context(|| format!("creating {}", macos_dir.display()))?;
     let (bundle_exe, bundle_dll, bundle_data, bundle_ini) = (
@@ -2424,7 +2440,7 @@ fn package_macos(
         mv(ini, &bundle_ini)?;
     }
     std::fs::write(
-        bundle.join("Contents").join("Info.plist"),
+        staging.join("Contents").join("Info.plist"),
         // NSHighResolutionCapable and the minimum system version (docs/43 D-M5): a built game runs on macOS 14.4+
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
          \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\
@@ -2441,13 +2457,21 @@ fn package_macos(
     // ad-hoc signature (the linker already ad-hoc signed the loader and dylib; the bundle is signed again as a unit)
     let status = std::process::Command::new("codesign")
         .args(["--force", "--deep", "--sign", "-"])
-        .arg(&bundle)
+        .arg(&staging)
         .status()
         .with_context(|| "running codesign")?;
     if !status.success() {
         bail!("codesign failed: {status}");
     }
-    Ok((bundle_exe, bundle_data))
+    // the swap: the previous bundle goes only after the new one is whole and signed
+    if bundle.exists() {
+        std::fs::remove_dir_all(&bundle)
+            .with_context(|| format!("replacing {}", bundle.display()))?;
+    }
+    std::fs::rename(&staging, &bundle)
+        .with_context(|| format!("{} -> {}", staging.display(), bundle.display()))?;
+    let macos = bundle.join("Contents").join("MacOS");
+    Ok((macos.join(name), macos.join(format!("{name}_data"))))
 }
 
 #[cfg(test)]

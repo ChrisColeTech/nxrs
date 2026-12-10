@@ -1215,6 +1215,27 @@ pub fn dll_link_args(gnu: bool, engine: &Engine, obj_dir: &Path, rsp: &Path, par
 /// A code library with no engine in it (A32-W5): a 32-bit Switch module's generated C, which needs only the C
 /// runtime, linked as a DLL the host loads and reads the recomp.h tables of (`recomp_entries`).
 pub fn link_code_dll(clang: &Clang, objs: &[PathBuf], obj_dir: &Path, dll: &Path) -> Result<()> {
+    // macOS: the same dylib form as `link_dylib` but with no engine in it — the A32/Switch32 modules' generated C
+    // (A32-W5) links only the C runtime; the host reads their recomp tables. Apple clang has no `-fuse-ld=lld` and
+    // no import library: the module's symbols are exported from the dylib itself.
+    if cfg!(target_os = "macos") {
+        let rsp = obj_dir.join("link.rsp");
+        std::fs::write(&rsp, response_file(objs))?;
+        let part =
+            dll.with_file_name(format!("{}.part", dll.file_name().unwrap().to_string_lossy()));
+        let args: Vec<String> = vec![
+            "-dynamiclib".into(),
+            "-o".into(),
+            part.display().to_string(),
+            format!("@{}", rsp.display()),
+            "-install_name".into(),
+            format!("@rpath/{}", dll.file_name().unwrap().to_string_lossy()),
+            "-Wl,-dead_strip".into(),
+        ];
+        run_link(clang, &args, obj_dir)?;
+        return rename_retry(&part, dll)
+            .with_context(|| format!("{} is in use", dll.display()));
+    }
     let rsp = obj_dir.join("link.rsp");
     std::fs::write(&rsp, response_file(objs))?;
     let part = dll.with_file_name(format!("{}.part", dll.file_name().unwrap().to_string_lossy()));

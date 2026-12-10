@@ -651,9 +651,10 @@ pub unsafe extern "C" fn nxfront_main(
 /// `int nxfront32_main(int argc, char **argv)`: a 32-bit (AArch32) game's entry (A32-W8). The low 4 GiB the
 /// program lives in are reserved first, before the window and the GPU driver take address space there; then the
 /// front end as for a 64-bit game (ini, window, input, control pipe, metrics, log), then the os layer's 32-bit boot
-/// (`nxos::boot32`) from the data folder: `a32.tsv` and the modules' code libraries, `exefs/`, the RomFS. Not built on
-/// macOS yet (the 32-bit AArch32 lane is out of the macOS port's scope; docs/43 D-M1).
-#[cfg(not(target_os = "macos"))]
+/// (`nxos::boot32`) from the data folder: `a32.tsv` and the modules' code libraries, `exefs/`, the RomFS. On macOS
+/// the reservation fails by name: the kernel maps nothing in the low 4 GiB of an arm64 process (measured:
+/// `mach_vm_map`/`mach_vm_allocate`/`mmap` fixed at 0x200000…0x100000000 all refuse), so the guest=host identity
+/// the Switch32 lane needs cannot exist there and a 32-bit title stops at once with that message.
 #[no_mangle]
 pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
     let space = match nxrt::a32::space() {
@@ -668,6 +669,18 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
         })
         .collect();
     setup(&args);
+    #[cfg(target_os = "macos")]
+    {
+        // macOS never gets past `a32::space()` above today (the kernel maps nothing in the low 4 GiB
+        // of an arm64 process), so this arm is not reachable and the 32-bit boot's window shape (the
+        // boot on a worker beside the AppKit event loop, as nxfront_main does) is not wired yet. The
+        // failure says so instead of pretending to run.
+        nxrt::rt::fatal(
+            "the 32-bit boot: the low 4 GiB cannot be reserved on macOS (the kernel maps nothing \
+             there), so the Switch32 lane's guest=host map cannot exist here",
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
     start();
     let data = game().data.clone();
     let layout = nxos::boot32::Layout {
