@@ -217,13 +217,30 @@ pub fn c_code() -> String {
             .collect();
         s.push_str(&format!("        {{\"{env}\", \"{esc}\"}},\n"));
     }
-    if !cfg!(windows) {
+    if cfg!(target_os = "linux") {
         // Linux: the executable's folder from /proc/self/exe, '/' separators, stat() for the marker
         s.push_str(
             "    };\n\
              \x20   char exe[1024];\n\
              \x20   long n = readlink(\"/proc/self/exe\", exe, sizeof exe - 1);\n\
              \x20   if (n <= 0) return;\n\
+             \x20   while (n > 0 && exe[n - 1] != '/') n--;\n\
+             \x20   exe[n] = 0;\n\
+             #define NXRS_MARK(i, name, env, def) { const char *v = getenv(env); if (!(v && v[0])) for (unsigned k = 0; k < sizeof dirs / sizeof dirs[0]; k++) if (!strcmp(dirs[k][0], env)) { char p[1400]; struct stat st; snprintf(p, sizeof p, \"%smods/%s/disabled\", exe, dirs[k][1]); if (stat(p, &st) == 0) rt_patch_on[i] = 0; } }\n\
+             \x20   RT_PATCH_SETS(NXRS_MARK)\n\
+             #undef NXRS_MARK\n\
+             }\n\n",
+        );
+        return s;
+    }
+    if cfg!(target_os = "macos") {
+        // macOS: the executable's folder from _NSGetExecutablePath, '/' separators, stat() for the marker
+        s.push_str(
+            "    };\n\
+             \x20   char exe[1024];\n\
+             \x20   uint32_t size = sizeof exe;\n\
+             \x20   if (_NSGetExecutablePath(exe, &size) != 0) return;\n\
+             \x20   long n = strlen(exe);\n\
              \x20   while (n > 0 && exe[n - 1] != '/') n--;\n\
              \x20   exe[n] = 0;\n\
              #define NXRS_MARK(i, name, env, def) { const char *v = getenv(env); if (!(v && v[0])) for (unsigned k = 0; k < sizeof dirs / sizeof dirs[0]; k++) if (!strcmp(dirs[k][0], env)) { char p[1400]; struct stat st; snprintf(p, sizeof p, \"%smods/%s/disabled\", exe, dirs[k][1]); if (stat(p, &st) == 0) rt_patch_on[i] = 0; } }\n\
@@ -254,5 +271,8 @@ pub const C_DECLS: &str = "#include <stdio.h>\n#include <string.h>\n\
 __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void *module, char *name, unsigned long size);\n\
 __declspec(dllimport) unsigned long __stdcall GetFileAttributesA(const char *name);\n";
 /// The declarations c_code needs (Linux: readlink and stat).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub const C_DECLS: &str = "#include <stdio.h>\n#include <string.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <sys/stat.h>\n";
+/// The declarations c_code needs (macOS: _NSGetExecutablePath and stat).
+#[cfg(target_os = "macos")]
+pub const C_DECLS: &str = "#include <stdio.h>\n#include <string.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <sys/stat.h>\n#include <mach-o/dyld.h>\n";

@@ -38,6 +38,10 @@ pub const TARGET_LINUX: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "x86_64-unknown-linux-gnu"
 };
+/// macOS (Apple silicon): Apple clang, the system frameworks, the engine built for the host (`libnxfront.a`,
+/// `libnxrt.a`). x86_64 macOS is best-effort only (docs/43 R12).
+#[cfg(target_os = "macos")]
+pub const TARGET_MACOS: &str = "aarch64-apple-darwin";
 
 /// The game code's processor baseline: x86-64-v3 (AVX2, FMA, BMI2); AArch64 Linux: ARMv8.2-A with FP16, RCpc,
 /// dot product and CRC32 (mkw-recomp's AArch64 baseline: Cortex-A76 / Neoverse N1 and later, Apple M1).
@@ -46,6 +50,9 @@ pub const MARCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "-march=x86-64-v3"
 };
+/// macOS: Apple clang has no `-march=armv8.2-a+...` syntax; `-mcpu=apple-m1` is the accepted baseline (docs/43 §6.5).
+#[cfg(target_os = "macos")]
+pub const MARCH_MACOS: &str = "-mcpu=apple-m1";
 
 /// The game-code flags: -O1 without the vectorizers, frame pointers or debug info (measured: fewer instructions than
 /// either compiler's defaults), for `MARCH`. `-fms-runtime-lib=dll` matches the CRT the Rust
@@ -80,13 +87,13 @@ pub const GEN3DS_FLAGS: &[&str] = &[
 impl Clang {
     /// [`GEN3DS_FLAGS`] for this toolchain (the CRT choice only on the MSVC target; Linux objects position-independent)
     pub fn gen3ds_flags(&self) -> Vec<String> {
-        let linux = cfg!(target_os = "linux");
+        let unix = cfg!(any(target_os = "linux", target_os = "macos"));
         let mut v: Vec<String> = GEN3DS_FLAGS
             .iter()
-            .filter(|f| !((self.gnu || linux) && f.starts_with("-fms-runtime-lib")))
+            .filter(|f| !((self.gnu || unix) && f.starts_with("-fms-runtime-lib")))
             .map(|s| s.to_string())
             .collect();
-        if linux {
+        if unix {
             v.push("-fPIC".into());
         }
         v
@@ -131,7 +138,7 @@ pub fn find_engine3ds(gnu: bool) -> Result<Engine> {
         };
     }
     let here = std::env::current_exe()?.parent().unwrap().to_path_buf();
-    let p = if cfg!(target_os = "linux") {
+    let p = if cfg!(any(target_os = "linux", target_os = "macos")) {
         here.join("libnxfront3ds.a")
     } else if gnu {
         gnu_lib_dir()?.join("libnxfront3ds.a")
@@ -249,6 +256,8 @@ impl Clang {
             "wasm64-unknown-emscripten"
         } else if cfg!(target_os = "linux") {
             TARGET_LINUX
+        } else if cfg!(target_os = "macos") {
+            TARGET_MACOS
         } else if self.gnu {
             TARGET_GNU
         } else {
@@ -271,12 +280,23 @@ impl Clang {
                 .collect();
         }
         let linux = cfg!(target_os = "linux");
+        let macos = cfg!(target_os = "macos");
         let mut v: Vec<String> = GEN_FLAGS
             .iter()
-            .filter(|f| !((self.gnu || linux) && f.starts_with("-fms-runtime-lib")))
+            .filter(|f| {
+                if macos {
+                    // Apple clang has neither the CRT flag nor the Linux -march=...+feature syntax
+                    !f.starts_with("-march") && !f.starts_with("-fms-runtime-lib")
+                } else {
+                    !((self.gnu || linux) && f.starts_with("-fms-runtime-lib"))
+                }
+            })
             .map(|s| s.to_string())
             .collect();
-        if linux {
+        if macos {
+            v.push(MARCH_MACOS.into());
+            v.push("-fPIC".into());
+        } else if linux {
             v.push("-fPIC".into());
         }
         v
@@ -409,7 +429,7 @@ fn which(exe: &str) -> Option<PathBuf> {
 /// (`clang\bin`, `..\toolchain\clang\bin`); `NXRT_LLVM` (the runtime's own tools use it); LLVM's installer's folder;
 /// PATH.
 pub fn candidates(cc_hint: Option<&str>) -> Vec<PathBuf> {
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         return candidates_linux(cc_hint);
     }
     let mut v = vec![];
@@ -502,13 +522,20 @@ pub fn find_clang(cc_hint: Option<&str>) -> Result<Clang> {
         });
     }
     let tried = candidates(cc_hint);
+    let target = if cfg!(target_os = "linux") {
+        TARGET_LINUX
+    } else if cfg!(target_os = "macos") {
+        TARGET_MACOS
+    } else {
+        TARGET
+    };
     for path in &tried {
         if path.is_file() {
             let (version, id) = version_of(path)?;
             return Ok(Clang {
                 path: path.clone(),
                 version,
-                id: format!("{id}\ntarget {TARGET}"),
+                id: format!("{id}\ntarget {target}"),
                 gnu: false,
                 web: None,
             });
@@ -633,7 +660,7 @@ pub fn find_engine(sdk_title: bool, gnu: bool) -> Result<Engine> {
         };
     }
     let here = std::env::current_exe()?.parent().unwrap().to_path_buf();
-    let p = if cfg!(target_os = "linux") {
+    let p = if cfg!(any(target_os = "linux", target_os = "macos")) {
         here.join("libnxfront.a")
     } else if gnu {
         gnu_lib_dir()?.join("libnxfront.a")
@@ -682,7 +709,7 @@ pub fn find_runtime_lib(gnu: bool) -> Result<PathBuf> {
         };
     }
     let exe = std::env::current_exe()?;
-    let p = if cfg!(target_os = "linux") {
+    let p = if cfg!(any(target_os = "linux", target_os = "macos")) {
         exe.parent().unwrap().join("libnxrt.a")
     } else if gnu {
         gnu_lib_dir()?.join("libnxrt.a")
@@ -996,6 +1023,48 @@ const LINUX_ENGINE_LIBS: &[&str] = if STATIC_CODECS {
     ]
 };
 
+/// System libraries the engine's Rust static library needs on macOS (`cargo rustc --crate-type staticlib --
+/// --print native-static-libs`): libSystem (which Apple clang links anyway), the resolver (`lookup_host`), the C
+/// math and pthread aliases, and dl for the loader's dlopen.
+const MACOS_SYS_LIBS: &[&str] = &[
+    "-lSystem",
+    "-lresolv",
+    "-lc",
+    "-lm",
+    "-lpthread",
+    "-ldl",
+    "-liconv",
+    "-lobjc",
+];
+
+/// The frameworks the whole engine's static library references on macOS. The front end (AppKit window, Metal,
+/// QuartzCore), the sound and media (AudioToolbox, AVFoundation, VideoToolbox) and the OS (IOKit for power/battery)
+/// are all in the system SDK; cpal's CoreAudio and CoreFoundation come via the `-framework` list too.
+const MACOS_ENGINE_LIBS: &[&str] = &[
+    "-framework",
+    "AppKit",
+    "-framework",
+    "Metal",
+    "-framework",
+    "QuartzCore",
+    "-framework",
+    "Foundation",
+    "-framework",
+    "CoreFoundation",
+    "-framework",
+    "AudioToolbox",
+    "-framework",
+    "AVFoundation",
+    "-framework",
+    "VideoToolbox",
+    "-framework",
+    "IOKit",
+    "-framework",
+    "CoreVideo",
+    "-framework",
+    "CoreMedia",
+];
+
 /// Whether this engine was built with the codecs inside it (`NXRS_CODECS` when nxrs-build and the engine libraries
 /// were built, one cargo run: src/os/build.rs links them statically then).
 pub const STATIC_CODECS: bool = option_env!("NXRS_CODECS").is_some();
@@ -1039,6 +1108,52 @@ fn link_so(
     Ok(())
 }
 
+/// `<name>_code.dylib` on macOS: every object and the engine library as a dynamic library. `-install_name
+/// @rpath/<name>_code.dylib` lets the loader find it beside itself; the generated code's calls into the runtime
+/// bind inside the image with `-Bind_at_load` off and the runtime's own symbol visibility (as `-Bsymbolic` does on
+/// Linux). Ad-hoc signing (`codesign -s -`) happens after the bundle is assembled (pipeline.rs).
+#[cfg(target_os = "macos")]
+fn link_dylib(
+    clang: &Clang,
+    objs: &[PathBuf],
+    engine: &Engine,
+    obj_dir: &Path,
+    dylib: &Path,
+) -> Result<()> {
+    let rsp = obj_dir.join("link.rsp");
+    std::fs::write(&rsp, response_file(objs))?;
+    let part = dylib.with_file_name(format!(
+        "{}.part",
+        dylib.file_name().unwrap().to_string_lossy()
+    ));
+    let name = dylib.file_name().unwrap().to_string_lossy().into_owned();
+    let mut args: Vec<String> = vec![
+        "-dynamiclib".into(),
+        "-o".into(),
+        part.display().to_string(),
+        format!("@{}", rsp.display()),
+        engine.lib.display().to_string(),
+        "-install_name".into(),
+        format!("@rpath/{name}"),
+        "-Wl,-dead_strip".into(),
+    ];
+    if engine.front {
+        args.extend(MACOS_ENGINE_LIBS.iter().map(|s| s.to_string()));
+    }
+    args.extend(MACOS_SYS_LIBS.iter().map(|s| s.to_string()));
+    if let Ok(more) = std::env::var("NXRS_LINK_LIBS") {
+        args.extend(more.split_whitespace().map(String::from));
+    }
+    run_link(clang, &args, obj_dir)?;
+    rename_retry(&part, dylib).with_context(|| {
+        format!(
+            "{} is in use. Close the game and try again.",
+            dylib.display()
+        )
+    })?;
+    Ok(())
+}
+
 pub fn link_dll(
     clang: &Clang,
     objs: &[PathBuf],
@@ -1048,6 +1163,9 @@ pub fn link_dll(
 ) -> Result<()> {
     if cfg!(target_os = "linux") {
         return link_so(clang, objs, engine, obj_dir, dll);
+    }
+    if cfg!(target_os = "macos") {
+        return link_dylib(clang, objs, engine, obj_dir, dll);
     }
     let rsp = obj_dir.join("link.rsp");
     std::fs::write(&rsp, response_file(objs))?;
@@ -1220,6 +1338,41 @@ int main(int argc, char **argv) {
     if (!code) { fail("cannot load the game code", lib, dlerror()); return 1; }
     nxrs_entry entry = (nxrs_entry)dlsym(code, "nxrs_game_main");
     if (!entry) { fail("the game code has no nxrs_game_main (rebuild the game)", lib, dlerror()); return 1; }
+    return entry(argc, argv);
+}
+"#;
+
+/// The loader on macOS: `<name>` (inside `<name>.app/Contents/MacOS`) loads `<name>_code.dylib` beside it (dlopen)
+/// and calls `nxrs_game_main(argc, argv)`, with `NXRS_DATA` / `NXRT_EXEFS` set as on the other hosts. The guest's
+/// main runs on a 16 MiB worker the front end spawns, so the main thread — the AppKit event loop — needs no stack
+/// raise here (unlike the Linux loader). A failure before the game's own log exists goes to stderr (the launcher
+/// captures it into the build log).
+pub const STUB_C_MACOS: &str = r#"#include <dlfcn.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef int (*nxrs_entry)(int argc, char **argv);
+
+int main(int argc, char **argv) {
+    char self[PATH_MAX], lib[PATH_MAX + 16], data[PATH_MAX + 16], exefs[PATH_MAX + 32];
+    uint32_t size = sizeof self;
+    if (_NSGetExecutablePath(self, &size) != 0) {
+        fprintf(stderr, "cannot read the executable's path\n");
+        return 1;
+    }
+    snprintf(lib, sizeof lib, "%s_code.dylib", self);
+    snprintf(data, sizeof data, "%s_data", self);
+    snprintf(exefs, sizeof exefs, "%s_data/exefs", self);
+    setenv("NXRS_DATA", data, 0);
+    setenv("NXRT_EXEFS", exefs, 0);
+    void *code = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+    if (!code) { fprintf(stderr, "cannot load the game code: %s (%s)\n", lib, dlerror()); return 1; }
+    nxrs_entry entry = (nxrs_entry)dlsym(code, "nxrs_game_main");
+    if (!entry) { fprintf(stderr, "the game code has no nxrs_game_main (rebuild the game): %s\n", dlerror()); return 1; }
     return entry(argc, argv);
 }
 "#;
@@ -1464,9 +1617,14 @@ pub fn link_web(
 }
 
 pub fn link_exe(clang: &Clang, obj_dir: &Path, exe: &Path) -> Result<()> {
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         let src = obj_dir.join("nxrs_loader.c");
-        crate::write_if_changed(&src, STUB_C_LINUX.as_bytes())?;
+        let stub = if cfg!(target_os = "macos") {
+            STUB_C_MACOS
+        } else {
+            STUB_C_LINUX
+        };
+        crate::write_if_changed(&src, stub.as_bytes())?;
         let unit = Unit {
             src,
             obj: obj_dir.join("nxrs_loader.o"),
@@ -1478,13 +1636,16 @@ pub fn link_exe(clang: &Clang, obj_dir: &Path, exe: &Path) -> Result<()> {
             "{}.part",
             exe.file_name().unwrap().to_string_lossy()
         ));
-        let args: Vec<String> = vec![
-            "-fuse-ld=lld".into(),
+        let mut args: Vec<String> = vec![
             "-o".into(),
             part.display().to_string(),
             unit.obj.display().to_string(),
-            "-ldl".into(),
         ];
+        // Apple clang links the loader against libSystem (dlopen/dlsym included); the other Unix hosts link libdl
+        if !cfg!(target_os = "macos") {
+            args.push("-fuse-ld=lld".into());
+            args.push("-ldl".into());
+        }
         run_link(clang, &args, obj_dir)?;
         rename_retry(&part, exe).with_context(|| {
             format!("{} is in use. Close the game and try again.", exe.display())

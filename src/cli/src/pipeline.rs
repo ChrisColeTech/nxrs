@@ -1673,8 +1673,21 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
 fn dll_ext() -> &'static str {
     if cfg!(target_os = "linux") {
         "so"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
     } else {
         "dll"
+    }
+}
+
+/// the loader's extension on this host (empty on macOS: the loader is `<name>` inside the `.app` bundle)
+fn exe_ext() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ""
+    } else if cfg!(target_os = "linux") {
+        ""
+    } else {
+        ".exe"
     }
 }
 
@@ -1875,17 +1888,20 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
     let base = outdir.join(&name);
     let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
-    // Linux: `<name>` and `<name>_code.so`; web: `game.js` and `game.wasm` (the folder is the game's)
+    // Linux: `<name>` and `<name>_code.so`; macOS: `<name>` and `<name>_code.dylib` (inside the `.app` after the
+    // build); web: `game.js` and `game.wasm` (the folder is the game's)
     let (exe, dll, data) = if a.web {
         (
             outdir.join("game.js"),
             outdir.join("game.wasm"),
             with("_data"),
         )
-    } else if cfg!(target_os = "linux") {
-        (with(""), with("_code.so"), with("_data"))
     } else {
-        (with(".exe"), with("_code.dll"), with("_data"))
+        (
+            with(exe_ext()),
+            with(&format!("_code.{}", dll_ext())),
+            with("_data"),
+        )
     };
     // the player's mods: their code patches join the profile's table, their data bytes and RomFS go to the run
     let patch_text = crate::mods::prepare(&outdir, &game.exefs.files, &data, patch_text, out)?;
@@ -2364,7 +2380,74 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
             return build(a, out);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // assemble the `.app`: the launcher runs the loader from `<name>.app/Contents/MacOS`, with the code dylib,
+        // data folder and ini beside it. The `_build*` folder and build log stay flat in the build folder.
+        let (exe, data) = package_macos(&name, &outdir, &exe, &dll, &data, &ini)?;
+        return Ok(Built { exe, data, timings });
+    }
+    #[allow(unreachable_code)]
     Ok(Built { exe, data, timings })
+}
+
+/// macOS: assemble `<name>.app` from the flat build output, write its `Info.plist`, and ad-hoc sign it
+/// (`codesign -s -`), so the loader runs on arm64 (docs/43 C12, R13). The loader, code dylib, data folder and ini move
+/// into `Contents/MacOS`; the launcher resolves them there. Returns the bundle's loader and data paths.
+#[cfg(target_os = "macos")]
+fn package_macos(
+    name: &str,
+    outdir: &Path,
+    exe: &Path,
+    dll: &Path,
+    data: &Path,
+    ini: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let bundle = outdir.join(format!("{name}.app"));
+    let macos_dir = bundle.join("Contents").join("MacOS");
+    std::fs::create_dir_all(&macos_dir)
+        .with_context(|| format!("creating {}", macos_dir.display()))?;
+    let (bundle_exe, bundle_dll, bundle_data, bundle_ini) = (
+        macos_dir.join(name),
+        macos_dir.join(format!("{name}_code.dylib")),
+        macos_dir.join(format!("{name}_data")),
+        macos_dir.join(format!("{name}.ini")),
+    );
+    let mv = |from: &Path, to: &Path| -> Result<()> {
+        std::fs::rename(from, to)
+            .with_context(|| format!("{} -> {}", from.display(), to.display()))
+    };
+    mv(exe, &bundle_exe)?;
+    mv(dll, &bundle_dll)?;
+    mv(data, &bundle_data)?;
+    if ini.exists() {
+        mv(ini, &bundle_ini)?;
+    }
+    std::fs::write(
+        bundle.join("Contents").join("Info.plist"),
+        // NSHighResolutionCapable and the minimum system version (docs/43 D-M5): a built game runs on macOS 14.4+
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\
+         <key>CFBundleExecutable</key><string>NAME</string>\n\
+         <key>CFBundleIdentifier</key><string>com.nxrs.NAME</string>\n\
+         <key>CFBundleName</key><string>NAME</string>\n\
+         <key>CFBundlePackageType</key><string>APPL</string>\n\
+         <key>LSMinimumSystemVersion</key><string>14.4</string>\n\
+         <key>NSHighResolutionCapable</key><true/>\n\
+         <key>NSPrincipalClass</key><string>NSApplication</string>\n\
+         </dict>\n</plist>\n"
+            .replace("NAME", name),
+    )?;
+    // ad-hoc signature (the linker already ad-hoc signed the loader and dylib; the bundle is signed again as a unit)
+    let status = std::process::Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&bundle)
+        .status()
+        .with_context(|| "running codesign")?;
+    if !status.success() {
+        bail!("codesign failed: {status}");
+    }
+    Ok((bundle_exe, bundle_data))
 }
 
 #[cfg(test)]
