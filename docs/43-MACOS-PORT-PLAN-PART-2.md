@@ -634,13 +634,14 @@ non-overlapping matches: `grep -o` counts `std::os::windows::` twice (once as `w
 
 | # | Risk / question | Impact | Next step | Status |
 |---|---|---|---|---|
-| R1 | Chosen Vulkan driver lacks a required extension/feature (`device.rs:369-373,494`) | No rendering | Probe both drivers on the Mac before P2-M5; record the failure name | Open (Part 1 R1) |
+| R1 | Chosen Vulkan driver lacks a required extension/feature (`device.rs:369-373,494`) | No rendering | **Measured 2026-12-09:** MoltenVK 1.4.2 (loader 1.4.363, Apple M5, apiVersion 1.4.357) has swapchain, extended_dynamic_state2/3, depth_clip_control; **`VK_EXT_vertex_input_dynamic_state` is missing**, so nxrs device selection fails today. KosmicKrisp was not installed (no Homebrew formula; GitHub release not fetched). Probe it next, or decide whether a static-vertex-input fallback is tenable. | Open |
 | R2 | Present thread safety on MoltenVK/KosmicKrisp | Main-thread design blocked | Probe `vkQueuePresentKHR` from the replay thread; if unsafe, present becomes a `Task` | Open, new |
 | R3 | Host UI on the main loop can deadlock if a worker holds a lock the main thread needs | F1/swkbd/notice freeze | Audit every prompt's lock order; all replies through channels, no shared `Mutex` held across a post | Open, new |
 | R4 | No `userfaultfd`: the push write-watch is a re-arm loop | Frame time | P2-M6 gate is parity with use-sync, not "as fast as Linux" | Plan (Part 1 R3) |
 | R5 | `ucontext` is unreliable on arm64 Darwin | Crashes | Custom `stp`/`ldp` switch (P2-M4) | Plan (Part 1 R4) |
 | R6 | Minidump has no Darwin equivalent | Worse crash triage | Decide text/JSON + core vs a Crashpad-style helper in P2-M2 | Open, new |
 | R7 | APFS case-insensitivity and NFD/NFC | Wrong file or collision in host-backed trees | Add a fixture with `A`/`a` and NFC/NFD names; define the contract (refuse or normalize) | Open, new |
+| R15 | **Guest address layout vs Darwin's VM** | The 39-bit guest window cannot be built after dyld/malloc: this macOS reserves 63 GiB..448 GiB (`vmmap`: `fc0000000-7000000000`, 385 GiB), and the main binary sits at 4 GiB. The implementation moved the stack/heap/alias block above the modules (1 TiB) and raised `ADDRESS_LIMIT` to `1<<47` for macOS. Production needs an early loader-side reservation or an owner decision on the macOS layout. | Decide early reservation vs a Darwin-specific guest layout; verify with a real title. | Open, **blocking** |
 | R8 | Codec coverage: VP9/AV1 are not system codecs | Some movies silent/black | Refuse by name; only bundle FFmpeg with an owner-approved size/licence (D-M7) | Accepted |
 | R9 | `sun_path` 104 bytes vs `~/Library/Application Support/nxrs` | Control channel fails on long user names | Short-path fallback (`/tmp/nxrs-<uid>/`) with the path in the run log | Open, new |
 | R10 | Cmd vs Ctrl | Mac users expect Cmd; games use Ctrl as a controller key | Keep Ctrl; do not map Command by default; add `cmd_as_ctrl` only on request | Decision needed |
