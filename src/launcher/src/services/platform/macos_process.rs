@@ -77,7 +77,10 @@ pub fn find_running_games(games: &[Game]) -> BTreeMap<String, u32> {
             continue;
         }
         for g in games {
-            if paths::same_path(&path, &g.executable()) && !result.contains_key(&g.id) {
+            // the bundle loader, or the flat loader of a build made before the bundle layout
+            let runs = paths::same_path(&path, &g.executable())
+                || paths::same_path(&path, &g.flat_executable());
+            if runs && !result.contains_key(&g.id) {
                 result.insert(g.id.clone(), pid);
             }
         }

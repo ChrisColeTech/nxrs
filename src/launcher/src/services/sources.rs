@@ -7,7 +7,7 @@ use crate::model::build_layout::build_dir_for;
 use crate::model::fill::fill;
 use crate::model::game::Game;
 use crate::model::names::{output_name_for, title_from_name};
-use crate::model::path_text::{absolute, base_name, ends_with_ci, file_name, join, parent, suffix};
+use crate::model::path_text::{absolute, base_name, ends_with_ci, file_name, join, suffix};
 
 fn at(bytes: &[u8], i: usize, what: &[u8]) -> bool {
     bytes.get(i..i + what.len()) == Some(what)
@@ -170,6 +170,9 @@ pub fn retitle(game: &mut Game, title: &str, output_root: &str) {
 /// A native build on disk: its executable, code module and data folder; source, update, renderer and
 /// cover read from what is there.
 pub fn game_from_executable(path: &str) -> Result<Game, String> {
+    if let Some(loader) = super::build_paths::loader_in_app(path) {
+        return game_from_executable(&loader);
+    }
     if !is_file(path) {
         return Err(w::NO_EXECUTABLE.into());
     }
@@ -181,7 +184,7 @@ pub fn game_from_executable(path: &str) -> Result<Game, String> {
         id: uuid::Uuid::new_v4().to_string(),
         output_name: title.clone(),
         title,
-        build_dir: parent(path),
+        build_dir: super::build_paths::build_dir_of(path),
         ..Game::default()
     };
     if !super::build_facts::has_build(&g) {

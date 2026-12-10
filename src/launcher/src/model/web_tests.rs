@@ -51,7 +51,7 @@ fn build_for_web_is_the_build_with_target_web_into_the_web_folder() {
         &a[a.len() - 4..a.len() - 2],
         [
             "--shaders-from".to_string(),
-            super::path_text::native(&abs("Games/Kart/nxrs/Kart DX/Kart DX_data"))
+            super::path_text::native(&g.data_dir())
         ]
     );
     // everything else is the native build's: source, name, jobs, --machine, update, keys

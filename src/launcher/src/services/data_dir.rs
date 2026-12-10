@@ -2,6 +2,8 @@
 
 use crate::constants::engine as e;
 use crate::model::path_text::{absolute, from_native, join};
+#[cfg(target_os = "macos")]
+use crate::model::path_text::{file_name, parent};
 
 /// `NXRS_DATA_DIR` when set (development, tests), else `%LOCALAPPDATA%\nxrs` (`~/.local/share/nxrs`):
 /// the library and the installed keys.
@@ -29,6 +31,24 @@ pub fn app_dir() -> String {
         .ok()
         .and_then(|exe| exe.parent().map(|p| from_native(&p.to_string_lossy())))
         .unwrap_or_else(|| ".".into())
+}
+
+/// The folder the launcher was released into: the one holding `nxrs.app` on macOS, else its own
+/// folder. `nxrs-engine/` is looked for beside it.
+pub fn release_dir() -> String {
+    let app = app_dir();
+    #[cfg(target_os = "macos")]
+    {
+        let contents = parent(&app);
+        let bundle = parent(&contents);
+        if file_name(&app) == e::BUNDLE_MACOS_DIR
+            && file_name(&contents) == e::BUNDLE_CONTENTS
+            && file_name(&bundle).ends_with(e::BUNDLE_SUFFIX)
+        {
+            return parent(&bundle);
+        }
+    }
+    app
 }
 
 /// An environment variable, empty when unset.

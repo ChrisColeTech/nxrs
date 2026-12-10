@@ -24,8 +24,13 @@ pub fn relink(args: &[String]) -> i32 {
     println!("Relinking {name}: 3 kept objects (nothing is translated or compiled)");
     println!("Linking {name}{suffix} ...");
     println!("@progress\tlink\t0\t1");
-    let module = format!("{name}{suffix}");
-    let made = std::fs::write(root.join(module), b"relinked module").is_ok();
+    // the module where the launcher's model places it (macOS inside `<name>.app/Contents/MacOS`)
+    let game = nxrs_launcher::model::game::Game {
+        build_dir: dir.clone(),
+        output_name: name.clone(),
+        ..Default::default()
+    };
+    let made = std::fs::write(game.code_module(), b"relinked module").is_ok();
     println!("@progress\tlink\t1\t1");
     println!("@result\tok\t{name}");
     if made { 0 } else { 1 }

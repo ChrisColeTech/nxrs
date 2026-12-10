@@ -49,7 +49,9 @@ pub fn folder_size(path: &str) -> u64 {
 fn player_folders(game: &Game) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let prefix = format!("{}_", game.output_name);
-    for entry in std::fs::read_dir(&game.build_dir)
+    // the data folders sit beside the loader: in `<name>.app/Contents/MacOS` on macOS, in the build
+    // folder elsewhere.
+    for entry in std::fs::read_dir(game.run_dir())
         .into_iter()
         .flatten()
         .flatten()
@@ -65,7 +67,7 @@ fn player_folders(game: &Game) -> Vec<(String, String)> {
         let program = middle.trim_end_matches('_');
         let program = if program.is_empty() { "data" } else { program };
         for kept in e::PLAYER_FOLDERS {
-            let from = join(&join(&game.build_dir, &name), kept);
+            let from = join(&join(&game.run_dir(), &name), kept);
             if is_dir(&from) {
                 out.push((from, format!("{program}/{kept}")));
             }
@@ -128,7 +130,7 @@ pub fn restore(game: &Game, saves_root: &str) -> Result<Option<String>, String> 
             game.data_dir()
         } else {
             join(
-                &game.build_dir,
+                &game.run_dir(),
                 &format!("{}_{program}_data", game.output_name),
             )
         };

@@ -5,6 +5,7 @@ pub mod artwork_store;
 pub mod browser;
 pub mod build_facts;
 pub mod build_move;
+pub mod build_paths;
 pub mod data_dir;
 pub mod dlc_files;
 pub mod files;

@@ -40,9 +40,9 @@ plan's E-M numbering; launcher waves keep L-M.
 | L-M1 | launcher process/platform layer | **done** | D-M4 | `macos_process.rs` (136 lines) implements `process_path`, `find_running_games`, `request_close`, `detach`, `prepare_tree`, `Tree`. `tests/process.rs` 5/5, `tests/build_stream.rs` 1/1 (cancel kills the tree), `tests/cli.rs` 3/3. |
 | L-M2 | launcher window chrome + fonts | **done** | D-M3 | Native decorations via `with_decorations(!cfg!(target_os="linux"))`; `caption::os_draws_caption()` hides the custom buttons/drag/edge resize; menus/wordmark remain. Fonts: `/System/Library/Fonts`, `.../Supplemental`, `/Library/Fonts`, `~/Library/Fonts` (SF, Helvetica, Menlo, Hiragino, Apple Symbols). `tests/ui_scaffold.rs` 8/8. |
 | L-M3 | suffixes + data dir | **done** | D-M5 | `_code.dylib` arm; `dirs::data_local_dir()` already resolves `~/Library/Application Support/nxrs`. The fake engine and CLI/relink tests no longer hard-code `.dll`/`.so`. |
-| L-M4 | engine discovery + bundle layout | plan | D-M9 | Needs the engine bundle; `nxrs-build` lookup already uses `EXE_SUFFIX` (empty on macOS). |
+| L-M4 | engine discovery + bundle layout | plan (code done) | D-M9 | `release_dir()` and `services/build_paths.rs` are in: the launcher finds `nxrs-engine/` beside `nxrs.app` and resolves a game's `<name>.app` loader. The build-a-title gate is unverified until the engine wave produces the bundle. |
 | L-M5 | native menus / update path | plan | — | Decide `.app`/zip shape or explicitly disable with a reason. |
-| L-M6 | `.app` + signing | plan | D-M3/D-M10 | Info.plist and ad-hoc signing; the binary is runnable directly today. |
+| L-M6 | `.app` + signing | **done** | D-M3/D-M10 | `dist/nxrs/nxrs.app` via `scripts/build/build_macos.sh` + `src/launcher/assets/Info.plist`; ad-hoc signed, `codesign -dv`/`-v` pass, `open` shows the window. |
 | L-M7 | launcher CI | plan | D-M10 | `macos-14` job builds/tests/smoke-starts; no secrets. |
 | E-M1 | engine crates build on arm64 | plan | D-M1 | Includes the `std::arch` x86-intrinsic audit (finding 9). |
 | E-M2 | Mach-O asm boundary | plan | — | Mach-O symbol prefix and section directives. |
@@ -97,6 +97,13 @@ because the workspace requires 1.95 and eframe/rfd 0.37 need the newer toolchain
   not touched by this port); `tests/ui.rs` is 256 lines (pre-existing, over the 250 test limit). New files:
   `macos_process.rs` 136, `mod.rs` 159, `font_files.rs` 139, `build_stream.rs` 116, `cli.rs` 140, `relink.rs` 62,
   `ui_scaffold.rs` 235.
+- `.app` wave (L-M4/L-M6, same session): `game.rs` 199 (trimmed under the 200 floor), `macos_process.rs` 139,
+  `build_paths.rs` 52 (new), `kept_saves.rs` 179; `cargo test` 130 passed, clippy `-D warnings` and
+  `cargo fmt --check` clean. `scripts/build/build_macos.sh` assembles `dist/nxrs/nxrs.app` (+ an
+  `nxrs-engine/` copied best-effort) and ad-hoc signs it: `codesign -dv` shows `Format=app bundle`,
+  `Identifier=com.chriscoletech.nxrs`, `Signature=adhoc`, `TeamIdentifier=not set`; `codesign -v` passes;
+  `open dist/nxrs/nxrs.app --args --library <temp>` logs `start 0.6.0 … window created … gpu Metal Apple M5`
+  and the process is killed by PID.
 
 ## Open questions
 
@@ -112,7 +119,7 @@ because the workspace requires 1.95 and eframe/rfd 0.37 need the newer toolchain
 ## What is deliberately not done
 
 - No engine source was changed or built; the engine port remains plan-only.
-- No `.app`, Info.plist or signing (L-M6); no notarization.
+- The launcher's `.app` is done and ad-hoc signed (L-M6), but there is no Developer ID and no notarization.
 - No macOS CI job (L-M7).
 - No traffic-light emulation, no frameless window: native decorations won (D-M3).
 - No push: the branch is local, as instructed.

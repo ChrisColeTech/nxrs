@@ -85,23 +85,45 @@ impl Game {
     pub fn psxrs(&self) -> bool {
         self.engine == e::ENGINE_PSXRS
     }
+    /// The folder the loader runs from: inside the `.app` bundle on macOS for an nxrs build, else the
+    /// build folder (psxrs builds stay flat on every platform).
+    pub fn run_dir(&self) -> String {
+        #[cfg(target_os = "macos")]
+        if self.nxrs() {
+            let bundle = join(
+                &self.build_dir,
+                &format!("{}{}", self.output_name, e::BUNDLE_SUFFIX),
+            );
+            return join(&bundle, e::BUNDLE_EXECUTABLE_DIR);
+        }
+        self.build_dir.clone()
+    }
+    /// The loader itself (as the launcher starts it; `.app/Contents/MacOS/<name>` on macOS).
     pub fn executable(&self) -> String {
         join(
-            &self.build_dir,
+            &self.run_dir(),
             &format!("{}{}", self.output_name, e::EXECUTABLE_SUFFIX),
         )
     }
     pub fn code_module(&self) -> String {
         join(
-            &self.build_dir,
+            &self.run_dir(),
             &format!("{}{}", self.output_name, e::MODULE_SUFFIX),
         )
     }
     pub fn data_dir(&self) -> String {
-        join(&self.build_dir, &format!("{}_data", self.output_name))
+        join(&self.run_dir(), &format!("{}_data", self.output_name))
     }
     pub fn ini_path(&self) -> String {
-        join(&self.build_dir, &format!("{}.ini", self.output_name))
+        join(&self.run_dir(), &format!("{}.ini", self.output_name))
+    }
+    /// The loader a build made before the bundle layout runs from; process matching accepts it too.
+    #[cfg(target_os = "macos")]
+    pub fn flat_executable(&self) -> String {
+        join(
+            &self.build_dir,
+            &format!("{}{}", self.output_name, e::EXECUTABLE_SUFFIX),
+        )
     }
     pub fn build_log(&self) -> String {
         join(&self.build_dir, &format!("{}.build.log", self.output_name))
