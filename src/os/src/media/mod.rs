@@ -2,6 +2,11 @@
 //! the pictures they decode (`yuv`),
 //! and the C runtime pieces the codec archives expect (`crt`).
 
+// dav1d's AV1; on macOS the vendored dav1d is not linked, so a refuse-by-name sibling stands in (docs/43 P2-M10)
+#[cfg(not(target_os = "macos"))]
+pub mod av1;
+#[cfg(target_os = "macos")]
+#[path = "av1_macos.rs"]
 pub mod av1;
 // the MinGW runtime pieces exist under their own names in a gnullvm (MinGW) link
 #[cfg(target_env = "msvc")]
@@ -25,7 +30,17 @@ pub mod macos;
 #[cfg(target_os = "macos")]
 pub use macos as mf;
 pub mod mic;
+// libopus; on macOS not linked, so a refuse-by-name sibling stands in (docs/43 P2-M10)
+#[cfg(not(target_os = "macos"))]
+pub mod opus;
+#[cfg(target_os = "macos")]
+#[path = "opus_macos.rs"]
 pub mod opus;
 pub mod sink;
+// libvpx's VP8/VP9; on macOS not linked, so a refuse-by-name sibling stands in (docs/43 P2-M10)
+#[cfg(not(target_os = "macos"))]
+pub mod vpx;
+#[cfg(target_os = "macos")]
+#[path = "vpx_macos.rs"]
 pub mod vpx;
 pub mod yuv;

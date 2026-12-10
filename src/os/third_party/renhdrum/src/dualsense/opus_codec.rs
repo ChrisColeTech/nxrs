@@ -30,6 +30,9 @@ const OPUS_FRAMESIZE_10_MS: c_int = 5003;
 
 const ENCODER_STATE_WORDS: usize = 6400; // 51,200 bytes, >= opus_encoder_get_size(2) (48,492 B on x64)
 
+// macOS does not link the bundled libopus (docs/43 D-M11: rumble is GameController/IOHID, not the BT output path);
+// the encoder stays unready there and `encode_source_tick` returns the silence frame without touching libopus.
+#[cfg(not(target_os = "macos"))]
 extern "C" {
     fn opus_encoder_get_size(channels: c_int) -> c_int;
     fn opus_encoder_init(st: *mut c_void, fs: i32, channels: c_int, application: c_int) -> c_int;
@@ -63,6 +66,7 @@ impl BtOpusEncoder {
             was_active: false,
             ready: false,
         };
+        #[cfg(not(target_os = "macos"))]
         unsafe {
             let needed = opus_encoder_get_size(BT_OPUS_CHANNELS as c_int);
             if needed <= 0 || (needed as usize) > std::mem::size_of_val(&enc.state) {
@@ -108,56 +112,66 @@ impl BtOpusEncoder {
             *out200 = SPEAKER_OPUS_SILENCE;
             return false;
         }
-        let silent = mono512.iter().all(|&s| !s.is_finite() || s.abs() <= 1e-6);
-        if silent {
-            if self.was_active {
-                unsafe {
-                    let _ =
-                        opus_encoder_ctl(self.state.as_mut_ptr() as *mut c_void, OPUS_RESET_STATE);
+        #[cfg(target_os = "macos")]
+        {
+            // no libopus on macOS: the encoder is never ready, so this is unreachable; silence either way
+            let _ = mono512;
+            *out200 = SPEAKER_OPUS_SILENCE;
+            return false;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let silent = mono512.iter().all(|&s| !s.is_finite() || s.abs() <= 1e-6);
+            if silent {
+                if self.was_active {
+                    unsafe {
+                        let _ =
+                            opus_encoder_ctl(self.state.as_mut_ptr() as *mut c_void, OPUS_RESET_STATE);
+                    }
+                    self.was_active = false;
                 }
-                self.was_active = false;
+                *out200 = SPEAKER_OPUS_SILENCE;
+                return false;
             }
-            *out200 = SPEAKER_OPUS_SILENCE;
-            return false;
-        }
 
-        let mut stereo = [0.0f32; BT_OPUS_FRAME_SAMPLES * BT_OPUS_CHANNELS];
-        for i in 0..BT_OPUS_FRAME_SAMPLES {
-            let pos = (i as f64) * ((BT_SPEAKER_SOURCE_TICK_SAMPLES - 1) as f64)
-                / ((BT_OPUS_FRAME_SAMPLES - 1) as f64);
-            let lo = (pos as usize).min(BT_SPEAKER_SOURCE_TICK_SAMPLES - 1);
-            let hi = (lo + 1).min(BT_SPEAKER_SOURCE_TICK_SAMPLES - 1);
-            let frac = (pos - lo as f64) as f32;
-            let a = if mono512[lo].is_finite() {
-                mono512[lo]
-            } else {
-                0.0
-            };
-            let b = if mono512[hi].is_finite() {
-                mono512[hi]
-            } else {
-                0.0
-            };
-            let v = (a * (1.0 - frac) + b * frac).clamp(-0.99, 0.99);
-            stereo[i * 2] = v;
-            stereo[i * 2 + 1] = v;
-        }
+            let mut stereo = [0.0f32; BT_OPUS_FRAME_SAMPLES * BT_OPUS_CHANNELS];
+            for i in 0..BT_OPUS_FRAME_SAMPLES {
+                let pos = (i as f64) * ((BT_SPEAKER_SOURCE_TICK_SAMPLES - 1) as f64)
+                    / ((BT_OPUS_FRAME_SAMPLES - 1) as f64);
+                let lo = (pos as usize).min(BT_SPEAKER_SOURCE_TICK_SAMPLES - 1);
+                let hi = (lo + 1).min(BT_SPEAKER_SOURCE_TICK_SAMPLES - 1);
+                let frac = (pos - lo as f64) as f32;
+                let a = if mono512[lo].is_finite() {
+                    mono512[lo]
+                } else {
+                    0.0
+                };
+                let b = if mono512[hi].is_finite() {
+                    mono512[hi]
+                } else {
+                    0.0
+                };
+                let v = (a * (1.0 - frac) + b * frac).clamp(-0.99, 0.99);
+                stereo[i * 2] = v;
+                stereo[i * 2 + 1] = v;
+            }
 
-        let encoded = unsafe {
-            opus_encode_float(
-                self.state.as_mut_ptr() as *mut c_void,
-                stereo.as_ptr(),
-                BT_OPUS_FRAME_SAMPLES as c_int,
-                out200.as_mut_ptr(),
-                BT_OPUS_PACKET_SIZE as i32,
-            )
-        };
-        if encoded != BT_OPUS_PACKET_SIZE as i32 {
-            *out200 = SPEAKER_OPUS_SILENCE;
-            return false;
+            let encoded = unsafe {
+                opus_encode_float(
+                    self.state.as_mut_ptr() as *mut c_void,
+                    stereo.as_ptr(),
+                    BT_OPUS_FRAME_SAMPLES as c_int,
+                    out200.as_mut_ptr(),
+                    BT_OPUS_PACKET_SIZE as i32,
+                )
+            };
+            if encoded != BT_OPUS_PACKET_SIZE as i32 {
+                *out200 = SPEAKER_OPUS_SILENCE;
+                return false;
+            }
+            self.was_active = true;
+            true
         }
-        self.was_active = true;
-        true
     }
 }
 

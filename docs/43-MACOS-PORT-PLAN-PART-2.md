@@ -145,6 +145,9 @@ membership, not a count.
 | `src/graphics/src/web/mod.rs` | 0 | WebGPU backend | out of scope (web) | — | S | missing |
 | `src/os/src/desk_macos.rs` | 0 | macOS desktop dialogs via `osascript`/`open` | portable | P2-M8 | S | missing |
 | `src/os/src/media/macos.rs` | 0 | VideoToolbox/AudioToolbox H.264/AAC (refuses until wired) | new macos.rs sibling | P2-M10 | L | missing |
+| `src/os/src/media/opus_macos.rs` | 0 | libopus refuse-by-name sibling (no libopus on macOS) | new macos.rs sibling | P2-M10 | S | missing |
+| `src/os/src/media/vpx_macos.rs` | 0 | libvpx refuse-by-name sibling (no libvpx on macOS) | new macos.rs sibling | P2-M10 | S | missing |
+| `src/os/src/media/av1_macos.rs` | 0 | dav1d refuse-by-name sibling (no dav1d on macOS) | new macos.rs sibling | P2-M10 | S | missing |
 | `src/runtime/src/macos.rs` | 0 | Mach memory, faults, threads, process cap | new macos.rs sibling | P2-M2 | L | missing |
 | `src/launcher/src/services/platform/linux_process.rs` | 0 | Launcher process layer on Linux | portable | L-M4 | S | missing |
 | `src/launcher/src/services/platform/macos_process.rs` | 0 | Launcher process layer on macOS (landed at `68f4ad0`) | portable | L-M1 | S | missing |
@@ -187,7 +190,7 @@ membership, not a count.
 | `src/os/src/media/av1.rs` | 2 | dav1d AV1 decoder | rewrite (build/link) | P2-M10 | M | missing |
 | `src/os/src/media/mf.rs` | 6 | Media Foundation H.264/AAC | new macos.rs sibling (VideoToolbox) | P2-M10 | L | missing |
 | `src/os/src/media/mic.rs` | 1 | `cpal` capture device | portable | P2-M10 | S | missing |
-| `src/os/src/media/mod.rs` | 7 | Media backend gates (VideoToolbox arm added) | rewrite | P2-M10 | S | missing |
+| `src/os/src/media/mod.rs` | 10 | Media backend gates (VideoToolbox arm added; opus/vpx/av1 refuse-by-name siblings on macOS) | rewrite | P2-M10 | S | missing |
 | `src/os/src/media/opus.rs` | 2 | libopus decoder | portable | P2-M10 | S | missing |
 | `src/os/src/media/sink.rs` | 3 | `cpal` output, mixing and pacing | portable | P2-M10 | S | missing |
 | `src/os/src/media/vpx.rs` | 1 | libvpx VP8/VP9 decoders | rewrite (build/link) | P2-M10 | M | missing |
@@ -207,6 +210,7 @@ membership, not a count.
 | `src/os/src/webdata.rs` | 1 | Web data folder reader | out of scope (web) | — | S | missing |
 | `src/os/src/wwatch.rs` | 16 | Debug write watch (`wpage`/`wtrace`), `arm`/`disarm` strings | new macos.rs sibling | P2-M6 | M | missing |
 | `src/os/third_party/renhdrum/src/ipc.rs` | 5 | HD-rumble shared-memory protocol | portable | P2-M11 | S | missing |
+| `src/os/third_party/renhdrum/src/dualsense/opus_codec.rs` | 1 | Switch 2 DualSense Bluetooth haptics' Opus encoder (refused on macOS, which links no libopus) | portable | P2-M11 | S | missing |
 
 ### 4.4 graphics (26 files, 227 sites)
 
@@ -257,10 +261,10 @@ membership, not a count.
 
 | Path | Sites | Purpose | Disposition | Phase | Risk | Part 1 |
 |---|---|---|---|---|---|---|
-| `src/cli/src/cc.rs` | 2 | C compile, object cache, link, emitted loaders | rewrite | P2-M12 | L | cited |
+| `src/cli/src/cc.rs` | 5 | C compile, object cache, link, emitted loaders | rewrite | P2-M12 | L | cited |
 | `src/cli/src/main.rs` | 5 | `nxrs-build` verbs and `doctor` | rewrite | P2-M12 | M | missing |
-| `src/cli/src/mods.rs` | 1 | Generated mod-marker C (contains `/proc/self/exe`) | rewrite | P2-M12 | S | missing |
-| `src/cli/src/pipeline.rs` | 1 | Build layout: loader/data/module suffixes | rewrite | P2-M12 | M | wrong |
+| `src/cli/src/mods.rs` | 3 | Generated mod-marker C (contains `/proc/self/exe`; `_NSGetExecutablePath` on macOS) | rewrite | P2-M12 | S | missing |
+| `src/cli/src/pipeline.rs` | 3 | Build layout: loader/data/module suffixes; the `.app` bundle and codesign on macOS | rewrite | P2-M12 | M | wrong |
 | `src/cli/src/priority.rs` | 5 | Build process below normal priority | new macos.rs sibling (QoS) | P2-M12 | S | missing |
 | `src/shaders/src/xlate.rs` | 5 | `dmsh_xlate` runner, batching, child priority | rewrite | P2-M12 | S | cited |
 | `src/translator/src/package/io.rs` | 3 | Positional ranged reads from package files | portable | P2-M1 | S | missing |
@@ -594,32 +598,34 @@ real-GPU gate stays manual (Part 1 §10).
 `runtime/src/macos.rs`, `os/src/desk_macos.rs`, `os/src/media/macos.rs` and the macOS arms in `runtime`, `os` and
 `graphics`; the launcher wave added four host-gated files. The front-window wave added `front/src/window_macos.rs`,
 `front/src/rec_macos.rs` and `front/build.rs`, gave `device.rs` the portability/metal-surface arms and the static
-vertex-input fallback, and broadened several Linux arms to `unix`/`any(linux, macos)`. The current tree is
-**122 host-gated files / 880 sites / 37 exact Linux-only files / 17 shell-gated files** (838 `.rs` files). The §4 rows
+vertex-input fallback, and broadened several Linux arms to `unix`/`any(linux, macos)`. The CLI/game wave added the
+Apple-clang codegen and `.app` bundle (`cc.rs`, `pipeline.rs`, `mods.rs`), and refuse-by-name codec siblings
+(`opus_macos`, `vpx_macos`, `av1_macos`) plus the renhdrum BT-encoder gate for the media link. The current tree is
+**123 host-gated files / 891 sites / 38 exact Linux-only files / 20 shell-gated files** (841 `.rs` files). The §4 rows
 and this note carry the new totals; the 118/130 numbers above are the plan-time audit and are kept as history.
 
 Measured by `python3 scripts/audit_macos_coverage.py` after §4 was updated:
 
 ```text
 nxrs macOS coverage audit
-  .rs files under src  838
-  host-gated files     122
-  host-cfg sites       880
-  Linux-only files     37
-  union (host + linux) 122
-  shell-gated extra    17
-  inventory rows       122
-  extended rows        17
+  .rs files under src  841
+  host-gated files     123
+  host-cfg sites       891
+  Linux-only files     38
+  union (host + linux) 123
+  shell-gated extra    20
+  inventory rows       123
+  extended rows        20
 
 Unaccounted / mismatched:
   0 unaccounted; 0 site mismatches
 ```
 
-- **122/122** mechanical files have a row in §4.2…§4.8; the row's site count is compared with a fresh scan and all
-  122 match.
-- **17/17** shell-gated files have a row in §4.1; the script discovers them from `#[cfg] mod`/`#[path]`/`include!`
+- **123/123** mechanical files have a row in §4.2…§4.8; the row's site count is compared with a fresh scan and all
+  123 match.
+- **20/20** shell-gated files have a row in §4.1; the script discovers them from `#[cfg] mod`/`#[path]`/`include!`
   and would name any it could not find in that table.
-- **37/37** exact `cfg(target_os = "linux")` files are a subset of the 122; files whose Linux arm was broadened to
+- **38/38** exact `cfg(target_os = "linux")` files are a subset of the 123; files whose Linux arm was broadened to
   `any(linux, macos)` now count as host-gated, not Linux-only.
 - **0 unaccounted.** The script exits `1` if the document is missing, a file is unaccounted, a site count differs, a
   doc row names a file that is gone, or an extended file is missing from §4.1.

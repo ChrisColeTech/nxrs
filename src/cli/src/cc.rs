@@ -1054,6 +1054,8 @@ const MACOS_ENGINE_LIBS: &[&str] = &[
     "-framework",
     "AudioToolbox",
     "-framework",
+    "CoreAudio",
+    "-framework",
     "AVFoundation",
     "-framework",
     "VideoToolbox",
@@ -1063,6 +1065,9 @@ const MACOS_ENGINE_LIBS: &[&str] = &[
     "CoreVideo",
     "-framework",
     "CoreMedia",
+    // winit's keyboard layout and key mapping (Carbon's HIToolbox)
+    "-framework",
+    "Carbon",
 ];
 
 /// Whether this engine was built with the codecs inside it (`NXRS_CODECS` when nxrs-build and the engine libraries
