@@ -28,6 +28,9 @@ mod shim {
     extern "C" {
         pub fn nxrs_metal_layer_for_view(view: *mut c_void) -> *mut c_void;
         pub fn nxrs_metal_layer_resize(view: *mut c_void, layer: *mut c_void);
+        /// The 3DS present: the RGBA canvas composited onto the window's layer (software, the GDI
+        /// blit's equivalent); the layer is touched on the main thread only.
+        pub fn nxrs_ds_present(view: *mut c_void, rgba: *const u8, w: u32, h: u32);
     }
 }
 
@@ -182,6 +185,11 @@ fn apply_cursor() {
 
 pub fn focused() -> bool {
     FOCUSED.load(Ordering::Acquire) && !HELP_OPEN.load(Ordering::Acquire)
+}
+
+/// The window's NSView, for the 3DS present's software blit (`nxrs_ds_present`); 0 until the window exists.
+pub fn ns_view() -> usize {
+    *METAL_VIEW.get().unwrap_or(&0)
 }
 
 /// From the front-end loop: player 1's keyboard and mouse, and the focus.

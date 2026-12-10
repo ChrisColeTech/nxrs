@@ -51,6 +51,7 @@ impl Running {
 }
 
 /// `int nxfront3ds_main(int argc, char **argv)`: the 3DS game's entry
+#[cfg(not(target_os = "macos"))]
 #[no_mangle]
 pub unsafe extern "C" fn nxfront3ds_main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
     let args: Vec<String> = (0..argc.max(0) as usize)
@@ -70,6 +71,53 @@ pub unsafe extern "C" fn nxfront3ds_main(argc: i32, argv: *const *const core::ff
             nxfront::quit("the title could not start")
         }
     }
+}
+
+/// The 3DS entry on macOS: the AppKit event loop owns the process's main thread, so the boot runs on a
+/// 16 MiB worker and the window's software present (`present.rs`) runs beside it (the 64-bit game's same
+/// shape, `front/src/lib.rs`). A window close ends the boot (`stop_boot`), so the worker returns and the
+/// process exits with the boot's stop.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn nxfront3ds_main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
+    let args: Vec<String> = (0..argc.max(0) as usize)
+        .map(|i| std::ffi::CStr::from_ptr(*argv.add(i)).to_string_lossy().into_owned())
+        .collect();
+    nxfront::setup(&args);
+    // the window is software-presented from gpu3ds' read-back: no Switch graphics device (3DS-W5d)
+    nxfront::NO_SWITCH_GRAPHICS.store(true, std::sync::atomic::Ordering::Release);
+    nxfront::ds::screens::enable();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let handle = std::thread::Builder::new()
+        .name("3ds boot".into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            let _ = ready_rx.recv();
+            nxfront::start_workers();
+            let code = match boot() {
+                Ok(stop) => {
+                    flog!("exit: the title stopped: {stop}");
+                    0
+                }
+                Err(e) => {
+                    flog!("[RED] 3ds: the title could not start: {e}");
+                    1
+                }
+            };
+            nxfront::window::quit_with(code);
+        });
+    let exit = nxfront::window::run_main(nxfront::game().title.clone(), ready_tx);
+    // the window ended first (a player's close): the boot stops and wakes every guest thread, so the
+    // worker's present loop and the CPU host return and the join below completes
+    if let Some(r) = running() {
+        if !r.process.stopped() {
+            r.process.stop_boot("the window closed".into());
+        }
+    }
+    if let Ok(h) = handle {
+        let _ = h.join();
+    }
+    exit
 }
 
 /// the title from its data folder, booted; returns why it stopped

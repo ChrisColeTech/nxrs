@@ -27,6 +27,15 @@ fn surface_hwnd(s: Surface) -> windows_sys::Win32::Foundation::HWND {
     }
 }
 
+/// The adapter's 3DS present: the RGBA canvas composited onto the window's layer (software present,
+/// the GDI blit's macOS equivalent). Only the main window exists here.
+#[cfg(target_os = "macos")]
+mod shim {
+    unsafe extern "C" {
+        pub fn nxrs_ds_present(view: *mut core::ffi::c_void, rgba: *const u8, w: u32, h: u32);
+    }
+}
+
 /// a touch the control pipe holds until the given time
 pub static PIPE_TOUCH: Mutex<Option<((u16, u16), Instant)>> = Mutex::new(None);
 
@@ -281,7 +290,27 @@ fn blit(surface: Surface, canvas: &[u8], w: u32, h: u32) {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS: the composed canvas as a CGImage on the window's layer (adapter/metal_layer.m's
+/// `nxrs_ds_present`, the software present — the window's GPU gets no device in the 3DS lane). One
+/// window here (both screens stacked), so only the main surface blits; the split screen window is a
+/// Windows shape.
+#[cfg(target_os = "macos")]
+fn blit(surface: Surface, canvas: &[u8], w: u32, h: u32) {
+    if surface != Surface::Main {
+        return;
+    }
+    let view = nxfront::window::ns_view();
+    if view == 0 {
+        return;
+    }
+    // SAFETY: the front end's own window's view and a canvas of exactly w * h * 4 bytes; the shim
+    // copies the bytes and touches the layer on the main thread only
+    unsafe {
+        shim::nxrs_ds_present(view as *mut core::ffi::c_void, canvas.as_ptr(), w, h);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn blit(_surface: Surface, _canvas: &[u8], _w: u32, _h: u32) {}
 
 #[cfg(test)]

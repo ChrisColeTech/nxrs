@@ -18,8 +18,8 @@ use windows_sys::Win32::Storage::FileSystem::*;
 #[cfg(windows)]
 use windows_sys::Win32::System::Pipes::*;
 
-/// The socket path of a control channel name on Linux.
-#[cfg(target_os = "linux")]
+/// The socket path of a control channel name on Linux and macOS.
+#[cfg(unix)]
 pub fn socket_path(name: &str) -> std::path::PathBuf {
     // XDG_RUNTIME_DIR when it exists (a session without systemd's user manager may name one that does not)
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -49,7 +49,7 @@ fn handle<P: Read + Write>(mut p: P) -> P {
     p
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn serve(name: String) {
     use std::os::unix::net::UnixListener;
     let path = socket_path(&name);
@@ -76,12 +76,12 @@ fn serve(name: String) {
 }
 
 /// The socket files this run made (removed at exit).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static SOCKETS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Removes the control sockets (the exit path).
 pub fn cleanup() {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     for p in SOCKETS.lock().unwrap().drain(..) {
         let _ = std::fs::remove_file(p);
     }
@@ -327,7 +327,7 @@ pub fn start() {
             .ok();
         crate::flog!("control pipe: \\\\.\\pipe\\nxrs_ctl_{pid}");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let name = format!("nxrs_ctl_{pid}");
         crate::flog!("control socket: {}", socket_path(&name).display());
