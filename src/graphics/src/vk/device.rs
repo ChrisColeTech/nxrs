@@ -47,6 +47,9 @@ pub struct Caps {
     pub host_import: bool,
     pub import_align: u64,
     pub divisor: bool,
+    /// VK_EXT_vertex_input_dynamic_state (the vertex layout set per draw); without it, the vertex input is baked into
+    /// each graphics pipeline instead (the MoltenVK / KosmicKrisp static fallback, docs/43 R1).
+    pub vin: bool,
     pub index_u8: bool,
     pub custom_border: bool,
     pub eds3_samples: bool,
@@ -236,15 +239,23 @@ impl Device {
         }
         let mut exts = vec![
             ash::khr::surface::NAME.as_ptr(),
-            ash::khr::win32_surface::NAME.as_ptr(),
             ash::khr::get_surface_capabilities2::NAME.as_ptr(),
         ];
-        // Linux: the window systems' surfaces (whichever the loader has; the list is filtered below)
+        // Windows: the Win32 surface; Linux: the window systems' surfaces; macOS: Metal (and the portability
+        // enumeration, so a portability driver like MoltenVK or KosmicKrisp is not hidden by the loader). The list is
+        // filtered below against what the driver actually has.
+        #[cfg(windows)]
+        exts.push(ash::khr::win32_surface::NAME.as_ptr());
         #[cfg(target_os = "linux")]
         exts.extend([
             ash::khr::xlib_surface::NAME.as_ptr(),
             ash::khr::xcb_surface::NAME.as_ptr(),
             ash::khr::wayland_surface::NAME.as_ptr(),
+        ]);
+        #[cfg(target_os = "macos")]
+        exts.extend([
+            ash::ext::metal_surface::NAME.as_ptr(),
+            ash::khr::portability_enumeration::NAME.as_ptr(),
         ]);
         let inst_exts: Vec<String> = unsafe { entry.enumerate_instance_extension_properties(None) }
             .unwrap_or_default()
@@ -278,6 +289,14 @@ impl Device {
             .application_info(&app_info)
             .enabled_layer_names(&layers)
             .enabled_extension_names(&exts);
+        // a portability driver (MoltenVK / KosmicKrisp) is enumerated only when its extension was enabled and this
+        // flag is set; the loader hides it otherwise.
+        let ports = inst_exts
+            .iter()
+            .any(|e| e == ash::khr::portability_enumeration::NAME.to_str().unwrap_or_default());
+        if ports && cfg!(target_os = "macos") {
+            ci = ci.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        }
         let addr_report = has_debug && super::lost::addr_report_wanted();
         if addr_report {
             dbg_info = dbg_info
@@ -365,11 +384,12 @@ impl Device {
             })
             .collect();
         let has = |n: &CStr| dev_exts.iter().any(|e| e.as_str() == n.to_str().unwrap());
-        let required: [&CStr; 5] = [
+        // VK_KHR_portability_subset: a Metal-backed driver requires it when the device is created; a desktop driver
+        // never advertises it, so it is enabled only when present (docs/43 R1).
+        let required: [&CStr; 4] = [
             ash::khr::swapchain::NAME,
             ash::ext::extended_dynamic_state2::NAME,
             ash::ext::extended_dynamic_state3::NAME,
-            ash::ext::vertex_input_dynamic_state::NAME,
             ash::ext::depth_clip_control::NAME,
         ];
         for r in required {
@@ -379,7 +399,9 @@ impl Device {
         }
         let mut dexts: Vec<*const core::ffi::c_char> =
             required.iter().map(|n| n.as_ptr()).collect();
-        let optional: [&CStr; 23] = [
+        let optional: [&CStr; 25] = [
+            ash::ext::vertex_input_dynamic_state::NAME,
+            ash::khr::portability_subset::NAME,
             ash::ext::texel_buffer_alignment::NAME,
             ash::ext::robustness2::NAME,
             ash::ext::device_address_binding_report::NAME,
@@ -490,7 +512,6 @@ impl Device {
             "descriptorBindingStorageImageUpdateAfterBind",
         )?;
         need(f12.runtime_descriptor_array, "runtimeDescriptorArray")?;
-        need(f_vin.vertex_input_dynamic_state, "vertexInputDynamicState")?;
         need(f_dcc.depth_clip_control, "depthClipControl")?;
         need(
             f_eds3.extended_dynamic_state3_color_blend_enable,
@@ -519,6 +540,8 @@ impl Device {
         let mut caps = Caps {
             divisor: has(ash::ext::vertex_attribute_divisor::NAME)
                 && f_div.vertex_attribute_instance_rate_divisor != 0,
+            vin: has(ash::ext::vertex_input_dynamic_state::NAME)
+                && f_vin.vertex_input_dynamic_state != 0,
             index_u8: has(ash::ext::index_type_uint8::NAME) && f_u8.index_type_uint8 != 0,
             custom_border: has(ash::ext::custom_border_color::NAME)
                 && f_cb.custom_border_colors != 0,
@@ -736,7 +759,7 @@ impl Device {
         e_eds3.extended_dynamic_state3_conservative_rasterization_mode =
             caps.eds3_cons_raster as vk::Bool32;
         let mut e_vin = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default()
-            .vertex_input_dynamic_state(true);
+            .vertex_input_dynamic_state(caps.vin);
         let mut e_dcc =
             vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
         let mut e_div = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default()
@@ -851,8 +874,10 @@ impl Device {
             .push_next(&mut e13)
             .push_next(&mut e_eds2)
             .push_next(&mut e_eds3)
-            .push_next(&mut e_vin)
             .push_next(&mut e_dcc);
+        if caps.vin {
+            dci = dci.push_next(&mut e_vin);
+        }
         if has(ash::ext::vertex_attribute_divisor::NAME) {
             dci = dci.push_next(&mut e_div);
         }

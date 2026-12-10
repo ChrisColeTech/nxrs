@@ -346,6 +346,14 @@ fn reg_string(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
+/// Steam's library folders off Windows: Lossless Scaling has no Linux or macOS build, and there is no Steam
+/// registry/VDF to search, so the list is empty and `find_in_steam` finds nothing (the DLL lookup still checks the
+/// game folder and `lsfg_dll`).
+#[cfg(not(windows))]
+pub fn steam_libraries() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 fn find_in_steam(file: &str) -> Option<PathBuf> {
     steam_libraries()
         .into_iter()
@@ -431,9 +439,9 @@ pub fn start() {
         .ok();
 }
 
-/// `lossless_scaling=1` on Linux: the Lossless Scaling app is a Windows program that captures a Windows window; here
-/// frame generation runs its shaders inside the engine instead (`lsfg=1`, found in the same Steam install).
-#[cfg(target_os = "linux")]
+/// `lossless_scaling=1` on Linux/macOS: the Lossless Scaling app is a Windows program that captures a Windows window;
+/// here frame generation runs its shaders inside the engine instead (`lsfg=1`, found in the same Steam install).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn launch_app() {
     if nxconfig::flag("lossless_scaling") {
         crate::flog!("lossless scaling: the app captures Windows windows only; on Linux use lsfg=1 (the engine runs its frame generation shaders from {})", find_dll().map(|p| p.display().to_string()).unwrap_or_else(|| "Lossless.dll, not found".into()));

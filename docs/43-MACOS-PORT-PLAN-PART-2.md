@@ -133,9 +133,11 @@ membership, not a count.
 |---|---|---|---|---|---|---|
 | `src/runtime/src/linux.rs` | 0 | Linux platform layer: fixed reservations, `userfaultfd`, faults, threads, affinity | new macos.rs sibling | P2-M2 | L | cited |
 | `src/front/src/window_linux.rs` | 0 | winit game window (X11/Wayland) on a worker thread | rewrite | P2-M7 | L | cited |
+| `src/front/src/window_macos.rs` | 0 | winit game window (AppKit) on the main thread, CAMetalLayer | rewrite | P2-M7 | L | missing |
 | `src/os/src/desk.rs` | 0 | Linux desktop dialogs via zenity/kdialog/xdg-open | rewrite (NSAlert/`open`/osascript) | P2-M8 | M | missing |
 | `src/os/src/media/ff.rs` | 0 | Linux H.264/AAC over FFmpeg's libavcodec | out of scope (AVFoundation replaces it) | P2-M10 | L | missing |
 | `src/front/src/rec_linux.rs` | 0 | F7 writer via the `ffmpeg` command line | out of scope (AVFoundation replaces it) | P2-M9 | L | missing |
+| `src/front/src/rec_macos.rs` | 0 | F7 writer on macOS: an honest refusal until AVFoundation lands | new macos.rs sibling | P2-M9 | M | missing |
 | `src/os/src/media/crt.rs` | 0 | MinGW runtime shims, compiled only under `target_env = "msvc"` | out of scope (never macOS) | — | S | missing |
 | `src/os/src/media/webcodec.rs` | 0 | WebCodecs H.264 for the web build | out of scope (web) | — | S | missing |
 | `src/os/src/web/mod.rs` | 0 | Web data/save I/O | out of scope (web) | — | S | missing |
@@ -218,7 +220,7 @@ membership, not a count.
 | `src/graphics/src/vk/capture.rs` | 8 | Frame capture and replay | portable | P2-M5 | S | missing |
 | `src/graphics/src/vk/census.rs` | 11 | Committed-memory census by owner | new macos.rs sibling (`mach_vm_region`) | P2-M5 | M | missing |
 | `src/graphics/src/vk/chain_trace.rs` | 2 | Frame-chain trace | portable | P2-M5 | S | missing |
-| `src/graphics/src/vk/device.rs` | 2 | Instance, physical/logical device, required features | rewrite | P2-M5 | L | cited |
+| `src/graphics/src/vk/device.rs` | 4 | Instance, physical/logical device, required features | rewrite | P2-M5 | L | cited |
 | `src/graphics/src/vk/image.rs` | 2 | NVN textures as Vulkan images | portable | P2-M5 | S | missing |
 | `src/graphics/src/vk/lazy.rs` | 23 | GPU write-back on demand | rewrite | P2-M6 | M | missing |
 | `src/graphics/src/vk/live.rs` | 4 | Live shader translation | portable | P2-M12 | S | missing |
@@ -242,12 +244,12 @@ membership, not a count.
 | Path | Sites | Purpose | Disposition | Phase | Risk | Part 1 |
 |---|---|---|---|---|---|---|
 | `src/front/src/capture.rs` | 18 | Screenshots: `PrintWindow`/BitBlt (Win), read-back (Linux) | rewrite | P2-M9 | M | missing |
-| `src/front/src/ctl.rs` | 22 | Control channel: named pipe (Win), AF_UNIX (Linux) | new macos.rs sibling | P2-M13 | M | cited |
-| `src/front/src/help.rs` | 25 | F1 help and controls page | rewrite | P2-M8 | M | missing |
-| `src/front/src/lib.rs` | 18 | `nxfront_main`, `start`, window module selection | rewrite | P2-M7 | L | missing |
-| `src/front/src/lsfg.rs` | 7 | Frame generation via the player's `Lossless.dll` | out of scope (hide with reason) | P2-M9 | S | missing |
-| `src/front/src/metrics.rs` | 10 | Per-second CSV metrics (CPU, private memory) | new macos.rs sibling | P2-M9 | S | missing |
-| `src/front/src/rec.rs` | 14 | F7 video recording | rewrite | P2-M9 | L | missing |
+| `src/front/src/ctl.rs` | 21 | Control channel: named pipe (Win), AF_UNIX (Linux) | new macos.rs sibling | P2-M13 | M | cited |
+| `src/front/src/help.rs` | 26 | F1 help and controls page | rewrite | P2-M8 | M | missing |
+| `src/front/src/lib.rs` | 20 | `nxfront_main`, `start`, window module selection | rewrite | P2-M7 | L | missing |
+| `src/front/src/lsfg.rs` | 6 | Frame generation via the player's `Lossless.dll` | out of scope (hide with reason) | P2-M9 | S | missing |
+| `src/front/src/metrics.rs` | 11 | Per-second CSV metrics (CPU, private memory) | new macos.rs sibling | P2-M9 | S | missing |
+| `src/front/src/rec.rs` | 15 | F7 video recording | rewrite | P2-M9 | L | missing |
 | `src/front/src/screen_window.rs` | 4 | 3DS split-screen second window (Win32) | out of scope (3DS) | — | S | missing |
 | `src/front/src/window.rs` | 14 | Win32 game window and its message loop | new macos.rs sibling | P2-M7 | L | missing |
 
@@ -588,24 +590,26 @@ real-GPU gate stays manual (Part 1 §10).
 
 ## 9. Reconciliation result
 
-**2026-12-09, implementation wave.** The engine port added `runtime/src/macos.rs`, `os/src/desk_macos.rs`,
-`os/src/media/macos.rs` and the macOS arms in `runtime`, `os` and `graphics`; the launcher wave added four
-host-gated files. The current tree is **122 host-gated files / 875 sites / 37 exact Linux-only files / 15
-shell-gated files** (835 `.rs` files). The §4 rows and this note carry the new totals; the 118/130 numbers above are
-the plan-time audit and are kept as history.
+**2026-12-09, implementation wave; 2026-12-10, front window + Vulkan-on-Metal present wave.** The engine port added
+`runtime/src/macos.rs`, `os/src/desk_macos.rs`, `os/src/media/macos.rs` and the macOS arms in `runtime`, `os` and
+`graphics`; the launcher wave added four host-gated files. The front-window wave added `front/src/window_macos.rs`,
+`front/src/rec_macos.rs` and `front/build.rs`, gave `device.rs` the portability/metal-surface arms and the static
+vertex-input fallback, and broadened several Linux arms to `unix`/`any(linux, macos)`. The current tree is
+**122 host-gated files / 880 sites / 37 exact Linux-only files / 17 shell-gated files** (838 `.rs` files). The §4 rows
+and this note carry the new totals; the 118/130 numbers above are the plan-time audit and are kept as history.
 
 Measured by `python3 scripts/audit_macos_coverage.py` after §4 was updated:
 
 ```text
 nxrs macOS coverage audit
-  .rs files under src  835
+  .rs files under src  838
   host-gated files     122
-  host-cfg sites       875
+  host-cfg sites       880
   Linux-only files     37
   union (host + linux) 122
-  shell-gated extra    15
+  shell-gated extra    17
   inventory rows       122
-  extended rows        15
+  extended rows        17
 
 Unaccounted / mismatched:
   0 unaccounted; 0 site mismatches
@@ -613,7 +617,7 @@ Unaccounted / mismatched:
 
 - **122/122** mechanical files have a row in §4.2…§4.8; the row's site count is compared with a fresh scan and all
   122 match.
-- **15/15** shell-gated files have a row in §4.1; the script discovers them from `#[cfg] mod`/`#[path]`/`include!`
+- **17/17** shell-gated files have a row in §4.1; the script discovers them from `#[cfg] mod`/`#[path]`/`include!`
   and would name any it could not find in that table.
 - **37/37** exact `cfg(target_os = "linux")` files are a subset of the 122; files whose Linux arm was broadened to
   `any(linux, macos)` now count as host-gated, not Linux-only.

@@ -137,6 +137,9 @@ entries32! {
 }
 
 #[cfg(test)]
+// The AArch32 lane is out of the macOS port's scope (docs/43 D-M1); its tests allocate in the low 4 GiB, which
+// macOS reserves (`MAP_32BIT` has no Darwin form), so they run on Windows/Linux only.
+#[cfg(not(target_os = "macos"))]
 mod tests {
     use super::super::entry::{find32, Args32};
     use super::*;

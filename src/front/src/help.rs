@@ -512,3 +512,33 @@ pub fn show() {
         crate::window::mouse_capture();
     });
 }
+
+/// F1 on macOS: the controls page is not built yet (docs/43 P2-M8: an AppKit panel posted to the main thread). The
+/// page is shown only as the same tables in the log; there is never a fake window that cannot change a setting.
+#[cfg(target_os = "macos")]
+pub fn show() {
+    let mut table = String::from("Keyboard\n");
+    for (a, b) in KEYS {
+        table.push_str(&format!("    {a:<14} {b}\n"));
+    }
+    table.push_str("\nHotkeys\n");
+    for (a, b) in fkeys() {
+        table.push_str(&format!("    {a:<14} {b}\n"));
+    }
+    table.push_str("\nNow: ");
+    table.push_str(
+        &(0..nopt())
+            .map(|i| {
+                format!(
+                    "{} {}",
+                    NAMES[i],
+                    value(i).trim_matches(|c| c == '<' || c == '>' || c == ' ')
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    crate::flog!(
+        "F1: the controls page has no macOS panel yet (docs/43 P2-M8); the keys and settings follow:\n{table}"
+    );
+}

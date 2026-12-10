@@ -176,6 +176,24 @@ pub fn stamp() -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn stamp() -> String {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
 #[cfg(windows)]
 pub fn stamp() -> String {
     unsafe {
@@ -194,8 +212,10 @@ pub fn captures_dir() -> std::path::PathBuf {
     d
 }
 
-/// The window to `path` (PNG): Linux reads the presented picture back at the next present and waits for it (2 s).
-#[cfg(target_os = "linux")]
+/// The window to `path` (PNG): Linux / macOS read the presented picture back at the next present and wait for it
+/// (2 s). macOS cannot ask the system for another window's pixels (and `CGWindowListCreateImage` is obsolete), so the
+/// presented picture read back is the capture, exactly as on Linux (docs/43 §5).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn screenshot_to(path: &std::path::Path) -> bool {
     let t = std::time::Instant::now();
     let _ = std::fs::remove_file(path);

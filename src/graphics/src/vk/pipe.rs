@@ -33,6 +33,41 @@ pub struct GfxKey {
     pub ncolor: u8,
     pub depth: i32,
     pub samples: u8,
+    /// the vertex input layout's hash (0 = dynamic vertex input, set per draw). Non-zero only where the driver lacks
+    /// VK_EXT_vertex_input_dynamic_state (docs/43 R1): the layout is then baked into the pipeline. Not persisted to the
+    /// key file (the disk keys are vin 0), so `vin` changes nothing on Windows/Linux.
+    pub vin: u64,
+}
+
+/// A static vertex input layout (`GfxKey::vin` names it): the classic binding/attribute descriptions and the divisor
+/// state for instance-rate streams, as a Vulkan pipeline's `VertexInputStateCreateInfo` uses them.
+#[derive(Clone, Default)]
+pub struct StaticVin {
+    pub binds: Vec<vk::VertexInputBindingDescription>,
+    pub attrs: Vec<vk::VertexInputAttributeDescription>,
+    pub divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT>,
+}
+
+/// The static vertex input layouts the draw path recorded, by their hash (`GfxKey::vin`).
+static VIN_LAYOUTS: Mutex<Option<HashMap<u64, Arc<StaticVin>>>> = Mutex::new(None);
+
+/// Records a static vertex input layout for `hash` (kept if first, so the pipeline builders share one copy).
+pub fn store_vin(hash: u64, vin: StaticVin) {
+    VIN_LAYOUTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(hash)
+        .or_insert_with(|| Arc::new(vin));
+}
+
+/// The static vertex input layout for `hash`, or `None` (hash 0 / dynamic vertex input / never recorded).
+pub fn vin_of(hash: u64) -> Option<Arc<StaticVin>> {
+    VIN_LAYOUTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&hash).cloned())
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -218,11 +253,15 @@ fn dynamic_states(g: &Gpu, tess: bool, mesh: bool) -> Vec<vk::DynamicState> {
         D::RASTERIZER_DISCARD_ENABLE,
         D::DEPTH_BIAS_ENABLE,
         D::PRIMITIVE_RESTART_ENABLE,
-        D::VERTEX_INPUT_EXT,
         D::COLOR_BLEND_ENABLE_EXT,
         D::COLOR_BLEND_EQUATION_EXT,
         D::COLOR_WRITE_MASK_EXT,
     ];
+    // the vertex input is dynamic state only where the driver has VK_EXT_vertex_input_dynamic_state; without it the
+    // layout is baked into each pipeline (the static fallback, docs/43 R1)
+    if c.vin {
+        v.push(D::VERTEX_INPUT_EXT);
+    }
     if mesh {
         // a mesh pipeline has no vertex input or input assembly: those states may not be dynamic
         v.retain(|d| {
@@ -727,7 +766,21 @@ fn build_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Result<vk::Pipeline, 
         .collect();
     let mesh = mods.iter().any(|m| m.mesh != 0);
     let tess = !mesh && mods.iter().any(|m| m.stage == 3 || m.stage == 4);
-    let vi = vk::PipelineVertexInputStateCreateInfo::default();
+    let vin_hold = if g.d.caps.vin { None } else { vin_of(k.vin) };
+    let mut vin_div = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default();
+    let vi = match vin_hold.as_deref() {
+        Some(vin) if !vin.divisors.is_empty() => {
+            vin_div = vin_div.vertex_binding_divisors(&vin.divisors);
+            vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&vin.binds)
+                .vertex_attribute_descriptions(&vin.attrs)
+                .push_next(&mut vin_div)
+        }
+        Some(vin) => vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&vin.binds)
+            .vertex_attribute_descriptions(&vin.attrs),
+        None => vk::PipelineVertexInputStateCreateInfo::default(),
+    };
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if tess {
         vk::PrimitiveTopology::PATCH_LIST
     } else {
@@ -927,9 +980,24 @@ fn link_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Option<vk::Pipeline> {
         .sample_mask(&mask);
     let flags = [tess as u8, mesh as u8];
     let mut parts = Vec::with_capacity(4);
-    // vertex input: the input assembly (the vertex layout and topology are dynamic)
+    // vertex input: the input assembly (the vertex layout and topology are dynamic where the driver has the state,
+    // else baked in from the recorded layout — the static fallback, docs/43 R1)
     if !mesh {
-        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let vin_hold = if g.d.caps.vin { None } else { vin_of(k.vin) };
+        let mut vin_div = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default();
+        let vi = match vin_hold.as_deref() {
+            Some(vin) if !vin.divisors.is_empty() => {
+                vin_div = vin_div.vertex_binding_divisors(&vin.divisors);
+                vk::PipelineVertexInputStateCreateInfo::default()
+                    .vertex_binding_descriptions(&vin.binds)
+                    .vertex_attribute_descriptions(&vin.attrs)
+                    .push_next(&mut vin_div)
+            }
+            Some(vin) => vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&vin.binds)
+                .vertex_attribute_descriptions(&vin.attrs),
+            None => vk::PipelineVertexInputStateCreateInfo::default(),
+        };
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if tess {
             vk::PrimitiveTopology::PATCH_LIST
         } else {

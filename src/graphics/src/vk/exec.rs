@@ -7750,6 +7750,20 @@ fn draw_setup_ex(
     key.ncolor = n as u8;
     key.depth = dfmt;
     key.samples = samples;
+    // the static vertex-input fallback: without VK_EXT_vertex_input_dynamic_state the layout is part of the pipeline,
+    // so its hash is part of the key and the layout is recorded for the pipeline build (docs/43 R1)
+    if !mesh && !g.d.caps.vin {
+        let layout = vin_layout(g, qs, &vs);
+        super::pipe::store_vin(
+            layout.hash,
+            super::pipe::StaticVin {
+                binds: layout.classic_binds,
+                attrs: layout.classic_attrs,
+                divisors: layout.divisors,
+            },
+        );
+        key.vin = layout.hash;
+    }
     let Some(pipe) = super::perf::timed(super::perf::C::PipeLookNs, || g.gfx_pipeline(&key, &mods))
     else {
         super::perf::inc(super::perf::C::DrawsSkipped);
@@ -8166,19 +8180,27 @@ fn draw_setup_ex(
     true
 }
 
-fn vertex_input(g: &Gpu, sub: &mut Sub, qs: &QState, vs: &Module) {
-    let from = (
-        qs.vgen,
-        vs.inputs.as_ptr() as usize ^ (vs.inputs.len() << 48),
-        super::mem::POOL_GEN.load(std::sync::atomic::Ordering::Acquire),
-    );
-    if qs.vin_last.borrow().0 == sub.serial && qs.vin_from.get() == from && vin_skip_on() {
-        super::perf::inc(super::perf::C::VinSkipped);
-        return;
-    }
-    qs.vin_from.set(from);
+/// The vertex input layout of a draw, in its dynamic (`VK_EXT_vertex_input_dynamic_state`) and static forms. `hash`
+/// names the layout: the dynamic path skips re-setting an unchanged layout with it; the static fallback uses it as
+/// `GfxKey::vin` (docs/43 R1). Buffer resolution is not here (it needs the submission).
+struct VinLayout<'a> {
+    binds: Vec<vk::VertexInputBindingDescription2EXT<'a>>,
+    attrs: Vec<vk::VertexInputAttributeDescription2EXT<'a>>,
+    classic_binds: Vec<vk::VertexInputBindingDescription>,
+    classic_attrs: Vec<vk::VertexInputAttributeDescription>,
+    divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT>,
+    streams_used: u32,
+    need_zero: bool,
+    hash: u64,
+}
+
+/// The layout of the current draw, taken from the shader's inputs and the queue's attribute/stream state.
+fn vin_layout(g: &Gpu, qs: &QState, vs: &Module) -> VinLayout<'static> {
     let mut binds: Vec<vk::VertexInputBindingDescription2EXT> = Vec::new();
     let mut attrs: Vec<vk::VertexInputAttributeDescription2EXT> = Vec::new();
+    let mut classic_binds: Vec<vk::VertexInputBindingDescription> = Vec::new();
+    let mut classic_attrs: Vec<vk::VertexInputAttributeDescription> = Vec::new();
+    let mut divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> = Vec::new();
     let mut streams_used = 0u32;
     let mut need_zero = false;
     for &(loc, kind) in &vs.inputs {
@@ -8190,11 +8212,19 @@ fn vertex_input(g: &Gpu, sub: &mut Sub, qs: &QState, vs: &Module) {
         if a.fmt() != 0 {
             let s = a.stream().min(15);
             streams_used |= 1 << s;
+            let f = format::vertex_format(a.fmt() as i32);
             attrs.push(
                 vk::VertexInputAttributeDescription2EXT::default()
                     .location(loc)
                     .binding(s)
-                    .format(format::vertex_format(a.fmt() as i32))
+                    .format(f)
+                    .offset(a.offset()),
+            );
+            classic_attrs.push(
+                vk::VertexInputAttributeDescription::default()
+                    .location(loc)
+                    .binding(s)
+                    .format(f)
                     .offset(a.offset()),
             );
         } else {
@@ -8211,16 +8241,22 @@ fn vertex_input(g: &Gpu, sub: &mut Sub, qs: &QState, vs: &Module) {
                     .format(f)
                     .offset(0),
             );
+            classic_attrs.push(
+                vk::VertexInputAttributeDescription::default()
+                    .location(loc)
+                    .binding(31)
+                    .format(f)
+                    .offset(0),
+            );
         }
     }
-    let mut bufs: Vec<(u32, vk::Buffer, u64)> = Vec::new();
     for s in 0..16u32 {
         if streams_used & (1 << s) == 0 {
             continue;
         }
         let st = qs.vstream[s as usize];
         let (rate, div) = if st.divisor == 0 {
-            (vk::VertexInputRate::VERTEX, 1)
+            (vk::VertexInputRate::VERTEX, 1u32)
         } else {
             (vk::VertexInputRate::INSTANCE, st.divisor)
         };
@@ -8237,17 +8273,18 @@ fn vertex_input(g: &Gpu, sub: &mut Sub, qs: &QState, vs: &Module) {
                 .input_rate(rate)
                 .divisor(div),
         );
-        let (a, n) = qs.vbuf[s as usize];
-        match if a != 0 {
-            resolve_cached(g, sub, a, n.max(1))
-        } else {
-            None
-        } {
-            Some((b, o, _)) => bufs.push((s, b, o)),
-            None => {
-                let z = zero_buffer(g, sub);
-                bufs.push((s, z, 0));
-            }
+        classic_binds.push(
+            vk::VertexInputBindingDescription::default()
+                .binding(s)
+                .stride(st.stride)
+                .input_rate(rate),
+        );
+        if div > 1 {
+            divisors.push(
+                vk::VertexInputBindingDivisorDescriptionEXT::default()
+                    .binding(s)
+                    .divisor(div),
+            );
         }
     }
     if need_zero {
@@ -8258,11 +8295,14 @@ fn vertex_input(g: &Gpu, sub: &mut Sub, qs: &QState, vs: &Module) {
                 .input_rate(vk::VertexInputRate::VERTEX)
                 .divisor(1),
         );
-        let z = zero_buffer(g, sub);
-        bufs.push((31, z, 0));
+        classic_binds.push(
+            vk::VertexInputBindingDescription::default()
+                .binding(31)
+                .stride(0)
+                .input_rate(vk::VertexInputRate::VERTEX),
+        );
     }
-    // what this command buffer has set already is not set again
-    // the layout as one hash (no allocation: this runs at every draw)
+    // the layout as one hash (no allocation: this runs at every draw); the same fields name the static pipeline
     let mut key = 0xcbf29ce484222325u64;
     let mut mix = |v: u32| key = (key ^ v as u64).wrapping_mul(0x100000001b3);
     for b in &binds {
@@ -8278,14 +8318,63 @@ fn vertex_input(g: &Gpu, sub: &mut Sub, qs: &QState, vs: &Module) {
         mix(a.format.as_raw() as u32);
         mix(a.offset);
     }
+    VinLayout {
+        binds,
+        attrs,
+        classic_binds,
+        classic_attrs,
+        divisors,
+        streams_used,
+        need_zero,
+        hash: key,
+    }
+}
+
+fn vertex_input(g: &Gpu, sub: &mut Sub, qs: &QState, vs: &Module) {
+    let from = (
+        qs.vgen,
+        vs.inputs.as_ptr() as usize ^ (vs.inputs.len() << 48),
+        super::mem::POOL_GEN.load(std::sync::atomic::Ordering::Acquire),
+    );
+    if qs.vin_last.borrow().0 == sub.serial && qs.vin_from.get() == from && vin_skip_on() {
+        super::perf::inc(super::perf::C::VinSkipped);
+        return;
+    }
+    qs.vin_from.set(from);
+    let layout = vin_layout(g, qs, vs);
+    let mut bufs: Vec<(u32, vk::Buffer, u64)> = Vec::new();
+    for s in 0..16u32 {
+        if layout.streams_used & (1 << s) == 0 {
+            continue;
+        }
+        let (a, n) = qs.vbuf[s as usize];
+        match if a != 0 {
+            resolve_cached(g, sub, a, n.max(1))
+        } else {
+            None
+        } {
+            Some((b, o, _)) => bufs.push((s, b, o)),
+            None => {
+                let z = zero_buffer(g, sub);
+                bufs.push((s, z, 0));
+            }
+        }
+    }
+    if layout.need_zero {
+        let z = zero_buffer(g, sub);
+        bufs.push((31, z, 0));
+    }
+    // what this command buffer has set already is not set again
     let mut last = qs.vin_last.borrow_mut();
     if last.0 != sub.serial {
         *last = (sub.serial, 0, [(vk::Buffer::null(), u64::MAX); 32]);
     }
     unsafe {
-        if last.1 != key {
-            g.d.vin.cmd_set_vertex_input(sub.main, &binds, &attrs);
-            last.1 = key;
+        // the dynamic vertex input is set per draw only where the driver has the state; without it the layout was
+        // baked into the pipeline already (the static fallback, docs/43 R1)
+        if g.d.caps.vin && last.1 != layout.hash {
+            g.d.vin.cmd_set_vertex_input(sub.main, &layout.binds, &layout.attrs);
+            last.1 = layout.hash;
         }
         for (s, b, o) in bufs {
             if last.2[s as usize] != (b, o) {
