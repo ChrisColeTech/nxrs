@@ -167,7 +167,7 @@ membership, not a count.
 | `src/runtime/src/process.rs` | 6 | Loader-to-run: claim space, load modules, bind, start | rewrite | P2-M2 | M | cited |
 | `src/runtime/src/profile.rs` | 22 | Guest CPU profiler: suspend/sample/resume | rewrite | P2-M4 | M | cited |
 | `src/runtime/src/rt.rs` | 5 | Runtime services, logging, fatal, backtrace | portable | P2-M1 | S | missing |
-| `src/runtime/src/a32/code.rs` | 5 | 32-bit module code libraries | portable | P2-M2 | S | missing |
+| `src/runtime/src/a32/code.rs` | 7 | 32-bit module code libraries | portable | P2-M2 | S | cited |
 | `src/runtime/src/bin/low4g_probe.rs` | 5 | Low-4GiB address-space probe tool | portable | P2-M2 | S | missing |
 | `src/runtime/src/bin/nxrt_dev.rs` | 1 | Development build glue and homebrew tests | portable | P2-M1 | S | missing |
 | `src/runtime/src/interp/mod.rs` | 1 | Interpreter trampoline (`nxrt_interp_owner`) | rewrite | P2-M3 | M | missing |
@@ -201,6 +201,7 @@ membership, not a count.
 | `src/os/src/services/fsp.rs` | 5 | `fsp-srv` host file service | rewrite | P2-M13 | M | missing |
 | `src/os/src/services/misc.rs` | 1 | Vsync thread and remaining SDK calls | portable | P2-M1 | S | missing |
 | `src/os/src/services/movie.rs` | 1 | SDK movie decoder (H.264/AAC/Vorbis) | rewrite | P2-M10 | L | missing |
+| `src/os/src/services/codec_video.rs` | 1 | the macOS codec refusals' test (vp9-as-ffmpeg refuses by name) | portable (c3d8599, 3ba8ae1) | P2-M10 | S | cited |
 | `src/os/src/services/notice.rs` | 4 | Error applet and offline page | rewrite | P2-M8 | M | missing |
 | `src/os/src/services/swkbd.rs` | 10 | Software keyboard (`nn::swkbd`) | rewrite | P2-M8 | M | missing |
 | `src/os/src/services/system.rs` | 5 | `psm` battery/charger, hostname | new macos.rs sibling (IOKit) | P2-M11 | M | missing |
@@ -224,7 +225,7 @@ membership, not a count.
 | `src/graphics/src/vk/capture.rs` | 8 | Frame capture and replay | portable | P2-M5 | S | missing |
 | `src/graphics/src/vk/census.rs` | 11 | Committed-memory census by owner | new macos.rs sibling (`mach_vm_region`) | P2-M5 | M | missing |
 | `src/graphics/src/vk/chain_trace.rs` | 2 | Frame-chain trace | portable | P2-M5 | S | missing |
-| `src/graphics/src/vk/device.rs` | 4 | Instance, physical/logical device, required features | rewrite | P2-M5 | L | cited |
+| `src/graphics/src/vk/device.rs` | 5 | Instance, physical/logical device, required features | rewrite | P2-M5 | L | cited |
 | `src/graphics/src/vk/image.rs` | 2 | NVN textures as Vulkan images | portable | P2-M5 | S | missing |
 | `src/graphics/src/vk/lazy.rs` | 23 | GPU write-back on demand | rewrite | P2-M6 | M | missing |
 | `src/graphics/src/vk/live.rs` | 4 | Live shader translation | portable | P2-M12 | S | missing |
@@ -250,7 +251,7 @@ membership, not a count.
 | `src/front/src/capture.rs` | 18 | Screenshots: `PrintWindow`/BitBlt (Win), read-back (Linux) | rewrite | P2-M9 | M | missing |
 | `src/front/src/ctl.rs` | 21 | Control channel: named pipe (Win), AF_UNIX (Linux) | new macos.rs sibling | P2-M13 | M | cited |
 | `src/front/src/help.rs` | 26 | F1 help and controls page | rewrite | P2-M8 | M | missing |
-| `src/front/src/lib.rs` | 20 | `nxfront_main`, `start`, window module selection | rewrite | P2-M7 | L | missing |
+| `src/front/src/lib.rs` | 21 | `nxfront_main`, `nxfront32_main`, `start`, window module selection | rewrite | P2-M7 | L | cited |
 | `src/front/src/lsfg.rs` | 6 | Frame generation via the player's `Lossless.dll` | out of scope (hide with reason) | P2-M9 | S | missing |
 | `src/front/src/metrics.rs` | 11 | Per-second CSV metrics (CPU, private memory) | new macos.rs sibling | P2-M9 | S | missing |
 | `src/front/src/rec.rs` | 15 | F7 video recording | rewrite | P2-M9 | L | missing |
@@ -262,9 +263,9 @@ membership, not a count.
 | Path | Sites | Purpose | Disposition | Phase | Risk | Part 1 |
 |---|---|---|---|---|---|---|
 | `src/cli/src/cc.rs` | 5 | C compile, object cache, link, emitted loaders | rewrite | P2-M12 | L | cited |
-| `src/cli/src/main.rs` | 5 | `nxrs-build` verbs and `doctor` | rewrite | P2-M12 | M | missing |
+| `src/cli/src/main.rs` | 7 | `nxrs-build` verbs and `doctor` | rewrite | P2-M12 | M | cited |
 | `src/cli/src/mods.rs` | 3 | Generated mod-marker C (contains `/proc/self/exe`; `_NSGetExecutablePath` on macOS) | rewrite | P2-M12 | S | missing |
-| `src/cli/src/pipeline.rs` | 3 | Build layout: loader/data/module suffixes; the `.app` bundle and codesign on macOS | rewrite | P2-M12 | M | wrong |
+| `src/cli/src/pipeline.rs` | 4 | Build layout: loader/data/module suffixes; the `.app` bundle and codesign on macOS | rewrite | P2-M12 | M | cited |
 | `src/cli/src/priority.rs` | 5 | Build process below normal priority | new macos.rs sibling (QoS) | P2-M12 | S | missing |
 | `src/shaders/src/xlate.rs` | 5 | `dmsh_xlate` runner, batching, child priority | rewrite | P2-M12 | S | cited |
 | `src/translator/src/package/io.rs` | 3 | Positional ranged reads from package files | portable | P2-M1 | S | missing |
@@ -305,7 +306,8 @@ it. `docs/41` has the evidence.
 | Path | Sites | Purpose | Disposition | Phase | Risk | Part 1 |
 |---|---|---|---|---|---|---|
 | `src/cia3ds/src/source.rs` | 3 | CIA decrypt-on-read source | out of scope (3DS) | — | S | missing |
-| `src/front3ds/src/present.rs` | 11 | 3DS present and fault captures | out of scope (3DS) | — | S | missing |
+| `src/front3ds/src/lib.rs` | 1 | the 3DS game's entry: a macOS arm (the boot on a worker beside the AppKit event loop) | out of scope (3DS), builds on macOS now | — | S | cited |
+| `src/front3ds/src/present.rs` | 13 | 3DS present and fault captures (macOS: the software present onto the window's layer) | out of scope (3DS), builds on macOS now | — | S | cited |
 | `src/os3ds/src/bin/boot3ds_os.rs` | 1 | 3DS headless harness | out of scope (3DS) | — | S | missing |
 | `src/os3ds/src/bin/window/present.rs` | 5 | 3DS windowed harness | out of scope (3DS) | — | S | missing |
 | `src/runtime3ds/src/dispatch.rs` | 6 | 3DS DLL tables and dispatch | out of scope (3DS) | — | S | missing |
@@ -594,14 +596,22 @@ real-GPU gate stays manual (Part 1 §10).
 
 ## 9. Reconciliation result
 
-**2026-12-09, implementation wave; 2026-12-10, front window + Vulkan-on-Metal present wave.** The engine port added
+**2026-12-09, implementation wave; 2026-12-10, front window + Vulkan-on-Metal present wave; 2026-12-10 (later), the
+game lane.** The engine port added
 `runtime/src/macos.rs`, `os/src/desk_macos.rs`, `os/src/media/macos.rs` and the macOS arms in `runtime`, `os` and
 `graphics`; the launcher wave added four host-gated files. The front-window wave added `front/src/window_macos.rs`,
 `front/src/rec_macos.rs` and `front/build.rs`, gave `device.rs` the portability/metal-surface arms and the static
 vertex-input fallback, and broadened several Linux arms to `unix`/`any(linux, macos)`. The CLI/game wave added the
 Apple-clang codegen and `.app` bundle (`cc.rs`, `pipeline.rs`, `mods.rs`), and refuse-by-name codec siblings
-(`opus_macos`, `vpx_macos`, `av1_macos`) plus the renhdrum BT-encoder gate for the media link. The current tree is
-**123 host-gated files / 891 sites / 38 exact Linux-only files / 20 shell-gated files** (841 `.rs` files). The §4 rows
+(`opus_macos`, `vpx_macos`, `av1_macos`) plus the renhdrum BT-encoder gate for the media link. The game lane added:
+the A32 lane's Apple-clang module-dylib link and `.app` packaging (`cc.rs link_code_dll`, `pipeline.rs build_a32`,
+A32-W5's dlopen module loading); `nxfront32_main` and `nxfront3ds_main` macOS arms (AppKit main-thread shape);
+the 3DS software present (`metal_layer.m nxrs_ds_present`, one CGImage onto the window's layer); the control
+socket broadened to `unix` (`ctl.rs`); the doctor's macOS toolchain/Vulkan checks (portability enumeration);
+the Vulkan loader's well-known-path probe (`device.rs vulkan_entry`, NXGFX_VULKAN_LIB); and eds3's blend trio as a
+capability (`caps.blend_dyn`) with the static per-pipeline blend fallback — MoltenVK supports the extension but not
+the three blend features (measured). The current tree is
+**125 host-gated files / 902 sites / 37 exact Linux-only files / 20 shell-gated files** (841 `.rs` files). The §4 rows
 and this note carry the new totals; the 118/130 numbers above are the plan-time audit and are kept as history.
 
 Measured by `python3 scripts/audit_macos_coverage.py` after §4 was updated:
@@ -609,24 +619,24 @@ Measured by `python3 scripts/audit_macos_coverage.py` after §4 was updated:
 ```text
 nxrs macOS coverage audit
   .rs files under src  841
-  host-gated files     123
-  host-cfg sites       891
-  Linux-only files     38
-  union (host + linux) 123
+  host-gated files     125
+  host-cfg sites       902
+  Linux-only files     37
+  union (host + linux) 125
   shell-gated extra    20
-  inventory rows       123
+  inventory rows       125
   extended rows        20
 
 Unaccounted / mismatched:
   0 unaccounted; 0 site mismatches
 ```
 
-- **123/123** mechanical files have a row in §4.2…§4.8; the row's site count is compared with a fresh scan and all
-  123 match.
+- **125/125** mechanical files have a row in §4.2…§4.8; the row's site count is compared with a fresh scan and all
+  125 match.
 - **20/20** shell-gated files have a row in §4.1; the script discovers them from `#[cfg] mod`/`#[path]`/`include!`
   and would name any it could not find in that table.
-- **38/38** exact `cfg(target_os = "linux")` files are a subset of the 123; files whose Linux arm was broadened to
-  `any(linux, macos)` now count as host-gated, not Linux-only.
+- **37/37** exact `cfg(target_os = "linux")` files are a subset of the 125; files whose Linux arm was broadened to
+  `any(linux, macos)` (this wave: `front/src/ctl.rs`, the control socket) now count as host-gated, not Linux-only.
 - **0 unaccounted.** The script exits `1` if the document is missing, a file is unaccounted, a site count differs, a
   doc row names a file that is gone, or an extended file is missing from §4.1.
 
@@ -644,14 +654,14 @@ non-overlapping matches: `grep -o` counts `std::os::windows::` twice (once as `w
 
 | # | Risk / question | Impact | Next step | Status |
 |---|---|---|---|---|
-| R1 | Chosen Vulkan driver lacks a required extension/feature (`device.rs:369-373,494`) | No rendering | **Measured 2026-12-09:** MoltenVK 1.4.2 (loader 1.4.363, Apple M5, apiVersion 1.4.357) has swapchain, extended_dynamic_state2/3, depth_clip_control; **`VK_EXT_vertex_input_dynamic_state` is missing**, so nxrs device selection fails today. KosmicKrisp was not installed (no Homebrew formula; GitHub release not fetched). Probe it next, or decide whether a static-vertex-input fallback is tenable. | Open |
+| R1 | Chosen Vulkan driver lacks a required extension/feature (`device.rs:369-373,494`) | No rendering | **Measured 2026-12-09:** MoltenVK 1.4.2 (loader 1.4.363, Apple M5, apiVersion 1.4.357) has swapchain, extended_dynamic_state2/3, depth_clip_control; **`VK_EXT_vertex_input_dynamic_state` is missing** — resolved by the static vertex-input fallback (docs/43 R1). **Measured 2026-12-10:** eds3's blend trio (enable/equation/write mask) is also missing — resolved the same way (`caps.blend_dyn`, the static per-pipeline blend fallback). **Still open (the render blocker):** the shared pipeline layout's per-stage descriptor needs (320 samplers / 160 UBOs / 160 SSBOs) exceed MoltenVK's Metal-backed per-stage limits (16 / 31 / 31); VK_EXT_descriptor_buffer is not on MoltenVK, and KosmicKrisp is neither on this machine (no `~/VulkanSDK`, no system Vulkan framework on macOS 27.2.1) nor safe for large compute modules (docs/13 §0.3). Shrinking/splitting the shared layout for Metal is the next render phase. | Open — the render blocker |
 | R2 | Present thread safety on MoltenVK/KosmicKrisp | Main-thread design blocked | Probe `vkQueuePresentKHR` from the replay thread; if unsafe, present becomes a `Task` | Open, new |
 | R3 | Host UI on the main loop can deadlock if a worker holds a lock the main thread needs | F1/swkbd/notice freeze | Audit every prompt's lock order; all replies through channels, no shared `Mutex` held across a post | Open, new |
 | R4 | No `userfaultfd`: the push write-watch is a re-arm loop | Frame time | P2-M6 gate is parity with use-sync, not "as fast as Linux" | Plan (Part 1 R3) |
 | R5 | `ucontext` is unreliable on arm64 Darwin | Crashes | Custom `stp`/`ldp` switch (P2-M4) | Plan (Part 1 R4) |
 | R6 | Minidump has no Darwin equivalent | Worse crash triage | Decide text/JSON + core vs a Crashpad-style helper in P2-M2 | Open, new |
 | R7 | APFS case-insensitivity and NFD/NFC | Wrong file or collision in host-backed trees | Add a fixture with `A`/`a` and NFC/NFD names; define the contract (refuse or normalize) | Open, new |
-| R15 | **Guest address layout vs Darwin's VM** | The 39-bit guest window cannot be built after dyld/malloc: this macOS reserves 63 GiB..448 GiB (`vmmap`: `fc0000000-7000000000`, 385 GiB), and the main binary sits at 4 GiB. The implementation moved the stack/heap/alias block above the modules (1 TiB) and raised `ADDRESS_LIMIT` to `1<<47` for macOS. Production needs an early loader-side reservation or an owner decision on the macOS layout. | Decide early reservation vs a Darwin-specific guest layout; verify with a real title. | Open, **blocking** |
+| R15 | **Guest address layout vs Darwin's VM** | The 39-bit guest window cannot be built after dyld/malloc: this macOS reserves 63 GiB..448 GiB (`vmmap`: `fc0000000-7000000000`, 385 GiB), and the main binary sits at 4 GiB. The implementation moved the stack/heap/alias block above the modules (1 TiB) and raised `ADDRESS_LIMIT` to `1<<47` for macOS. Production needs an early loader-side reservation or an owner decision on the macOS layout. | Decide early reservation vs a Darwin-specific guest layout; verify with a real title. | **Verified 2026-12-10 in a real game:** Sonic X Shadow Generations boots with the whole map — `vmmap` shows the guard `fc0000000-7000000000`, the module window at `7000000000`, the kernel region at `7f00000000` and the stack/heap/alias block at `100000000000` (76 GB). One start in three lost the kernel region to a late system mapping (the race `claim_fixed` documents); the other two held it. The low 4 GiB itself is unreachable — `mach_vm_map`/`mach_vm_allocate`/`mmap` fixed at 0x200000…0x100000000 all refuse (`KERN_INVALID_ADDRESS`), which is why the A32 guest=host map cannot exist on macOS. | Resolved for the 64-bit lane |
 | R8 | Codec coverage: VP9/AV1 are not system codecs | Some movies silent/black | Refuse by name; only bundle FFmpeg with an owner-approved size/licence (D-M7) | Accepted |
 | R9 | `sun_path` 104 bytes vs `~/Library/Application Support/nxrs` | Control channel fails on long user names | Short-path fallback (`/tmp/nxrs-<uid>/`) with the path in the run log | Open, new |
 | R10 | Cmd vs Ctrl | Mac users expect Cmd; games use Ctrl as a controller key | Keep Ctrl; do not map Command by default; add `cmd_as_ctrl` only on request | Decision needed |
