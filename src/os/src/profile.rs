@@ -211,6 +211,12 @@ pub fn get() -> &'static Profile {
     PROFILE.get_or_init(Profile::default)
 }
 
+/// The profile once the boot has set it (None before: asking then must not settle it at the defaults, which
+/// `get` would do). For callers that can run before the game boots (the window's menu).
+pub fn try_get() -> Option<&'static Profile> {
+    PROFILE.get()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

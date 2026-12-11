@@ -111,13 +111,19 @@ def sheets(folder, shots):
     return made
 
 
+def route_scenario(meta):
+    """The scenario whose route references and checks a run is held to: its own, or the one its scenario names with
+    `route = "<scenario>"` (the same route driven with extra control steps, e.g. nsmbu-fps on nsmbu's)."""
+    return meta.get('route') or meta['scenario']
+
+
 def scenario_checks(meta):
     """The scenario's declared route checks: scenarios.toml's current ones (they go with the current references in
     checkpoints.json, so a regenerated report of an old run uses today's check kinds), else run.json's copy."""
     path = Path(__file__).resolve().parent / 'scenarios.toml'
     try:
         with path.open('rb') as f:
-            current = tomllib.load(f).get(meta['scenario'], {}).get('checks')
+            current = tomllib.load(f).get(route_scenario(meta), {}).get('checks')
     except (OSError, tomllib.TOMLDecodeError):
         current = None
     return current if current else meta.get('checks') or {}
@@ -189,7 +195,7 @@ def write(folder):
     code = result.get('exit_code')
     failed = result['outcome'] != 'completed' or code not in (0, None)
     shots = screenshots(folder)
-    route = play_route.check(folder, meta['scenario'], scenario_checks(meta), [p for p, _ in shots])
+    route = play_route.check(folder, route_scenario(meta), scenario_checks(meta), [p for p, _ in shots])
     off = [r['shot'] for r in route if r['off']]
     report = dict(scenario=meta['scenario'], exe=meta['exe'], **result,
                   exit_meaning=EXITS.get(code, 'code %#x' % code) if code is not None else None,

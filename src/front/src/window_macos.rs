@@ -598,6 +598,11 @@ impl ApplicationHandler<Task> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         crate::flog!("window: resumed");
         self.make_window(el);
+        // the Frame Rate menu, for a Switch title (the application has finished launching: winit's own menu is in
+        // place). A 3DS title has none of the rate machinery, and a menu that does nothing is not shown
+        if !crate::NO_SWITCH_GRAPHICS.load(Ordering::Acquire) {
+            crate::menu_macos::install();
+        }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, task: Task) {
