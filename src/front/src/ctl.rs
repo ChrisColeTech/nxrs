@@ -223,20 +223,33 @@ fn register() {
     use nxconfig::ctl::register;
     register(
         "status",
-        ": frames presented, seconds, FPS limit, recording, window",
+        ": frames presented, seconds, FPS limit, recording, window, the frame-rate target and display cap in force, images shown",
         |_| {
             format!(
-            "frame {}\nseconds {:.1}\nfps_limit {}\nrecording {}\nfullscreen {}\nfocused {}\nlsfg {}\n",
+            "frame {}\nseconds {:.1}\nfps_limit {}\nrecording {}\nfullscreen {}\nfocused {}\nlsfg {}\nfps_target {}\nfps_cap {}\nshown {}\n",
             nxos::nvn::presents(),
             nxos::log::secs(),
             nxconfig::fps_limit_hz(),
             crate::rec::recording() as u8,
             crate::window::fullscreen() as u8,
             crate::window::focused() as u8,
-            crate::lsfg::state()
+            crate::lsfg::state(),
+            nxos::fps::effective(),
+            nxconfig::fps_cap_hz(),
+            nxgfx::vk::present::presented()
         )
         },
     );
+    // the frame-rate target while the game runs (a Switch title's: the 3DS lane has none of the machinery)
+    if !crate::NO_SWITCH_GRAPHICS.load(Ordering::Acquire) {
+        nxos::fps::register_controls();
+        #[cfg(target_os = "macos")]
+        register(
+            "menu",
+            "[click <0|native|30|60|120> | hold <seconds>]: the menu bar and the Frame Rate rows as AppKit holds them; click: that row chosen as a click does; hold: the menu opened that long",
+            crate::menu_macos::command,
+        );
+    }
     register("shot", "[path]: the window as shown, now (PNG)", |a| {
         let p = match a.first() {
             Some(p) => std::path::PathBuf::from(p),

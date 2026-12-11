@@ -133,6 +133,36 @@ pub fn fps_limit_hz() -> u32 {
     }
 }
 
+/// A display cap set while the game runs (the Frame Rate menu, the control command `fps`; os `fps.rs` decides it):
+/// 0 = none, the ini's `fps_limit` stands; 30 or 60. For this run only, never written to the ini.
+static FPS_CAP_LIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the live display cap: 30 or 60; anything else clears it (the ini's `fps_limit` stands again).
+pub fn set_fps_cap_live(hz: u32) {
+    let hz = if hz == 30 || hz == 60 { hz } else { 0 };
+    FPS_CAP_LIVE.store(hz, Ordering::Relaxed);
+}
+
+/// The live display cap (0 = none).
+pub fn fps_cap_live() -> u32 {
+    FPS_CAP_LIVE.load(Ordering::Relaxed)
+}
+
+/// The display cap in force, in images a second: the live cap when one is set, else the ini's (`fps_limit_hz`).
+/// What graphics paces and shows by.
+pub fn fps_cap_hz() -> u32 {
+    cap_of(fps_cap_live(), fps_limit_hz)
+}
+
+/// `fps_cap_hz`'s rule: a live cap replaces the ini's limit; without one the ini's is asked, as before there was one.
+fn cap_of(live: u32, ini: impl FnOnce() -> u32) -> u32 {
+    if live != 0 {
+        live
+    } else {
+        ini()
+    }
+}
+
 /// `fps_target`: 30 / 20 draw every 2nd / 3rd frame (1 / 2 frames skipped), 120 turns frame generation x2 on.
 pub fn frame_skip() -> u32 {
     match int("fps_target") {
@@ -437,5 +467,25 @@ mod tests {
         );
         assert!(lsfg().0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The display cap in force: a live cap (30 or 60) replaces the ini's limit, also an unlimited one; without a
+    /// live cap the ini's is what is asked, and with one it is not asked at all. Only 30 and 60 are caps.
+    #[test]
+    fn a_live_cap_replaces_the_ini_limit() {
+        assert_eq!(cap_of(0, || 60), 60);
+        assert_eq!(cap_of(0, || 0), 0, "no live cap: unlimited stays unlimited");
+        assert_eq!(cap_of(0, || 144), 144);
+        assert_eq!(cap_of(30, || 60), 30);
+        assert_eq!(cap_of(60, || 0), 60, "a pick puts the pacing back");
+        assert_eq!(cap_of(30, || panic!("the ini is not asked")), 30);
+        set_fps_cap_live(30);
+        assert_eq!(fps_cap_live(), 30);
+        set_fps_cap_live(120);
+        assert_eq!(fps_cap_live(), 0, "120 is no display cap");
+        set_fps_cap_live(60);
+        assert_eq!(fps_cap_live(), 60);
+        set_fps_cap_live(0);
+        assert_eq!(fps_cap_live(), 0);
     }
 }

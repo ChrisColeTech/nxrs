@@ -178,6 +178,39 @@ class Route(unittest.TestCase):
         self.assertIn('**INVALID (off route)** FPS', text)
         self.assertEqual(json.loads((bad / 'report.json').read_text())['off_route'], ['01-house.png'])
 
+    def test_a_routed_scenario_is_held_to_its_routes_references(self):
+        # `route = "t"`: t-fps drives t's route with extra control steps; its checks and references are t's
+        scenarios = {'t': dict(steps=['wait 1'], checks={'house': 'in the house'}),
+                     't-fps': dict(steps=['wait 1', 'fps 30'], route='t')}
+        self.assertEqual(play.with_route(scenarios, 't-fps')['checks'], {'house': 'in the house'})
+        self.assertEqual(play.with_route(scenarios, 't'), scenarios['t'])
+        self.assertNotIn('checks', scenarios['t-fps'], 'the table itself is not changed')
+        for bad in (dict(steps=[], route='nowhere'), dict(steps=[], route='t-fps'),
+                    dict(steps=[], route='t', checks={'house': 'its own'})):
+            with self.assertRaises(SystemExit):
+                play.with_route(dict(scenarios, x=bad), 'x')
+        with self.assertRaises(SystemExit):  # its references are t's: a run of it is never the reference
+            (self.f / 'run.json').write_text(json.dumps(dict(scenario='t-fps')))
+            play.checkpoint(self.f, scenarios)
+        # the report of a t-fps run compares its shots with t's references
+        good, run = self.f / 'good', self.f / 'run'
+        for folder, colour in ((good, (40, 160, 40)), (run, (90, 60, 30))):
+            folder.mkdir()
+            png(folder / '01-house.png', 64, 36, colour)
+        play_route.record(good, 't', {'house': 'in the house'})
+        meta = dict(scenario='t-fps', route='t', exe='g.exe', window=[1, 3], fps=60, checks={'house': 'in the house'})
+        self.assertEqual(play_report.route_scenario(meta), 't')
+        self.assertEqual(play_report.route_scenario(dict(scenario='t')), 't')
+        (run / 'run.json').write_text(json.dumps(meta))
+        (run / 'metrics-1.csv').write_text('#seconds,frames,fps,cpu_percent,private_mb,xmon\n2.0,60,60,1,5,0\n')
+        (run / 'result.json').write_text(json.dumps(dict(outcome='completed', exit_code=0)))
+        saved = play_report.sheets
+        play_report.sheets = lambda folder, shots: []
+        self.addCleanup(setattr, play_report, 'sheets', saved)
+        self.assertIn('# t-fps: completed - OFF-ROUTE', play_report.write(run))
+        png(run / '01-house.png', 64, 36, (40, 160, 40))
+        self.assertNotIn('OFF-ROUTE', play_report.write(run).splitlines()[0])
+
     def test_region_check_follows_the_hud_not_the_scene(self):
         # a 100x50 frame; the HUD region is the box [0.1, 0.1, 0.3, 0.5] = pixels (10, 5)-(30, 25)
         check = {'race': {'about': 'in the race', 'regions': {'hud': [0.1, 0.1, 0.3, 0.5, 0.6]}}}

@@ -15,6 +15,8 @@ pub mod ds;
 pub mod help;
 pub mod keys;
 pub mod lsfg;
+#[cfg(target_os = "macos")]
+pub mod menu_macos;
 pub mod metrics;
 pub mod rec;
 #[cfg(windows)]
@@ -332,6 +334,17 @@ pub fn quitting() -> bool {
     QUIT.load(Ordering::Acquire)
 }
 
+/// The window title's state for the Frame Rate toggle's display cap (slot 0, F4's): while a cap is in force, how
+/// many of the game's frames a second are shown; once it is gone, what F4 would say of the ini's limit (nothing
+/// at the usual 60).
+fn cap_state(cap: u32, limit: u32) -> String {
+    match (cap, limit) {
+        (0, 0) => "FPS limit: unlimited".into(),
+        (0, _) => String::new(),
+        (c, _) => format!("showing {c} fps"),
+    }
+}
+
 /// The 60 Hz front-end loop: input focus, the mouse stick, the ini (once a second), recordings, metrics, timed exits.
 fn front_loop() {
     let period = std::time::Duration::from_nanos(16_666_667);
@@ -339,6 +352,7 @@ fn front_loop() {
     let mut tick: u64 = 0;
     let mut fps_at = std::time::Instant::now();
     let mut fps_presents = nxos::nvn::presents();
+    let mut cap_said = 0u32;
     let seconds = std::env::var("NXRS_SECONDS")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
@@ -356,6 +370,12 @@ fn front_loop() {
             }
             fps_at = std::time::Instant::now();
             fps_presents = now_presents;
+            // the Frame Rate toggle's display cap beside the FPS (which stays the game's own frames a second)
+            let cap = nxconfig::fps_cap_live();
+            if cap != cap_said {
+                cap_said = cap;
+                window::set_state(0, &cap_state(cap, nxconfig::fps_limit_hz()));
+            }
             if nxconfig::poll() {
                 flog!(
                     "settings: {} reloaded",
@@ -745,6 +765,17 @@ fn boot32_game(space: nxrt::mem::Space) {
 mod exit_tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    /// The title's state for the toggle's display cap: the cap while one is in force; after it, F4's words for an
+    /// unlimited ini and nothing for the usual limit.
+    #[test]
+    fn the_titles_state_for_the_display_cap() {
+        assert_eq!(super::cap_state(30, 60), "showing 30 fps");
+        assert_eq!(super::cap_state(60, 0), "showing 60 fps");
+        assert_eq!(super::cap_state(0, 0), "FPS limit: unlimited");
+        assert_eq!(super::cap_state(0, 60), "");
+        assert_eq!(super::cap_state(0, 144), "");
+    }
 
     /// nxnative hle_lifecycle.c's order: writers stopped, sound paused, graphics drained, then what the run keeps
     /// written; a drain that hangs is waited for only its time limit and the rest still runs.

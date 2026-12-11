@@ -492,6 +492,8 @@ def start(a, sc, name):
                 window=sc.get('window'), fps=sc.get('fps', 60), diag=a.diag, real_save=a.real_save,
                 env={k: v for k, v in env.items() if k.startswith('NX')},
                 steps=sc['steps'], checks=sc.get('checks', {}), started=stamp)
+    if sc.get('route'):
+        meta['route'] = sc['route']  # the scenario whose references this run's shots are held to
     (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
     print(folder, flush=True)
     run = Run(folder, exe, expand(sc['steps']), seconds, a.stall)
@@ -561,10 +563,28 @@ def ab_report(name, runs):
     return '\n'.join(md)
 
 
+def with_route(scenarios, name):
+    """The scenario `name`, held to another's route when it says `route = "<scenario>"`: the same route driven with
+    extra control steps (nsmbu-fps: nsmbu with the frame rate switched on the way). Its checks are that scenario's
+    and its shots are compared with that scenario's references; it keeps none of its own."""
+    sc = dict(scenarios[name])
+    route = sc.get('route')
+    if route:
+        if route not in scenarios or scenarios[route].get('route'):
+            raise SystemExit('scenario %s: route = "%s" names no scenario with a route of its own' % (name, route))
+        if sc.get('checks'):
+            raise SystemExit('scenario %s: checks belong to its route scenario %s' % (name, route))
+        sc['checks'] = scenarios[route].get('checks', {})
+    return sc
+
+
 def checkpoint(folder, scenarios):
     """A known-good run's declared shots become its scenario's route references (scripts/checkpoints.json)."""
     folder = Path(folder)
     name = json.loads((folder / 'run.json').read_text(encoding='utf-8'))['scenario']
+    if scenarios.get(name, {}).get('route'):
+        raise SystemExit('scenario %s is held to the references of %s: checkpoint a run of that scenario'
+                         % (name, scenarios[name]['route']))
     checks = scenarios.get(name, {}).get('checks', {})
     if not checks:
         raise SystemExit('scenario %s declares no checks (scenarios.toml `checks = { shot = "what it shows" }`)' % name)
@@ -609,9 +629,9 @@ def main():
             print('%-14s %-38s %4d s  %s' % (name, sc['title'], sc['seconds'], sc.get('about', '')))
         return
     if a.ab_lanes:
-        ab_lanes(a, scenarios[a.scenario], a.scenario)
+        ab_lanes(a, with_route(scenarios, a.scenario), a.scenario)
     else:
-        start(a, scenarios[a.scenario], a.scenario)
+        start(a, with_route(scenarios, a.scenario), a.scenario)
 
 
 if __name__ == '__main__':

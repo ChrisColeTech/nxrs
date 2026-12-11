@@ -732,6 +732,61 @@ map = "the Acorn Plains world map: 'Acorn Plains' start label, x05 lives, Mario 
 course = "Acorn Plains-1: Mario at the start on the grass, the big striped tree, ? blocks and bricks, the slanted rock pillars, HUD x05, coins 00, time ~396"
 hop_1 = "Acorn Plains-1 further right: Mario past the big tree, the four coins in the air, the first rock cliff with a Waddlewing on it and the green pipe"
 
+[nsmbu-fps]
+title = "New Super Mario Bros U Deluxe"
+about = "nsmbu's route with the frame rate switched on the way (FPS-MENU): control `fps` 30 / native / 60 / native"
+# The nsmbu steps and timing unchanged (so the shots compare with nsmbu's, `route`), with the control command `fps`
+# (the Frame Rate menu's setter) and `status` around each stretch: no toggle to the opening's end (~100 s, status at
+# 79 and 100); `fps 30` on the world map (~165 s) through the course's start to hop 2 (~186 s); `fps 0` (Native) to
+# hop 4 (~194 s); `fps 60` to hop 6 (~203 s); `fps 0` to the end. `status` gives `frame` (the game's presents),
+# `shown` (images handed to the display), `fps_target` and `fps_cap`: shown / s and presents / s over a stretch are
+# the differences between two replies. The game has no rate mechanism: 30 is a display cap (30 shown, the game still
+# 60 presents a second, the course's timer and Mario's place as in nsmbu's shots); 60 and Native show 60.
+# After the last shot: `fps 30`, then the ini's fps_limit changed for the run (`run fps_limit 0`, what F4 does to
+# the file) must put the target back at Native (`fps_target 0`, `fps_cap 0`), and `run fps_limit 1` gives 60 again.
+route = "nsmbu"
+seconds = 250
+window = [172, 185]
+fps = 60
+steps = ["wait 15", "shot title", "status", "press L+R ; 6", "shot after start", "press A ; 4 * 3", "shot menu 1",
+         "press A ; 4 * 3", "shot menu 2", "press A ; 4 * 3", "shot menu 3", "wait 20", "shot later", "status",
+         "wait 20", "shot end", "status", "press A ; 8 * 4", "shot flight", "press A ; 8 * 4", "shot map",
+         "status", "fps 30", "status",
+         "press Right~2 ; 1", "shot at 1 1", "press A ; 8", "shot course", "press Right~0.5 ; 0.1", "shot walk",
+         "press A~0.3 ; 0.1", "shot jump", "press Right+A~0.8 ; 0.2 * 4", "shot hop 1", "press Right+A~0.8 ; 0.2 * 4",
+         "shot hop 2", "status", "fps 0", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 3", "press Right+A~0.8 ; 0.2 * 4", "shot hop 4",
+         "status", "fps 60", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 5", "press Right+A~0.8 ; 0.2 * 4", "shot hop 6",
+         "status", "fps 0", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
+         "press Right+A~0.8 ; 0.2 * 4", "shot course end", "status",
+         "fps 30 ; 3", "status", "run fps_limit 0 ; 2", "status", "run fps_limit 1 ; 3", "status", "fps"]
+
+[nsmbu-fps-menu]
+title = "New Super Mario Bros U Deluxe"
+about = "macOS: nsmbu-fps with every switch made through the menu bar's Frame Rate rows (control `menu click`)"
+# As nsmbu-fps, but each switch is the Frame Rate menu's own row chosen through AppKit (`menu click <n>`: the row's
+# action sent to its target, as a click sends it), and `menu` before and after shows the menu bar's titles and the
+# rows with the check as an open of the menu would show them.
+route = "nsmbu"
+seconds = 250
+window = [172, 185]
+fps = 60
+steps = ["wait 15", "shot title", "menu", "status", "press L+R ; 6", "shot after start", "press A ; 4 * 3",
+         "shot menu 1", "press A ; 4 * 3", "shot menu 2", "press A ; 4 * 3", "shot menu 3", "wait 20", "shot later",
+         "status", "wait 20", "shot end", "status", "press A ; 8 * 4", "shot flight", "press A ; 8 * 4", "shot map",
+         "status", "menu click 30", "status",
+         "press Right~2 ; 1", "shot at 1 1", "press A ; 8", "shot course", "press Right~0.5 ; 0.1", "shot walk",
+         "press A~0.3 ; 0.1", "shot jump", "press Right+A~0.8 ; 0.2 * 4", "shot hop 1", "press Right+A~0.8 ; 0.2 * 4",
+         "shot hop 2", "status", "menu click native", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 3", "press Right+A~0.8 ; 0.2 * 4", "shot hop 4",
+         "status", "menu click 60", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 5", "press Right+A~0.8 ; 0.2 * 4", "shot hop 6",
+         "status", "menu click native", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
+         "press Right+A~0.8 ; 0.2 * 4", "shot course end", "status", "menu"]
+
 [smoke]
 title = "Super Mario Bros Wonders"
 about = "any title (use --exe): boot, two pictures"

@@ -1628,10 +1628,26 @@ F3 window screenshot (`captures\screenshot_<time>.png`), F4 fps_limit 60 / unlim
 (`recordings\recording_<time>.mp4`, H.264 through Media Foundation), F8 `nxgfx::vk::shot::request` (game resolution,
 `captures\fullres_<time>.png`), F11 / Alt+Enter fullscreen (kept in the ini), Esc quit.
 
+**The Frame Rate menu (macOS, FPS-MENU 2026-12-11).** A Switch title's window has a `Frame Rate` menu in the menu
+bar (`front/adapter/menu.m`, `front/src/menu_macos.rs`; appended to winit's main menu at `resumed`): `Native`,
+`30 fps`, `60 fps`, and `120 fps` only with the profile's `fps_max 120`; the check is on the target in effect, the
+rows are rebuilt at every open, and a click calls `nxos::fps::set_target` (the same setter as the control command
+`fps`). It applies at once, for this run only (nothing is written to the ini), and has no key equivalents; F4 is
+unchanged. What a row does (`os/src/fps.rs`, `docs/waves/FPS-MENU.md`): on a title with a rate mechanism (an engine
+limiter `fpslock` writes, or frame-step patches) the game itself runs at the target, and `Native` puts the limiters
+back to what the game had set; on a title with none, `30 fps` and `60 fps` are a display cap
+(`nxconfig::fps_cap_hz()`: at 30 at most 30 images a second are shown while the game keeps its own steps and speed)
+and `Native` hands the display back to the ini's `fps_limit`. When `fps_limit` changes after a pick (F4), the newest
+choice wins: the target goes back to Native on a title without a mechanism. The window title's FPS stays the game's
+own presents a second; while the toggle's cap is in force the title says `showing <n> fps`. Not shown for a 3DS
+title. Windows and Linux have the setter and the control command, no menu.
+
 **Options (`nxconfig`).** The front end opens `<exe dir>\<name>.ini` (every option, sections and comments,
 Spanish aliases, settings_version 3 migrations, unknown keys kept under `[Other]`), applies `--key=value`, reloads
 the file when it changes (once a second) and writes in-game changes. **Any crate reads values directly:**
 `nxconfig::string(key)`, `f32`, `int`, `flag`, `tristate` (auto = None), `fps_limit_hz()` (0 / 30 / 60..240),
+`fps_cap_hz()` (the display cap in force: the Frame Rate toggle's live cap of 30 / 60 when one is set,
+`set_fps_cap_live`, else `fps_limit_hz()`; graphics paces and shows by this one),
 `frame_skip()` (fps_target 30 → 1, 20 → 2), `lsfg()` (on, multiplier, target; fps_target=120 → x2 at 120);
 `generation()` changes on every change, `on_change(f)` calls back. Values are already in their valid ranges. Who applies
 what:
@@ -1645,6 +1661,13 @@ what:
 **Control pipe** `\\.\pipe\nxrs_ctl_<pid>`: one command per connection, reply text
 (`scripts/gamectl.py`). Any crate registers commands with `nxconfig::ctl::register(name, help, |args| reply)`.
 Front: status, shot, fullres, get, set, run, record, fullscreen, counters, quit; input: press, P2..P8, pads.
+`status` also answers `fps_target <n>` (the frame-rate target in effect: 0 = Native), `fps_cap <hz>` (the display
+cap in force, 0 = unlimited) and `shown <n>` (images handed to the display so far; `frame` counts the game's
+presents). `fps [0|native|30|60|120]` (os `fps.rs`, a Switch title's) sets the frame-rate target for the rest of the
+run, as the macOS Frame Rate menu does, and answers `fps_target`, `fps_live` (−1 = none set), `fps_cap`,
+`fps_mechanism` (1 / 0 / ? before the first present); alone it only answers. macOS: `menu` answers the menu bar's
+titles and the Frame Rate rows as AppKit holds them (`<target> <checked> <title>`), `menu click <n>` chooses a row
+through AppKit as a click does, `menu hold <seconds>` opens the menu on the main thread for that long.
 **Graphics: register `pause`, `resume`, `step`, `passdump`, `hide`... there.**
 
 **Metrics** (`metrics=1` / `NXRS_METRICS=1`): `metrics-<time>.csv` once a second (frames, FPS, CPU, private memory,
@@ -2460,7 +2483,10 @@ against nxrs's graphics in this lane.
   `controller_prompt` (1), `home_quit` (1), `keyboard_box` (1). Lane Q: the launcher toggles. `NXRS_KEEP_FOCUS=1`,
   `NXOS_CTRL_PROMPT=0`, `NXOS_HOME_QUIT=0`, `NXOS_SWKBD=auto` stay the harness overrides.
 - Engine frame lock: `os/src/fpslock.rs` (`fpslock::tick` at every present; `NXOS_FPS_TARGET` overrides the
-  profile's `fps_target`).
+  profile's `fps_target`). Since FPS-MENU (2026-12-11) the target is asked at every present (`fpslock::target()`: the
+  live target of `os/src/fps.rs` when one was set while the game runs, else the start-up target), the found places
+  are kept at target 0, and each place's value before the host's first write is kept and written back at target 0
+  (`Saved`, through the place's address as resolved then).
 - Jamboree: the two stand-ins on its hub path answer as Turbo / nxnative do: `nifm::IsNetworkAvailable` false (Turbo's
   IRequest state 1 "free" and GetResult 110-300: no network), `friends::TryPopFriendInvitationNotificationInfo`
   0 = none (nxnative's own stub; Turbo's friend service has no invitation either). Neither explains the fade.

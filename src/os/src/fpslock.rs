@@ -616,14 +616,38 @@ struct State {
     unity_qs: Option<(u64, u32, u32, u32, u32)>,
     /// Unreal's fixed frame rate: (GEngine, FixedFrameRate, flag byte << 8 | bit)
     ue_fixed: Option<(u64, u32, u32)>,
-    target: u32,
+    /// what each place held before the host's first write of it (put back at target 0)
+    saved: Saved,
     logs: Vec<u32>,
+    restored: u32,
 }
 
 static STATE: Mutex<Option<Option<State>>> = Mutex::new(None);
 
-/// The target frame rate: `NXOS_FPS_TARGET`, else the profile's `fps_target` (0: leave the game's limit).
+/// Whether the host found a limiter place in this main (None: not looked yet; the first present looks).
+pub fn engine() -> Option<bool> {
+    STATE.lock().unwrap().as_ref().map(|s| s.is_some())
+}
+
+/// The target frame rate now: the live target when one was set while the game runs (`fps::set_target`: the Frame
+/// Rate menu, the control command `fps`), else the start-up target. Asked at every present by the limiter writer
+/// and the frame step.
 pub fn target() -> u32 {
+    target_of(crate::fps::live_target(), startup_target)
+}
+
+/// `target`'s rule: a live target (0 or more) overrides the start-up one, which is not even asked then; none (−1)
+/// leaves the start-up target as it was before there was a toggle.
+pub fn target_of(live: i32, startup: impl FnOnce() -> u32) -> u32 {
+    if live >= 0 {
+        live as u32
+    } else {
+        startup()
+    }
+}
+
+/// The start-up target: `NXOS_FPS_TARGET`, else the profile's `fps_target` (0: leave the game's limit).
+pub fn startup_target() -> u32 {
     let t = std::env::var("NXOS_FPS_TARGET")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -695,15 +719,14 @@ fn find() -> Option<State> {
     {
         return None;
     }
-    let target = target();
-    if target == 0 {
+    // the places are kept at target 0 too (nothing is written then): the target can be set while the game runs
+    if target() == 0 {
         for r in &rows {
             crate::log!(
                 "fps lock: {} left as the game sets it (no fps_target)",
                 r.what
             );
         }
-        return None;
     }
     let n = rows.len();
     Some(State {
@@ -713,9 +736,153 @@ fn find() -> Option<State> {
         tf,
         unity_qs,
         ue_fixed,
-        target,
+        saved: Saved::default(),
         logs: vec![0; n],
+        restored: 0,
     })
+}
+
+/// A limiter place the host writes: what its snapshot is kept under. Never an address: a place behind a pointer is
+/// resolved again at every write and at the restore.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// a build row's copy (row index, copy)
+    Row(usize, u64),
+    NierMode,
+    NierInterval,
+    NierMinimum,
+    TargetField,
+    /// Unity's vSyncCount of a quality level
+    UnityVsync(u32),
+    UeFixed,
+    FbRate,
+    FbMax,
+}
+
+/// What each place held before the host first overwrote it (nxnative hle_fpslock.c's snap_v / nier_orig /
+/// fb_have): kept at the first write, put back and dropped at target 0, so a later target snapshots again.
+#[derive(Default, Debug)]
+pub struct Saved(Vec<(Place, u64)>);
+
+impl Saved {
+    /// Before a write of `p`: `cur` is kept unless the place already has a snapshot.
+    pub fn keep(&mut self, p: Place, cur: u64) {
+        if !self.0.iter().any(|(q, _)| *q == p) {
+            self.0.push((p, cur));
+        }
+    }
+    /// The snapshot of `p`, removed.
+    pub fn take(&mut self, p: Place) -> Option<u64> {
+        let i = self.0.iter().position(|(q, _)| *q == p)?;
+        Some(self.0.swap_remove(i).1)
+    }
+    pub fn get(&self, p: Place) -> Option<u64> {
+        self.0.iter().find(|(q, _)| *q == p).map(|(_, v)| *v)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// The quality levels whose vSyncCount has a snapshot.
+    fn unity_levels(&self) -> Vec<u32> {
+        self.0
+            .iter()
+            .filter_map(|(p, _)| match p {
+                Place::UnityVsync(l) => Some(*l),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The memory the limiter writer works on: the guest's (`Guest`), or a test's.
+pub trait Mem {
+    fn rd32(&self, a: u64) -> Option<u32>;
+    fn rd64(&self, a: u64) -> Option<u64>;
+    fn wr32(&mut self, a: u64, v: u32);
+    fn wr64(&mut self, a: u64, v: u64);
+}
+
+struct Guest;
+impl Mem for Guest {
+    fn rd32(&self, a: u64) -> Option<u32> {
+        rd32(a)
+    }
+    fn rd64(&self, a: u64) -> Option<u64> {
+        rd64(a)
+    }
+    fn wr32(&mut self, a: u64, v: u32) {
+        wr32(a, v)
+    }
+    fn wr64(&mut self, a: u64, v: u64) {
+        wr64(a, v)
+    }
+}
+
+/// The build rows at `target`: each field that differs is set to it, its value before the host's first write kept
+/// (`saved`); at target 0 nothing is written but each kept value, back through the row's pointer as it is now (a
+/// row whose object is gone keeps its snapshot for later). `said(row, text)` gets one line per write or restore.
+pub fn rows_tick(
+    m: &mut impl Mem,
+    base: u64,
+    rows: &[Lock],
+    saved: &mut Saved,
+    target: u32,
+    mut said: impl FnMut(usize, String),
+) {
+    for (r, l) in rows.iter().enumerate() {
+        if target == 0 && (0..l.copies as u64).all(|c| saved.get(Place::Row(r, c)).is_none()) {
+            continue;
+        }
+        let obj = if l.ptr_off != 0 {
+            match m.rd64(base + l.ptr_off) {
+                Some(o) if o != 0 => o,
+                _ => continue,
+            }
+        } else {
+            base
+        };
+        for c in 0..l.copies as u64 {
+            let place = Place::Row(r, c);
+            let wide = l.kind == FpsF64;
+            let a = obj + l.field as u64 + if wide { 8 } else { 4 } * c;
+            if target == 0 {
+                if let Some(v) = saved.take(place) {
+                    if wide {
+                        m.wr64(a, v);
+                    } else {
+                        m.wr32(a, v as u32);
+                    }
+                    said(
+                        r,
+                        format!(
+                            "fps lock: {} restored to what the game set it ({v:#x})",
+                            l.what
+                        ),
+                    );
+                }
+                continue;
+            }
+            if wide {
+                let Some(bits) = m.rd64(a) else { break };
+                let cur = f64::from_bits(bits);
+                if cur != target as f64 && (10.0..=120.0).contains(&cur) {
+                    saved.keep(place, bits);
+                    m.wr64(a, (target as f64).to_bits());
+                    said(r, format!("fps lock: {} {cur} -> {target} fps", l.what));
+                }
+                continue;
+            }
+            let Some(cur) = m.rd32(a) else { break };
+            if let Some(w) = want(l.kind, l.scale, cur, target) {
+                saved.keep(place, cur as u64);
+                m.wr32(a, w);
+                said(
+                    r,
+                    format!("fps lock: {} {cur:#x} -> {w:#x} ({target} fps)", l.what),
+                );
+            }
+        }
+    }
 }
 
 /// The places `nxrs-build` found in main (`<data>\fps_lock.txt`, cli `fpsfind`): rows for the simple ones, and
@@ -808,24 +975,146 @@ pub fn parse_places(
     (qs, fixed)
 }
 
-/// Each present: the engine limiters of this main set to the target.
+/// The special places (NieR, the target field, Unity's vSyncCount, Unreal's fixed rate, Frostbite) put back to
+/// what the game had set, each through its address as resolved now; a place that cannot be resolved keeps its
+/// snapshot for a later present.
+fn restore_special(st: &mut State, base: u64) {
+    let put = |saved: &mut Saved, p: Place, a: u64, what: &str| {
+        if let Some(v) = saved.take(p) {
+            wr32(a, v as u32);
+            crate::log!("fps lock: {what} restored to what the game set it ({v:#x}) (fps toggle)");
+        }
+    };
+    if let Some(n) = st.nier {
+        put(
+            &mut st.saved,
+            Place::NierMode,
+            base + n.display + 0x504,
+            "NieR frame interval mode",
+        );
+        if st.saved.get(Place::NierInterval).is_some() {
+            if let Some(dev) = rd64(base + n.display).filter(|&p| p != 0) {
+                put(
+                    &mut st.saved,
+                    Place::NierInterval,
+                    dev + 0x9c160,
+                    "NieR frame interval",
+                );
+            }
+        }
+        put(
+            &mut st.saved,
+            Place::NierMinimum,
+            base + n.minimum,
+            "NieR resolution floor",
+        );
+    }
+    if let Some((g, f)) = st.tf {
+        if st.saved.get(Place::TargetField).is_some() {
+            if let Some(obj) = rd64(base + g).filter(|&o| o != 0) {
+                put(
+                    &mut st.saved,
+                    Place::TargetField,
+                    obj + f as u64,
+                    "the game's target frame rate",
+                );
+            }
+        }
+    }
+    if let Some((q, _, arr, size, vs)) = st.unity_qs {
+        let levels = st.saved.unity_levels();
+        if !levels.is_empty() {
+            if let Some(a0) = rd64(base + q)
+                .filter(|&o| o != 0)
+                .and_then(|obj| rd64(obj + arr as u64))
+                .filter(|&a| a != 0)
+            {
+                for lvl in levels {
+                    let a = a0 + lvl as u64 * size as u64 + vs as u64;
+                    put(
+                        &mut st.saved,
+                        Place::UnityVsync(lvl),
+                        a,
+                        "Unity QualitySettings.vSyncCount",
+                    );
+                }
+            }
+        }
+    }
+    if let Some((g, f, _)) = st.ue_fixed {
+        if st.saved.get(Place::UeFixed).is_some() {
+            if let Some(eng) = rd64(base + g).filter(|&o| o != 0) {
+                put(
+                    &mut st.saved,
+                    Place::UeFixed,
+                    eng + f as u64,
+                    "Unreal FixedFrameRate",
+                );
+            }
+        }
+    }
+    if let Some(fb) = &st.fb {
+        if st.saved.get(Place::FbRate).is_some() || st.saved.get(Place::FbMax).is_some() {
+            for &c in &fb.cache {
+                let Some(inst) = rd64(base + c).filter(|&i| i != 0) else {
+                    continue;
+                };
+                if rd64(inst + 8) != Some(base + fb.ti) {
+                    continue;
+                }
+                put(
+                    &mut st.saved,
+                    Place::FbRate,
+                    inst + fb.off_rate as u64,
+                    "Frostbite ForceSimRate",
+                );
+                put(
+                    &mut st.saved,
+                    Place::FbMax,
+                    inst + fb.off_max as u64,
+                    "Frostbite MaxSimFps",
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// Each present: the engine limiters of this main set to the target (asked now: it can change while the game
+/// runs), or at target 0 put back to what the game had set and then left alone.
 pub fn tick() {
     let mut g = STATE.lock().unwrap();
     let st = g.get_or_insert_with(find);
     let Some(st) = st.as_mut() else { return };
     let Some(m) = MAIN.get() else { return };
     let base = m.base;
-    let target = st.target;
+    let target = target();
+    if target == 0 {
+        // nothing is written at target 0 but what the host itself had changed
+        if !st.saved.is_empty() {
+            restore_special(st, base);
+            let restored = &mut st.restored;
+            rows_tick(&mut Guest, base, &st.rows, &mut st.saved, 0, |_, text| {
+                if *restored < 64 {
+                    *restored += 1;
+                    crate::log!("{text} (fps toggle)");
+                }
+            });
+        }
+        return;
+    }
     if let Some(n) = st.nier {
         let want = if target > 60 { 1 } else { 60 / target };
         if let Some(mode) = rd32(base + n.display + 0x504) {
             if mode != want - 1 && mode <= 1 {
+                st.saved.keep(Place::NierMode, mode as u64);
                 wr32(base + n.display + 0x504, want - 1);
             }
         }
         if let Some(dev) = rd64(base + n.display).filter(|&p| p != 0) {
             if let Some(cur) = rd32(dev + 0x9c160) {
                 if cur != want && (cur == 1 || cur == 2) {
+                    st.saved.keep(Place::NierInterval, cur as u64);
                     wr32(dev + 0x9c160, want);
                     crate::log_once!(
                         "nier interval",
@@ -837,6 +1126,7 @@ pub fn tick() {
         // full resolution: the preset minimum scale 1.0
         if let Some(cur) = rd32(base + n.minimum) {
             if cur != 0x3f80_0000 {
+                st.saved.keep(Place::NierMinimum, cur as u64);
                 wr32(base + n.minimum, 0x3f80_0000);
             }
         }
@@ -846,6 +1136,7 @@ pub fn tick() {
         if let Some(obj) = rd64(base + g).filter(|&o| o != 0) {
             if let Some(cur) = rd32(obj + f as u64) {
                 if cur != target && (cur == 30 || cur == 60) {
+                    st.saved.keep(Place::TargetField, cur as u64);
                     wr32(obj + f as u64, target);
                     crate::log_once!(
                         "target field",
@@ -867,6 +1158,7 @@ pub fn tick() {
                     let a = levels + lvl as u64 * size as u64 + vs as u64;
                     if let Some(cur) = rd32(a) {
                         if cur != want && (1..=4).contains(&cur) {
+                            st.saved.keep(Place::UnityVsync(lvl), cur as u64);
                             wr32(a, want);
                             crate::log_once!("unity vsync", "fps lock: Unity QualitySettings.vSyncCount (level {lvl}) {cur} -> {want} vsyncs ({target} fps)");
                         }
@@ -884,6 +1176,7 @@ pub fn tick() {
             if on {
                 if let Some(cur) = rd32(eng + f as u64) {
                     if let Some(w) = want(FpsF32, 0, cur, target) {
+                        st.saved.keep(Place::UeFixed, cur as u64);
                         wr32(eng + f as u64, w);
                         crate::log_once!(
                             "ue fixed",
@@ -910,9 +1203,11 @@ pub fn tick() {
                 continue;
             };
             if rate != target {
+                st.saved.keep(Place::FbRate, rate as u64);
                 wr32(inst + fb.off_rate as u64, target);
             }
             if f32::from_bits(max) != target as f32 {
+                st.saved.keep(Place::FbMax, max as u64);
                 wr32(inst + fb.off_max as u64, (target as f32).to_bits());
             }
             if rate != target || f32::from_bits(max) != target as f32 {
@@ -921,41 +1216,20 @@ pub fn tick() {
             break;
         }
     }
-    for (r, l) in st.rows.iter().enumerate() {
-        let obj = if l.ptr_off != 0 {
-            match rd64(base + l.ptr_off) {
-                Some(o) if o != 0 => o,
-                _ => continue,
+    let logs = &mut st.logs;
+    rows_tick(
+        &mut Guest,
+        base,
+        &st.rows,
+        &mut st.saved,
+        target,
+        |r, text| {
+            if logs[r] < 8 {
+                logs[r] += 1;
+                crate::log!("{text}");
             }
-        } else {
-            base
-        };
-        for c in 0..l.copies as u64 {
-            if l.kind == FpsF64 {
-                let a = obj + l.field as u64 + 8 * c;
-                let Some(cur) = rd64(a).map(f64::from_bits) else {
-                    break;
-                };
-                if cur != target as f64 && (10.0..=120.0).contains(&cur) {
-                    wr64(a, (target as f64).to_bits());
-                    if st.logs[r] < 8 {
-                        st.logs[r] += 1;
-                        crate::log!("fps lock: {} {cur} -> {target} fps", l.what);
-                    }
-                }
-                continue;
-            }
-            let a = obj + l.field as u64 + 4 * c;
-            let Some(cur) = rd32(a) else { break };
-            if let Some(w) = want(l.kind, l.scale, cur, target) {
-                wr32(a, w);
-                if st.logs[r] < 8 {
-                    st.logs[r] += 1;
-                    crate::log!("fps lock: {} {cur:#x} -> {w:#x} ({target} fps)", l.what);
-                }
-            }
-        }
-    }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -972,6 +1246,173 @@ mod tests {
         assert_eq!(target_within(120, 60).0, 60);
         assert!(target_within(120, 60).1.unwrap().contains("fps_max"));
         assert_eq!(target_within(45, 120).0, 0);
+    }
+
+    /// The live target overrides the start-up one; with none set (−1) the start-up target is what is asked, and
+    /// with one set it is not asked at all.
+    #[test]
+    fn a_live_target_overrides_the_start_up_one() {
+        assert_eq!(target_of(-1, || 60), 60);
+        assert_eq!(target_of(-1, || 0), 0);
+        assert_eq!(target_of(0, || 60), 0, "Native beats a start-up 60");
+        assert_eq!(target_of(30, || 60), 30);
+        assert_eq!(target_of(120, || 0), 120);
+        assert_eq!(
+            target_of(60, || panic!("the start-up target is not asked")),
+            60
+        );
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        w32: std::collections::HashMap<u64, u32>,
+        w64: std::collections::HashMap<u64, u64>,
+        writes: u32,
+    }
+    impl Mem for Fake {
+        fn rd32(&self, a: u64) -> Option<u32> {
+            self.w32.get(&a).copied()
+        }
+        fn rd64(&self, a: u64) -> Option<u64> {
+            self.w64.get(&a).copied()
+        }
+        fn wr32(&mut self, a: u64, v: u32) {
+            self.writes += 1;
+            self.w32.insert(a, v);
+        }
+        fn wr64(&mut self, a: u64, v: u64) {
+            self.writes += 1;
+            self.w64.insert(a, v);
+        }
+    }
+
+    /// nxnative t_fpslock's check_toggle: a limit of 30 is raised to 60 and 30 is kept; Native puts 30 back and
+    /// then writes nothing; a later 60 raises it again and keeps what it finds then. Through a pointer the field is
+    /// found again at the restore (the object moved), never at the address first written. A double row (two
+    /// copies, 8 bytes each) the same.
+    #[test]
+    fn native_puts_back_what_the_host_overwrote() {
+        let base = 0x1000_0000u64;
+        let rows = [
+            row("", "a float limit", 0, 0x100, FpsF32, 1, 0),
+            row("", "vsyncs behind a pointer", 0x200, 0x30, VsyncsI32, 2, 0),
+            row("", "a double regulator", 0x300, 0x8, FpsF64, 2, 0),
+        ];
+        let mut m = Fake::default();
+        let (obj, obj2, reg) = (0x2000_0000u64, 0x2800_0000u64, 0x3000_0000u64);
+        m.w32.insert(base + 0x100, 30f32.to_bits());
+        m.w64.insert(base + 0x200, obj);
+        m.w32.insert(obj + 0x30, 2);
+        m.w32.insert(obj + 0x34, 2);
+        m.w64.insert(base + 0x300, reg);
+        m.w64.insert(reg + 0x8, 30f64.to_bits());
+        m.w64.insert(reg + 0x10, 30f64.to_bits());
+        let mut saved = Saved::default();
+        let mut lines = Vec::new();
+        // 60: every field raised, what it held kept
+        rows_tick(&mut m, base, &rows, &mut saved, 60, |_, t| lines.push(t));
+        assert_eq!(m.w32[&(base + 0x100)], 60f32.to_bits());
+        assert_eq!((m.w32[&(obj + 0x30)], m.w32[&(obj + 0x34)]), (1, 1));
+        assert_eq!(m.w64[&(reg + 0x8)], 60f64.to_bits());
+        assert_eq!(m.w64[&(reg + 0x10)], 60f64.to_bits());
+        assert_eq!(saved.get(Place::Row(0, 0)), Some(30f32.to_bits() as u64));
+        assert_eq!(saved.get(Place::Row(1, 1)), Some(2));
+        assert_eq!(saved.get(Place::Row(2, 0)), Some(30f64.to_bits()));
+        assert_eq!(lines.len(), 5);
+        // a second present at 60 writes nothing more
+        let w = m.writes;
+        rows_tick(&mut m, base, &rows, &mut saved, 60, |_, _| {});
+        assert_eq!(m.writes, w);
+        // 30 from 60: the fields follow, the snapshots stay the game's own values (the first write's)
+        rows_tick(&mut m, base, &rows, &mut saved, 30, |_, _| {});
+        assert_eq!(m.w32[&(base + 0x100)], 30f32.to_bits());
+        assert_eq!(m.w32[&(obj + 0x30)], 2);
+        rows_tick(&mut m, base, &rows, &mut saved, 60, |_, _| {});
+        assert_eq!(saved.get(Place::Row(0, 0)), Some(30f32.to_bits() as u64));
+        assert_eq!(saved.get(Place::Row(1, 0)), Some(2));
+        // the game moves the pointed-to object (its fields at the host's value), then Native
+        m.w64.insert(base + 0x200, obj2);
+        m.w32.insert(obj2 + 0x30, 1);
+        m.w32.insert(obj2 + 0x34, 1);
+        let mut back = Vec::new();
+        rows_tick(&mut m, base, &rows, &mut saved, 0, |_, t| back.push(t));
+        assert_eq!(m.w32[&(base + 0x100)], 30f32.to_bits());
+        assert_eq!((m.w32[&(obj2 + 0x30)], m.w32[&(obj2 + 0x34)]), (2, 2));
+        assert_eq!(
+            (m.w32[&(obj + 0x30)], m.w32[&(obj + 0x34)]),
+            (1, 1),
+            "not the old address"
+        );
+        assert_eq!(m.w64[&(reg + 0x8)], 30f64.to_bits());
+        assert_eq!(m.w64[&(reg + 0x10)], 30f64.to_bits());
+        assert!(saved.is_empty());
+        assert_eq!(back.len(), 5);
+        assert!(back.iter().all(|t| t.contains("restored")), "{back:?}");
+        // at Native nothing is written again, whatever the game sets
+        let w = m.writes;
+        m.w32.insert(base + 0x100, 20f32.to_bits());
+        rows_tick(&mut m, base, &rows, &mut saved, 0, |_, _| {});
+        assert_eq!(m.writes, w);
+        assert_eq!(m.w32[&(base + 0x100)], 20f32.to_bits());
+        // 60 again: raised again, and what the game holds now is the new snapshot
+        rows_tick(&mut m, base, &rows, &mut saved, 60, |_, _| {});
+        assert_eq!(m.w32[&(base + 0x100)], 60f32.to_bits());
+        assert_eq!(saved.get(Place::Row(0, 0)), Some(20f32.to_bits() as u64));
+    }
+
+    /// A row whose object is gone at Native keeps its snapshot and gets it back once the pointer is there again;
+    /// a start-up target of 0 (no snapshot at all) reads and writes nothing.
+    #[test]
+    fn a_restore_waits_for_its_object_and_target_0_alone_writes_nothing() {
+        let base = 0x1000_0000u64;
+        let rows = [row(
+            "",
+            "vsyncs behind a pointer",
+            0x200,
+            0x30,
+            VsyncsI32,
+            1,
+            0,
+        )];
+        let mut m = Fake::default();
+        let obj = 0x2000_0000u64;
+        m.w64.insert(base + 0x200, obj);
+        m.w32.insert(obj + 0x30, 2);
+        let mut saved = Saved::default();
+        rows_tick(&mut m, base, &rows, &mut saved, 0, |_, _| {
+            panic!("nothing to say")
+        });
+        assert_eq!((m.writes, m.w32[&(obj + 0x30)]), (0, 2));
+        rows_tick(&mut m, base, &rows, &mut saved, 60, |_, _| {});
+        assert_eq!(m.w32[&(obj + 0x30)], 1);
+        m.w64.insert(base + 0x200, 0);
+        rows_tick(&mut m, base, &rows, &mut saved, 0, |_, _| {});
+        assert_eq!(
+            saved.get(Place::Row(0, 0)),
+            Some(2),
+            "kept while the object is gone"
+        );
+        m.w64.insert(base + 0x200, obj);
+        rows_tick(&mut m, base, &rows, &mut saved, 0, |_, _| {});
+        assert_eq!(m.w32[&(obj + 0x30)], 2);
+        assert!(saved.is_empty());
+    }
+
+    /// The snapshots: the first value kept wins, a taken one is gone, Unity's levels are listed.
+    #[test]
+    fn snapshots_keep_the_first_value() {
+        let mut s = Saved::default();
+        s.keep(Place::NierInterval, 2);
+        s.keep(Place::NierInterval, 1);
+        s.keep(Place::UnityVsync(3), 2);
+        s.keep(Place::UnityVsync(1), 2);
+        assert_eq!(s.get(Place::NierInterval), Some(2));
+        assert_eq!(s.unity_levels(), vec![3, 1]);
+        assert_eq!(s.take(Place::NierInterval), Some(2));
+        assert_eq!(s.take(Place::NierInterval), None);
+        assert_eq!(s.take(Place::UnityVsync(3)), Some(2));
+        assert_eq!(s.take(Place::UnityVsync(1)), Some(2));
+        assert!(s.is_empty());
     }
 
     /// The generic target frame rate: 8 readers of 60 / [[global]+0x10] and a store of 30 there make the field; 7
