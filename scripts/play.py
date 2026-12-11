@@ -123,6 +123,40 @@ def kill(pid):
         CHILDREN[pid].poll()  # reaped: no zombie left behind
 
 
+# (POSIX) the orphan watchdog: argv harness PID, game PID. It is the harness's child, so the harness going (however:
+# SIGKILL included) shows as its parent changing; then it kills the game's process group (the game alone when the
+# game leads no group of its own). It ends by itself when the game does.
+WATCHDOG = '''
+import os, signal, sys, time
+harness, game = int(sys.argv[1]), int(sys.argv[2])
+while True:
+    try:
+        os.kill(game, 0)
+    except ProcessLookupError:
+        sys.exit(0)
+    except PermissionError:
+        pass
+    if os.getppid() != harness:
+        try:
+            if os.getpgid(game) == game:
+                os.killpg(game, signal.SIGKILL)
+            else:
+                os.kill(game, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        sys.exit(0)
+    time.sleep(0.2)
+'''
+
+
+def watchdog(pid):
+    """Starts the orphan watchdog for game `pid` (POSIX): a session of its own, so a signal to the harness's group
+    (Ctrl+C) leaves it to do its work."""
+    return subprocess.Popen([sys.executable, '-I', '-c', WATCHDOG, str(os.getpid()), str(pid)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
+
+
 if WINDOWS:
     class _JobBasic(ctypes.Structure):
         _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
@@ -148,13 +182,15 @@ def bind_to_harness(pid):
     running on the shared GPU. The job's handle is returned and kept open for the harness's life; the OS closes it
     when the harness process goes, which ends every process in the job (KILL_ON_JOB_CLOSE). None if it fails.
     Linux and macOS have no job object: the game's process group is killed when the harness exits normally or on
-    SIGTERM/SIGHUP (a SIGKILL of the harness still leaves it running — kill the group by its PID then)."""
+    SIGTERM/SIGHUP, and an orphan watchdog (a small process of its own) kills it when the harness disappears any
+    other way (SIGKILL, a crash)."""
     if not WINDOWS:
         import atexit
 
         atexit.register(kill, pid)
         for s in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, lambda *_: sys.exit(1))
+        watchdog(pid)
         return pid
     job = K32.CreateJobObjectW(None, None)
     if not job:

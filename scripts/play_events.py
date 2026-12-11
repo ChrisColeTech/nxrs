@@ -99,7 +99,7 @@ def parse(lines):
         t, body = float(m.group(1)), line[m.end():].rstrip()
         s = SHOT.search(body)
         if s:
-            shots[Path(s.group(2)).name] = (t, int(s.group(1)))
+            shots[file_name(s.group(2))] = (t, int(s.group(1)))
             continue
         r = REPLAY.search(body)
         if r:
@@ -203,6 +203,12 @@ def near(events, t, rates=None):
             g = groups.setdefault(kind, [0, '%.2f s: %s' % (et, text)])
             g[0] += n
     return [(k, groups[k][0], groups[k][1]) for k in KIND_ORDER if k in groups]
+
+
+def file_name(path):
+    """The last part of a path the engine wrote, split on both separators: a log from Windows (`C:\\run\\01.png`)
+    read on macOS or Linux, whose `Path.name` splits on `/` only (docs/46 F12)."""
+    return re.split(r'[\\/]', path)[-1]
 
 
 def from_log(path):
