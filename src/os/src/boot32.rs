@@ -120,6 +120,42 @@ fn guarded_kind(name: &str) -> Option<Guarded> {
 
 static GUARD: Mutex<Option<HashMap<u32, Vec<u8>>>> = Mutex::new(None);
 
+/// The full byte image of the first object of each kind, before and after the game's own writes: the 32-bit SDK's
+/// layout to map the host's fields against (`NXGFX_A32_GUARD_DUMP=<path>`).
+static DUMP_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static DUMPED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn dump_path() -> Option<&'static PathBuf> {
+    DUMP_PATH
+        .get_or_init(|| {
+            std::env::var("NXGFX_A32_GUARD_DUMP")
+                .ok()
+                .map(PathBuf::from)
+        })
+        .as_ref()
+}
+
+unsafe fn guard_dump(k: Guarded, obj: u32, before: &[u8], now: &[u8]) {
+    let Some(p) = dump_path() else { return };
+    let mut d = DUMPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if d.contains(&k.kind) || d.len() > 12 {
+        return;
+    }
+    d.push(k.kind);
+    let text = format!(
+        "{} {obj:#x} {} bytes\n before: {}\n after:  {}\n",
+        k.kind,
+        k.size,
+        before.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        now.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    );
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = f.write_all(text.as_bytes());
+    }
+    crate::log!("a32 guard dump: {} {obj:#x} -> {}", k.kind, p.display());
+}
+
 unsafe fn guard_snapshot(k: Guarded, obj: u32, name: &str) {
     if obj == 0 || !run::mapped(obj, k.size as u32, false) {
         return;
@@ -143,6 +179,10 @@ unsafe fn guard_check(k: Guarded, obj: u32, name: &str, lr: u32) {
     let g = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(before) = g.as_ref().and_then(|m| m.get(&obj)) else { return };
     let now = core::slice::from_raw_parts(nxrt::a32::host_of(obj as u64) as *const u8, k.size);
+    let changed = (0..k.size).any(|i| before[i] != now[i]);
+    if changed {
+        guard_dump(k, obj, before, now);
+    }
     let mut i = 0;
     while i < k.size {
         if before[i] == now[i] {
