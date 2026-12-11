@@ -30,6 +30,7 @@ extern "C" {
     ) -> i32;
     fn nxrs_fps_menu_describe(out: *mut c_char, cap: i32) -> i32;
     fn nxrs_fps_menu_click(target: i32) -> i32;
+    fn nxrs_fps_menu_hold(seconds: f64) -> i32;
 }
 
 /// The os layer's rows into the shim's: as many as fit, each title cut to its field and NUL-terminated. Returns the
@@ -87,17 +88,31 @@ fn describe() -> String {
 
 /// The control command `menu`: alone, the menu bar's titles and the Frame Rate rows as AppKit holds them now
 /// (`<target> <checked> <title>`); `menu click <0|native|30|60|120>` chooses that row through AppKit, as a click on
-/// it does (the row's action sent to its target).
+/// it does (the row's action sent to its target); `menu hold <seconds>` opens the menu on the main thread for that
+/// long (AppKit's menu tracking loop, as for a menu opened from the bar) and closes it, answering at once: with
+/// `status` before and after it shows whether the game presents while a menu is open.
 pub fn command(args: &[&str]) -> String {
+    const USAGE: &str = "usage: menu [click <0|native|30|60|120> | hold <seconds>]\n";
     match args {
         [] => describe(),
         ["click", t] => match nxos::fps::parse(t) {
             // SAFETY: the shim hops to the main thread itself
             Some(n) if unsafe { nxrs_fps_menu_click(n as i32) } == 1 => describe(),
             Some(n) => format!("no Frame Rate row for {n}\n{}", describe()),
-            None => "usage: menu [click <0|native|30|60|120>]\n".into(),
+            None => USAGE.into(),
         },
-        _ => "usage: menu [click <0|native|30|60|120>]\n".into(),
+        ["hold", s] => match s.parse::<f64>() {
+            // SAFETY: the shim does its AppKit work on the main thread's queue
+            Ok(secs) if secs > 0.0 => match unsafe { nxrs_fps_menu_hold(secs) } {
+                1 => format!(
+                    "the Frame Rate menu is opened for {} s\n",
+                    secs.clamp(0.1, 30.0)
+                ),
+                _ => "the Frame Rate menu is not installed\n".into(),
+            },
+            _ => USAGE.into(),
+        },
+        _ => USAGE.into(),
     }
 }
 

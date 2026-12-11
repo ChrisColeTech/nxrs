@@ -101,9 +101,11 @@ int32_t nxrs_fps_menu_describe(char *out, int32_t cap) {
         @autoreleasepool {
             NSMenu *bar = [NSApplication sharedApplication].mainMenu;
             [s appendString:@"bar:"];
+            NSInteger k = 0;
             for (NSMenuItem *it in bar.itemArray) {
+                // the first item is the application menu, shown under the app's name whatever its title
                 NSString *t = it.submenu.title.length ? it.submenu.title : it.title;
-                [s appendFormat:@" [%@]", t.length ? t : @"(app)"];
+                [s appendFormat:@" [%@]", k++ == 0 ? @"(app menu)" : t];
             }
             [s appendString:@"\n"];
             if (g_menu == nil) {
@@ -123,6 +125,32 @@ int32_t nxrs_fps_menu_describe(char *out, int32_t cap) {
     if (u) memcpy(out, u, n);
     out[n] = 0;
     return (int32_t)n;
+}
+
+// Opens the Frame Rate menu for `seconds` and closes it again, for the control command `menu hold`:
+// the menu is popped up on the main thread (AppKit asks the delegate for the rows and runs its menu
+// tracking loop there, as it does for a menu opened from the menu bar), and a timer on the main
+// queue cancels the tracking. Returns at once; 1 when the menu exists. What it shows: whether the
+// game goes on presenting while the main thread sits in a menu.
+int32_t nxrs_fps_menu_hold(double seconds) {
+    if (g_menu == nil) return 0;
+    if (seconds < 0.1) seconds = 0.1;
+    if (seconds > 30.0) seconds = 30.0;
+    // A run-loop block, not a main-queue block: the main queue is serial, so a menu popped up from one of its
+    // blocks would keep every later block (the timer's cancel, describe, click) waiting until the menu closed,
+    // which nothing would then do (seen 2026-12-11: the menu stayed open for the rest of the run).
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        @autoreleasepool {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                               [g_menu cancelTrackingWithoutAnimation];
+                           });
+            NSPoint at = NSMakePoint(40, [NSScreen mainScreen].frame.size.height - 40);
+            [g_menu popUpMenuPositioningItem:nil atLocation:at inView:nil];
+        }
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    return 1;
 }
 
 // Chooses the Frame Rate row whose target is `target` the way a click does (AppKit sends the row's

@@ -246,7 +246,7 @@ fn register() {
         #[cfg(target_os = "macos")]
         register(
             "menu",
-            "[click <0|native|30|60|120>]: the menu bar and the Frame Rate rows as AppKit holds them; click: that row chosen as a click does",
+            "[click <0|native|30|60|120> | hold <seconds>]: the menu bar and the Frame Rate rows as AppKit holds them; click: that row chosen as a click does; hold: the menu opened that long",
             crate::menu_macos::command,
         );
     }
