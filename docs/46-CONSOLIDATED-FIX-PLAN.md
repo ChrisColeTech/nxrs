@@ -311,3 +311,19 @@ Apply these as short "superseded by 46" notes, not rewrites.
   `backed()`, so it should, but F7's regression gate is what would confirm it.
 - The minimum macOS version of clang-built game dylibs.
 - `pkg_layout`/+0x28: F6 confirms it with the host-write audit.
+
+## 6. Owner decisions (2026-12-11)
+
+D1–D5 are recorded in `docs/DECISIONS.md` §11.
+- **F7 is decided:** records stay in place, and host-only data goes in serial-keyed tables.
+- **F1 is reframed.** An identity map is impossible for native arm64. Two tests replace it:
+  - **Test A:** a debug switch that zeroes the high word of host values the game can see. The sites are the
+    8-byte `SetDevice` stores at `tex.rs:338,691`, `pool.rs:217,287`, `queue.rs:27`, `window.rs:144` and
+    `prog2.rs:73`, and the GPU addresses at `pool.rs:262-270,332-335` and `tex.rs:549+`.
+  - **Test B:** an x86_64 build under Rosetta with shadPS4's link recipe.
+- **F8 is unblocked.** The call sites are in `main`, not the sdk. The tools are capstone and
+  `llvm-objdump --triple=armv7a`, over `main.patched.bin`. The first decode places the wrapper's
+  `NVNtextureView` at +0x130.
+- **F21 is unblocked.** The source is `github.com/seedds/nxnative` at `7ebb76e`, which `ci.yml:164-170`
+  already fetches.
+- **Every macOS merge is validated on both Sonic and NSMBU** (DECISIONS §11).

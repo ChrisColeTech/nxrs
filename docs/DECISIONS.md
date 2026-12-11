@@ -407,3 +407,24 @@ Eglantine's "prefer X11" note is about Qt and its compositor, not Vulkan surface
 | 8 | Focus / background | Keep running by default; pause as an option (exists); add mute | `mute_on_focus_loss`; release held pads; skip presenting while minimised | Mute toggle beside the pause setting |
 | 9 | Distribution | Engine binaries in the public launcher release, no engine source | Licence check against PORT_MAP before the first release | Set `NXRS_ENGINE_IN_RELEASE`; Linux bundle later |
 | 10 | Linux | Experimental until a real-GPU run with sound; then released | Real-GPU verification run | Bundle `nxrs-engine/` in the Linux package after that |
+
+## 11. The macOS lane and the 32-bit records (owner, 2026-12-11)
+
+Decided by the owner on 2026-12-11, from the shadPS4 study (`/Users/chris/Projects/shadPS4` at `547a7f5`) and
+the review behind `docs/46-CONSOLIDATED-FIX-PLAN.md`. The study measured, on this Mac, that a native arm64
+process cannot hold the low 4 GiB: XNU kills any arm64 binary whose `__PAGEZERO` is under 4 GiB. shadPS4 gets
+its identity map only as an x86_64 build under Rosetta. The backed 32-bit map on macOS is therefore forced.
+
+| # | Question | Decision | Revisit if |
+|---|---|---|---|
+| D1 (docs/46 F7) | The 32-bit record convention | **Records stay in place.** Data only the host uses goes in tables found through a serial stored in the object, the 64-bit lane's pattern (`prog.rs`). This is what rendered NSMBU on Windows (`docs/waves/A32-W8.md`). A serial travels with the game's by-value copies; an address key cannot. | F2 or F8 shows the game owns the serial's bytes: then keep only the serial in place, and use side tables alone only if no byte is safe |
+| D2 | Do 32-bit fixes change Windows and Linux? | **No record behaviour switches on `backed()`.** Each fix gives the same result on both maps. A change to the convention reaches Windows or Linux only after `play.py nsmbu` passes there. | a Windows or Linux NSMBU regression |
+| D3 (Q-M1) | Minimum macOS version | **12.0** (MoltenVK's own floor); tested and supported on 14 and later. KosmicKrisp, which needs macOS 26, is optional. | adopting KosmicKrisp as the default driver |
+| D4 (Q-M4) | The macOS release-gate game | **SONIC X SHADOW GENERATIONS**: the `shadow` route first, the full `sonic` route once movies (F13) work. NSMBU is the 32-bit lane's own gate (F9). | — |
+| D5 | Case sensitivity on macOS | **Launcher host paths:** file identity (device and inode) when both exist, otherwise case-folded on Windows and macOS (fixes `path_text.rs:164-175` against `launcher/PLAN.md:47`). **Game paths:** byte-exact, as on the Switch. A case-only miss gets a logged diagnostic. | — |
+
+**Validation on macOS (owner, 2026-12-11):** every macOS change is validated on **both Sonic and NSMBU**.
+During a wave, a title still belongs to one wave at a time (docs/31 §2). The lead's acceptance (§7) for each
+macOS merge includes a regression run of both titles on the merged `macos`. No push until both pass: Sonic
+reaches its route without regression, and NSMBU boots and presents frames with no new faults (non-black only
+once F9 lands).
