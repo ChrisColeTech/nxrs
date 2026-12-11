@@ -237,6 +237,12 @@ fn sync_word(k: &Kernel, a: u64) -> bool {
     if g >= h.base && g < h.end() {
         return true;
     }
+    // memory the os layer maps outside this table: MapPhysicalMemory runs in the alias region (Sonic X Shadow
+    // Generations' system allocator at 0x100704200000 keeps its locks there: refused, the game aborted at boot with
+    // 0xdc01), shared memory views
+    if crate::mem::os_mapped(g, 4) {
+        return true;
+    }
     // the refused word, once each: the guest's pointer that reached a sync SVC unmapped
     crate::rt::log(&format!(
         "sync SVC: the word at guest {g:#x} is in no mapped region (ResultInvalidMemoryAccess)"
