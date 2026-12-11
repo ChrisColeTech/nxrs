@@ -2626,7 +2626,23 @@ impl Gpu {
                 bc7 = true;
             }
         }
-        let feat = self.d.format_features(tf.vk);
+        let mut feat = self.d.format_features(tf.vk);
+        if feat.is_empty() {
+            // a Metal-backed device has no 24-bit depth (MoltenVK reports none): the depth formats fall to the
+            // device's — D24S8 to D32S8 (Metal's native Depth32Float_Stencil8), plain depth to D32 — same aspects,
+            // the depth precision the console's 24-bit paths lose is acceptable (docs/43 R17)
+            let fallback = match tf.vk {
+                vk::Format::D24_UNORM_S8_UINT => Some(vk::Format::D32_SFLOAT_S8_UINT),
+                vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D16_UNORM => {
+                    Some(vk::Format::D32_SFLOAT)
+                }
+                _ => None,
+            };
+            if let Some(f) = fallback.filter(|f| !self.d.format_features(*f).is_empty()) {
+                tf.vk = f;
+                feat = self.d.format_features(tf.vk);
+            }
+        }
         if feat.is_empty() {
             crate::log::red_once(&format!(
                 "format {:?} (NVN {:#x}) is not supported by the device",

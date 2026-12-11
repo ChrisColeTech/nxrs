@@ -300,7 +300,21 @@ fn program_exe(index: i32) -> Option<(i32, std::path::PathBuf)> {
         _ => (stem.clone(), 0),
     };
     let name = if index == 0 { base } else { format!("{base}_p{index}") };
-    Some((cur, exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX))))
+    let flat = exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    // macOS nests a program's loader in its .app (`<name>.app/Contents/MacOS/<name>`, docs/42): a successor built
+    // beside this one is `<name>_p1.app`'s, and its own data and ini sit beside it there
+    #[cfg(target_os = "macos")]
+    if !flat.is_file() && index != 0 {
+        let bundled = exe
+            .with_file_name(format!("{name}.app"))
+            .join("Contents")
+            .join("MacOS")
+            .join(&name);
+        if bundled.is_file() {
+            return Some((cur, bundled));
+        }
+    }
+    Some((cur, flat))
 }
 oefn!(default_res, |a| {
     let docked = opmode() == 1;

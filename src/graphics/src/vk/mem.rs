@@ -1000,7 +1000,28 @@ pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     }
     std::borrow::Cow::Owned(v)
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
+    // mach_vm_read_overwrite on this process: a read that fails on pages with no storage or no access (guards, sparse
+    // ranges not yet mapped) instead of faulting, as the Linux read_nofault does. The texture checks hash guest pages:
+    // reading a guard page directly was a bus error (the first Sonic hashes, 2026-12-10, docs/43 R17)
+    let mut v = vec![0u8; n as usize];
+    if n == 0 || nxrt::macos::read_nofault(a, &mut v) {
+        return std::borrow::Cow::Owned(v);
+    }
+    let mut at = a;
+    while at < a + n {
+        let e = ((at & !(PAGE - 1)) + PAGE).min(a + n);
+        let o = (at - a) as usize;
+        let dst = &mut v[o..o + (e - at) as usize];
+        if !nxrt::macos::read_nofault(at, dst) {
+            dst.fill(0);
+        }
+        at = e;
+    }
+    std::borrow::Cow::Owned(v)
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     let c = committed(a, n);
     if c.len() == 1 && c[0] == (a, n) {
@@ -1063,7 +1084,14 @@ pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
     }
     nxrt::linux::committed_runs(a, n)
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
+    if nxrt::macos::query(a).is_none() && nxrt::macos::allocation_of(a, a + n) == 0 {
+        return vec![(a, n)];
+    }
+    nxrt::macos::committed_runs(a, n)
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
     vec![(a, n)]
 }
