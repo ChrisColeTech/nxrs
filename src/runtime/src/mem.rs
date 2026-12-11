@@ -8,6 +8,8 @@
 //!   kernel region     `KERNEL_BASE`, 256 MiB: TLS regions (TPIDRRO) and host objects the guest reads
 //!   host functions    `hostfn::HOSTFN_BASE`, 1 MiB, never accessible
 //! Placed at start-up: the stack+heap block (write-watched) and the alias region (write-watched).
+//! macOS keeps the module window but has the rest above the 39-bit line (`ADDRESS_LIMIT`, `KERNEL_BASE`): the
+//! kernel region and the host functions right under 16 TiB, the stack+heap block and the alias region from there.
 //!
 //! Physical memory in the alias region (MapPhysicalMemory) is counted against the application pool with the heap;
 //! with the map limit on, a map past the pool fails with ResultLimitReached as on Horizon. The heap can be committed
@@ -33,8 +35,25 @@ pub const ADDRESS_LIMIT: u64 = if cfg!(target_os = "macos") {
 } else {
     1 << 39
 };
+/// The kernel region's base. Windows and Linux: 508 GiB, the top of the 39-bit space.
+///
+/// macOS: 16 TiB - 4 GiB, right under the stack, heap and alias block (`MACOS_LOW_FROM`). 448 GiB..512 GiB is where
+/// the system allocator keeps its own address space on macOS: at every process start, before `main`, libmalloc
+/// reserves 24 GiB there at a random place (its pointer range with a 4 GiB guard on each side, no access, in 32 MiB
+/// steps; measured on macOS 27.2 over 400 starts: from 0x71_8200_0000 at the lowest to 0x7F_F000_0000 at the
+/// highest end) and starts its data segments at another random place in the same window. A kernel region at 508 GiB
+/// was under that reservation in about one start in eight, and `claim_fixed` cannot be early enough to win: the
+/// start died with "the kernel region is taken" (SONIC-P1). Up here nothing of the system's is mapped (XNU keeps
+/// its own ranges at 0x61 TiB and above), and the order modules < kernel region < host functions < stack and heap
+/// stays as it was.
+#[cfg(target_os = "macos")]
+pub const KERNEL_BASE: u64 = 0x0FFF_0000_0000;
+#[cfg(not(target_os = "macos"))]
 pub const KERNEL_BASE: u64 = 0x7F_0000_0000;
 pub const KERNEL_SIZE: u64 = 0x1000_0000;
+/// macOS: where the search for the stack, heap and alias block starts (16 TiB).
+#[cfg(target_os = "macos")]
+const MACOS_LOW_FROM: u64 = 0x1000_0000_0000;
 #[cfg(not(target_os = "macos"))]
 const LOW_SEARCH_FROM: u64 = 0x1_0000_0000;
 const LOW_SIZE: u64 = 12 * GIB;
@@ -600,19 +619,29 @@ pub fn describe_taken(addr: u64) -> String {
     String::new()
 }
 
-/// What holds the address: its Mach region.
+/// What holds the address: this layer's own reservation, or else the first mapping the kernel has in the
+/// `KERNEL_SIZE` from it, which is someone else's (the system allocator's, a thread stack, a library).
 #[cfg(target_os = "macos")]
 pub fn describe_taken(addr: u64) -> String {
-    match crate::sys::query(addr) {
-        Some((committed, prot, base, size)) => format!(
+    let access = |prot: u32| match prot & 3 {
+        0 => "no access",
+        1 => "read",
+        _ => "read-write",
+    };
+    if let Some((committed, prot, base, size)) = crate::sys::query(addr) {
+        return format!(
             " (held by: {base:#x}..{:#x}, {size:#x} bytes, {}, {})",
             base + size,
             if committed { "committed" } else { "reserved" },
-            match prot {
-                0 => "no access",
-                1 => "read",
-                _ => "read-write",
-            }
+            access(prot as u32)
+        );
+    }
+    match crate::sys::kernel_region(addr, KERNEL_SIZE) {
+        Some((base, size, prot, max)) => format!(
+            " (held by a mapping this runtime did not make: {base:#x}..{:#x}, {size:#x} bytes, {}, at most {})",
+            base + size,
+            access(prot),
+            access(max)
         ),
         None => String::new(),
     }
@@ -691,10 +720,11 @@ impl Space {
             ));
         }
         // macOS reserves 63 GiB..448 GiB (below the module window) for the system, so the stack, heap and alias
-        // block live above the kernel region instead; the guest's pointers are 64-bit. docs/43 P2-M2.
+        // block live above the kernel region instead (16 TiB, the kernel region and the host-function window right
+        // under it: `KERNEL_BASE`); the guest's pointers are 64-bit. docs/43 P2-M2.
         #[cfg(target_os = "macos")]
         {
-            let mut low = 0x1000_0000_0000u64;
+            let mut low = MACOS_LOW_FROM;
             let mut alias = 0;
             while low + LOW_SIZE + ALIAS_SIZE < ADDRESS_LIMIT {
                 if reserve(low, LOW_SIZE, true) {
@@ -1327,6 +1357,78 @@ mod tests {
             (heap, alias),
             ((2304 << 20) + COMPACT_HEAP - (256 << 20), 256 << 20)
         );
+    }
+
+    /// macOS: the kernel region and the host-function window are where the system keeps nothing. 448 GiB..512 GiB is
+    /// libmalloc's (a 24 GiB reservation at a random place there at every start, SONIC-P1: the kernel region at
+    /// 508 GiB was under it in about one start in eight), 64 GiB..448 GiB the GPU carve-out; they sit together right
+    /// under the stack, heap and alias block, above any module window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fixed_regions_are_outside_the_system_allocators_window() {
+        use crate::hostfn::{HOSTFN_BASE, HOSTFN_SIZE};
+        assert_eq!(HOSTFN_BASE, KERNEL_BASE + KERNEL_SIZE);
+        let (lo, hi) = (KERNEL_BASE, HOSTFN_BASE + HOSTFN_SIZE);
+        assert!(lo >= 512 * GIB, "{lo:#x}: below 512 GiB is the system's");
+        assert!(
+            hi <= MACOS_LOW_FROM,
+            "{hi:#x}: inside the stack and heap block"
+        );
+        assert!(hi <= ADDRESS_LIMIT);
+    }
+
+    /// macOS: both fixed regions can be reserved in this process whatever the system allocator chose at its start
+    /// (at 508 GiB this failed in about one process in eight).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fixed_regions_are_free() {
+        use crate::hostfn::{HOSTFN_BASE, HOSTFN_SIZE};
+        assert!(
+            reserve(KERNEL_BASE, KERNEL_SIZE, false),
+            "the kernel region{}",
+            describe_taken(KERNEL_BASE)
+        );
+        assert!(
+            reserve(HOSTFN_BASE, HOSTFN_SIZE, false),
+            "the host-function window{}",
+            describe_taken(HOSTFN_BASE)
+        );
+        release(HOSTFN_BASE);
+        release(KERNEL_BASE);
+    }
+
+    /// macOS: a "taken" error names a mapping this layer did not make (the allocator's reservation, which the
+    /// reservation table does not know and `vmmap` does not list), with its range and its access.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_foreign_mapping_is_named() {
+        let n = 1usize << 20;
+        // SAFETY: an anonymous mapping of the test's own, made past this layer
+        let p = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                n,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let a = p as u64;
+        assert!(!reserve(a, n as u64, false), "taken");
+        let d = describe_taken(a);
+        assert!(d.contains("a mapping this runtime did not make"), "{d}");
+        assert!(d.contains("no access"), "{d}");
+        // (the kernel may have joined it to a neighbour: the mapping it names holds the address)
+        let (base, size, prot, _) = crate::sys::kernel_region(a, n as u64).unwrap();
+        assert!(base <= a && a < base + size && prot == 0);
+        // SAFETY: the mapping made above
+        unsafe { libc::munmap(p, n) };
+        // this layer's own reservation is still described from its table
+        let own = reserve_anywhere(n as u64, false).unwrap();
+        assert!(describe_taken(own).contains("reserved, no access"));
+        release(own);
     }
 
     /// A fixed region claimed early (`claim_fixed`) is the space's to take, once; anyone else finds it taken, and the
