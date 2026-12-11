@@ -279,3 +279,20 @@ mod tests {
         assert!(dynamic_offset(&img).is_err());
     }
 }
+
+#[cfg(test)]
+mod space_tests {
+    /// The backed map: `space()` on macOS reserves a host window and the regions' reserves are no-ops over it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn space_backs_the_map_on_macos() {
+        let s = super::space().expect("space");
+        let off = super::BACKING.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(off != 0, "BACKING is set");
+        assert_eq!(s.address_limit(), super::regions::HEAP_END);
+        // a region's pages commit inside the backing: readable at the guest address through the platform
+        assert!(crate::mem::readable(0x20_0000, 0x1000) == false, "uncommitted pages are not readable");
+        assert!(crate::mem::commit(0x20_0000, 0x1000));
+        assert!(crate::mem::readable(0x20_0000, 0x1000), "committed pages are readable (translated)");
+    }
+}
