@@ -3022,6 +3022,28 @@ translator fix.
 
 **Left:** the one robustness2 run (with the 62 s glyph dump); the haze; pool sync (G5's design) for the FPS target.
 
+## macOS (docs/40–46, 2026-12-10/11; D-M11 bookkeeping added by A32-RESOLVE)
+
+The engine builds and runs on Apple Silicon macOS beside the Linux port: the platform layer is
+`src/runtime/src/macos.rs` (`nxrt::sys` there), the rest is `cfg(target_os = "macos")` branches. The plan and its
+state are `docs/43-MACOS-PORT-PLAN-PART-2.md` and `docs/46-CONSOLIDATED-FIX-PLAN.md`; the decisions
+`docs/DECISIONS.md` §11. Only the rows below are stated from the code; the rest of the port is in docs/43's file
+inventory.
+
+| Windows / Linux | macOS | Where |
+|---|---|---|
+| fixed reservations (VirtualAlloc / `mmap` MAP_FIXED_NOREPLACE), commit, decommit | `mach_vm_map` fixed with no access and a read-write maximum (fails on a collision); commit `mach_vm_protect` RW after `MADV_FREE_REUSE`, decommit `MADV_FREE_REUSABLE` + no access; 16 KiB host pages, the 4 KiB guest state in a page-state map | runtime `macos.rs` |
+| the 64-bit guest map below 2^39 | `mem::ADDRESS_LIMIT` 2^47: the stack, heap and alias block go above the module window (macOS reserves 63–448 GiB) | runtime `mem.rs` |
+| the 32-bit (AArch32) space reserved at the guest addresses (identity) | **backed**: one 4 GiB host window, a guest address is `guest + a32::BACKING` (0x7000000000 seen); the platform calls translate and the host boundaries go through `a32::host_of`. Forced: a native arm64 process cannot hold the low 4 GiB (DECISIONS §11). `NXRS_A32_BACKED=1` gives Linux and Windows the same map (docs/46 F1, default off) | runtime `a32/mod.rs`, `macos.rs`, `linux.rs`, `mem.rs` |
+| GetWriteWatch / userfaultfd write-protect | none yet (`written_pages` answers None: the snapshot path; docs/46 F17) | runtime `macos.rs` |
+| vectored handlers / one signal handler | one `sigaction` handler, pc/sp from `thread_get_state(ARM_THREAD_STATE64)` | runtime `macos.rs`, `fault.rs` |
+| profiler samples (SuspendThread / SIGPROF) | `pthread_kill(SIGPROF)` + the thread-state read | runtime `macos.rs`, `profile.rs` |
+| job-object / cgroup memory cap | a watchdog on `task_info(MACH_TASK_BASIC_INFO)` resident size | runtime `macos.rs` |
+| `SetProcessAffinityMask` / `sched_setaffinity` (`NXOS_HOST_CPUS`) | none: `limit_cpus` answers false and the boot log says the CPUs were not pinned (docs/46 F18) | runtime `macos.rs`, os `boot.rs` |
+| the control pipe `\\.\pipe\nxrs_ctl_<pid>` | the AF_UNIX socket `$XDG_RUNTIME_DIR`-or-`/tmp/nxrs_ctl_<pid>` (as Linux); `scripts/play.py` speaks it, runs the game in a process group of its own and ends it by PID, with an orphan watchdog for a killed harness (docs/46 F12) | front `ctl.rs`, `scripts/play.py` |
+| the game `<name>.exe` + `<name>_code.dll` | `<name>.app/Contents/MacOS/<name>` + `<name>_code.dylib`, ad-hoc signed | cli `pipeline.rs` |
+| the Vulkan loader on the system search | MoltenVK through the system search, then the Homebrew paths; `NXGFX_VULKAN_LIB` names the loader outright | graphics `vk/device.rs` |
+
 ## Linux (lane L, M10, 2026-11-20)
 
 The whole engine builds and runs on x86-64 Linux: `nxrs-build` (translator, shaders, clang + ld.lld), the runtime and
