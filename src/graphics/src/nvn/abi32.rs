@@ -136,7 +136,9 @@ entries32! {
             })
             .collect();
         for q in &mut reqs {
-            q.phys = (q.phys as u64 as u32) as usize as _;
+            // the request's pool pointer is the guest's (4 bytes in the 32-bit record): its host
+            // address in the backing — map_sparse dereferences the object (docs/43 R19)
+            q.phys = nxrt::a32::host_of(q.phys as u64) as usize as _;
         }
         let ptr = if rq == 0 { core::ptr::null() } else { reqs.as_ptr() as *const u8 };
         (*r)[0] = super::pool::nvnMemoryPoolMapVirtual(nxrt::a32::host_of(p as u64) as usize as _, n, ptr) as u32;
