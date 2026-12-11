@@ -46,4 +46,32 @@ Out of scope: `nvn/tex.rs`, `nvn/pool.rs` (A32-RESOLVE), `boot32.rs`, `runtime/s
 
 ## Result
 
-(filled at the end)
+Commits: `08c1612` (the leak fixes), `00c589c` (a blocker, below). Item 5f (`lazy.rs` `hist`) not done: the fault
+handler reads `hist` to tell a page this module once held (`bring_back`), so pruning it changes fault handling; it is
+bounded by the pool pages the GPU ever wrote, not by time.
+
+**Blocker found and fixed (`00c589c`).** On the base (`182b77d`) Sonic aborted at every start: `e66ccb0` made the
+sync SVCs refuse a word outside the runtime's region table and the heap, and Sonic's system allocator (MapPhysicalMemory
+in the alias region, 0x100704200000) keeps its locks there (nn::diag 0xdc01). The kernel now also asks the os layer's
+`mapped` (`nxrt::mem::set_os_mapped`). The baseline is therefore `182b77d` + `00c589c`.
+
+**Runs** (Sonic, game-select menu with Left/Right every 30 s, 600 s, then A = ExecuteProgram to program 1; the GPU
+shared with the A32-RESOLVE wave: indicative numbers; both relinks wiped the pipeline cache, so both started cold):
+
+| | baseline `build/play/20261211-sonic-leaks-base` | after `build/play/20261211-sonic-leaks-after` |
+|---|---|---|
+| RSS at 120 s / 600 s | 2731 / 2735 MB | 2543 / 2546 MB |
+| RSS slope after 120 s | 0.0 MB/min | -0.1 MB/min |
+| `[vk] memory` at ~593 s | private 2734 MB, 1182 MB allocated, images 1789, parked 22 | private 2545 MB, 1182 MB allocated, images 1789, parked 22 |
+| frame ms p50 / p95 / p99 (after 120 s) | 33.3 / 33.6 / 33.7 | 33.3 / 33.6 / 33.8 |
+| pool sync ms a frame | 30.28 | 29.28 |
+| socket after ExecuteProgram's exit | left | removed |
+
+The menu does not grow on the base either, so this scenario cannot show the leaks' growth going away; it shows no
+regression (same pictures, same image counts, same frame time). The 190 MB lower RSS of the after-run is not
+explained by any counter (allocator and images equal) and is not claimed.
+
+**Control socket.** After ExecuteProgram (relaunch path): removed (base: left). Program 1 lost the R15 start race and
+died in `rt::fatal`: its socket removed. kill -9 (`build/play/20261211-sonic-leaks-kill`): left (nothing runs at
+SIGKILL), removed by the next start's sweep (`1 left by ended runs removed`); a graceful quit removes its own. The
+first after-run start swept 59 sockets of dead processes from `/tmp`.
