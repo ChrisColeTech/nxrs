@@ -249,8 +249,25 @@ pub fn memory_cap(pool: u64) {
     }
 }
 
+/// What the front end removes on every way out the process takes itself (its control socket): set once at start-up.
+static EXIT_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Installs the exit hook (`run_exit_hook`); a second one is ignored.
+pub fn set_exit_hook(f: fn()) {
+    let _ = EXIT_HOOK.set(f);
+}
+
+/// Runs the exit hook, if any: on guest ExitProcess and every exit below (`exit`), a fatal error (`rt::fatal`,
+/// `rt::guest_fatal`) and a crash report (`fault`). It must not wait for a lock another thread may hold.
+pub fn run_exit_hook() {
+    if let Some(f) = EXIT_HOOK.get() {
+        f();
+    }
+}
+
 /// Ends the process: flushes the guest's output, exits with `code`.
 pub fn exit(code: i32) -> ! {
+    run_exit_hook();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::exit(code);

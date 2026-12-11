@@ -127,7 +127,17 @@ pub fn launch_detached(
     let mut cmd = Command::new(executable);
     cmd.current_dir(cwd).envs(env.iter().map(|(k, v)| (k, v)));
     sys::detach(&mut cmd);
-    cmd.spawn().map(|c| c.id()).map_err(|e| e.to_string())
+    cmd.spawn().map(reap).map_err(|e| e.to_string())
+}
+
+/// Waits for a started child on a thread of its own, so its end is collected (a Unix child nobody
+/// waits for stays a zombie for as long as the launcher runs). Its pid.
+pub fn reap(mut child: std::process::Child) -> u32 {
+    let pid = child.id();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = child.wait();
+    });
+    pid
 }
 
 /// A registry text value, HKLM (`machine`) or HKCU (Windows); None elsewhere or when missing.
@@ -155,5 +165,21 @@ impl ProcessTree {
     }
     pub fn terminate(&self, grace: std::time::Duration) {
         self.0.terminate(grace)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    /// A reaped child that ended is gone: before, it stayed a zombie (signal 0 still found it).
+    #[test]
+    fn a_reaped_child_leaves_no_zombie() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let pid = super::reap(child) as libc::pid_t;
+        let gone = (0..300).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            // SAFETY: signal 0 sends nothing; it asks whether the pid exists (a zombie does)
+            unsafe { libc::kill(pid, 0) != 0 }
+        });
+        assert!(gone);
     }
 }

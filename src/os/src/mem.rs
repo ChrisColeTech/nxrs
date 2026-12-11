@@ -97,6 +97,8 @@ pub fn init(space: &'static Space, fig: Figures) -> &'static Memory {
         fig,
         st: Mutex::new(State::default()),
     });
+    // the kernel's sync SVCs accept a word in memory this layer maps (`nxrt::kernel` sync_word)
+    nxrt::mem::set_os_mapped(|a, n| try_get().is_some_and(|m| m.mapped(a, n)));
     if cfg!(test) {
         install_fault_handler();
     }

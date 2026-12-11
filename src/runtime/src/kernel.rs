@@ -124,21 +124,24 @@ pub struct Kernel {
 static KERNEL: OnceLock<Kernel> = OnceLock::new();
 
 /// What a scheduler (the os layer's virtual cores) is told and asked. Every method has a do-nothing default, so a
-/// scheduler implements what it needs. None is called with the kernel lock held.
+/// scheduler implements what it needs. None is called with the kernel lock held. Threads are named by their thread ID
+/// (svcGetThreadId's: unique in the run), never by handle: a handle the guest closed names the next object made, while
+/// its thread may still run.
 pub trait Scheduler: Sync {
-    /// A guest thread starts running on this host thread (before its entry), with its ideal core.
-    fn thread_start(&self, _handle: u32, _core: i32) {}
-    /// A guest thread is done (after ExitThread or its entry returned), on its own host thread.
-    fn thread_exit(&self, _handle: u32) {}
+    /// A guest thread starts running on this host thread (before its entry), with its ideal core; `handle` for logs.
+    fn thread_start(&self, _handle: u32, _id: u64, _core: i32) {}
+    /// A guest thread is done: after ExitThread or its entry returned, on its own host thread, or never started (its
+    /// handle closed first).
+    fn thread_exit(&self, _id: u64) {}
     /// The calling guest thread is about to block in an SVC (sleep, a lock, a condition variable, an address wait,
     /// WaitSynchronization): its core can go to another thread.
     fn block_enter(&self) {}
     /// It is back from the blocking SVC and wants its core again (may wait for one).
     fn block_leave(&self) {}
     /// SetThreadPriority was applied to a thread.
-    fn priority_changed(&self, _handle: u32, _prio: i32) {}
+    fn priority_changed(&self, _id: u64, _prio: i32) {}
     /// SetThreadCoreMask was applied to a thread.
-    fn affinity_changed(&self, _handle: u32, _core: i32, _mask: u64) {}
+    fn affinity_changed(&self, _id: u64, _core: i32, _mask: u64) {}
     /// GetCurrentProcessorNumber of the calling thread; None: the thread's ideal core.
     fn current_processor(&self) -> Option<u32> {
         None
@@ -232,6 +235,12 @@ fn sync_word(k: &Kernel, a: u64) -> bool {
     }
     let h = k.space.heap;
     if g >= h.base && g < h.end() {
+        return true;
+    }
+    // memory the os layer maps outside this table: MapPhysicalMemory runs in the alias region (Sonic X Shadow
+    // Generations' system allocator at 0x100704200000 keeps its locks there: refused, the game aborted at boot with
+    // 0xdc01), shared memory views
+    if crate::mem::os_mapped(g, 4) {
         return true;
     }
     // the refused word, once each: the guest's pointer that reached a sync SVC unmapped
@@ -715,6 +724,12 @@ impl Kernel {
         lock(&self.g).threads.iter().filter(|t| t.is_some()).count()
     }
 
+    /// The thread ID of the thread a handle names (svcGetThreadId's), if it names one.
+    pub fn thread_id(&self, h: u32) -> Option<u64> {
+        let g = lock(&self.g);
+        g.thread_of(h).and_then(|i| g.threads[i].as_ref()).map(|t| t.id)
+    }
+
     pub fn create_event(&self) -> (u32, u32) {
         let mut g = lock(&self.g);
         let e = g
@@ -903,7 +918,7 @@ fn thread_main(slot: usize) {
 fn thread_body(slot: usize) {
     CUR.set(Some(slot));
     let k = get();
-    let (cpu, entry, arg, sp, tls, handle, main);
+    let (cpu, entry, arg, sp, tls, handle, id, main);
     {
         let mut g = lock(&k.g);
         loop {
@@ -916,11 +931,15 @@ fn thread_body(slot: usize) {
         }
         let t = g.t(slot);
         if !t.started {
+            // closed before it started: the scheduler forgets the thread it was told of at CreateThread
+            let id = t.id;
             drop(g);
+            sched().thread_exit(id);
             k.host_finished(slot);
             return;
         }
-        (cpu, entry, arg, sp, tls, handle) = (t.cpu, t.entry, t.arg, t.stack_top, t.tls, t.handle);
+        (cpu, entry, arg, sp, tls, handle, id) =
+            (t.cpu, t.entry, t.arg, t.stack_top, t.tls, t.handle, t.id);
         main = t.id == 0x51;
         // The thread's ID at ThreadLocalRegion+0x110: SDK 22's InternalCriticalSection compares a mutex's owner
         // word with the 32-bit ID it reads there (mrs tpidrro_el0; ldr w8, [x8, #0x110]). Left 0, it equals an
@@ -932,7 +951,7 @@ fn thread_body(slot: usize) {
     }
     let core = lock(&k.g).t(slot).core;
     crate::waitacct::thread_start(handle, entry);
-    sched().thread_start(handle, core);
+    sched().thread_start(handle, id, core);
     crate::profile::add_current(handle, cpu);
     CPU.set(cpu);
     // SAFETY: this thread owns its Cpu until it exits.
@@ -950,7 +969,7 @@ fn thread_body(slot: usize) {
             run(c, entry, main);
             CPU.set(core::ptr::null_mut());
             crate::profile::remove(handle);
-            sched().thread_exit(handle);
+            sched().thread_exit(id);
             k.host_finished(slot);
             return;
         }
@@ -970,7 +989,7 @@ fn thread_body(slot: usize) {
     }
     CPU.set(core::ptr::null_mut());
     crate::profile::remove(handle);
-    sched().thread_exit(handle);
+    sched().thread_exit(id);
     k.host_finished(slot);
 }
 
@@ -1104,9 +1123,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             match g.thread_of(c.x[0] as u32) {
                 Some(i) => {
                     g.t(i).prio = c.x[1] as i32;
-                    let h = g.t(i).handle;
+                    let id = g.t(i).id;
                     drop(g);
-                    sched().priority_changed(h, c.x[1] as i32);
+                    sched().priority_changed(id, c.x[1] as i32);
                     c.x[0] = R_OK;
                 }
                 None => c.x[0] = R_BAD_HANDLE,
@@ -1139,9 +1158,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                     } else {
                         t.mask
                     };
-                    let (h, core, mask) = (t.handle, t.core, t.mask);
+                    let (id, core, mask) = (t.id, t.core, t.mask);
                     drop(g);
-                    sched().affinity_changed(h, core, mask);
+                    sched().affinity_changed(id, core, mask);
                     c.x[0] = R_OK;
                 }
                 None => c.x[0] = R_BAD_HANDLE,

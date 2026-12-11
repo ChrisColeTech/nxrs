@@ -63,6 +63,7 @@ pub fn fatal(msg: &str) -> ! {
     let _ = std::io::stdout().flush();
     log(&format!("FATAL: {msg}"));
     let _ = std::io::stderr().flush();
+    crate::process::run_exit_hook();
     std::process::exit(70);
 }
 
@@ -77,6 +78,7 @@ pub fn guest_fatal(c: *const Cpu, msg: &str) -> ! {
         log(&guest_report(unsafe { &*c }));
     }
     let _ = std::io::stderr().flush();
+    crate::process::run_exit_hook();
     std::process::exit(70);
 }
 

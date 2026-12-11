@@ -293,6 +293,7 @@ pub fn on_lost(g: &Gpu, at: &str) -> ! {
     }
     crate::log::red("the device is lost: the game cannot go on; exiting (exit code 71)");
     std::thread::sleep(std::time::Duration::from_millis(200));
+    nxrt::process::run_exit_hook();
     std::process::exit(71)
 }
 

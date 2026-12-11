@@ -69,7 +69,9 @@ pub fn open(b: &Browser, url: &str) -> Result<(), String> {
     let started = if b.program.is_empty() {
         open::that_detached(url)
     } else {
-        Command::new(&b.program).arg(url).spawn().map(|_| ())
+        Command::new(&b.program).arg(url).spawn().map(|c| {
+            platform::reap(c);
+        })
     };
     started.map_err(|e| format!("{}{e}", w::NO_BROWSER))
 }

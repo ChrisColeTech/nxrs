@@ -54,6 +54,16 @@ fn serve(name: String) {
     use std::os::unix::net::UnixListener;
     let path = socket_path(&name);
     let _ = std::fs::remove_file(&path);
+    if let Some(dir) = path.parent() {
+        let gone = sweep_stale(dir, process_alive);
+        if !gone.is_empty() {
+            crate::flog!(
+                "control socket: {} left by ended runs removed ({})",
+                gone.len(),
+                gone.join(" ")
+            );
+        }
+    }
     let l = match UnixListener::bind(&path) {
         Ok(l) => l,
         Err(e) => {
@@ -79,12 +89,47 @@ fn serve(name: String) {
 #[cfg(unix)]
 static SOCKETS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// Removes the control sockets (the exit path).
+/// Removes the control sockets: on every way out the process takes itself (the graceful exit, `end_process` and its
+/// watchdog, and through the runtime's exit hook guest ExitProcess, ExecuteProgram and relaunch, fatal errors and
+/// crash reports). Never waits for the lock (a crash may come while another thread holds it); idempotent.
 pub fn cleanup() {
     #[cfg(unix)]
-    for p in SOCKETS.lock().unwrap().drain(..) {
-        let _ = std::fs::remove_file(p);
+    if let Ok(mut s) = SOCKETS.try_lock() {
+        for p in s.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
     }
+}
+
+/// A run killed outright (SIGKILL, a power loss) cannot remove its socket: the next run removes the sockets in `dir`
+/// whose process is gone (`nxrs_ctl_<pid>` with no such process). Returns the names removed.
+#[cfg(unix)]
+fn sweep_stale(dir: &std::path::Path, alive: impl Fn(i32) -> bool) -> Vec<String> {
+    let mut gone = vec![];
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return gone;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name
+            .strip_prefix("nxrs_ctl_")
+            .and_then(|p| p.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid > 0 && !alive(pid) && std::fs::remove_file(e.path()).is_ok() {
+            gone.push(name);
+        }
+    }
+    gone
+}
+
+/// Whether process `pid` exists (signal 0 asks without sending; EPERM: it exists, another user's).
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 sends nothing
+    let sent = unsafe { libc::kill(pid, 0) } == 0;
+    sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(windows)]
@@ -317,6 +362,7 @@ fn register() {
 
 pub fn start() {
     register();
+    nxrt::process::set_exit_hook(cleanup);
     let pid = std::process::id();
     #[cfg(windows)]
     {
@@ -351,5 +397,27 @@ mod tests {
         let shot: Vec<&str> = help.lines().filter(|l| l.starts_with("shot ")).collect();
         assert_eq!(shot, ["shot [path]: the window as shown, now (PNG)"]);
         assert!(help.lines().any(|l| l.starts_with("fullres ")));
+    }
+
+    /// The sockets of runs that ended without removing theirs (kill -9) go at the next start; a live run's stays, and
+    /// so does anything else in the folder.
+    #[cfg(unix)]
+    #[test]
+    fn sockets_of_ended_runs_are_swept() {
+        let dir = std::env::temp_dir().join(format!("nxrs_ctl_sweep_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["nxrs_ctl_100", "nxrs_ctl_200", "nxrs_ctl_x", "other_300"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let gone = super::sweep_stale(&dir, |pid| pid == 100);
+        assert_eq!(gone, ["nxrs_ctl_200"]);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["nxrs_ctl_100", "nxrs_ctl_x", "other_300"]);
+        assert!(super::process_alive(std::process::id() as i32));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

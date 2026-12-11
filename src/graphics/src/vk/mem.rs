@@ -1225,6 +1225,7 @@ pub fn pool_add(p: &pool_t) {
 
 fn release(g: &Gpu, p: Pool) {
     POOL_GEN.fetch_add(1, Ordering::Relaxed);
+    super::gmem::forget_pool(p.identity);
     // its pages read-write again (the memory goes back to the game, or to a pool made over it)
     if p.seal_entry {
         let (lo, hi) = page_range(p.base, p.size);

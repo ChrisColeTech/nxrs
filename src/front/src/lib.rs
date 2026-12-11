@@ -309,6 +309,8 @@ pub fn install_exit_handlers() {
 }
 
 fn end_process() -> ! {
+    // the control socket, also when the watchdog ends a stuck exit before the graceful exit's own cleanup
+    ctl::cleanup();
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(

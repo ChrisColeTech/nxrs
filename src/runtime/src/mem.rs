@@ -185,6 +185,20 @@ pub fn set_commit_hook(f: fn(u64, u64)) {
     let _ = COMMIT_HOOK.set(f);
 }
 
+/// Whether the os layer keeps guest [a, a+n) mapped beyond this table's regions (its MapPhysicalMemory runs in the
+/// alias region, shared memory views, the heap within its size). Set once by the os layer; it takes only the os
+/// layer's own memory lock.
+static OS_MAPPED: std::sync::OnceLock<fn(u64, u64) -> bool> = std::sync::OnceLock::new();
+
+pub fn set_os_mapped(f: fn(u64, u64) -> bool) {
+    let _ = OS_MAPPED.set(f);
+}
+
+/// `OS_MAPPED`'s answer (false with no os layer).
+pub fn os_mapped(a: u64, n: u64) -> bool {
+    OS_MAPPED.get().is_some_and(|f| f(a, n))
+}
+
 #[cfg(windows)]
 fn commit_hook(addr: u64, n: u64) {
     if let Some(f) = COMMIT_HOOK.get() {
