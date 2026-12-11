@@ -66,6 +66,13 @@ pub fn backable(a: u64) -> bool {
     off == 0 || a >= off
 }
 
+/// Whether the 32-bit space is backed (macOS): the guest's objects live in memory the game's own arm32 SDK code
+/// scribbles at its offsets, so the host keeps its per-object state in side tables instead of the objects (docs/43
+/// R19, the texture record).
+pub fn backed() -> bool {
+    BACKING.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// The backing offset, when the 32-bit space is backed (macOS). Host code that turns a guest pointer into a host
 /// pointer for its own reads (`os::guest`, the graphics layer's guest bytes, the NVN record layer) goes through
 /// `host_of`.

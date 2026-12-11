@@ -172,8 +172,8 @@ unsafe fn tex_pair(
     dv: *const NVNtextureView,
 ) {
     let r = rec_t::<p_tex2>(c, op);
-    (*r).src = *(s as *const tex_t);
-    (*r).dst = *(d as *const tex_t);
+    (*r).src = match super::tex::tex_view_or_say(s, "CopyTextureToTexture src") { Some(v) => v, None => return };
+    (*r).dst = match super::tex::tex_view_or_say(d, "CopyTextureToTexture dst") { Some(v) => v, None => return };
     (*r).has_sv = !sv.is_null() as u8;
     (*r).has_dv = !dv.is_null() as u8;
     if !sv.is_null() {

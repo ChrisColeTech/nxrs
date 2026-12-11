@@ -817,12 +817,17 @@ unsafe fn tex_snap(r: *mut u8, off: usize, k: usize, t: *const NVNtexture) -> *c
         return core::ptr::null();
     }
     let s = (r.add(off) as *mut tex_t).add(k);
-    core::ptr::copy_nonoverlapping(t as *const tex_t, s, 1);
-    if (*s).magic != MAGIC_TEX {
-        crate::log::red_once("texture object invalid while recording (uninitialized or finalized): read again at submit");
-        return t as *const tex_t;
+    match super::tex::tex_view_or_say(t, "record") {
+        Some(v) => {
+            *s = v;
+            if (*s).magic != MAGIC_TEX {
+                crate::log::red_once("texture object invalid while recording (uninitialized or finalized): read again at submit");
+                return t as *const tex_t;
+            }
+            s
+        }
+        None => t as *const tex_t,
     }
-    s
 }
 unsafe fn copy_view(dst: &mut view_t, has: &mut u8, v: *const NVNtextureView) {
     *has = (!v.is_null()) as u8;

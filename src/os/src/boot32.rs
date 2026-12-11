@@ -138,10 +138,14 @@ fn dump_path() -> Option<&'static PathBuf> {
 unsafe fn guard_dump(k: Guarded, obj: u32, before: &[u8], now: &[u8]) {
     let Some(p) = dump_path() else { return };
     let mut d = DUMPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if d.contains(&k.kind) || d.len() > 12 {
+    if d.len() > 24 {
         return;
     }
-    d.push(k.kind);
+    let key = format!("{} {obj:#x}", k.kind);
+    if d.iter().any(|s| *s == key) {
+        return;
+    }
+    d.push(leak_key(&key));
     let text = format!(
         "{} {obj:#x} {} bytes\n before: {}\n after:  {}\n",
         k.kind,
@@ -154,6 +158,15 @@ unsafe fn guard_dump(k: Guarded, obj: u32, before: &[u8], now: &[u8]) {
         let _ = f.write_all(text.as_bytes());
     }
     crate::log!("a32 guard dump: {} {obj:#x} -> {}", k.kind, p.display());
+}
+
+/// The dump log's keys outlive the run's map (`DUMPED` holds them).
+fn leak_key(s: &str) -> &'static str {
+    static LEAKED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut v = LEAKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    v.push(leaked);
+    leaked
 }
 
 unsafe fn guard_snapshot(k: Guarded, obj: u32, name: &str) {

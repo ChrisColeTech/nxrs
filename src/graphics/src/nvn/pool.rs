@@ -276,13 +276,13 @@ nvn_fns! {
     fn nvnTexturePoolFinalize(tp: *mut NVNtexturePool) { let _ = tp; }
     fn nvnTexturePoolRegisterTexture(tp: *const NVNtexturePool, id: i32, t: *const NVNtexture, v: *const NVNtextureView) {
         let base = dpool_base(&TEX_BASES, tp as usize);
-        let tex = *(t as *const tex_t);
+        let Some(tex) = super::tex::tex_view_or_say(t, "TexturePoolRegisterTexture") else { return };
         let view = if v.is_null() { None } else { Some(*(v as *const view_t)) };
         vk::Gpu::with(|g| g.reg_tex(base + id, &tex, view, false));
     }
     fn nvnTexturePoolRegisterImage(tp: *const NVNtexturePool, id: i32, t: *const NVNtexture, v: *const NVNtextureView) {
         let base = dpool_base(&TEX_BASES, tp as usize);
-        let tex = *(t as *const tex_t);
+        let Some(tex) = super::tex::tex_view_or_say(t, "TexturePoolRegisterImage") else { return };
         let view = if v.is_null() { None } else { Some(*(v as *const view_t)) };
         vk::Gpu::with(|g| g.reg_tex(base + id, &tex, view, true));
     }
