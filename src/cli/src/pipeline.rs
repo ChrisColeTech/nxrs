@@ -1332,7 +1332,7 @@ fn build_a32(
     game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
     let table: String = layout
         .iter()
-        .map(|m| format!("{}\t{:#x}\tcode32\\{}.{}\n", m.name, m.base, m.name, dll_ext()))
+        .map(|m| format!("{}\t{:#x}\tcode32/{}.{}\n", m.name, m.base, m.name, dll_ext()))
         .collect();
     crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
     let ini = with(".ini");
@@ -2441,7 +2441,11 @@ fn package_macos(
     }
     std::fs::write(
         staging.join("Contents").join("Info.plist"),
-        // NSHighResolutionCapable and the minimum system version (docs/43 D-M5): a built game runs on macOS 14.4+
+        // NSHighResolutionCapable and the minimum system version (docs/43 D-M5): a built game runs on macOS 14.4+.
+        // NSDisablePersistence: a game's window state is the engine's business — and without it, a run that
+        // crashed fullscreen leaves its saved state behind and the NEXT launch stops in AppKit's modal
+        // "ignore persistent state?" prompt before the event loop ever resumes (NSMBU on the backed 32-bit
+        // map, docs/43 R19).
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
          \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\
          <key>CFBundleExecutable</key><string>NAME</string>\n\
@@ -2449,6 +2453,7 @@ fn package_macos(
          <key>CFBundleName</key><string>NAME</string>\n\
          <key>CFBundlePackageType</key><string>APPL</string>\n\
          <key>LSMinimumSystemVersion</key><string>14.4</string>\n\
+         <key>NSDisablePersistence</key><true/>\n\
          <key>NSHighResolutionCapable</key><true/>\n\
          <key>NSPrincipalClass</key><string>NSApplication</string>\n\
          </dict>\n</plist>\n"

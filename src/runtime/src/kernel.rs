@@ -900,8 +900,9 @@ fn thread_body(slot: usize) {
         // word with the 32-bit ID it reads there (mrs tpidrro_el0; ldr w8, [x8, #0x110]). Left 0, it equals an
         // unlocked mutex's owner, every mutex reads as held by the caller and the SDK's allocator aborts at its
         // first lock (Ocarina of Time, SDK 22.2.8).
-        // SAFETY: the thread's own TLS region, 0x200 bytes, committed.
-        unsafe { ((tls + 0x110) as *mut u32).write_unaligned(t.id as u32) };
+        // SAFETY: the thread's own TLS region, 0x200 bytes, committed (its host address where the map is backed,
+        // docs/43 R19).
+        unsafe { (crate::a32::host_of(tls + 0x110) as *mut u32).write_unaligned(t.id as u32) };
     }
     let core = lock(&k.g).t(slot).core;
     crate::waitacct::thread_start(handle, entry);

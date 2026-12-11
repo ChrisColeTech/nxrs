@@ -205,6 +205,8 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
             _ => return Err(format!("a32.tsv: {line}")),
         };
         let base = u32::from_str_radix(base.trim_start_matches("0x"), 16).map_err(|e| format!("a32.tsv: {e}"))?;
+        // a Windows-written table's separators: the reader joins on this host
+        let lib = lib.replace('\\', "/");
         let bytes = read(l.exefs.join(name))?;
         if raw {
             raws.push((name.to_string(), base, bytes));
@@ -415,6 +417,8 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
     }
 
     // the kernel, the counter's rate, the virtual cores, the main thread at the boot (as process::start_main)
+    nxrt::fault::install();
+    crate::mem::install_fault_handler();
     let k = nxrt::kernel::init(space);
     crate::svc::set_tick_hz(prof.tick_hz);
     let (prio, core, stack_size) = nxrt::loader::npdm_main_thread(npdm.as_deref());

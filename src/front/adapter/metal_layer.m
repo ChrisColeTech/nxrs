@@ -3,6 +3,7 @@
 // layer-backed view, so this shim sets a CAMetalLayer on it (created once, reused afterward) and keeps
 // its drawable size in step with the view (docs/43 §4.4, §7.8).
 
+#import <objc/runtime.h>
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -75,5 +76,23 @@ void nxrs_ds_present(void *ns_view, const uint8_t *rgba, uint32_t w, uint32_t h)
             layer.contents = (__bridge id)image;
         });
         CGImageRelease(image);
+    }
+}
+// Marks the app's window-state restoration as secure (macOS 12+): without this selector a run that crashed
+// leaves its saved window state behind, and the next launch stops inside NSPersistentUIRestorer's modal
+// "ignore persistent state?" alert on the main thread, before applicationDidFinishLaunching — the game's
+// window never opens and the boot waits forever (NSMBU on the backed 32-bit map, docs/43 R19). The delegate
+// is winit's own class, so the answer is added to it here (once; a second run sees the selector present).
+void nxrs_secure_restorable_state(void) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        if (app == nil || app.delegate == nil) return;
+        Class cls = [app.delegate class];
+        SEL sel = @selector(applicationSupportsSecureRestorableState:);
+        if ([cls instancesRespondToSelector:sel]) return;
+        IMP imp = imp_implementationWithBlock(^(id _self, id what) {
+            return YES;
+        });
+        class_addMethod(cls, sel, imp, "c@:@");
     }
 }

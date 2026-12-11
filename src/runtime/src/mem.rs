@@ -946,6 +946,9 @@ impl Space {
     /// 32-bit space's heap lives in the backing, so it is turned back into the guest address first (docs/43 R19).
     pub fn lazy_fault(&self, a: u64) -> bool {
         let a = crate::a32::guest_of(a);
+        if std::env::var_os("NXRT_LAZY_DEBUG").is_some() {
+            eprintln!("[lazy] fault at guest {a:#x}, heap base {:#x} + {}, lazy {}", self.heap.base, self.heap_end.load(Ordering::Acquire), self.lazy.load(Ordering::Relaxed));
+        }
         if !self.lazy.load(Ordering::Relaxed) {
             return false;
         }

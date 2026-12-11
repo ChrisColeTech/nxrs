@@ -198,6 +198,9 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// A fault at `a`: a heap page inside the heap's size that is not committed yet is committed (its 64 KiB group).
 /// True when the access can be retried.
 fn first_touch(a: u64) -> bool {
+    // a fault report's address is a host one: the backed 32-bit map's heap lives in the backing, so it is turned
+    // back into the guest address the os layer's tables use (docs/43 R19)
+    let a = nxrt::a32::guest_of(a);
     let Some(m) = MEM.get() else { return false };
     let hb = m.space.heap.base;
     if a < hb || a >= hb + m.space.heap.size {
@@ -358,7 +361,14 @@ impl Memory {
             ));
         }
         prepare_locked(self, &st, src, size);
-        unsafe { core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, size as usize) };
+        // the copy runs at the guest addresses' backing bytes where the map is backed (docs/43 R19)
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                nxrt::a32::host_of(src) as *const u8,
+                nxrt::a32::host_of(dst) as *mut u8,
+                size as usize,
+            )
+        };
         st.maps.push(Mapping { dst, src, size });
         0
     }
@@ -374,7 +384,13 @@ impl Memory {
             return R_INVALID_STATE;
         };
         prepare_locked(self, &st, src, size);
-        unsafe { core::ptr::copy_nonoverlapping(dst as *const u8, src as *mut u8, size as usize) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                nxrt::a32::host_of(dst) as *const u8,
+                nxrt::a32::host_of(src) as *mut u8,
+                size as usize,
+            )
+        };
         rmem::decommit(dst, size);
         st.maps.remove(i);
         0

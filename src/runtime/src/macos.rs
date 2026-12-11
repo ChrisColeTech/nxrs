@@ -316,10 +316,17 @@ pub fn commit(addr: u64, n: u64) -> bool {
     if n == 0 {
         return true;
     }
-    let addr = backed(addr);
-    // SAFETY: inside a reservation of ours; FREE_REUSE undoes the FREE_REUSABLE state, then the protection rises
-    unsafe {
-        libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSE);
+    // The backed 32-bit space commits in place (the window is one reservation): the REUSE dance below is Darwin's
+    // per-page bookkeeping for released ranges and costs minutes over the A32 heap's 2 GiB, and buys nothing here
+    // (docs/43 R19) — the protection change is the whole commit.
+    let off = crate::a32::BACKING.load(Ordering::Relaxed);
+    let guest = off != 0 && addr < 1 << 32;
+    let addr = if guest { addr + off } else { addr };
+    if !guest {
+        // SAFETY: inside a reservation of ours; FREE_REUSE undoes the FREE_REUSABLE state, then the protection rises
+        unsafe {
+            libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSE);
+        }
     }
     let ok = set_prot(addr, n, VM_PROT_READ | VM_PROT_WRITE);
     if ok {
@@ -332,10 +339,14 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     if n == 0 {
         return true;
     }
-    let addr = backed(addr);
-    // SAFETY: inside a reservation of ours; FREE_REUSABLE is Darwin's release for anonymous pages
-    unsafe {
-        libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSABLE);
+    let off = crate::a32::BACKING.load(Ordering::Relaxed);
+    let guest = off != 0 && addr < 1 << 32;
+    let addr = if guest { addr + off } else { addr };
+    if !guest {
+        // SAFETY: inside a reservation of ours; FREE_REUSABLE is Darwin's release for anonymous pages
+        unsafe {
+            libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSABLE);
+        }
     }
     let ok = set_prot(addr, n, VM_PROT_NONE);
     if ok {

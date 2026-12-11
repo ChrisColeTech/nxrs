@@ -659,7 +659,7 @@ pub unsafe extern "C" fn nxfront_main(
 pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
     let space = match nxrt::a32::space() {
         Ok(s) => s,
-        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space (the low 4 GiB): {e}")),
+        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space: {e}")),
     };
     let args: Vec<String> = (0..argc as usize)
         .map(|i| {
@@ -669,19 +669,37 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
         })
         .collect();
     setup(&args);
+    // macOS runs the boot on a worker beside the AppKit event loop, as the 64-bit `nxfront_main` does: `run_main`
+    // owns the main thread and signals the worker once the window is up (docs/43 §7); the guest map is backed there
+    // (`a32::space` above — the low 4 GiB itself is not reservable, docs/43 R19)
     #[cfg(target_os = "macos")]
     {
-        // macOS never gets past `a32::space()` above today (the kernel maps nothing in the low 4 GiB
-        // of an arm64 process), so this arm is not reachable and the 32-bit boot's window shape (the
-        // boot on a worker beside the AppKit event loop, as nxfront_main does) is not wired yet. The
-        // failure says so instead of pretending to run.
-        nxrt::rt::fatal(
-            "the 32-bit boot: the low 4 GiB cannot be reserved on macOS (the kernel maps nothing \
-             there), so the Switch32 lane's guest=host map cannot exist here",
-        );
+        nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let handle = std::thread::Builder::new()
+            .name("a32 main".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let _ = ready_rx.recv();
+                start_workers();
+                boot32_game(space);
+                std::thread::park();
+            })
+            .expect("the a32 boot worker");
+        let _ = window::run_main(game().title.clone(), ready_tx);
+        let _ = handle.join();
+        0
     }
     #[cfg(not(target_os = "macos"))]
-    start();
+    {
+        start();
+        boot32_game(space);
+        0
+    }
+}
+
+/// The 32-bit boot from the game's data folder (nxos::boot32), and the watcher that reports the main thread's end.
+fn boot32_game(space: nxrt::mem::Space) {
     let data = game().data.clone();
     let layout = nxos::boot32::Layout {
         table: data.join("a32.tsv"),

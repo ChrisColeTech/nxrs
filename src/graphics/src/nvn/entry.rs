@@ -175,7 +175,8 @@ impl Args32 {
         a
     }
     unsafe fn stack32(&mut self) -> u32 {
-        let v = (self.nsaa as u64 as *const u32).read_unaligned();
+        // the guest stack: its backing bytes where the map is backed (docs/43 R19)
+        let v = (nxrt::a32::host_of(self.nsaa as u64) as *const u32).read_unaligned();
         self.nsaa += 4;
         v
     }
@@ -318,12 +319,14 @@ impl Ret32 for i64 {
 }
 impl<T> Ret32 for *const T {
     unsafe fn put32(self, r: *mut [u32; 16], _v: *mut [u32; 64], _h: u32) {
-        (*r)[0] = narrow(self as u64, "pointer");
+        // a pointer into the game's memory comes back as its guest value (the backed 32-bit map's backing is
+        // behind it, docs/43 R19); a foreign pointer still refuses by name
+        (*r)[0] = narrow(nxrt::a32::guest_of(self as u64), "pointer");
     }
 }
 impl<T> Ret32 for *mut T {
     unsafe fn put32(self, r: *mut [u32; 16], _v: *mut [u32; 64], _h: u32) {
-        (*r)[0] = narrow(self as u64, "pointer");
+        (*r)[0] = narrow(nxrt::a32::guest_of(self as u64), "pointer");
     }
 }
 impl Ret32 for f32 {
@@ -334,13 +337,14 @@ impl Ret32 for f32 {
 impl Ret32 for super::types::NVNseparateTextureHandle {
     const HIDDEN: bool = true;
     unsafe fn put32(self, _r: *mut [u32; 16], _v: *mut [u32; 64], h: u32) {
-        (h as u64 as *mut u64).write_unaligned(self.value);
+        // the caller's result slot is guest memory (its backing byte, docs/43 R19)
+        (nxrt::a32::host_of(h as u64) as *mut u64).write_unaligned(self.value);
     }
 }
 impl Ret32 for super::types::NVNseparateSamplerHandle {
     const HIDDEN: bool = true;
     unsafe fn put32(self, _r: *mut [u32; 16], _v: *mut [u32; 64], h: u32) {
-        (h as u64 as *mut u64).write_unaligned(self.value);
+        (nxrt::a32::host_of(h as u64) as *mut u64).write_unaligned(self.value);
     }
 }
 

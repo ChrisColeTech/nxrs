@@ -335,8 +335,10 @@ unsafe fn report(f: &mut crate::sys::Fault) -> bool {
     if f.sig == libc::SIGTRAP {
         return false;
     }
-    if f.sig == libc::SIGSEGV {
-        // an untouched page of a lazily committed heap: commit it and retry, from any code (drivers too)
+    // An untouched page of a lazily committed heap: commit it and retry, from any code (drivers too). macOS
+    // reports the write to a no-access page as SIGBUS, not SIGSEGV (the backed A32 heap's first touch, docs/43
+    // R19: nninitStartup's first heap write faulted with KERN_PROTECTION_FAILURE and died without it).
+    if matches!(f.sig, libc::SIGSEGV | libc::SIGBUS) {
         if let Some(k) = crate::kernel::try_get() {
             if k.space.lazy_fault(f.addr) {
                 return true;

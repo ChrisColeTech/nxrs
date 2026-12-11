@@ -31,6 +31,9 @@ mod shim {
         /// The 3DS present: the RGBA canvas composited onto the window's layer (software, the GDI
         /// blit's equivalent); the layer is touched on the main thread only.
         pub fn nxrs_ds_present(view: *mut c_void, rgba: *const u8, w: u32, h: u32);
+        /// Marks the app's window-state restoration secure, so a crashed run's saved state does not
+        /// bring up the modal restore prompt on the main thread (docs/43 R19).
+        pub fn nxrs_secure_restorable_state();
     }
 }
 
@@ -504,6 +507,7 @@ struct App {
 
 impl App {
     fn make_window(&mut self, el: &ActiveEventLoop) {
+        crate::flog!("window: make_window");
         if window().is_some() {
             return;
         }
@@ -592,6 +596,7 @@ impl App {
 
 impl ApplicationHandler<Task> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        crate::flog!("window: resumed");
         self.make_window(el);
     }
 
@@ -690,6 +695,7 @@ impl ApplicationHandler<Task> for App {
 /// and has been handed to graphics. Returns the guest's exit code after `Task::Quit` (the guest main posts it when it
 /// returns). Never returns before the event loop ends.
 pub fn run_main(title: String, ready: std::sync::mpsc::SyncSender<()>) -> i32 {
+    crate::flog!("window: run_main entered");
     debug_assert!(
         unsafe { libc::pthread_main_np() } == 1,
         "the AppKit event loop must run on the process's main thread"
@@ -703,6 +709,8 @@ pub fn run_main(title: String, ready: std::sync::mpsc::SyncSender<()>) -> i32 {
             return 1;
         }
     };
+    // SAFETY: the shim only adds a delegate method (idempotent, the ObjC runtime's own locking)
+    unsafe { shim::nxrs_secure_restorable_state() };
     // the proxy workers post through; stored before the loop so `post`/`quit_with` never see an unset cell
     let _ = PROXY.set(el.create_proxy());
     let mut app = App {
@@ -712,6 +720,7 @@ pub fn run_main(title: String, ready: std::sync::mpsc::SyncSender<()>) -> i32 {
     if let Err(e) = el.run_app(&mut app) {
         crate::flog!("[RED] window: the event loop failed ({e})");
     }
+    crate::flog!("window: the event loop ended");
     GUEST_EXIT.load(Ordering::Acquire)
 }
 

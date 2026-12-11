@@ -892,8 +892,14 @@ pub fn native(name: &str, kind: Native) -> HostCall {
                 return;
             }
             match s {
-                Some(s) => core::ptr::copy(s as u64 as *const u8, d as u64 as *mut u8, n as usize),
-                None => core::ptr::write_bytes(d as u64 as *mut u8, fill, n as usize),
+                // the guest addresses are translated to their backing bytes where the map is backed
+                // (nxrt::a32::host_of, docs/43 R19)
+                Some(s) => core::ptr::copy(
+                    nxrt::a32::host_of(s as u64) as *const u8,
+                    nxrt::a32::host_of(d as u64) as *mut u8,
+                    n as usize,
+                ),
+                None => core::ptr::write_bytes(nxrt::a32::host_of(d as u64) as *mut u8, fill, n as usize),
             }
             // memcpy, memmove and memset return dest (r0 already)
         }

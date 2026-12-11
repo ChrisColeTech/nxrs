@@ -15,16 +15,16 @@
 use super::entry::{Args32, Entry32};
 use super::types::*;
 
-/// A guest array of `n` 4-byte pointers as host pointers (null array: none). Each element is a guest pointer: its
-/// host address where the map is backed (docs/43 R19).
+/// A guest array of `n` 4-byte pointers as host pointers (null array: none). The array itself and each element are
+/// guest memory: read through the backing (`nxrt::a32::host_of`, docs/43 R19).
 unsafe fn widen<T>(p: u32, n: usize) -> Vec<*const T> {
     if p == 0 {
         return vec![];
     }
+    let at = nxrt::a32::host_of(p as u64) as *const u32;
     (0..n)
         .map(|i| {
-            nxrt::a32::host_of(((p as u64 + 4 * i as u64) as *const u32).read_unaligned() as u64)
-                as usize as *const T
+            nxrt::a32::host_of(at.add(i).read_unaligned() as u64) as usize as *const T
         })
         .collect()
 }
@@ -42,10 +42,13 @@ fn at<T>(v: &[*const T], guest: u32) -> *const *const T {
 unsafe fn shader_data(p: u32, n: usize) -> Vec<NVNshaderData> {
     (0..n)
         .map(|i| {
-            let a = p as u64 + 16 * i as u64;
+            let a = nxrt::a32::host_of(p as u64) + 16 * i as u64;
             NVNshaderData {
+                // the record's code address is the guest's own (kept; the engine reads the code through its
+                // tables), the control pointer a guest pointer (translated, docs/43 R19)
                 data: (a as *const u64).read_unaligned(),
-                control: ((a + 8) as *const u32).read_unaligned() as usize as *const u8,
+                control: nxrt::a32::host_of(((a + 8) as *const u32).read_unaligned() as u64)
+                    as usize as *const u8,
             }
         })
         .collect()
