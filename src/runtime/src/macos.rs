@@ -78,6 +78,15 @@ unsafe extern "C" {
         data: u64,
         out_size: *mut u64,
     ) -> kern_return_t;
+    fn mach_vm_region(
+        task: mach_port_t,
+        address: *mut u64,
+        size: *mut u64,
+        flavor: i32,
+        info: *mut i32,
+        count: *mut u32,
+        object_name: *mut mach_port_t,
+    ) -> kern_return_t;
     fn thread_get_state(
         thread: mach_port_t,
         flavor: i32,
@@ -495,6 +504,35 @@ pub fn query(addr: u64) -> Option<(bool, u8, u64, u64)> {
     }
     let st = ps_get(addr);
     Some((st >= PS_NONE, st.saturating_sub(PS_NONE), base, size))
+}
+
+/// The first mapping the kernel has in [addr, addr+n), whoever made it: (base, size, protection, maximum
+/// protection), the protections as VM_PROT bits. `query` knows only this layer's reservations; this is for saying
+/// what a foreign mapping is (`mem::describe_taken`). A reservation with no access in its maximum protection is
+/// one `vmmap` does not list (libmalloc's pointer range is such a one).
+pub fn kernel_region(addr: u64, n: u64) -> Option<(u64, u64, u32, u32)> {
+    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    // vm_region_basic_info_64 (36 bytes, packed to 4): protection and max_protection are its first two words
+    let mut info = [0i32; 9];
+    let mut count = info.len() as u32;
+    let (mut at, mut size, mut object) = (addr, 0u64, 0 as mach_port_t);
+    // SAFETY: a query of our own task; the kernel writes at most `count` words
+    let r = unsafe {
+        mach_vm_region(
+            mach_task_self_,
+            &mut at,
+            &mut size,
+            VM_REGION_BASIC_INFO_64,
+            info.as_mut_ptr(),
+            &mut count,
+            &mut object,
+        )
+    };
+    // the kernel answers with the region holding `addr` or the next one above it
+    if r != KERN_SUCCESS || at >= addr.saturating_add(n) {
+        return None;
+    }
+    Some((at, size, info[0] as u32, info[1] as u32))
 }
 
 /// Every page of [a, a+n) is committed read-write in a reservation of this layer.
