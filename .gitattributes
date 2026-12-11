@@ -1,3 +1,5 @@
 # scripts/build/web.ps1 keys the patched libc copy by the patch's hash and applies it with git apply: a CRLF
 # checkout (core.autocrlf) changes the hash, and the shared copy under build\tools was wiped and failed to patch.
 *.patch text eol=lf
+# the codec archives (Windows x86-64, macOS arm64): bytes, never text
+src/os/third_party/**/*.a binary
