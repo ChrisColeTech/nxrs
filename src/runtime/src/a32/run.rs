@@ -927,8 +927,15 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
 mod tests {
     use super::*;
 
+    // the two page-tables tests below set and restore the process-wide `BACKING`: they take the runtime's test lock
+    // so they never run against each other
+    fn backing_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::SPACE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn page_tables_are_identity_over_the_ranges_only() {
+        let _l = backing_lock();
         let (r, w) = page_tables(&[(0x20_0000, 0x3000), (0x8000_0000, 0x1000)], &[(0x20_2000, 0x1000)]);
         assert_eq!(r[0x200], 0x20_0000);
         assert_eq!(r[0x202], 0x20_2000);
@@ -942,6 +949,7 @@ mod tests {
     /// A backed map (macOS, docs/43 R19): every entry is the page's byte in the backing window, `guest + BACKING`.
     #[test]
     fn page_tables_translate_over_the_backing() {
+        let _l = backing_lock();
         use std::sync::atomic::Ordering;
         let saved = super::super::BACKING.load(Ordering::Relaxed);
         super::super::BACKING.store(0x4000_0000_0000, Ordering::Relaxed);

@@ -199,7 +199,11 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// True when the access can be retried.
 fn first_touch(a: u64) -> bool {
     // a fault report's address is a host one: the backed 32-bit map's heap lives in the backing, so it is turned
-    // back into the guest address the os layer's tables use (docs/43 R19)
+    // back into the guest address the os layer's tables use (docs/43 R19). A fault below the backing is a raw guest
+    // pointer a boundary dereferenced untranslated — committing cannot fix it (`a32::backable`)
+    if !nxrt::a32::backable(a) {
+        return false;
+    }
     let a = nxrt::a32::guest_of(a);
     let Some(m) = MEM.get() else { return false };
     let hb = m.space.heap.base;

@@ -1403,7 +1403,7 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                 return true;
             }
             let hs: Vec<u32> = (0..n)
-                .map(|k| unsafe { *((c.x[1] + 4 * k as u64) as *const u32) })
+                .map(|k| unsafe { *((crate::a32::host_of(c.x[1]) + 4 * k as u64) as *const u32) })
                 .collect();
             let mut g = lock(&k.g);
             let mut objs = vec![];

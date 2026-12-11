@@ -945,6 +945,10 @@ impl Space {
     /// around it. True: the access can be retried. The address is a host address (a fault report's); the backed
     /// 32-bit space's heap lives in the backing, so it is turned back into the guest address first (docs/43 R19).
     pub fn lazy_fault(&self, a: u64) -> bool {
+        // a fault below the backing is a raw guest pointer: nothing the commit could do fixes it (a32::backable)
+        if !crate::a32::backable(a) {
+            return false;
+        }
         let a = crate::a32::guest_of(a);
         if std::env::var_os("NXRT_LAZY_DEBUG").is_some() {
             eprintln!("[lazy] fault at guest {a:#x}, heap base {:#x} + {}, lazy {}", self.heap.base, self.heap_end.load(Ordering::Acquire), self.lazy.load(Ordering::Relaxed));

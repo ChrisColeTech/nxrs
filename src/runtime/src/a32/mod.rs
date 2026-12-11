@@ -56,6 +56,16 @@ pub fn guest_of(a: u64) -> u64 {
     }
 }
 
+/// Whether a faulting host address can be the backed map's address at all: macOS maps nothing below 4 GiB, so a
+/// fault below the backing is a raw guest pointer (or null) a host boundary dereferenced untranslated. The
+/// lazy-commit handlers refuse it — committing would land in the backing for some *other* page, the faulting access
+/// would fault again, and the thread would sit in the fault handler for ever (Mario's SetRenderTargets on a depth
+/// texture passed raw, docs/43 R19).
+pub fn backable(a: u64) -> bool {
+    let off = BACKING.load(std::sync::atomic::Ordering::Relaxed);
+    off == 0 || a >= off
+}
+
 /// The backing offset, when the 32-bit space is backed (macOS). Host code that turns a guest pointer into a host
 /// pointer for its own reads (`os::guest`, the graphics layer's guest bytes, the NVN record layer) goes through
 /// `host_of`.

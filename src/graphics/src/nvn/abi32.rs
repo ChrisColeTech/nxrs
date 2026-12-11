@@ -105,8 +105,11 @@ entries32! {
             n,
             at(&t, ct),
             at(&tv, cv),
-            dt as usize as _,
-            dv as usize as _,
+            // the depth texture and its view are single guest pointers like the array's elements (they were once
+            // passed raw: the record layer dereferenced the guest's address and the fault handler "committed" it
+            // for ever, docs/43 R19)
+            nxrt::a32::host_of(dt as u64) as usize as _,
+            nxrt::a32::host_of(dv as u64) as usize as _,
         );
     }
     fn nvnWindowBuilderSetTextures(r, v, a) {

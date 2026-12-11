@@ -93,6 +93,8 @@ fn guarded_kind(name: &str) -> Option<Guarded> {
     let g = |kind, size| Some(Guarded { kind, size });
     if name.starts_with("nvnCommandBuffer") {
         g("NVNcommandBuffer", size_of::<cmd_t>())
+    } else if name.starts_with("nvnTexture") && !builder {
+        g("NVNtexture", size_of::<tex_t>())
     } else if name.starts_with("nvnBuffer") && !builder {
         g("NVNbuffer", size_of::<buf_t>())
     } else if name.starts_with("nvnMemoryPool") && !builder {
@@ -103,6 +105,14 @@ fn guarded_kind(name: &str) -> Option<Guarded> {
         g("NVNsampler", size_of::<samp_t>())
     } else if name.starts_with("nvnDevice") && !builder {
         g("NVNdevice", size_of::<dev_t>())
+    } else if name.starts_with("nvnWindow") && !builder {
+        g("NVNwindow", size_of::<win_t>())
+    } else if name.starts_with("nvnSync") {
+        g("NVNsync", size_of::<sync_t>())
+    } else if name.starts_with("nvnEvent") && !builder {
+        g("NVNevent", size_of::<ev_t>())
+    } else if name.starts_with("nvnQueue") && !builder {
+        g("NVNqueue", size_of::<queue_t>())
     } else {
         None
     }
