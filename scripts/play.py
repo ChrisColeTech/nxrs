@@ -7,6 +7,10 @@
     py scripts/play.py report <run folder>
     py scripts/play.py checkpoint <run folder>   # a known-good run's shots become the scenario's route references
 
+(`python3 scripts/play.py ...` on Linux and macOS: the control channel is the AF_UNIX socket
+$XDG_RUNTIME_DIR-or-/tmp/nxrs_ctl_<pid>, the game runs in a process group of its own that is killed by PID, and a
+macOS game is the loader inside its `<name>.app`.)
+
 Scenarios live in scripts/scenarios.toml; the game comes from the launcher library by the scenario's `title`
 (or --exe). A run folder build/play/<time>-<label>/ gets run.log (the engine's log), metrics-*.csv and
 frames-*.csv, NN-<name>.png screenshots, steps.jsonl (every step and control reply) and report.md/json.
@@ -31,34 +35,65 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import tomllib
-from ctypes import wintypes
 from pathlib import Path
 
 import play_events
 import play_report
 import play_route
 
+WINDOWS = sys.platform == 'win32'
+MACOS = sys.platform == 'darwin'
 ROOT = Path(__file__).resolve().parents[1]
 INPUTS = ROOT / 'scripts' / 'inputs'
 SCENARIOS = ROOT / 'scripts' / 'scenarios.toml'
 RUNS = ROOT / 'build' / 'play'
-LIBRARY = Path(os.environ.get('LOCALAPPDATA', '')) / 'nxrs' / 'library.json'
+
+
+def library_path():
+    """The launcher's library.json: the platform's local data folder + nxrs (the launcher's `dirs::data_local_dir`)."""
+    if WINDOWS:
+        return Path(os.environ.get('LOCALAPPDATA', '')) / 'nxrs' / 'library.json'
+    if MACOS:
+        return Path.home() / 'Library' / 'Application Support' / 'nxrs' / 'library.json'
+    return Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share') / 'nxrs' / 'library.json'
+
+
+LIBRARY = library_path()
 SUCCESSOR = re.compile(r'exec: program \d+ -> program \d+ .*?: (.+?) started as process (\d+)')
 
-K32 = ctypes.WinDLL('kernel32', use_last_error=True)
-K32.OpenProcess.restype = wintypes.HANDLE
-K32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-K32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-K32.CloseHandle.argtypes = (wintypes.HANDLE,)
+if WINDOWS:
+    from ctypes import wintypes
+
+    K32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    K32.OpenProcess.restype = wintypes.HANDLE
+    K32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    K32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    K32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+# (POSIX) the processes this harness started: their exit codes come from waiting on them, any other PID (a successor
+# the game started) is only alive or gone
+CHILDREN = {}
 
 
 def exit_code(pid):
     """None while the process runs, else its exit code (an unknown PID counts as exited, code -1)."""
+    if not WINDOWS:
+        if pid in CHILDREN:
+            return CHILDREN[pid].poll()
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return -1
+        except PermissionError:
+            return None
+        return None
     h = K32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return -1
@@ -72,34 +107,91 @@ def exit_code(pid):
 
 
 def kill(pid):
-    subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
+    """Kill by PID with the processes it started: taskkill's tree on Windows; the process group on Linux and macOS
+    (the game starts in a session of its own, so its group is the game and what it started)."""
+    if WINDOWS:
+        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
+        return
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if pid in CHILDREN:
+        CHILDREN[pid].poll()  # reaped: no zombie left behind
 
 
-class _JobBasic(ctypes.Structure):
-    _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
-                ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
-                ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
-                ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
-                ('SchedulingClass', wintypes.DWORD)]
+# (POSIX) the orphan watchdog: argv harness PID, game PID. It is the harness's child, so the harness going (however:
+# SIGKILL included) shows as its parent changing; then it kills the game's process group (the game alone when the
+# game leads no group of its own). It ends by itself when the game does.
+WATCHDOG = '''
+import os, signal, sys, time
+harness, game = int(sys.argv[1]), int(sys.argv[2])
+while True:
+    try:
+        os.kill(game, 0)
+    except ProcessLookupError:
+        sys.exit(0)
+    except PermissionError:
+        pass
+    if os.getppid() != harness:
+        try:
+            if os.getpgid(game) == game:
+                os.killpg(game, signal.SIGKILL)
+            else:
+                os.kill(game, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        sys.exit(0)
+    time.sleep(0.2)
+'''
 
 
-class _JobExtended(ctypes.Structure):
-    _fields_ = [('BasicLimitInformation', _JobBasic), ('IoInfo', ctypes.c_uint64 * 6),
-                ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
-                ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+def watchdog(pid):
+    """Starts the orphan watchdog for game `pid` (POSIX): a session of its own, so a signal to the harness's group
+    (Ctrl+C) leaves it to do its work."""
+    return subprocess.Popen([sys.executable, '-I', '-c', WATCHDOG, str(os.getpid()), str(pid)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
 
 
-K32.CreateJobObjectW.restype = wintypes.HANDLE
-K32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
-K32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
-K32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+if WINDOWS:
+    class _JobBasic(ctypes.Structure):
+        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                    ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                    ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                    ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
+                    ('SchedulingClass', wintypes.DWORD)]
+
+    class _JobExtended(ctypes.Structure):
+        _fields_ = [('BasicLimitInformation', _JobBasic), ('IoInfo', ctypes.c_uint64 * 6),
+                    ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
+                    ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+    K32.CreateJobObjectW.restype = wintypes.HANDLE
+    K32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    K32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    K32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
 
 
 def bind_to_harness(pid):
     """Put the game (and the processes it starts) in a job that ends with this harness, however the harness ends:
     a harness that died mid-run (exit code 1, no traceback: build/play/20261202-031757-yoshi1) left the game
     running on the shared GPU. The job's handle is returned and kept open for the harness's life; the OS closes it
-    when the harness process goes, which ends every process in the job (KILL_ON_JOB_CLOSE). None if it fails."""
+    when the harness process goes, which ends every process in the job (KILL_ON_JOB_CLOSE). None if it fails.
+    Linux and macOS have no job object: the game's process group is killed when the harness exits normally or on
+    SIGTERM/SIGHUP, and an orphan watchdog (a small process of its own) kills it when the harness disappears any
+    other way (SIGKILL, a crash)."""
+    if not WINDOWS:
+        import atexit
+
+        atexit.register(kill, pid)
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, lambda *_: sys.exit(1))
+        watchdog(pid)
+        return pid
     job = K32.CreateJobObjectW(None, None)
     if not job:
         return None
@@ -116,11 +208,52 @@ def bind_to_harness(pid):
     return job
 
 
+def control_path(pid):
+    """The control socket of a game on Linux and macOS: front's `ctl::socket_path` ($XDG_RUNTIME_DIR when it is a
+    folder, else /tmp) + nxrs_ctl_<pid>."""
+    d = os.environ.get('XDG_RUNTIME_DIR')
+    return Path(d if d and Path(d).is_dir() else '/tmp') / ('nxrs_ctl_%d' % pid)
+
+
+def socket_exchange(path, line, timeout):
+    """One command over the AF_UNIX control socket (the socket may not exist yet while the game starts)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(max(deadline - time.monotonic(), .1))
+            s.connect(str(path))
+            break
+        except OSError:
+            s.close()
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(.2)
+    with s:
+        s.sendall((line + '\n').encode())
+        data = bytearray()
+        while True:
+            try:
+                b = s.recv(65536)
+            except OSError:
+                break  # the server closes after its reply
+            if not b:
+                break
+            data += b
+    return data.decode('utf-8', 'replace')
+
+
 def pipe(pid, line, timeout=10.0):
     """One control command (one line per connection); the reply text. TimeoutError when none comes."""
     out = {}
 
     def exchange():
+        if not WINDOWS:
+            try:
+                out['reply'] = socket_exchange(control_path(pid), line, timeout)
+            except OSError as e:
+                out['error'] = e
+            return
         try:
             name = r'\\.\pipe\nxrs_ctl_%d' % pid
             deadline = time.monotonic() + timeout
@@ -187,7 +320,17 @@ def library_exe(title):
     if len(hits) != 1:
         raise SystemExit('library title %r matches %d entries: %s' % (title, len(hits), [g['title'] for g in hits]))
     g = hits[0]
-    return Path(g['buildDir']) / (g['outputName'] + '.exe')
+    return game_exe(Path(g['buildDir']), g['outputName'])
+
+
+def game_exe(build_dir, name):
+    """A built game's executable: `<name>.exe` on Windows, the loader inside `<name>.app` on macOS (the engine's
+    `.app` output, `Contents/MacOS/<name>`), `<name>` on Linux."""
+    if WINDOWS:
+        return build_dir / (name + '.exe')
+    if MACOS:
+        return build_dir / (name + '.app') / 'Contents' / 'MacOS' / name
+    return build_dir / name
 
 
 class Run:
@@ -353,7 +496,10 @@ def start(a, sc, name):
     print(folder, flush=True)
     run = Run(folder, exe, expand(sc['steps']), seconds, a.stall)
     with (folder / 'run.log').open('wb') as log:
-        proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent, env=env)
+        # Linux / macOS: a session (and process group) of its own, so `kill` ends the game with what it started
+        proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent, env=env,
+                                start_new_session=not WINDOWS)
+    CHILDREN[proc.pid] = proc
     run.pid = run.root = proc.pid
     run.job = bind_to_harness(proc.pid)  # kept open until this process ends: the game cannot outlive the harness
     run.note(started=str(exe), pid=proc.pid, bound_to_harness=run.job is not None)

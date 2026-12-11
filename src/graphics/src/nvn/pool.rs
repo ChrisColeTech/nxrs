@@ -197,6 +197,8 @@ fn buf_view_or_say(b: *const NVNbuffer, what: &str) -> Option<buf_t> {
     match buf_view(b) {
         Some(v) => Some(v),
         None => {
+            // (docs/46 F3) every miss counts (the per-frame line); the text is said once per object
+            crate::vk::perf::inc(crate::vk::perf::C::ProcMisses);
             crate::log::red_once(&format!(
                 "{what}: buffer {:#x} never initialized on the 32-bit map — skipped",
                 b as usize
@@ -243,6 +245,9 @@ nvn_fns! {
     }
     fn nvnMemoryPoolFinalize(p: *mut NVNmemoryPool) {
         let o = p as *mut pool_t;
+        // (docs/46 F4) the game-filled textures resolved over this pool go with it; on both maps (the identity map
+        // never fills one, so nothing is there to go, docs/DECISIONS.md §11 D2)
+        super::tex::fill32_forget_pool(o);
         if (*o).flags & mem_flags::VIRTUAL != 0 {
             if (*o).vmode != super::vpool::ALIAS { super::vpool::finalize(&mut *o); }
         } else if !(*o).mem.is_null() {

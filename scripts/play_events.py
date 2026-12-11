@@ -9,6 +9,10 @@ Every event is (t, kind, count, frame, text). Kinds:
     gate         parallel translation: segments that gave up at the gate or were translated again, per period
     held-back    CPU writes kept out of GPU-written textures, or uploaded again over them
     held-back-frame  KB of CPU writes held back a frame (periodic pools line)
+    no-target-draws, record-miss, compare-miss, proc-miss, desc-ambiguous
+                 the object-resolution counters per period (docs/46 F3, the 32-bit lane): every draw with no render
+                 target, texture objects the replay's record / TextureCompare / another proc could not resolve,
+                 byte copies resolved by a descriptor several textures share (periodic)
     query        GPU queries refused or exhausted
     fault        device loss, guest faults, stalls, panics
     capture      a fault-triggered frame capture (NXGFX_FAULT_SHOTS)
@@ -39,13 +43,16 @@ GATE = re.compile(r'\[vk\] translate \(parallel\).*?(\d+) segments translated ag
                   r'(\d+) segments gave up')
 HELD = re.compile(r'CPU writes held back a frame: ([\d.]+) MB under in-flight write-backs \(([\d.]+) syncs\), '
                   r'([\d.]+) MB past the upload budget')
+RESOLVE = re.compile(r'\[vk\] object resolution up to frame (\d+), per frame: .*?\((\d+) / (\d+) / (\d+) / (\d+) / '
+                     r'(\d+) in all\)')
+KINDS_RESOLVE = ('no-target-draws', 'record-miss', 'compare-miss', 'proc-miss', 'desc-ambiguous')
 TARGETS = {0: '1D', 1: '2D', 2: '3D', 3: '1D array', 4: '2D array', 5: '2D multisample', 6: '2D multisample array',
            7: 'rectangle', 8: 'cube', 9: 'cube array', 10: 'buffer'}
 SKIPS = ('skip-no-shader', 'skip-no-pipeline', 'skip-no-target', 'dropped-work')
-PERIODIC = set(SKIPS) | {'gate', 'held-back-frame'} | set(KINDS3DS)
+PERIODIC = set(SKIPS) | {'gate', 'held-back-frame'} | set(KINDS3DS) | set(KINDS_RESOLVE)
 KIND_ORDER = ['fault', 'capture', 'stand-in', 'no-target', 'skip-no-target', 'skip-no-shader', 'skip-no-pipeline',
               'dropped-work', 'pipeline', 'gate', 'held-back', 'held-back-frame', 'query', 'red',
-              'gap', 'gap-answers', 'interp', 'missing-stage']
+              'gap', 'gap-answers', 'interp', 'missing-stage'] + list(KINDS_RESOLVE)
 NEAR_BEFORE, NEAR_AFTER = 5.0, 0.5  # seconds around a screenshot that count as "near" it
 
 
@@ -84,7 +91,7 @@ def classify(body):
 def parse(lines):
     """(events, shots): events sorted by time; shots {png name: (t, present)} from the engine's screenshot lines."""
     events, shots = [], {}
-    last_replay = last_totals = None
+    last_replay = last_totals = last_resolve = None
     for line in lines:
         m = STAMP.match(line)
         if not m:
@@ -92,7 +99,7 @@ def parse(lines):
         t, body = float(m.group(1)), line[m.end():].rstrip()
         s = SHOT.search(body)
         if s:
-            shots[Path(s.group(2)).name] = (t, int(s.group(1)))
+            shots[file_name(s.group(2))] = (t, int(s.group(1)))
             continue
         r = REPLAY.search(body)
         if r:
@@ -112,6 +119,16 @@ def parse(lines):
                     events.append((t, kind, max(n, 0), now[0], 'frames %d-%d: %d %s' % (
                         last_totals[0], now[0], n, kind.replace('-', ' '))))
             last_totals = now
+            continue
+        r = RESOLVE.search(body)
+        if r:
+            now = [int(x) for x in r.groups()]
+            # the first line's totals are its period (the counters start at 0)
+            prev = last_resolve or [0] * len(now)
+            for n, kind in zip([a - b for a, b in zip(now[1:], prev[1:])], KINDS_RESOLVE):
+                events.append((t, kind, max(n, 0), now[0], 'frames %d-%d: %d %s' % (
+                    prev[0], now[0], n, kind.replace('-', ' '))))
+            last_resolve = now
             continue
         gm = GATE.search(body)
         if gm:
@@ -186,6 +203,12 @@ def near(events, t, rates=None):
             g = groups.setdefault(kind, [0, '%.2f s: %s' % (et, text)])
             g[0] += n
     return [(k, groups[k][0], groups[k][1]) for k in KIND_ORDER if k in groups]
+
+
+def file_name(path):
+    """The last part of a path the engine wrote, split on both separators: a log from Windows (`C:\\run\\01.png`)
+    read on macOS or Linux, whose `Path.name` splits on `/` only (docs/46 F12)."""
+    return re.split(r'[\\/]', path)[-1]
 
 
 def from_log(path):

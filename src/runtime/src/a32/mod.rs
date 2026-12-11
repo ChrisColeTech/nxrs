@@ -81,6 +81,23 @@ pub fn offset() -> Option<u64> {
     (off != 0).then_some(off)
 }
 
+/// The platform layer's address for a guest address below 4 GiB while the 32-bit space is backed (`a + BACKING`),
+/// None otherwise (the identity map, or a 64-bit host address). Linux's and Windows' `reserve/commit/decommit/
+/// protect/readable` go through it, as macOS's own `backed` does, so `NXRS_A32_BACKED=1` (docs/46 F1) works there.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn platform_addr(a: u64) -> Option<u64> {
+    let off = BACKING.load(std::sync::atomic::Ordering::Relaxed);
+    (off != 0 && a < 1 << 32).then(|| a + off)
+}
+
+/// Whether the 32-bit space is backed off-identity: always on macOS (it cannot reserve the low 4 GiB, docs/43
+/// R15/R19, docs/DECISIONS.md §11); on Linux and Windows only with `NXRS_A32_BACKED=1` (docs/46 F1, a debug switch:
+/// the macOS map on a host that renders NSMBU with the identity map, to tell a backed-map cause from the rest).
+/// Default off: Windows and Linux keep the identity map.
+fn back_the_space() -> bool {
+    cfg!(target_os = "macos") || std::env::var("NXRS_A32_BACKED").as_deref() == Ok("1")
+}
+
 /// The a32 regions as the runtime's space (`Space::a32`).
 pub fn space() -> Result<Space, String> {
     use regions::*;
@@ -88,14 +105,24 @@ pub fn space() -> Result<Space, String> {
     // macOS cannot reserve the regions at the guest addresses (R15: every fixed mapping below 4 GiB refuses), so
     // one host window backs the whole 32-bit space and the platform layer's calls (`mem::reserve/commit/...`)
     // translate to it while BACKING is set. `Space::a32`'s reserves become no-ops over the window: it is already
-    // reserved, its pages commit inside it.
-    #[cfg(target_os = "macos")]
-    {
+    // reserved, its pages commit inside it. Linux and Windows do the same under `NXRS_A32_BACKED=1`.
+    if back_the_space() {
         let off = crate::mem::reserve_anywhere(regions::SPACE_END, false).ok_or(
             "memory: no host window free for the 32-bit space's backing (4 GiB)",
         )?;
+        // a window inside the low 4 GiB would make its own host addresses look like guest addresses (`host_of`)
+        if off < 1 << 32 {
+            return Err(format!("memory: the 32-bit space's backing window landed at {off:#x}, below 4 GiB"));
+        }
         BACKING.store(off, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("[a32] the guest map is backed at {off:#x} (a 32-bit guest address is guest + {off:#x}); the low 4 GiB is not reservable on macOS (docs/43 R15/R19)");
+        eprintln!(
+            "[a32] the guest map is backed at {off:#x} (a 32-bit guest address is guest + {off:#x}){}",
+            if cfg!(target_os = "macos") {
+                "; the low 4 GiB is not reservable on macOS (docs/43 R15/R19)"
+            } else {
+                "; NXRS_A32_BACKED=1 (docs/46 F1: the macOS map, off-identity)"
+            }
+        );
     }
     Space::a32(
         r(CODE_BASE, CODE_END),
