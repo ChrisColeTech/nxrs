@@ -40,6 +40,35 @@ pub struct GfxKey {
     /// the blend state's hash (0 = dynamic blend, set per draw). Non-zero only where the driver lacks eds3's blend
     /// trio (MoltenVK): enable, equation and write mask are then baked into the pipeline, one variant per state.
     pub blend: u64,
+    /// the depth clip range baked into the pipeline (0 = dynamic, set per draw; `CLIP_MINUS_ONE`; `CLIP_ZERO`).
+    /// Non-zero only where the driver lacks eds3's depth-clip-negative-one-to-one state (MoltenVK, measured:
+    /// `extendedDynamicState3DepthClipNegativeOneToOne = false` beside `depthClipControl = true`): the device's
+    /// depth mode is then in the pipeline's viewport state. Not persisted to the key file, as `vin`.
+    pub clip: u8,
+}
+
+/// `GfxKey::clip`: clip z in [-w, w] (NVN's default depth mode, NEAR_IS_MINUS_W).
+pub const CLIP_MINUS_ONE: u8 = 1;
+/// `GfxKey::clip`: clip z in [0, w] (nvnDeviceSetDepthMode NEAR_IS_ZERO; Vulkan's own default).
+pub const CLIP_ZERO: u8 = 2;
+
+/// The key's static clip range for a device: none where the driver sets the range per draw.
+pub fn static_clip(dynamic: bool, depth_zero: bool) -> u8 {
+    match (dynamic, depth_zero) {
+        (true, _) => 0,
+        (false, false) => CLIP_MINUS_ONE,
+        (false, true) => CLIP_ZERO,
+    }
+}
+
+/// The viewport state's depth clip control for a key with a static clip range (None: dynamic, nothing chained).
+/// Without it a pipeline clips z to Vulkan's [0, w]: a game in NVN's default depth mode lost everything in front of
+/// its clip space's middle, and a quad drawn at z = -w (NSMBU's blits, the last one into the window's image among
+/// them) was clipped away whole.
+fn clip_control(k: &GfxKey) -> Option<vk::PipelineViewportDepthClipControlCreateInfoEXT<'static>> {
+    (k.clip != 0).then(|| {
+        vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(k.clip == CLIP_MINUS_ONE)
+    })
 }
 
 /// A static blend state (`GfxKey::blend` names it): the color-blend attachment states the pipeline bakes, one
@@ -821,7 +850,11 @@ fn build_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Result<vk::Pipeline, 
         vk::PrimitiveTopology::TRIANGLE_LIST
     });
     let ts = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
-    let vp = vk::PipelineViewportStateCreateInfo::default();
+    let mut clip = clip_control(k);
+    let vp = match clip.as_mut() {
+        Some(c) => vk::PipelineViewportStateCreateInfo::default().push_next(c),
+        None => vk::PipelineViewportStateCreateInfo::default(),
+    };
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .line_width(1.0);
@@ -1134,6 +1167,11 @@ fn shader_part_key(k: &GfxKey, flags: [u8; 2], frag: bool) -> Vec<u8> {
                 key.extend_from_slice(s);
             }
         }
+        // a static clip range is in this part's viewport state (nothing added where it is dynamic: the key's bytes
+        // are as before there)
+        if k.clip != 0 {
+            key.push(k.clip);
+        }
         key
     }
 }
@@ -1189,7 +1227,11 @@ fn shader_parts(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Option<[vk::Pipeli
             })
             .collect();
         let key = shader_part_key(k, flags, false);
-        let vp = vk::PipelineViewportStateCreateInfo::default();
+        let mut clip = clip_control(k);
+        let vp = match clip.as_mut() {
+            Some(c) => vk::PipelineViewportStateCreateInfo::default().push_next(c),
+            None => vk::PipelineViewportStateCreateInfo::default(),
+        };
         let rs = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .line_width(1.0);
@@ -2107,6 +2149,45 @@ mod crashed_seen_tests {
         note_crashed_seen(a);
         assert!(crashed_seen(&a));
         assert!(!crashed_seen(&b), "another key still goes through linking and the list");
+    }
+}
+
+#[cfg(test)]
+mod static_clip_tests {
+    use super::*;
+
+    /// The depth clip range is in the key (and the pipeline's viewport state) only where the driver cannot set it
+    /// per draw, and then it is the device's depth mode: NVN's default clips z in [-w, w] (`negativeOneToOne`),
+    /// NEAR_IS_ZERO in [0, w]. With the dynamic state nothing is chained and the key is as it was.
+    #[test]
+    fn the_clip_range_is_static_only_without_the_dynamic_state() {
+        assert_eq!(static_clip(true, false), 0);
+        assert_eq!(static_clip(true, true), 0);
+        assert_eq!(static_clip(false, false), CLIP_MINUS_ONE);
+        assert_eq!(static_clip(false, true), CLIP_ZERO);
+        let key = |clip| GfxKey { clip, samples: 1, ..Default::default() };
+        assert!(clip_control(&key(0)).is_none(), "dynamic: nothing in the viewport state");
+        assert_eq!(clip_control(&key(CLIP_MINUS_ONE)).map(|c| c.negative_one_to_one), Some(vk::TRUE));
+        assert_eq!(clip_control(&key(CLIP_ZERO)).map(|c| c.negative_one_to_one), Some(vk::FALSE));
+    }
+
+    /// The two ranges are two pipelines: the key differs, and so does the pre-rasterization part's key (the part
+    /// that holds the viewport state); the dynamic key's part bytes are unchanged, and the key file's bytes do not
+    /// carry the range (as `vin` and `blend`).
+    #[test]
+    fn the_clip_range_tells_pipelines_apart() {
+        let key = |clip| {
+            let mut k = GfxKey { clip, samples: 1, ncolor: 1, ..Default::default() };
+            k.shaders[0] = [7; 8];
+            k
+        };
+        assert_ne!(key(CLIP_MINUS_ONE), key(CLIP_ZERO));
+        assert_ne!(key(0), key(CLIP_MINUS_ONE));
+        let part = |clip| shader_part_key(&key(clip), [0, 0], false);
+        assert_ne!(part(CLIP_MINUS_ONE), part(CLIP_ZERO));
+        assert_eq!(part(0).len() + 1, part(CLIP_ZERO).len(), "dynamic: the part key's bytes as before");
+        assert_eq!(shader_part_key(&key(CLIP_ZERO), [0, 0], true), shader_part_key(&key(0), [0, 0], true), "the fragment part has no viewport state");
+        assert_eq!(Key::Gfx(key(CLIP_MINUS_ONE)).to_bytes(), Key::Gfx(key(0)).to_bytes(), "not persisted");
     }
 }
 
