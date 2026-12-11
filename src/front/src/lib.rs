@@ -726,9 +726,8 @@ fn boot32_game(space: nxrt::mem::Space) {
     let layout = nxos::boot32::Layout {
         table: data.join("a32.tsv"),
         exefs: data.join("exefs"),
-        save: std::env::var("NXOS_SAVE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| data.join("save")),
+        // NXOS_SAVE, else <data>/save; on macOS the per-user save folder (nxos::savehome), as the 64-bit boot
+        save: nxos::savehome::resolve(&data),
         trace: data.join("trace32.log"),
         data,
         graphics: true,

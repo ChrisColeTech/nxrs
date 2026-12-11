@@ -1440,7 +1440,7 @@ fn build_a32(
     #[cfg(target_os = "macos")]
     {
         let ini = with(".ini");
-        let (exe, data) = package_macos(&name, &outdir, &exe, &dll, &data, &ini)?;
+        let (exe, data) = package_macos(&name, &outdir, &exe, &dll, &data, &ini, out)?;
         return Ok(Built { exe, data, timings });
     }
     #[allow(unreachable_code)]
@@ -2398,7 +2398,7 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     {
         // assemble the `.app`: the launcher runs the loader from `<name>.app/Contents/MacOS`, with the code dylib,
         // data folder and ini beside it. The `_build*` folder and build log stay flat in the build folder.
-        let (exe, data) = package_macos(&name, &outdir, &exe, &dll, &data, &ini)?;
+        let (exe, data) = package_macos(&name, &outdir, &exe, &dll, &data, &ini, out)?;
         return Ok(Built { exe, data, timings });
     }
     #[allow(unreachable_code)]
@@ -2416,6 +2416,7 @@ fn package_macos(
     dll: &Path,
     data: &Path,
     ini: &Path,
+    out: &Out,
 ) -> Result<(PathBuf, PathBuf)> {
     let bundle = outdir.join(format!("{name}.app"));
     // assembled as `<name>.app.tmp` and swapped in whole: a rebuild's rename cannot replace the
@@ -2470,13 +2471,17 @@ fn package_macos(
     if !status.success() {
         bail!("codesign failed: {status}");
     }
-    // the swap: the previous bundle goes only after the new one is whole and signed
-    if bundle.exists() {
-        std::fs::remove_dir_all(&bundle)
-            .with_context(|| format!("replacing {}", bundle.display()))?;
+    // the swap: the previous bundle goes only after the new one is whole and signed, and after the player's files
+    // in it (the settings, a save not yet moved out, the SD card folder, the cheats) are in the new one (carry.rs;
+    // until SAVE-HOME they were deleted with it, ledger A6)
+    let previous = outdir.join(format!("{name}.app.old"));
+    let carried = crate::carry::swap_in(&staging, &bundle, &previous, name)?;
+    if !carried.is_empty() {
+        out.say(&format!(
+            "Kept from the previous build: {}",
+            carried.join(", ")
+        ));
     }
-    std::fs::rename(&staging, &bundle)
-        .with_context(|| format!("{} -> {}", staging.display(), bundle.display()))?;
     let macos = bundle.join("Contents").join("MacOS");
     Ok((macos.join(name), macos.join(format!("{name}_data"))))
 }
