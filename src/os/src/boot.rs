@@ -146,10 +146,14 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
         // a page cannot pin its workers to CPUs
         #[cfg(target_os = "emscripten")]
         let ok = false;
-        crate::log!(
-            "host CPUs limited to {n} (NXOS_HOST_CPUS){}",
-            if ok { "" } else { ": failed" }
-        );
+        if ok {
+            crate::log!("host CPUs limited to {n} (NXOS_HOST_CPUS)");
+        } else if cfg!(target_os = "macos") {
+            // Darwin has no CPU affinity (docs/46 F18): said as it is, not as a limit
+            crate::log!("host CPUs not pinned (NXOS_HOST_CPUS={n}): unsupported on macOS, the run continues unpinned");
+        } else {
+            crate::log!("host CPUs limited to {n} (NXOS_HOST_CPUS): failed");
+        }
     }
     if modules.is_empty() {
         return Err("no modules".into());

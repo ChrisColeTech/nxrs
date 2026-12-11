@@ -511,9 +511,10 @@ pub fn writable(a: u64, n: u64) -> bool {
     true
 }
 
-/// Darwin has no hard CPU pinning; the switch is accepted and the run continues unpinned (docs/43 C4).
+/// Darwin has no hard CPU pinning: nothing is pinned, and the answer says so (false), so the boot log does not claim
+/// a limit that never happened (docs/43 C4, docs/46 F18). The run continues unpinned.
 pub fn limit_cpus(_n: u32) -> bool {
-    true
+    false
 }
 
 /// No push write watch yet (docs/43 P2-M6): always false.
