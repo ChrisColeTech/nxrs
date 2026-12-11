@@ -942,8 +942,10 @@ impl Space {
     }
 
     /// The fault handler's question: `a` is an untouched page of a lazily committed heap; commits the 64 KiB
-    /// around it. True: the access can be retried.
+    /// around it. True: the access can be retried. The address is a host address (a fault report's); the backed
+    /// 32-bit space's heap lives in the backing, so it is turned back into the guest address first (docs/43 R19).
     pub fn lazy_fault(&self, a: u64) -> bool {
+        let a = crate::a32::guest_of(a);
         if !self.lazy.load(Ordering::Relaxed) {
             return false;
         }

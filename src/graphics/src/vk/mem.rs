@@ -1004,7 +1004,9 @@ pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
 pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     // mach_vm_read_overwrite on this process: a read that fails on pages with no storage or no access (guards, sparse
     // ranges not yet mapped) instead of faulting, as the Linux read_nofault does. The texture checks hash guest pages:
-    // reading a guard page directly was a bus error (the first Sonic hashes, 2026-12-10, docs/43 R17)
+    // reading a guard page directly was a bus error (the first Sonic hashes, 2026-12-10, docs/43 §5 R17). The backed
+    // 32-bit map's bytes live in the backing window, so the read runs at the host address (docs/43 R19).
+    let a = nxrt::a32::host_of(a);
     let mut v = vec![0u8; n as usize];
     if n == 0 || nxrt::macos::read_nofault(a, &mut v) {
         return std::borrow::Cow::Owned(v);
@@ -1084,16 +1086,32 @@ pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
     }
     nxrt::linux::committed_runs(a, n)
 }
+/// The committed parts of [a, a + n), as (guest address, bytes) — the caller's domain (its offsets and slice math
+/// stay guest-side; the slices they read go through `hp`, docs/43 R19).
 #[cfg(target_os = "macos")]
 pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
-    if nxrt::macos::query(a).is_none() && nxrt::macos::allocation_of(a, a + n) == 0 {
-        return vec![(a, n)];
-    }
-    nxrt::macos::committed_runs(a, n)
+    // the backed 32-bit map's reservations and page states live at the backing (docs/43 R19): ask there
+    let off = nxrt::a32::offset();
+    let Some(off) = off.filter(|_| a < 1 << 32) else {
+        if nxrt::macos::query(a).is_none() && nxrt::macos::allocation_of(a, a + n) == 0 {
+            return vec![(a, n)];
+        }
+        return nxrt::macos::committed_runs(a, n);
+    };
+    nxrt::macos::committed_runs(a + off, n)
+        .into_iter()
+        .map(|(b, m)| (b - off, m))
+        .collect()
 }
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
     vec![(a, n)]
+}
+
+/// The host pointer of a guest address (identity except where the 32-bit map is backed, docs/43 R19): the pools'
+/// CPU-side views of the game's memory.
+fn hp(a: u64) -> u64 {
+    nxrt::a32::host_of(a)
 }
 
 fn page_range(a: u64, n: u64) -> (u64, u64) {
@@ -1834,7 +1852,7 @@ impl Pool {
             while at < a + n {
                 let m = (a + n - at).min(64 << 20);
                 for (buf, boff, pa, pn) in self.pieces(at, m) {
-                    let src = unsafe { core::slice::from_raw_parts(pa as *const u8, pn as usize) };
+                    let src = unsafe { core::slice::from_raw_parts(hp(pa) as *const u8, pn as usize) };
                     sub.upload(g, src, buf, boff);
                 }
                 at += m;
@@ -2010,7 +2028,7 @@ impl Pool {
                 super::lazy::touch(lo, hi - lo);
                 super::upskip::forget(lo, hi - lo);
                 for (ca, cn) in committed(lo, hi - lo) {
-                    let src = unsafe { core::slice::from_raw_parts(ca as *const u8, cn as usize) };
+                    let src = unsafe { core::slice::from_raw_parts(hp(ca) as *const u8, cn as usize) };
                     sub.upload(g, src, buf, ca - self.base);
                     UPLOAD_BYTES.fetch_add(cn, Ordering::Relaxed);
                 }
@@ -2052,8 +2070,9 @@ impl Pool {
     }
 
     fn upload_now(&self, g: &Gpu, sub: &mut super::queue::Sub, a: u64, n: u64) {
-        // SAFETY: committed guest memory of this pool (the CPU-written range being uploaded)
-        let src = unsafe { core::slice::from_raw_parts(a as *const u8, n as usize) };
+        // SAFETY: committed guest memory of this pool (the CPU-written range being uploaded), at its host address
+        // where the map is backed (docs/43 R19)
+        let src = unsafe { core::slice::from_raw_parts(hp(a) as *const u8, n as usize) };
         self.upload_from(g, sub, a, src);
     }
 
@@ -2165,7 +2184,7 @@ impl Pool {
         {
             // only the committed parts can have been written (reading the rest faults)
             for (ca, cn) in committed(self.base, self.size) {
-                let cur = unsafe { core::slice::from_raw_parts(ca as *const u8, cn as usize) };
+                let cur = unsafe { core::slice::from_raw_parts(hp(ca) as *const u8, cn as usize) };
                 let o0 = (ca - self.base) as usize;
                 let mut i = 0usize;
                 while i < cur.len() {
@@ -2640,7 +2659,8 @@ fn import(g: &Gpu, base: u64, size: u64) -> Result<(Buf, u64), String> {
         (g.d.emh.fp().get_memory_host_pointer_properties_ext)(
             g.dev().handle(),
             ht,
-            lo as *const core::ffi::c_void,
+            // the guest pool's bytes live at their backing address where the map is backed (docs/43 R19)
+            nxrt::a32::host_of(lo) as *const core::ffi::c_void,
             &mut hp,
         )
     };
@@ -2664,7 +2684,7 @@ fn import(g: &Gpu, base: u64, size: u64) -> Result<(Buf, u64), String> {
                 .ok_or("no memory type")?;
             let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
                 .handle_type(ht)
-                .host_pointer(lo as *mut core::ffi::c_void);
+                .host_pointer(nxrt::a32::host_of(lo) as *mut core::ffi::c_void);
             let mut fl = vk::MemoryAllocateFlagsInfo::default()
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut ai = vk::MemoryAllocateInfo::default()
@@ -2694,7 +2714,8 @@ fn import(g: &Gpu, base: u64, size: u64) -> Result<(Buf, u64), String> {
             alloc: None,
             mem,
             size: hi - lo,
-            ptr: lo as *mut u8,
+            // the CPU's view of the imported bytes: their backing address where the map is backed (docs/43 R19)
+            ptr: nxrt::a32::host_of(lo) as *mut u8,
             addr,
         },
         base - lo,

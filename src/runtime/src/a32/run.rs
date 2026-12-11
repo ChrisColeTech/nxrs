@@ -216,15 +216,19 @@ fn process() -> &'static Process32 {
     PROCESS.get().unwrap_or_else(|| crate::rt::fatal("a32: the process is not installed"))
 }
 
-/// The page tables for identity memory: `readable` and `writable` ranges (base, size), page granular.
+/// The page tables over the readable and writable ranges (base, size, page granular, guest addresses): each entry
+/// the host pointer the page's bytes live at — the guest address itself where the map is identity (Windows, Linux),
+/// its byte in the backing window where the map is backed (macOS, `BACKING`, docs/43 R19). The generated code
+/// reaches memory only through these tables (`recomp.h`'s `mem_span_in`), so this is where the rebasing lands.
 pub fn page_tables(readable: &[(u64, u64)], writable: &[(u64, u64)]) -> (Box<[usize]>, Box<[usize]>) {
+    let off = super::BACKING.load(std::sync::atomic::Ordering::Relaxed);
     let mut r = vec![0usize; 1 << 20].into_boxed_slice();
     let mut w = vec![0usize; 1 << 20].into_boxed_slice();
     for (table, ranges) in [(&mut r, readable), (&mut w, writable)] {
         for &(base, size) in ranges {
             let (first, end) = (base >> 12, (base + size).div_ceil(0x1000).min(1 << 20));
             for p in first..end {
-                table[p as usize] = (p << 12) as usize;
+                table[p as usize] = (p << 12) as usize + off as usize;
             }
         }
     }
@@ -448,8 +452,8 @@ impl Thread32 {
         if args.len() > 4 {
             sp = (sp - 4 * (args.len() as u32 - 4)) & !7;
             for (i, a) in args[4..].iter().enumerate() {
-                // SAFETY: the thread's own stack, identity mapped.
-                unsafe { ((sp + 4 * i as u32) as u64 as *mut u32).write_unaligned(*a) };
+                // SAFETY: the thread's own stack, mapped in the write table (the host address via `host_of`, R19).
+                unsafe { (super::host_of((sp + 4 * i as u32) as u64) as *mut u32).write_unaligned(*a) };
             }
         }
         for (i, a) in args.iter().take(4).enumerate() {
@@ -585,8 +589,12 @@ impl Thread32 {
             c.x[i] = if i < 4 {
                 r[i] as u64
             } else if mapped(sp + 4 * (i as u32 - 4), 4, false) {
-                // SAFETY: a mapped identity page
-                unsafe { ((sp + 4 * (i as u32 - 4)) as u64 as *const u32).read_unaligned() as u64 }
+                // SAFETY: a mapped page of the read table (the host address via its entry, R19)
+                unsafe {
+                    ((process().read_pages[(sp >> 12) as usize] + (sp & 0xFFF) as usize)
+                        as *const u32)
+                        .read_unaligned() as u64
+                }
             } else {
                 0
             };
@@ -734,7 +742,10 @@ unsafe extern "C" fn host_read8(ctx: *mut Context, a: u32) -> u8 {
 unsafe extern "C" fn host_read16(ctx: *mut Context, a: u32) -> u16 {
     let p = &process().read_pages;
     if a & 0xFFF == 0xFFF && p[(a >> 12) as usize] != 0 && p[((a >> 12) + 1) as usize & 0xFFFFF] != 0 {
-        return (a as u64 as *const u16).read_unaligned();
+        // the two pages' host pointers (their entries, R19): one byte in each
+        let b0 = *(p[(a >> 12) as usize] as *const u8).add(0xFFF);
+        let b1 = *(p[((a >> 12) + 1) as usize & 0xFFFFF] as *const u8);
+        return b0 as u16 | (b1 as u16) << 8;
     }
     fault(ctx, "read16", a);
     0
@@ -742,7 +753,13 @@ unsafe extern "C" fn host_read16(ctx: *mut Context, a: u32) -> u16 {
 unsafe extern "C" fn host_read32(ctx: *mut Context, a: u32) -> u32 {
     let p = &process().read_pages;
     if a & 0xFFF > 0xFFC && p[(a >> 12) as usize] != 0 && p[((a >> 12) + 1) as usize & 0xFFFFF] != 0 {
-        return (a as u64 as *const u32).read_unaligned();
+        let mut v = 0u32;
+        for (i, b) in v.to_le_bytes().iter_mut().enumerate() {
+            let pg = ((a >> 12) + (a & 0xFFF) as u32 + i as u32) >> 12;
+            let off = (a + i as u32) & 0xFFF;
+            *b = *(p[pg as usize & 0xFFFFF] as *const u8).add(off as usize);
+        }
+        return v;
     }
     fault(ctx, "read32", a);
     0
@@ -753,14 +770,21 @@ unsafe extern "C" fn host_write8(ctx: *mut Context, a: u32, _v: u8) {
 unsafe extern "C" fn host_write16(ctx: *mut Context, a: u32, v: u16) {
     let p = &process().write_pages;
     if a & 0xFFF == 0xFFF && p[(a >> 12) as usize] != 0 && p[((a >> 12) + 1) as usize & 0xFFFFF] != 0 {
-        return (a as u64 as *mut u16).write_unaligned(v);
+        *(p[(a >> 12) as usize] as *mut u8).add(0xFFF) = v as u8;
+        *(p[((a >> 12) + 1) as usize & 0xFFFFF] as *mut u8) = (v >> 8) as u8;
+        return;
     }
     fault(ctx, "write16", a);
 }
 unsafe extern "C" fn host_write32(ctx: *mut Context, a: u32, v: u32) {
     let p = &process().write_pages;
     if a & 0xFFF > 0xFFC && p[(a >> 12) as usize] != 0 && p[((a >> 12) + 1) as usize & 0xFFFFF] != 0 {
-        return (a as u64 as *mut u32).write_unaligned(v);
+        for (i, b) in v.to_le_bytes().into_iter().enumerate() {
+            let pg = ((a >> 12) + (a & 0xFFF) as u32 + i as u32) >> 12;
+            let off = (a + i as u32) & 0xFFF;
+            *(p[pg as usize & 0xFFFFF] as *mut u8).add(off as usize) = b;
+        }
+        return;
     }
     fault(ctx, "write32", a);
 }
@@ -816,7 +840,7 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
         0x26 if before[0] & 0x8000_0000 == 0 => {
             // Break: the SDK's abort (the result it passes, when it gave a buffer)
             let res = if before[1] != 0 && before[2] >= 4 && crate::mem::readable(before[1] as u64, 4) {
-                (before[1] as u64 as *const u32).read_unaligned()
+                (super::host_of(before[1] as u64) as *const u32).read_unaligned()
             } else {
                 0
             };
@@ -827,12 +851,14 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
         _ => {}
     }
     let cpu = t.cpu;
-    let tls = t.s.ctx.tls;
+    // the TLS for the 64-bit handlers (the IPC layer reads the command buffer through it): its host address where
+    // the map is backed (docs/43 R19); the context's own TLS stays the guest value (TPIDRURO)
+    let tls = super::host_of(t.s.ctx.tls as u64);
     let row = super::svc::dispatch(number, &mut t.s.ctx.r, &mut |x| {
         // SAFETY: this thread's own kernel state, only it uses it
         let c = &mut *cpu;
         c.x[..8].copy_from_slice(x);
-        c.tpidrro = tls as u64;
+        c.tpidrro = tls;
         c.pc = pc as u64;
         crate::svc::nxrt_svc_impl(c, number, pc as u64);
         x.copy_from_slice(&c.x[..8]);
@@ -849,9 +875,9 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
             t.handle, r[0], r[1], r[2], r[3]
         ));
     } else {
-        let s = std::slice::from_raw_parts(before[0] as u64 as *const u8, before[1].min(4096) as usize);
+        let s = std::slice::from_raw_parts(super::host_of(before[0] as u64) as *const u8, before[1].min(4096) as usize);
         note(&format!("[t{:x}] svc 0x27 OutputDebugString: {}", t.handle, String::from_utf8_lossy(s).trim_end()));
-    }
+    };
 }
 
 #[cfg(test)]
@@ -868,5 +894,20 @@ mod tests {
         assert_eq!(r[0x1FF], 0, "below the code region");
         assert_eq!(w[0x200], 0, "read-only");
         assert_eq!(w[0x202], 0x20_2000);
+    }
+
+    /// A backed map (macOS, docs/43 R19): every entry is the page's byte in the backing window, `guest + BACKING`.
+    #[test]
+    fn page_tables_translate_over_the_backing() {
+        use std::sync::atomic::Ordering;
+        let saved = super::super::BACKING.load(Ordering::Relaxed);
+        super::super::BACKING.store(0x4000_0000_0000, Ordering::Relaxed);
+        let (r, w) = page_tables(&[(0x20_0000, 0x3000)], &[(0x20_2000, 0x1000)]);
+        super::super::BACKING.store(saved, Ordering::Relaxed);
+        assert_eq!(r[0x200], 0x4000_0000_0000 + 0x20_0000);
+        assert_eq!(r[0x202], 0x4000_0000_0000 + 0x20_2000);
+        assert_eq!(r[0x203], 0);
+        assert_eq!(w[0x200], 0, "read-only");
+        assert_eq!(w[0x202], 0x4000_0000_0000 + 0x20_2000);
     }
 }

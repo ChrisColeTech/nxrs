@@ -294,7 +294,11 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
         0x06 => {
             let info = m.query(cpu.x[2]);
             if cpu.x[0] != 0 {
-                core::ptr::write_unaligned(cpu.x[0] as *mut nxrt::mem::MemoryInfo, info);
+                // the guest's buffer: its host address where the map is backed (docs/43 R19)
+                core::ptr::write_unaligned(
+                    nxrt::a32::host_of(cpu.x[0]) as *mut nxrt::mem::MemoryInfo,
+                    info,
+                );
             }
             cpu.x[0] = 0;
             cpu.x[1] = 0;
@@ -463,7 +467,10 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
         0x27 => {
             // OutputDebugString(x0 string, x1 size): the guest's output, to stdout
             use std::io::Write;
-            let s = core::slice::from_raw_parts(cpu.x[0] as *const u8, cpu.x[1] as usize);
+            let s = core::slice::from_raw_parts(
+                nxrt::a32::host_of(cpu.x[0]) as *const u8,
+                cpu.x[1] as usize,
+            );
             let mut o = std::io::stdout().lock();
             let _ = o.write_all(s);
             let _ = o.flush();

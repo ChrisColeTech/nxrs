@@ -119,7 +119,10 @@ unsafe fn guard_snapshot(k: Guarded, obj: u32, name: &str) {
     if name.ends_with("Finalize") {
         m.remove(&obj);
     } else {
-        m.insert(obj, core::slice::from_raw_parts(obj as u64 as *const u8, k.size).to_vec());
+        m.insert(
+            obj,
+            core::slice::from_raw_parts(nxrt::a32::host_of(obj as u64) as *const u8, k.size).to_vec(),
+        );
     }
 }
 
@@ -129,7 +132,7 @@ unsafe fn guard_check(k: Guarded, obj: u32, name: &str, lr: u32) {
     }
     let g = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(before) = g.as_ref().and_then(|m| m.get(&obj)) else { return };
-    let now = core::slice::from_raw_parts(obj as u64 as *const u8, k.size);
+    let now = core::slice::from_raw_parts(nxrt::a32::host_of(obj as u64) as *const u8, k.size);
     let mut i = 0;
     while i < k.size {
         if before[i] == now[i] {

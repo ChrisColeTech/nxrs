@@ -247,12 +247,13 @@ impl Arg32 for i64 {
 }
 impl<T> Arg32 for *const T {
     unsafe fn take32(a: &mut Args32) -> Self {
-        a.word() as usize as *const T
+        // a guest pointer: its host address where the 32-bit map is backed (docs/43 R19)
+        nxrt::a32::host_of(a.word() as u64) as usize as *const T
     }
 }
 impl<T> Arg32 for *mut T {
     unsafe fn take32(a: &mut Args32) -> Self {
-        a.word() as usize as *mut T
+        nxrt::a32::host_of(a.word() as u64) as usize as *mut T
     }
 }
 impl Arg32 for f32 {

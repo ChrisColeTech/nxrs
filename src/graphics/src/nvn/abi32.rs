@@ -15,13 +15,17 @@
 use super::entry::{Args32, Entry32};
 use super::types::*;
 
-/// A guest array of `n` 4-byte pointers as host pointers (null array: none).
+/// A guest array of `n` 4-byte pointers as host pointers (null array: none). Each element is a guest pointer: its
+/// host address where the map is backed (docs/43 R19).
 unsafe fn widen<T>(p: u32, n: usize) -> Vec<*const T> {
     if p == 0 {
         return vec![];
     }
     (0..n)
-        .map(|i| ((p as u64 + 4 * i as u64) as *const u32).read_unaligned() as usize as *const T)
+        .map(|i| {
+            nxrt::a32::host_of(((p as u64 + 4 * i as u64) as *const u32).read_unaligned() as u64)
+                as usize as *const T
+        })
         .collect()
 }
 
@@ -66,30 +70,35 @@ macro_rules! entries32 {
 entries32! {
     fn nvnCommandBufferSetMemoryCallback(r, v, a) {
         let (c, f) = (a.word(), a.word());
-        super::cmd::nvnCommandBufferSetMemoryCallback(c as usize as _, f as u64);
+        // the command buffer is guest memory (its host address, docs/43 R19); the callback stays the guest's own
+        // code address (the engine reaches it through the guest)
+        super::cmd::nvnCommandBufferSetMemoryCallback(nxrt::a32::host_of(c as u64) as usize as _, f as u64);
     }
     fn nvnCommandBufferSetMemoryCallbackData(r, v, a) {
         let (c, d) = (a.word(), a.word());
-        super::cmd::nvnCommandBufferSetMemoryCallbackData(c as usize as _, d as u64);
+        super::cmd::nvnCommandBufferSetMemoryCallbackData(nxrt::a32::host_of(c as u64) as usize as _, nxrt::a32::host_of(d as u64));
     }
     fn nvnDeviceInstallDebugCallback(r, v, a) {
         let (d, cb, data, enable) = (a.word(), a.word(), a.word(), a.word());
-        super::device::nvnDeviceInstallDebugCallback(d as usize as _, cb as u64, data as u64, enable);
+        super::device::nvnDeviceInstallDebugCallback(nxrt::a32::host_of(d as u64) as usize as _, cb as u64, nxrt::a32::host_of(data as u64), enable);
     }
     fn nvnDeviceWalkDebugDatabase(r, v, a) {
         let (d, kind, cb, data) = (a.word(), a.word(), a.word(), a.word());
-        super::query::nvnDeviceWalkDebugDatabase(d as usize as _, kind as i32, cb as u64, data as u64);
+        super::query::nvnDeviceWalkDebugDatabase(nxrt::a32::host_of(d as u64) as usize as _, kind as i32, cb as u64, nxrt::a32::host_of(data as u64));
     }
     fn nvnWindowBuilderSetNativeWindow(r, v, a) {
         let (b, w) = (a.word(), a.word());
-        super::window::nvnWindowBuilderSetNativeWindow(b as usize as _, w as u64);
+        // the builder is guest memory (its host address, docs/43 R19). The native window is the front end's: the
+        // os layer hands it over as an hle32 token when it does not fit 32 bits, so this entry's untangling joins
+        // the window path's bring-up (the value reaches here only once a game opens its window).
+        super::window::nvnWindowBuilderSetNativeWindow(nxrt::a32::host_of(b as u64) as usize as _, w as u64);
     }
     fn nvnCommandBufferSetRenderTargets(r, v, a) {
         let (c, n, ct, cv, dt, dv) = (a.word(), a.word() as i32, a.word(), a.word(), a.word(), a.word());
         let k = n.clamp(0, 8) as usize;
         let (t, tv) = (widen::<NVNtexture>(ct, k), widen::<NVNtextureView>(cv, k));
         super::cmd::nvnCommandBufferSetRenderTargets(
-            c as usize as _,
+            nxrt::a32::host_of(c as u64) as usize as _,
             n,
             at(&t, ct),
             at(&tv, cv),
@@ -100,38 +109,41 @@ entries32! {
     fn nvnWindowBuilderSetTextures(r, v, a) {
         let (b, n, t) = (a.word(), a.word() as i32, a.word());
         let w = widen::<NVNtexture>(t, n.clamp(0, 4) as usize);
-        super::window::nvnWindowBuilderSetTextures(b as usize as _, n, at(&w, t) as *const *mut NVNtexture);
+        super::window::nvnWindowBuilderSetTextures(nxrt::a32::host_of(b as u64) as usize as _, n, at(&w, t) as *const *mut NVNtexture);
     }
     fn nvnProgramSetShaders(r, v, a) {
         let (p, n, sd) = (a.word(), a.word() as i32, a.word());
         let d = if sd == 0 { vec![] } else { shader_data(sd, n.clamp(0, 6) as usize) };
         let ptr = if sd == 0 { core::ptr::null() } else { d.as_ptr() };
-        (*r)[0] = super::prog::nvnProgramSetShaders(p as usize as _, n, ptr) as u32;
+        (*r)[0] = super::prog::nvnProgramSetShaders(nxrt::a32::host_of(p as u64) as usize as _, n, ptr) as u32;
     }
     fn nvnProgramSetSubroutineLinkage(r, v, a) {
         let (p, n, maps) = (a.word(), a.word() as i32, a.word());
         let m: Vec<u64> = widen::<u8>(maps, n.clamp(0, 64) as usize).iter().map(|&q| q as u64).collect();
         let ptr = if maps == 0 { core::ptr::null() } else { m.as_ptr() };
-        (*r)[0] = super::prog2::nvnProgramSetSubroutineLinkage(p as usize as _, n, ptr) as u32;
+        (*r)[0] = super::prog2::nvnProgramSetSubroutineLinkage(nxrt::a32::host_of(p as u64) as usize as _, n, ptr) as u32;
     }
     fn nvnMemoryPoolMapVirtual(r, v, a) {
         let (p, n, rq) = (a.word(), a.word() as i32, a.word());
         let k = if rq == 0 { 0 } else { n.max(0) as usize };
         let mut reqs: Vec<super::vpool::MapReq> = (0..k)
-            .map(|i| ((rq as u64 + 0x28 * i as u64) as *const super::vpool::MapReq).read_unaligned())
+            .map(|i| {
+                ((nxrt::a32::host_of(rq as u64) + 0x28 * i as u64) as *const super::vpool::MapReq)
+                    .read_unaligned()
+            })
             .collect();
         for q in &mut reqs {
             q.phys = (q.phys as u64 as u32) as usize as _;
         }
         let ptr = if rq == 0 { core::ptr::null() } else { reqs.as_ptr() as *const u8 };
-        (*r)[0] = super::pool::nvnMemoryPoolMapVirtual(p as usize as _, n, ptr) as u32;
+        (*r)[0] = super::pool::nvnMemoryPoolMapVirtual(nxrt::a32::host_of(p as u64) as usize as _, n, ptr) as u32;
     }
     fn nvnVertexAttribStateGetFormat(r, v, a) {
         let (s, f, off) = (a.word(), a.word(), a.word());
         let mut wide = 0isize;
-        super::state::nvnVertexAttribStateGetFormat(s as usize as _, f as usize as _, &mut wide);
+        super::state::nvnVertexAttribStateGetFormat(nxrt::a32::host_of(s as u64) as usize as _, nxrt::a32::host_of(f as u64) as usize as _, &mut wide);
         if off != 0 {
-            (off as u64 as *mut i32).write_unaligned(wide as i32);
+            (nxrt::a32::host_of(off as u64) as *mut i32).write_unaligned(wide as i32);
         }
     }
 }

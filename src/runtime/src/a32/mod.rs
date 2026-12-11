@@ -1,8 +1,11 @@
 //! The 32-bit (AArch32) Switch host (A32-W5, AARCH32-PLAN §W5-W6): translator3ds' Switch32 C (recomp.h + switch32.h)
-//! run inside nxrt. Guest addresses are host addresses in the low 4 GiB (`layout::a32`, `Space::a32`); each module's
-//! code is a library looked up by address (`code`); every guest thread is a runtime kernel thread whose entry the
-//! A32 run loop runs (`run`, through `kernel::set_guest_runner`); SVCs go through the 32-bit register maps (`svc`) to
-//! the 64-bit handlers. Modules are loaded and relocated here with W1's Elf32 reader.
+//! run inside nxrt. The guest map is the fixed 32-bit layout (`layout::a32`): reserved at the guest addresses where
+//! the host can (Windows, Linux — identity, AARCH32-PLAN §3), backed by an ordinary host window elsewhere (macOS:
+//! `BACKING`, a guest address is `guest + BACKING`, docs/43 R19 — nxnative's aarch32 convention), so the page tables
+//! translate and every host boundary names a guest address deliberately (`host_of`). Each module's code is a library
+//! looked up by address (`code`); every guest thread is a runtime kernel thread whose entry the A32 run loop runs
+//! (`run`, through `kernel::set_guest_runner`); SVCs go through the 32-bit register maps (`svc`) to the 64-bit
+//! handlers. Modules are loaded and relocated here with W1's Elf32 reader.
 
 pub mod abi;
 pub mod code;
@@ -20,10 +23,61 @@ use std::collections::HashMap;
 
 pub use layout::a32 as regions;
 
+/// The backing of the 32-bit guest map where the host cannot reserve it at the guest addresses: macOS cannot map
+/// anything fixed below 4 GiB (docs/43 R15), so `space()` reserves one host window of the whole 32-bit space and a
+/// guest address maps to `guest + BACKING` (docs/43 R19, nxnative's aarch32 convention: "a fixed 32-bit guest
+/// layout backed by ordinary host mappings. Every host boundary must translate a guest address deliberately",
+/// `aarch32-plan.md`). The generated code needs nothing: its loads and stores already go through its page tables,
+/// and the tables' entries carry the offset (`run::page_tables`). 0 keeps the identity map — Windows and Linux
+/// reserve the low 4 GiB at the guest addresses (AARCH32-PLAN §3), and the runtime's 64-bit lanes' guest addresses
+/// are host addresses everywhere.
+pub static BACKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The host address of `a`: a 32-bit guest address is its byte in the backing window; anything else is host memory
+/// already (the 64-bit lanes' guest addresses are host addresses).
+pub fn host_of(a: u64) -> u64 {
+    let off = BACKING.load(std::sync::atomic::Ordering::Relaxed);
+    if off != 0 && a < 1 << 32 {
+        a + off
+    } else {
+        a
+    }
+}
+
+/// The 32-bit guest address of a host address inside the backing window; anything else comes back unchanged.
+pub fn guest_of(a: u64) -> u64 {
+    let off = BACKING.load(std::sync::atomic::Ordering::Relaxed);
+    if off != 0 && (off..off + (1 << 32)).contains(&a) {
+        a - off
+    } else {
+        a
+    }
+}
+
+/// The backing offset, when the 32-bit space is backed (macOS). Host code that turns a guest pointer into a host
+/// pointer for its own reads (`os::guest`, the graphics layer's guest bytes, the NVN record layer) goes through
+/// `host_of`.
+pub fn offset() -> Option<u64> {
+    let off = BACKING.load(std::sync::atomic::Ordering::Relaxed);
+    (off != 0).then_some(off)
+}
+
 /// The a32 regions as the runtime's space (`Space::a32`).
 pub fn space() -> Result<Space, String> {
     use regions::*;
     let r = |a: u64, b: u64| Range { base: a, size: b - a };
+    // macOS cannot reserve the regions at the guest addresses (R15: every fixed mapping below 4 GiB refuses), so
+    // one host window backs the whole 32-bit space and the platform layer's calls (`mem::reserve/commit/...`)
+    // translate to it while BACKING is set. `Space::a32`'s reserves become no-ops over the window: it is already
+    // reserved, its pages commit inside it.
+    #[cfg(target_os = "macos")]
+    {
+        let off = crate::mem::reserve_anywhere(regions::SPACE_END, false).ok_or(
+            "memory: no host window free for the 32-bit space's backing (4 GiB)",
+        )?;
+        BACKING.store(off, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[a32] the guest map is backed at {off:#x} (a 32-bit guest address is guest + {off:#x}); the low 4 GiB is not reservable on macOS (docs/43 R15/R19)");
+    }
     Space::a32(
         r(CODE_BASE, CODE_END),
         r(STACK_BASE, STACK_END),
@@ -147,8 +201,9 @@ pub fn load_with(
         relocations += dynamic.rels.len();
         let size = image.bytes.len() as u64;
         space.map_module(base as u64, size)?;
-        // SAFETY: the committed module window at base, size bytes, nothing runs there yet.
-        unsafe { core::ptr::copy_nonoverlapping(image.bytes.as_ptr(), base as u64 as *mut u8, image.bytes.len()) };
+        // SAFETY: the committed module window at base, size bytes (in the backing where the map is backed),
+        // nothing runs there yet.
+        unsafe { core::ptr::copy_nonoverlapping(image.bytes.as_ptr(), host_of(base as u64) as *mut u8, image.bytes.len()) };
         let b = base as u64;
         let page = |v: u64| crate::mem::align_up(v, crate::mem::PAGE);
         let ro_end = page(image.rodata.0 + image.rodata.1);
@@ -167,8 +222,9 @@ pub fn load_with(
 pub fn load_raw(space: &Space, name: &str, base: u32, bytes: &[u8]) -> Result<Module32, String> {
     let size = crate::mem::align_up(bytes.len() as u64, crate::mem::PAGE);
     space.map_module(base as u64, size)?;
-    // SAFETY: the committed module window at base, size bytes, nothing runs there yet.
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base as u64 as *mut u8, bytes.len()) };
+    // SAFETY: the committed module window at base, size bytes (in the backing where the map is backed), nothing
+    // runs there yet.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), host_of(base as u64) as *mut u8, bytes.len()) };
     space.protect_segment(base as u64, size, ST_CODEDATA, PERM_RW)?;
     let mut image_bytes = bytes.to_vec();
     image_bytes.resize(size as usize, 0);

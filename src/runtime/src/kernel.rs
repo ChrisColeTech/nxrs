@@ -1137,9 +1137,11 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             c.x[1] = t.map_or(0, |i| g.threads[i].as_ref().unwrap().id);
         }
         0x1A => {
-            // ArbitrateLock(w0 owner handle, x1 address, w2 this thread's tag)
+            // ArbitrateLock(w0 owner handle, x1 address, w2 this thread's tag). The address is a guest pointer:
+            // in the backed 32-bit map it is turned into its host address once here, so the derefs and the waiters'
+            // keys stay consistent (docs/43 R19).
             let i = cur(imm);
-            let (addr, tag) = (c.x[1], c.x[2] as u32);
+            let (addr, tag) = (crate::a32::host_of(c.x[1]), c.x[2] as u32);
             let mut g = lock(&k.g);
             let mut r = R_OK;
             let mut v = ld32(addr);
@@ -1173,9 +1175,15 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
         }
         0x1C => {
             // WaitProcessWideKeyAtomic(x0 lock address, x1 condition key, w2 tag, x3 timeout). The key is set
-            // before the lock is released: a signaller that reads key 0 in user mode skips svc 0x1D.
+            // before the lock is released: a signaller that reads key 0 in user mode skips svc 0x1D. Both are guest
+            // pointers: the host addresses once here (docs/43 R19), the lock word's bytes the same the guest touches.
             let i = cur(imm);
-            let (addr, key, tag, ns) = (c.x[0], c.x[1], c.x[2] as u32, c.x[3] as i64);
+            let (addr, key, tag, ns) = (
+                crate::a32::host_of(c.x[0]),
+                crate::a32::host_of(c.x[1]),
+                c.x[2] as u32,
+                c.x[3] as i64,
+            );
             let mut g = lock(&k.g);
             st32(key, 1);
             {
@@ -1192,8 +1200,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             c.x[0] = r;
         }
         0x1D => {
-            // SignalProcessWideKey(x0 key, w1 count; <= 0: all). Each woken waiter retakes its lock.
-            let (key, cnt) = (c.x[0], c.x[1] as i32);
+            // SignalProcessWideKey(x0 key, w1 count; <= 0: all). Each woken waiter retakes its lock. The key is a
+            // guest pointer: its host address once here, the same the waiters recorded (docs/43 R19).
+            let (key, cnt) = (crate::a32::host_of(c.x[0]), c.x[1] as i32);
             let mut g = lock(&k.g);
             let mut n = 0;
             while cnt <= 0 || n < cnt {
@@ -1223,7 +1232,8 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             // WaitForAddress(x0 address, w1 type, x2 value, x3 timeout): 0 wait if less than, 1 decrement if less
             // than then wait, 2 wait if equal, 3 wait if the 64-bit value is equal
             let i = cur(imm);
-            let (addr, ty, val, ns) = (c.x[0], c.x[1] as u32, c.x[2] as i32, c.x[3] as i64);
+            // x0 is a guest pointer: its host address once here (docs/43 R19)
+            let (addr, ty, val, ns) = (crate::a32::host_of(c.x[0]), c.x[1] as u32, c.x[2] as i32, c.x[3] as i64);
             let mut g = lock(&k.g);
             let mut v = ld32(addr);
             let mut ok = match ty {
@@ -1257,8 +1267,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
         }
         0x35 => {
             // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake; 1 increment if equal and wake; 2 if
-            // equal, modify by the waiter count and wake
-            let (addr, ty, val, cnt) = (c.x[0], c.x[1] as u32, c.x[2] as i32, c.x[3] as i32);
+            // equal, modify by the waiter count and wake. The address is a guest pointer: its host address once
+            // here, the same the waiters recorded (docs/43 R19).
+            let (addr, ty, val, cnt) = (crate::a32::host_of(c.x[0]), c.x[1] as u32, c.x[2] as i32, c.x[3] as i32);
             let mut g = lock(&k.g);
             let nw = g
                 .threads
@@ -1451,9 +1462,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                     b[0x310..0x314].copy_from_slice(&(t.fpcr as u32).to_le_bytes());
                     b[0x314..0x318].copy_from_slice(&(t.fpsr as u32).to_le_bytes());
                     b[0x318..0x320].copy_from_slice(&t.tpidr.to_le_bytes());
-                    // SAFETY: the guest's output buffer
+                    // SAFETY: the guest's output buffer (its host address, docs/43 R19)
                     unsafe {
-                        core::ptr::copy_nonoverlapping(b.as_ptr(), c.x[0] as *mut u8, b.len())
+                        core::ptr::copy_nonoverlapping(b.as_ptr(), crate::a32::host_of(c.x[0]) as *mut u8, b.len())
                     };
                     R_OK
                 }

@@ -21,6 +21,18 @@ use std::sync::Mutex;
 
 pub const PAGE: u64 = 0x1000;
 
+/// The 32-bit guest map's backing offset (`a32::BACKING`, docs/43 R19): macOS cannot reserve the low 4 GiB, so the
+/// A32 space is backed by a host window and a guest address below 4 GiB maps to `a + BACKING` while it is set. The
+/// runtime's own 64-bit lanes' addresses pass through.
+fn backed(a: u64) -> u64 {
+    let off = crate::a32::BACKING.load(Ordering::Relaxed);
+    if off != 0 && a < 1 << 32 {
+        a + off
+    } else {
+        a
+    }
+}
+
 // ---------------------------------------------------------------- Mach FFI
 
 #[allow(non_camel_case_types)]
@@ -228,6 +240,12 @@ fn track(addr: u64, n: u64) {
 
 /// Reserves [addr, addr+n) exactly there (no access). Fails when the range is occupied.
 pub fn reserve(addr: u64, n: u64, _watch: bool) -> bool {
+    // The backed 32-bit space is already reserved: its regions' reserves inside `Space::a32` are no-ops over the
+    // backing window (docs/43 R19).
+    let off = crate::a32::BACKING.load(Ordering::Relaxed);
+    if off != 0 && addr < 1 << 32 {
+        return true;
+    }
     let mut at = addr;
     // SAFETY: a fixed mapping of our own; VM_FLAGS_FIXED without OVERWRITE fails on a collision
     let r = unsafe {
@@ -298,6 +316,7 @@ pub fn commit(addr: u64, n: u64) -> bool {
     if n == 0 {
         return true;
     }
+    let addr = backed(addr);
     // SAFETY: inside a reservation of ours; FREE_REUSE undoes the FREE_REUSABLE state, then the protection rises
     unsafe {
         libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSE);
@@ -313,6 +332,7 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     if n == 0 {
         return true;
     }
+    let addr = backed(addr);
     // SAFETY: inside a reservation of ours; FREE_REUSABLE is Darwin's release for anonymous pages
     unsafe {
         libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSABLE);
@@ -329,6 +349,7 @@ pub fn protect(addr: u64, n: u64, prot: u8) -> bool {
     if n == 0 {
         return true;
     }
+    let addr = backed(addr);
     let p = match prot {
         0 => VM_PROT_NONE,
         1 => VM_PROT_READ,
@@ -393,6 +414,7 @@ pub fn read_nofault(addr: u64, out: &mut [u8]) -> bool {
 
 /// Every byte of [addr, addr+n) is mapped and readable.
 pub fn readable(addr: u64, n: u64) -> bool {
+    let addr = backed(addr);
     let end = addr.saturating_add(n.max(1));
     let mut a = addr;
     let mut b = [0u8; 1];

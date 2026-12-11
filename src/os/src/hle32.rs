@@ -432,7 +432,8 @@ pub fn is_member(mangled: &str, qualified: &str) -> bool {
 /// The 8-byte output slots a call has room for (12).
 pub const SLOT_BYTES: u32 = 8 * 12;
 
-/// Guest memory at its own addresses (the a32 space is identity).
+/// Guest memory at its own addresses: through the runtime's helpers, which translate where the 32-bit map is
+/// backed (docs/43 R19).
 pub struct Identity;
 
 impl Guest32 for Identity {
@@ -547,11 +548,12 @@ impl Adapter {
         let mut host_slots = [0u64; SLOT_BYTES as usize / 8];
         let nslots = host_slots.len();
         // the slots below the guest's sp (`host_call` moves the thread's sp below them for the call, so a guest call
-        // the host function makes keeps off them), else on the host
+        // the host function makes keeps off them), else on the host; the slot's guest address is turned into a host
+        // pointer (`nxrt::a32::host_of`, docs/43 R19)
         let area = g.slot_area(sp, SLOT_BYTES);
         let slot = |k: usize, hs: &mut [u64; 12]| -> *mut u64 {
             match area {
-                Some(b) => (b as u64 + 8 * k as u64) as *mut u64,
+                Some(b) => (nxrt::a32::host_of(b as u64) + 8 * k as u64) as *mut u64,
                 None => &mut hs[k] as *mut u64,
             }
         };
