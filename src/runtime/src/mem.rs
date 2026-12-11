@@ -1194,8 +1194,10 @@ impl Space {
             .free_tls
             .pop()
         {
-            // SAFETY: a region this space handed out, committed.
-            unsafe { core::ptr::write_bytes(a as *mut u8, 0, 0x200) };
+            // SAFETY: a region this space handed out, committed. `a` is the guest's address: on the backed 32-bit map
+            // its bytes are in the backing (`a32::host_of`; written raw, the first thread created after another
+            // had exited faulted at the 32-bit address — NSMBU at ~181 s, entering its first course, A32-TARGETS).
+            unsafe { core::ptr::write_bytes(crate::a32::host_of(a) as *mut u8, 0, 0x200) };
             return a;
         }
         self.kernel_alloc(0x200, 0x200)
