@@ -34,10 +34,12 @@ pub use layout::a32 as regions;
 pub static BACKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The host address of `a`: a 32-bit guest address is its byte in the backing window; anything else is host memory
-/// already (the 64-bit lanes' guest addresses are host addresses).
+/// already (the 64-bit lanes' guest addresses are host addresses). The null region (below the code region's base,
+/// never committed) passes through: a near-null guest pointer translated would fault inside the backing instead of
+/// saying what the game actually passed (docs/43 R19).
 pub fn host_of(a: u64) -> u64 {
     let off = BACKING.load(std::sync::atomic::Ordering::Relaxed);
-    if off != 0 && a < 1 << 32 {
+    if off != 0 && (0x20_0000..1 << 32).contains(&a) {
         a + off
     } else {
         a
