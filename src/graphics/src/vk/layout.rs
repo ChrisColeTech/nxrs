@@ -223,11 +223,15 @@ fn over(need: Counts, have: Counts, stage: bool, uab: bool, out: &mut Vec<String
 /// stage sets are counted), or every limit the shared layout breaks. A graphics stage sees five stage sets (every
 /// graphics set names every graphics stage) and the pool set; a pipeline layout holds six stage sets and the pool
 /// set; the fragment stage's colour attachments count as resources. With descriptor buffers no set is
-/// update-after-bind, so everything counts against the plain limits; without them the stage sets count against the
-/// plain limits and all sets together against the update-after-bind ones (the pool set is update-after-bind).
+/// update-after-bind, so everything counts against the plain limits; without them the pool set is update-after-bind and
+/// the stage sets are too where the device has the features (`stage_uab`): a layout that has any update-after-bind set
+/// is held to the update-after-bind limits alone, so a Metal-backed driver's small plain per-stage limits (16 samplers,
+/// 31 buffers) do not apply (docs/43 R16); where the stage sets cannot be update-after-bind they count against the
+/// plain limits and all sets together against the update-after-bind ones.
 pub fn fit(
     l: &Limits,
     descbuf: bool,
+    stage_uab: bool,
     want_tex: u32,
     want_samp: u32,
 ) -> Result<(u32, u32), String> {
@@ -266,6 +270,9 @@ pub fn fit(
     if descbuf {
         over(stage_fixed.add(pool).add(attach), l.stage, true, false, &mut bad);
         over(set_fixed.add(pool), l.set, false, false, &mut bad);
+    } else if stage_uab {
+        over(stage_fixed.add(pool).add(attach), l.stage_uab, true, true, &mut bad);
+        over(set_fixed.add(pool), l.set_uab, false, true, &mut bad);
     } else {
         over(stage_fixed.add(attach), l.stage, true, false, &mut bad);
         over(set_fixed, l.set, false, false, &mut bad);
@@ -426,9 +433,14 @@ impl Layout {
         let (tex_cap, samp_cap) = fit(
             &device_limits(d),
             d.caps.descbuf,
+            d.caps.stage_uab,
             env_u32("NXGFX_TEX_CAP", 262144),
             env_u32("NXGFX_SAMP_CAP", 16384),
         )?;
+        // without descriptor buffers the stage sets are update-after-bind where the device has the features (with
+        // them the layout is held to the update-after-bind limits alone, which MoltenVK's argument-buffer sets fit;
+        // docs/43 R16): their pools then carry VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT (`alloc_set`)
+        let stage_uab = !d.caps.descbuf && d.caps.stage_uab;
         let mut stage_sets = [vk::DescriptorSetLayout::null(); STAGE_SETS as usize];
         for (s, slot) in stage_sets.iter_mut().enumerate() {
             let sf = stage_set_flags(s as u32, d.caps.mesh);
@@ -441,11 +453,19 @@ impl Layout {
                         .stage_flags(sf)
                 })
                 .collect();
-            let flags = vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND; binds.len()];
+            let flag = if stage_uab {
+                vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                    | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+            } else {
+                vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            };
+            let flags = vec![flag; binds.len()];
             let mut bf =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             let lf = if d.caps.descbuf {
                 vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT
+            } else if stage_uab {
+                vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
             } else {
                 vk::DescriptorSetLayoutCreateFlags::empty()
             };
@@ -581,7 +601,8 @@ impl Layout {
             super::shader::loop_cap()
         );
         crate::vklog!(
-            "shared pipeline layout: 6 stage sets of {STAGE_BINDINGS} bindings, pool set of {tex_cap} textures / {samp_cap} samplers{}",
+            "shared pipeline layout: 6 stage sets of {STAGE_BINDINGS} bindings{}, pool set of {tex_cap} textures / {samp_cap} samplers{}",
+            if stage_uab { " update-after-bind" } else { "" },
             if d.caps.descbuf { format!("; descriptor buffers: a stage set {db_stage_size} bytes, the pool set {} KB", db_pool_size >> 10) } else { String::new() }
         );
         Ok(Layout {
@@ -696,8 +717,65 @@ mod tests {
     /// NVIDIA keeps the full pool set with and without descriptor buffers.
     #[test]
     fn nvidia_fits_the_whole_pool_set() {
-        assert_eq!(fit(&nvidia(), true, 262144, 16384), Ok((262144, 16384)));
-        assert_eq!(fit(&nvidia(), false, 262144, 16384), Ok((262144, 16384)));
+        assert_eq!(fit(&nvidia(), true, false, 262144, 16384), Ok((262144, 16384)));
+        assert_eq!(fit(&nvidia(), false, false, 262144, 16384), Ok((262144, 16384)));
+        assert_eq!(fit(&nvidia(), false, true, 262144, 16384), Ok((262144, 16384)));
+    }
+
+    /// MoltenVK 1.4.2 on an M5 (vulkaninfo, this machine): Metal-backed plain limits (16 samplers, 31 buffers, 256
+    /// sampled images, 287 resources), update-after-bind ones of the argument-buffer size instead (500000 samplers,
+    /// 1000000 buffers and resources).
+    fn moltenvk() -> Limits {
+        Limits {
+            stage: Counts {
+                samplers: 16,
+                uniform_buffers: 31,
+                storage_buffers: 31,
+                sampled_images: 256,
+                storage_images: 256,
+                resources: 287,
+            },
+            stage_uab: Counts {
+                samplers: 500_000,
+                uniform_buffers: 1_000_000,
+                storage_buffers: 1_000_000,
+                sampled_images: 1_000_000,
+                storage_images: 1_000_000,
+                resources: 1_000_000,
+            },
+            set: Counts {
+                samplers: 80,
+                uniform_buffers: 155,
+                storage_buffers: 155,
+                sampled_images: 1280,
+                storage_images: 1280,
+                resources: u32::MAX as u64,
+            },
+            set_uab: Counts {
+                samplers: 500_000,
+                ..set_of(1_000_000)
+            },
+            bound_sets: 8,
+            push_size: 128,
+            colour_attachments: 8,
+        }
+    }
+
+    /// Without update-after-bind stage sets the Metal-backed plain limits refuse the layout (the Sonic boot's
+    /// refusal, docs/43 R16: 320 samplers against 16, 160 buffers against 31); with them only the update-after-bind
+    /// limits apply and the layout fits, the pool set sized to what they leave.
+    #[test]
+    fn moltenvk_fits_only_with_update_after_bind_stage_sets() {
+        let e = fit(&moltenvk(), false, false, 262144, 16384).unwrap_err();
+        assert!(e.contains("maxPerStageDescriptorSamplers: needs 320, the device allows 16"), "{e}");
+        assert!(e.contains("maxPerStageDescriptorUniformBuffers: needs 160, the device allows 31"), "{e}");
+        assert!(e.contains("maxPerStageDescriptorStorageBuffers: needs 160, the device allows 31"), "{e}");
+        assert!(e.contains("maxPerStageResources: needs 888, the device allows 287"), "{e}");
+        let (tex, samp) = fit(&moltenvk(), false, true, 262144, 16384).unwrap();
+        assert_eq!(tex, 249_778, "maxPerStageUpdateAfterBindResources binds it: (1M - 888) / 4");
+        assert_eq!(samp, 16384);
+        // an explicit cap below the room stays
+        assert_eq!(fit(&moltenvk(), false, true, 4096, 1024), Ok((4096, 1024)));
     }
 
     /// A tighter set (half NVIDIA's per-stage counts, resources under a million): the pool set is sized down to what
@@ -708,29 +786,31 @@ mod tests {
         let mut l = nvidia();
         l.stage = all(524_288);
         l.stage.resources = 1_000_000;
-        let (tex, samp) = fit(&l, true, 262144, 16384).unwrap();
+        let (tex, samp) = fit(&l, true, false, 262144, 16384).unwrap();
         assert_eq!(tex, (1_000_000 - 880 - 8) / 4, "resources bound it");
         assert_eq!(samp, 16384);
         let need = stage_sets_count(5).add(pool_set_count(tex, samp));
         assert!(need.sampled_images <= 524_288 && need.resources + 8 <= 1_000_000);
         // an explicit NXGFX_TEX_CAP below the room stays
-        assert_eq!(fit(&l, true, 4096, 1024), Ok((4096, 1024)));
+        assert_eq!(fit(&l, true, false, 4096, 1024), Ok((4096, 1024)));
     }
 
     /// A device whose plain limits cannot hold even the stage sets is refused, naming each broken limit.
     #[test]
     fn a_strict_device_is_refused_with_the_limits_named() {
-        let e = fit(&strict(), false, 262144, 16384).unwrap_err();
+        let e = fit(&strict(), false, false, 262144, 16384).unwrap_err();
         assert!(e.contains("maxPerStageDescriptorStorageImages: needs 160, the device allows 16"), "{e}");
         assert!(e.contains("maxPerStageDescriptorSamplers: needs 320"), "{e}");
         assert!(e.contains("maxPerStageResources: needs 888"), "{e}");
         assert!(!e.contains("UpdateAfterBind"), "{e}");
         // with descriptor buffers the pool set counts against the plain limits too
-        let e = fit(&strict(), true, 262144, 16384).unwrap_err();
+        let e = fit(&strict(), true, false, 262144, 16384).unwrap_err();
         assert!(e.contains("maxPerStageDescriptorSampledImages"), "{e}");
         let mut l = nvidia();
         l.bound_sets = 4;
-        assert!(fit(&l, true, 262144, 16384).unwrap_err().contains("maxBoundDescriptorSets: needs 7"));
+        assert!(fit(&l, true, false, 262144, 16384)
+            .unwrap_err()
+            .contains("maxBoundDescriptorSets: needs 7"));
     }
 
     /// Descriptor buffers: two bound at once, the pool set's buffer within the range and address spaces.

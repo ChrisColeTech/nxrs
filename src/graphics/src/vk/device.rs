@@ -96,6 +96,13 @@ pub struct Caps {
     pub bda: bool,
     /// VK_EXT_descriptor_buffer: the replay's descriptor sets are written into buffers (`descbuf`)
     pub descbuf: bool,
+    /// every descriptor type the stage sets hold is update-after-bind (Vulkan 1.2's
+    /// `descriptorBinding*UpdateAfterBind` for uniform buffers, storage buffers, sampled images, storage images and
+    /// both texel buffers; sampled images and storage images are required outright, so this is the other four): such
+    /// sets a Metal-backed driver keeps in Metal argument buffers and holds to its per-stage update-after-bind limits
+    /// (500000 / 1000000, measured MoltenVK 1.4.2) instead of the Metal-backed plain ones (16 samplers, 31 buffers),
+    /// which the 176-binding stage sets never fit (docs/43 R16)
+    pub stage_uab: bool,
     /// VK_EXT_robustness2 robustBufferAccess2 is enabled for this device
     pub robust_buffer_access2: bool,
     /// VK_EXT_robustness2 robustImageAccess2 is enabled for this device
@@ -615,6 +622,10 @@ impl Device {
             xfb: has(ash::ext::transform_feedback::NAME) && f_xfb.transform_feedback != 0,
             push_desc: has(ash::khr::push_descriptor::NAME),
             bda: f12.buffer_device_address != 0,
+            stage_uab: f12.descriptor_binding_uniform_buffer_update_after_bind != 0
+                && f12.descriptor_binding_storage_buffer_update_after_bind != 0
+                && f12.descriptor_binding_uniform_texel_buffer_update_after_bind != 0
+                && f12.descriptor_binding_storage_texel_buffer_update_after_bind != 0,
             descbuf: has(ash::ext::descriptor_buffer::NAME)
                 && f_db.descriptor_buffer != 0
                 && f12.buffer_device_address != 0
@@ -728,6 +739,12 @@ impl Device {
             .descriptor_binding_partially_bound(true)
             .descriptor_binding_sampled_image_update_after_bind(true)
             .descriptor_binding_storage_image_update_after_bind(true)
+            .descriptor_binding_uniform_buffer_update_after_bind(
+                f12.descriptor_binding_uniform_buffer_update_after_bind != 0,
+            )
+            .descriptor_binding_storage_buffer_update_after_bind(
+                f12.descriptor_binding_storage_buffer_update_after_bind != 0,
+            )
             .descriptor_binding_uniform_texel_buffer_update_after_bind(
                 f12.descriptor_binding_uniform_texel_buffer_update_after_bind != 0,
             )

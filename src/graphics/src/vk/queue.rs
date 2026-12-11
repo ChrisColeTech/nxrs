@@ -695,6 +695,14 @@ impl Sub {
                     },
                 ];
                 let ci = vk::DescriptorPoolCreateInfo::default()
+                    // the stage sets are update-after-bind (no descriptor buffers, the device has the features:
+                    // docs/43 R16); a pool holding such sets must be created with the bit, and may hold plain sets
+                    // (upscale, frame generation, FSR) beside them
+                    .flags(if g.d.caps.stage_uab {
+                        vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND
+                    } else {
+                        vk::DescriptorPoolCreateFlags::empty()
+                    })
                     .max_sets(512)
                     .pool_sizes(&sizes);
                 unsafe { g.dev().create_descriptor_pool(&ci, None) }
