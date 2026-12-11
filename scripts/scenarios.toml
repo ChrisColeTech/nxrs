@@ -635,12 +635,14 @@ steps = ["wait 40", "shot boot", "press A ; 8 * 7", "wait 3", "shot character se
 # that. Left alone for ~25 s the title plays its movie (VP9 through movie::Decoder, 1123 packets, ~38 s), returns
 # and plays it again: shots through the first play, one of the title between, one in the second play, then A
 # (leaves the movie), A (the menu) and `sonic`'s own way on: hold_a through the menus, classic_run_jump.
-# The window is the first play of the movie, for the frame rate while it decodes.
+# The window is in program 1's own seconds, as `sonic`'s (each program's metrics start at 0; program 0 ends at
+# ~106 s): Green Hill, after hold_a. The movie plays at ~64-102 s of program 1, which program 0's seconds overlap,
+# so its frame rate is read from program 1's metrics-*.csv (the second one), not from a window.
 [sonic-mac]
 title = "SONIC X SHADOW GENERATIONS"
 about = "Sonic Generations (program 1) with macOS waits: its title's movie left to play, then A and on as sonic"
 seconds = 420
-window = [183, 217]
+window = [226, 270]
 fps = 30
 steps = ["wait 95", "shot title", "press A ; 8", "shot select", "press A ; 60", "shot program 1",
          "wait 22", "shot movie 1", "wait 6", "shot movie 2", "wait 7", "shot movie 3", "wait 7", "shot movie 4",
