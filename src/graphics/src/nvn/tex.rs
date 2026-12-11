@@ -5,8 +5,6 @@ use super::obj::*;
 use super::types::*;
 use crate::tex::layout::{self, TexDesc};
 use crate::vk;
-use std::collections::HashMap;
-use std::sync::Mutex;
 
 unsafe fn tb<'a>(b: *mut NVNtextureBuilder) -> &'a mut tex_builder_t {
     &mut *(b as *mut tex_builder_t)
@@ -27,384 +25,98 @@ unsafe fn csb<'a>(b: *const NVNsamplerBuilder) -> &'a samp_par {
     &(*(b as *const samp_builder_t)).p
 }
 
-// ---- the host's texture state on a 32-bit SDK (docs/43 R19) ----
-// The game's arm32 nn::gfx wrapper writes its own fields over the texture object past the descriptor (the object
-// guard's map: +0x2e..+0x79 of a 0x80 object — the host's layout, swizzle, storage, pool, offset, packaged layout
-// and serial all sit there), so on the backed 32-bit map the host keeps its state here, keyed by the object's
-// address, and the object's bytes stay the game's. The descriptor itself is shared: the game updates its own fields
-// at the same offsets the host's TexDesc uses (the guard's writes land on them), so `d` is read in the object.
+// ---- the texture record on every map (docs/DECISIONS §11 D1, A32-TARGETS) ----
+// The host's `tex_t` lives in the game's `NVNtexture` itself, on the 64-bit lanes and on both 32-bit maps (identity
+// and backed). A 32-bit SDK's `NVNtexture` is 0xC0 bytes and its builder 0x80, and the game treats both as opaque:
+// NSMBU's engine keeps each texture in a holder (`NVNtexture` at holder +0x40, its pool id at +0x100, an owner flag at
+// +0x104, the view at +0x130) and fills the holder by MOVING the texture into it — `f_00B20BBC` and its two siblings
+// zero a 0xC0 temporary on the stack, build a 0x80 builder beside it, `nvnTextureInitialize` the temporary, and
+// `f_00B17844` (`nvnTextureCompare(temp, held)`; when they differ: `nvnTextureFinalize(held)` if it owned one,
+// `nvnTexturePoolRegisterTexture(.., temp)`, then `memcpy(held, temp, 0xC0)`) takes it over; holders are copied the
+// same way (`f_00B176C0`, `f_00B17754`: memcpy, a registration of the copy, and later a Finalize of that copy alone).
+// Every later call (SetRenderTargets, Compare, Finalize) names a copy, never the address Initialize saw. So the
+// record has to be whole in the object's bytes: the serial (the replay's key to the host image), the storage and the
+// layout travel with each copy, and a Finalize through one copy leaves the others' records as they are.
+//
+// The backed map (macOS) kept this state in tables keyed by the object's ADDRESS (docs/43 R19, on guard evidence
+// docs/46 F2 showed was views and pools misread as textures, and stack slots the host itself had re-initialized):
+// the entry stayed with the stack temporary and was replaced by the next texture initialized there, so every moved
+// texture — the main scene's colour and depth targets among them — was "never initialized": 284 draws a frame had
+// no render target and 884 records a frame missed. The tables, their descriptor-match and "game-filled" decodes
+// (the latter read the holder's own header 0x28 bytes before the texture as a texture) are gone.
 
-#[allow(non_camel_case_types)]
-#[derive(Clone, Copy)]
-pub(crate) struct tex32 {
-    pub d: TexDesc,
-    pub l: layout::TexLayout,
-    pub mem: *mut u8,
-    pub pool: *mut pool_t,
-    pub off: i64,
-    pub has_layout: u8,
-    pub layout: [u8; 8],
-    pub bits: u8,
-    pub swz: u16,
-    pub serial: u64,
-}
-// A snapshot of the game's object: its pointers name game memory that outlives the snapshot's uses (as `tex_t`'s).
-unsafe impl Send for tex32 {}
-unsafe impl Sync for tex32 {}
-
-static TEX32: Mutex<Option<HashMap<usize, tex32>>> = Mutex::new(None);
-/// The tag a texture object carries at +0x00 (the serial's low word): the first 4 bytes of the 0x80 object, which the
-/// game's arm32 wrapper never touches (the guard's dumps show +0x00..+0x28 zero on live objects and on the game's
-/// byte copies alike — its own driver fields start at +0x28: pool pointers, dimensions, format, swizzle, and a use
-/// counter at +0x7c). The game copies initialized textures by value (stack copies passed to WriteTexels / Compare —
-/// 20k misses before the tag), and the copy carries the tag, so the host resolves it back to the original's side
-/// entry here.
-static TEX32_TAG: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
-
-const TEX32_TAG_OFF: usize = 0x0;
-
-fn tex32_get(t: *const NVNtexture) -> Option<tex32> {
-    let mut g = TEX32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    g.get_or_insert_with(HashMap::new).get(&(t as usize)).copied()
-}
-
-fn tex32_del(t: *const NVNtexture) -> Option<tex32> {
-    let mut g = TEX32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut tg = TEX32_TAG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let x = g.get_or_insert_with(HashMap::new).remove(&(t as usize));
-    if let Some(x) = x.as_ref() {
-        tg.get_or_insert_with(HashMap::new).remove(&(x.serial as u32));
-    }
-    // the object's tag goes (the object is the game's again)
-    unsafe { ((t as *mut u8).add(TEX32_TAG_OFF) as *mut u32).write_unaligned(0) };
-    x
-}
-
-fn tex32_put(t: *const NVNtexture, x: tex32) {
-    let mut g = TEX32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let old = g.get_or_insert_with(HashMap::new).insert(t as usize, x);
-    let mut tg = TEX32_TAG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let tags = tg.get_or_insert_with(HashMap::new);
-    // a re-Initialize replaces the entry: the old serial's tag goes with it (it named this object; left, it leaked
-    // and resolved a stale copy's tag to the new texture)
-    if let Some(old) = old {
-        if old.serial != x.serial && tags.get(&(old.serial as u32)) == Some(&(t as usize)) {
-            tags.remove(&(old.serial as u32));
-        }
-    }
-    tags.insert(x.serial as u32, t as usize);
-    // the tag goes into the object's free head: the game's byte copies carry it (see TEX32_TAG)
-    unsafe { ((t as *mut u8).add(TEX32_TAG_OFF) as *mut u32).write_unaligned(x.serial as u32) };
-}
-
-fn tex32_by_tag(tag: u32) -> Option<tex32> {
-    let addr = *TEX32_TAG.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).get(&tag)?;
-    let mut g = TEX32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    g.get_or_insert_with(HashMap::new).get(&addr).copied()
-}
-
-/// The builder's non-descriptor state, side-tabled like the texture's (the game's arm32 wrapper scribbles the
-/// builder past the descriptor too); `Initialize` consumes the entry, `SetDefaults` clears it.
-#[allow(non_camel_case_types)]
-#[derive(Clone, Copy, Default)]
-struct txb32 {
-    pool: *mut pool_t,
-    off: i64,
-    has_layout: u8,
-    layout: [u8; 8],
-    pkg_data: *const u8,
-    bits: u8,
-    swz: u16,
-}
-unsafe impl Send for txb32 {}
-unsafe impl Sync for txb32 {}
-
-static TXB32: Mutex<Option<HashMap<usize, txb32>>> = Mutex::new(None);
-
-fn txb32_with(b: *mut NVNtextureBuilder, f: impl FnOnce(&mut txb32)) {
-    let mut g = TXB32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    f(g.get_or_insert_with(HashMap::new).entry(b as usize).or_default());
-}
-
-fn txb32_take(b: *const NVNtextureBuilder) -> txb32 {
-    let mut g = TXB32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    g.get_or_insert_with(HashMap::new).remove(&(b as usize)).unwrap_or_default()
-}
-
-fn txb32_peek(b: *const NVNtextureBuilder) -> txb32 {
-    let mut g = TXB32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    g.get_or_insert_with(HashMap::new).get(&(b as usize)).copied().unwrap_or_default()
-}
-
-/// The host's `tex_t` view of a texture object: the object's own bytes on the 64-bit lanes; on the backed 32-bit map
-/// the side table's (None: the object never saw `Initialize` — a byte copy the game made, with no proc flowing for
-/// it). The record payloads keep this 64-bit shape, built here at snap time.
+/// The host's `tex_t` view of a texture object: the object's own bytes, on every lane. (An `Option` for its callers'
+/// sake: the backed map's side tables could miss; the record in place cannot.)
 pub(crate) fn tex_view(t: *const NVNtexture) -> Option<tex_t> {
-    if !nxrt::a32::backed() {
-        return Some(unsafe { *(t as *const tex_t) });
-    }
-    let x = match tex32_get(t) {
-        Some(x) => x,
-        None => {
-            // A byte copy the game made (a memcpy'd wrapper carries the tag at +0x00 — stale when the original has
-            // since been re-initialized — and a copy-constructed one carries nothing), or an object the game's own
-            // nn::gfx code filled directly (its packaged textures and transient targets skip the proc: the arm32
-            // SDK's game-side code maintains the driver fields itself, the object guard's map). Decode the object:
-            // the descriptor at +0x04 (the shared offsets), the storage's pool at +0x28 and its offset at +0x2c (the
-            // guard's dumps: the virtual pool's pointer 0x8c608048 and offset 0x04b5fa00 seen there).
-            let tag = unsafe { ((t as *const u8).add(TEX32_TAG_OFF) as *const u32).read_unaligned() };
-            tex32_by_tag(tag).or_else(|| tex32_copy(t)).or_else(|| unsafe { tex32_fill(t) })?
-        }
-    };
-    Some(tex32_view_of(x))
-}
-
-/// The `tex_t` a side entry builds (the payload's 64-bit shape).
-fn tex32_view_of(x: tex32) -> tex_t {
-    tex_t {
-        magic: MAGIC_TEX,
-        d: x.d,
-        has_layout: x.has_layout,
-        bits: x.bits,
-        swz: x.swz,
-        l: x.l,
-        mem: x.mem,
-        pool: x.pool,
-        off: x.off,
-        layout: x.layout,
-        serial: x.serial,
-    }
-}
-
-/// The host's view of an object the game filled itself (no `Initialize` flowed): the descriptor from the object's
-/// shared region, the storage from the object's pool pointer (+0x28) and offset (+0x2c). The pool validates by its
-/// magic (the host wrote it at MemoryPoolInitialize); a zero descriptor or a foreign pool refuses.
-unsafe fn tex32_fill(t: *const NVNtexture) -> Option<tex32> {
-    tex32_fill_with(t, |g| nxrt::a32::host_of(g as u64) as *const pool_t)
-}
-
-/// The description a game-filled object's arm32 driver fields carry when the descriptor region is zero (the guard's
-/// dumps — a 1920×1080 render target and 48×48 textures): dimensions as u16s at +0x40, format as a u16 at +0x46, the
-/// target as a u16 at +0x4a (docs/46 F5: the dumps show `01 00 00 02` there — the u16 is 1, T2D; read as a u32 it was
-/// 0x02000001 and reached T2D only through the fallback). The formats validate against the host's own NVN format
-/// table (0x34 = D32_SFLOAT, 0x3f = B10G11R11 — both known). None: no dimensions or format there.
-fn fill32_desc(o: &[u8; 0x80]) -> Option<TexDesc> {
-    let u16_at = |i: usize| u16::from_le_bytes([o[i], o[i + 1]]);
-    let (w, h, fmt) = (u16_at(0x40) as u32, u16_at(0x42) as u32, u16_at(0x46) as i32);
-    if w == 0 || h == 0 || fmt == 0 {
-        return None;
-    }
-    let target = u16_at(0x4A) as i32;
-    Some(TexDesc {
-        target: if (1..=6).contains(&target) { target } else { target::T2D },
-        format: fmt,
-        flags: 0,
-        samples: 0,
-        width: w,
-        height: h,
-        depth: 1,
-        levels: 1,
-        stride: 0,
-        pkg_layout: 0,
-    })
-}
-
-/// The game-filled objects' entries (docs/46 F4), keyed by their storage (the pool's host address, the offset) and
-/// matched on what the object describes (descriptor, storage): one object address — a reused stack slot — that
-/// names another texture gets that texture's entry, and the same texture named again from any address gets its
-/// first serial back. Entries go with their pool (`fill32_forget_pool`, at nvnMemoryPoolFinalize). Before, each
-/// fill was stored by object address and never finalized: a stack copy at a reused address got the stale texture,
-/// and every fill's host image leaked. On the identity map nothing fills, and the table stays empty.
-static FILL32: Mutex<Option<HashMap<(usize, i64), Vec<tex32>>>> = Mutex::new(None);
-
-/// `tex32_fill` with the guest-pool lookup given (the tests' pools are host memory).
-unsafe fn tex32_fill_with(t: *const NVNtexture, pool_of: impl Fn(u32) -> *const pool_t) -> Option<tex32> {
-    let bytes = &*(t as *const [u8; 0x80]);
-    let mut d = (*(t as *const tex_t)).d;
-    if d.width == 0 || d.height == 0 || d.format == 0 {
-        d = fill32_desc(bytes)?;
-    }
-    let pool_guest = u32::from_le_bytes([bytes[0x28], bytes[0x29], bytes[0x2a], bytes[0x2b]]);
-    if pool_guest == 0 {
-        return None;
-    }
-    let pool = pool_of(pool_guest);
-    if (*pool).magic != MAGIC_POOL {
-        static SAID: Mutex<Option<HashMap<usize, ()>>> = Mutex::new(None);
-        let mut s = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if s.get_or_insert_with(HashMap::new).insert(t as usize, ()).is_none() {
-            crate::log::red(&format!(
-                "texture {:#x}: the game-filled object's +0x28 pointer {pool_guest:#x} is no memory pool (magic {:#x}) — skipped",
-                t as usize,
-                (*pool).magic
-            ));
-        }
-        return None;
-    }
-    let off = u32::from_le_bytes([bytes[0x2c], bytes[0x2d], bytes[0x2e], bytes[0x2f]]) as i64;
-    let mem = if (*pool).mem.is_null() { core::ptr::null_mut() } else { (*pool).mem.add(off as usize) };
-    let mut g = FILL32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let at = g.get_or_insert_with(HashMap::new).entry((pool as usize, off)).or_default();
-    if let Some(x) = at.iter().find(|x| x.d == d && x.mem == mem) {
-        return Some(*x);
-    }
-    let l = layout::tex_layout(&d);
-    let x = tex32 { d, l, mem, pool: pool as *mut pool_t, off, has_layout: 0, layout: [0; 8], bits: 0, swz: 0, serial: super::new_serial() };
-    at.push(x);
-    Some(x)
-}
-
-/// nvnMemoryPoolFinalize: the game-filled entries over the pool go, and their host images with them (in queue order,
-/// as a texture's Finalize). Inert when the table holds nothing for the pool (the identity map: always).
-pub(crate) fn fill32_forget_pool(p: *const pool_t) -> usize {
-    let gone: Vec<tex32> = {
-        let mut g = FILL32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(m) = g.as_mut() else { return 0 };
-        let keys: Vec<(usize, i64)> = m.keys().filter(|k| k.0 == p as usize).copied().collect();
-        keys.iter().filter_map(|k| m.remove(k)).flatten().collect()
-    };
-    for x in &gone {
-        vk::image::HOW[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if let Some(g) = vk::Gpu::try_get() {
-            g.tex_release(x.serial);
-        }
-    }
-    gone.len()
+    Some(unsafe { *(t as *const tex_t) })
 }
 
 #[cfg(test)]
-mod fill32_tests {
+mod moved_texture_tests {
     use super::*;
 
-    /// A 0x80 texture object as the game's arm32 code fills it: the descriptor region zero, its pool pointer at
-    /// +0x28, offset +0x2c, dimensions +0x40, format +0x46, target +0x4a.
-    fn object(pool: u32, off: u32, w: u16, h: u16, fmt: u16, target: [u8; 4]) -> [u8; 0x80] {
-        let mut o = [0u8; 0x80];
-        o[0x28..0x2c].copy_from_slice(&pool.to_le_bytes());
-        o[0x2c..0x30].copy_from_slice(&off.to_le_bytes());
-        o[0x40..0x42].copy_from_slice(&w.to_le_bytes());
-        o[0x42..0x44].copy_from_slice(&h.to_le_bytes());
-        o[0x46..0x48].copy_from_slice(&fmt.to_le_bytes());
-        o[0x4a..0x4e].copy_from_slice(&target);
-        o
+    /// A 32-bit SDK's `NVNtexture`: 0xC0 bytes, 8-aligned.
+    type Obj = [u64; 0x18];
+
+    /// The game's way to a texture (NSMBU `f_00B20BBC`): a zeroed temporary, a builder filled through the procs
+    /// with the storage set, `nvnTextureInitialize` on the temporary.
+    unsafe fn init_in(slot: *mut Obj, pool: *mut pool_t, off: isize, w: i32, h: i32) {
+        *slot = [0; 0x18];
+        let mut builder = [0u64; 0x10];
+        let b = builder.as_mut_ptr() as *mut NVNtextureBuilder;
+        nvnTextureBuilderSetDefaults(b);
+        nvnTextureBuilderSetSize2D(b, w, h);
+        nvnTextureBuilderSetFormat(b, 0x25);
+        nvnTextureBuilderSetStorage(b, pool as *mut NVNmemoryPool, off);
+        assert_eq!(nvnTextureInitialize(slot as *mut NVNtexture, b), 1);
     }
 
-    /// docs/46 F5: the dump's bytes `01 00 00 02` at +0x4a are a u16 target 1 (T2D), read as such — a 2D array's
-    /// `04 00 00 02` decodes to 4, which a u32 read (0x02000004, out of range) would have turned into T2D.
+    /// A32-TARGETS: the game initializes each texture in one stack temporary and moves it into its holder with
+    /// memcpy (`f_00B17844`), then initializes the next texture in the same slot. Each holder's copy is the whole
+    /// record of its own texture — serial, descriptor, storage — whatever the slot holds by then, and
+    /// `nvnTextureCompare` tells a new temporary over the same storage from one over another, and from an empty
+    /// holder. (The unit tests run on the identity map, where the record was always in place; on the backed map
+    /// the same calls went to tables keyed by the slot's address until this wave, and the game run is what shows
+    /// that lane.)
     #[test]
-    fn the_target_is_a_u16() {
-        let d = fill32_desc(&object(1, 0, 48, 48, 0x3f, [1, 0, 0, 2])).unwrap();
-        assert_eq!((d.target, d.width, d.height, d.format), (target::T2D, 48, 48, 0x3f));
-        assert_eq!(u32::from_le_bytes([1, 0, 0, 2]), 0x0200_0001, "the u32 read is out of range");
-        let d = fill32_desc(&object(1, 0, 16, 16, 0x25, [4, 0, 0, 2])).unwrap();
-        assert_eq!(d.target, 4, "a 2D array stays a 2D array");
-        assert_eq!(fill32_desc(&object(1, 0, 0, 16, 0x25, [1, 0, 0, 0])), None, "no width: nothing to decode");
-    }
-
-    /// docs/46 F4: one object address (a reused stack slot) filled as texture A, then as texture B, then as A again:
-    /// B gets a serial of its own (not A's stale entry), and A gets its first serial back; the pool's finalize takes
-    /// both entries.
-    #[test]
-    fn a_reused_address_resolves_by_content() {
-        let mut storage = vec![0u8; 0x10000];
-        let pool = Box::new(pool_t { magic: MAGIC_POOL, flags: 0, mem: storage.as_mut_ptr(), size: 0x10000, vp: core::ptr::null_mut(), vmode: 0, serial: 0 });
-        let pp = &*pool as *const pool_t;
-        let pool_of = |g: u32| if g == 0x8c60_8048 { pp } else { core::ptr::null() };
-        // the one object address (8-aligned, as the game's are)
-        let slot: *mut [u64; 0x10] = Box::into_raw(Box::new([0u64; 0x10]));
-        let t = slot as *const NVNtexture;
-        let fill = |o: [u8; 0x80]| unsafe {
-            *(slot as *mut [u8; 0x80]) = o;
-            tex32_fill_with(t, pool_of).unwrap()
-        };
-        let a = fill(object(0x8c60_8048, 0, 64, 32, 0x25, [1, 0, 0, 2]));
-        assert_eq!((a.d.width, a.d.height, a.off), (64, 32, 0));
-        let b = fill(object(0x8c60_8048, 0x1000, 16, 16, 0x25, [1, 0, 0, 2]));
-        assert_eq!((b.d.width, b.d.height, b.off), (16, 16, 0x1000));
-        assert_ne!(b.serial, a.serial, "B is a texture of its own");
-        assert_eq!(b.mem, unsafe { storage.as_mut_ptr().add(0x1000) });
-        let a2 = fill(object(0x8c60_8048, 0, 64, 32, 0x25, [1, 0, 0, 2]));
-        assert_eq!(a2.serial, a.serial, "A again is A's entry");
-        assert_eq!(fill32_forget_pool(pp), 2, "the pool's finalize takes both entries");
-        assert_eq!(fill32_forget_pool(pp), 0);
-        drop(unsafe { Box::from_raw(slot) });
-    }
-
-    /// The TEX32_TAG leak: a re-Initialize (a second `tex32_put` on one object) takes the old serial's tag with the
-    /// old entry; the new serial's tag names the object.
-    #[test]
-    fn a_reinitialize_drops_the_old_tag() {
-        let obj: *mut [u64; 0x10] = Box::into_raw(Box::new([0u64; 0x10]));
-        let t = obj as *const NVNtexture;
-        let entry = |serial| tex32 { d: TexDesc { width: 8, height: 8, format: 0x25, ..Default::default() }, l: Default::default(), mem: core::ptr::null_mut(), pool: core::ptr::null_mut(), off: 0, has_layout: 0, layout: [0; 8], bits: 0, swz: 0, serial };
-        let (s1, s2) = (0xA5A5_0001u64, 0xA5A5_0002u64);
-        tex32_put(t, entry(s1));
-        assert_eq!(tex32_by_tag(s1 as u32).map(|x| x.serial), Some(s1));
-        tex32_put(t, entry(s2));
-        assert!(tex32_by_tag(s1 as u32).is_none(), "the replaced serial's tag is gone");
-        assert_eq!(tex32_by_tag(s2 as u32).map(|x| x.serial), Some(s2));
-        assert_eq!(tex32_del(t).map(|x| x.serial), Some(s2));
-        assert!(tex32_by_tag(s2 as u32).is_none());
-        drop(unsafe { Box::from_raw(obj) });
-    }
-}
-
-/// A byte copy the game made of an initialized texture (its wrapper's copy constructor: member-wise, so the host's
-/// tag in the object's head does not survive — but the descriptor, a member, does). The copy's descriptor names the
-/// original among the side table's entries; ambiguous when the game has several textures with one descriptor (its
-/// transient render targets share them), and the copy then resolves to the earliest still-live entry — wrong storage
-/// for a specific one of them, said once per copy address.
-fn tex32_copy(t: *const NVNtexture) -> Option<tex32> {
-    let d = unsafe { (*(t as *const tex_t)).d };
-    let mut g = TEX32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let g = g.get_or_insert_with(HashMap::new);
-    let mut best: Option<(usize, tex32)> = None;
-    let mut same = 0;
-    for (&addr, x) in g.iter() {
-        if x.d == d {
-            same += 1;
-            if best.map_or(true, |(a, _)| addr < a) {
-                best = Some((addr, *x));
+    fn a_moved_texture_keeps_its_whole_record() {
+        unsafe {
+            let mut storage = vec![0u8; 0x100000];
+            let mut pool = pool_t { magic: MAGIC_POOL, flags: 0, mem: storage.as_mut_ptr(), size: 0x100000, vp: core::ptr::null_mut(), vmode: 0, serial: 0 };
+            let pp = &mut pool as *mut pool_t;
+            let slot: *mut Obj = Box::into_raw(Box::new([0u64; 0x18]));
+            let held: [*mut Obj; 2] = [Box::into_raw(Box::new([0u64; 0x18])), Box::into_raw(Box::new([0u64; 0x18]))];
+            let empty: *mut Obj = Box::into_raw(Box::new([0u64; 0x18]));
+            for (h, (off, w, hgt)) in held.iter().zip([(0isize, 64, 32), (0x40000, 16, 16)]) {
+                init_in(slot, pp, off, w, hgt);
+                core::ptr::copy_nonoverlapping(slot as *const u8, *h as *mut u8, 0xC0); // the move
+            }
+            let rec = |p: *mut Obj| tex_view(p as *const NVNtexture).unwrap();
+            let (a, b) = (rec(held[0]), rec(held[1]));
+            assert_eq!((a.magic, a.d.width, a.d.height, a.off), (MAGIC_TEX, 64, 32, 0));
+            assert_eq!((b.magic, b.d.width, b.d.height, b.off), (MAGIC_TEX, 16, 16, 0x40000));
+            assert_eq!(a.mem, storage.as_mut_ptr(), "the first holder names the first texture's storage");
+            assert_eq!(b.mem, storage.as_mut_ptr().add(0x40000));
+            assert!(a.serial != 0 && b.serial != 0 && a.serial != b.serial, "each has its own host image");
+            assert_eq!(rec(slot).serial, b.serial, "the slot still holds the last texture's bytes");
+            // the per-frame question the game asks before it replaces what a holder has
+            init_in(slot, pp, 0, 64, 32);
+            assert_ne!(rec(slot).serial, a.serial, "a new texture, the same storage");
+            assert_eq!(rec(held[0]).serial, a.serial, "the holder's record is untouched by the slot's reuse");
+            assert_eq!(nvnTextureCompare(slot as *const NVNtexture, held[0] as *const NVNtexture), 1, "unchanged: the game keeps the holder's");
+            assert_eq!(nvnTextureCompare(slot as *const NVNtexture, held[1] as *const NVNtexture), 0);
+            assert_eq!(nvnTextureCompare(slot as *const NVNtexture, empty as *const NVNtexture), 0, "an empty holder equals nothing");
+            for p in held.into_iter().chain([slot, empty]) {
+                drop(Box::from_raw(p));
             }
         }
     }
-    if same > 1 {
-        // (docs/46 F3) every ambiguous match counts (the per-frame line); the text is said three times per copy
-        crate::vk::perf::inc(crate::vk::perf::C::DescAmbiguous);
-        static SAID: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
-        let mut s = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let said = s.get_or_insert_with(HashMap::new);
-        let n = said.entry(t as usize).or_insert(0);
-        *n += 1;
-        if *n <= 3 {
-            crate::log::red(&format!(
-                "texture {:#x} (a byte copy, descriptor-matched): {same} live textures share its descriptor; took the earliest — the upload may land on another one's storage",
-                t as usize
-            ));
-        }
-    }
-    best.map(|(_, x)| x)
 }
 
-/// `tex_view` for a proc that cannot proceed without it: says the miss once per object.
-pub(crate) fn tex_view_or_say(t: *const NVNtexture, what: &str) -> Option<tex_t> {
-    match tex_view(t) {
-        Some(v) => Some(v),
-        None => {
-            // (docs/46 F3) every miss counts (the per-frame line); the text is said once per object
-            crate::vk::perf::inc(match what {
-                "record" => crate::vk::perf::C::RecordMisses,
-                "TextureCompare" => crate::vk::perf::C::CompareMisses,
-                _ => crate::vk::perf::C::ProcMisses,
-            });
-            let tag = unsafe { ((t as *const u8).add(TEX32_TAG_OFF) as *const u32).read_unaligned() };
-            crate::log::red_once(&format!(
-                "{what}: texture {:#x} never initialized on the 32-bit map (a byte copy the game made without a proc flowing; its tag {tag:#010x}) — skipped",
-                t as usize
-            ));
-            None
-        }
-    }
+/// `tex_view` for a proc that cannot proceed without it. The record is in the object, so nothing misses here (the
+/// name is kept for its callers; the backed map's tables, which could miss, are gone — see the note above).
+pub(crate) fn tex_view_or_say(t: *const NVNtexture, _what: &str) -> Option<tex_t> {
+    tex_view(t)
 }
 
 /// (MEM4, nxnative's `tex_bytes_elsewhere`) A texture whose texels live only in its image: block-linear, not a buffer
@@ -454,14 +166,6 @@ fn region_pitch(format: i32, r: &NVNcopyRegion) -> (usize, usize) {
 nvn_fns! {
     // ---------- texture builder ----------
     fn nvnTextureBuilderSetDefaults(b: *mut NVNtextureBuilder) {
-        if nxrt::a32::backed() {
-            let mut g = TXB32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.get_or_insert_with(HashMap::new).remove(&(b as usize));
-            // the descriptor is the shared region: its defaults go in the object, the game's own bytes stay
-            drop(g);
-            tb(b).d = TexDesc { target: target::T2D, levels: 1, ..Default::default() };
-            return;
-        }
         let dev = tb(b).dev;
         core::ptr::write_bytes(b as *mut u8, 0, core::mem::size_of::<tex_builder_t>());
         tb(b).dev = dev;
@@ -483,22 +187,9 @@ nvn_fns! {
     fn nvnTextureBuilderSetSamples(b: *mut NVNtextureBuilder, s: i32) { tb(b).d.samples = s; }
     fn nvnTextureBuilderSetStride(b: *mut NVNtextureBuilder, s: isize) { tb(b).d.stride = s as u32; }
     fn nvnTextureBuilderSetStorage(b: *mut NVNtextureBuilder, p: *mut NVNmemoryPool, off: isize) {
-        if nxrt::a32::backed() {
-            txb32_with(b, |x| { x.pool = p as *mut pool_t; x.off = off as i64; });
-        } else {
-            tb(b).pool = p as *mut pool_t; tb(b).off = off as i64;
-        }
+        tb(b).pool = p as *mut pool_t; tb(b).off = off as i64;
     }
     fn nvnTextureBuilderSetPackagedTextureLayout(b: *mut NVNtextureBuilder, l: *const NVNpackagedTextureLayout) {
-        if nxrt::a32::backed() {
-            let pkg = if l.is_null() { 0 } else { ((*l).layout[0] as i32 | ((((*l).layout[1]) & 0xf) as i32) << 8) + 1 };
-            txb32_with(b, |x| {
-                x.has_layout = (!l.is_null()) as u8;
-                if !l.is_null() { x.layout = (*l).layout; }
-            });
-            tb(b).d.pkg_layout = pkg;
-            return;
-        }
         let o = tb(b);
         o.has_layout = (!l.is_null()) as u8;
         if l.is_null() {
@@ -509,29 +200,17 @@ nvn_fns! {
         }
     }
     fn nvnTextureBuilderSetPackagedTextureData(b: *mut NVNtextureBuilder, data: *const u8) {
-        if nxrt::a32::backed() {
-            txb32_with(b, |x| x.pkg_data = data);
-        } else {
-            tb(b).pkg_data = data;
-        }
+        tb(b).pkg_data = data;
     }
     fn nvnTextureBuilderSetSwizzle(b: *mut NVNtextureBuilder, r: i32, g: i32, bl: i32, a: i32) {
         let swz = (r as u16 & 7) | (g as u16 & 7) << 3 | (bl as u16 & 7) << 6 | (a as u16 & 7) << 9;
-        if nxrt::a32::backed() {
-            txb32_with(b, |x| { x.bits |= 1; x.swz = swz; });
-        } else {
-            let o = tb(b);
-            o.bits |= 1;
-            o.swz = swz;
-        }
+        let o = tb(b);
+        o.bits |= 1;
+        o.swz = swz;
     }
     fn nvnTextureBuilderSetDepthStencilMode(b: *mut NVNtextureBuilder, m: i32) {
-        if nxrt::a32::backed() {
-            txb32_with(b, |x| if m == 1 { x.bits |= 2 } else { x.bits &= !2 });
-        } else {
-            let o = tb(b);
-            if m == 1 { o.bits |= 2 } else { o.bits &= !2 }
-        }
+        let o = tb(b);
+        if m == 1 { o.bits |= 2 } else { o.bits &= !2 }
     }
     fn nvnTextureBuilderGetFlags(b: *const NVNtextureBuilder) -> i32 { ctb(b).d.flags }
     fn nvnTextureBuilderGetTarget(b: *const NVNtextureBuilder) -> i32 { ctb(b).d.target }
@@ -543,15 +222,9 @@ nvn_fns! {
     fn nvnTextureBuilderGetSamples(b: *const NVNtextureBuilder) -> i32 { ctb(b).d.samples }
     fn nvnTextureBuilderGetStride(b: *const NVNtextureBuilder) -> isize { ctb(b).d.stride as isize }
     fn nvnTextureBuilderGetMemoryPool(b: *const NVNtextureBuilder) -> *mut NVNmemoryPool {
-        if nxrt::a32::backed() {
-            return txb32_peek(b).pool as *mut NVNmemoryPool;
-        }
         ctb(b).pool as *mut NVNmemoryPool
     }
     fn nvnTextureBuilderGetMemoryOffset(b: *const NVNtextureBuilder) -> isize {
-        if nxrt::a32::backed() {
-            return txb32_peek(b).off as isize;
-        }
         ctb(b).off as isize
     }
     fn nvnTextureBuilderGetStorageSize(b: *const NVNtextureBuilder) -> usize {
@@ -570,41 +243,6 @@ nvn_fns! {
 
     // ---------- textures ----------
     fn nvnTextureInitialize(t: *mut NVNtexture, b: *const NVNtextureBuilder) -> NVNboolean {
-        if nxrt::a32::backed() {
-            // The object stays the game's: everything the host keeps lives in the side table (the descriptor is read
-            // from the builder's shared region).
-            let d = (*(b as *const tex_builder_t)).d;
-            let x = txb32_take(b);
-            let l = layout::tex_layout(&d);
-            // Initialize on a live texture object without a Finalize (games re-initialize transient render targets
-            // every frame): the old host image goes first.
-            if let Some(old) = tex32_get(t) {
-                if old.serial != 0 {
-                    vk::image::HOW[8].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    vk::Gpu::with(|g| g.tex_release(old.serial));
-                }
-            }
-            vk::image::HOW[6].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let mem = if !x.pool.is_null() && !unsafe { (*x.pool).mem.is_null() } {
-                unsafe { (*x.pool).mem.add(x.off as usize) }
-            } else {
-                core::ptr::null_mut()
-            };
-            // Packaged texture data is copied into the storage at Initialize.
-            if !x.pkg_data.is_null() && !mem.is_null() {
-                unsafe { core::ptr::copy_nonoverlapping(x.pkg_data, mem, l.size as usize) };
-                vk::mem::cpu_flushed(mem as u64, l.size);
-            }
-            tex32_put(
-                t,
-                tex32 { d, l, mem, pool: x.pool, off: x.off, has_layout: x.has_layout, layout: x.layout, bits: x.bits, swz: x.swz, serial: super::new_serial() },
-            );
-            // The descriptor goes into the object's shared region (+0x04..+0x2b, which the game's arm32 wrapper
-            // leaves zero on its own objects): a byte copy the game makes later carries it, and the copy resolves
-            // through `tex32_fill` (its pool pointer and offset at +0x28/+0x2c are the game's own and survive too).
-            *(t as *mut tex_t) = tex_t { d, ..core::mem::zeroed() };
-            return 1;
-        }
         let s = ctb(b);
         let o = t as *mut tex_t;
         // Initialize on a live texture object without a Finalize (games re-initialize transient render targets every
@@ -635,15 +273,6 @@ nvn_fns! {
         1
     }
     fn nvnTextureFinalize(t: *mut NVNtexture) {
-        if nxrt::a32::backed() {
-            if let Some(x) = tex32_del(t) {
-                if x.serial != 0 {
-                    vk::image::HOW[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    vk::Gpu::with(|g| g.tex_release(x.serial));
-                }
-            }
-            return;
-        }
         let o = &mut *(t as *mut tex_t);
         if o.magic == MAGIC_TEX {
             vk::image::HOW[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);

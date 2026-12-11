@@ -7837,6 +7837,12 @@ fn draw_setup_ex(
         super::pipe::store_blend(hash, super::pipe::StaticBlend { atts });
         key.blend = hash;
     }
+    // the static clip-range fallback: without eds3's depth-clip-negative-one-to-one state the device's depth mode is
+    // part of the pipeline (MoltenVK, measured), so it is part of the key
+    key.clip = super::pipe::static_clip(
+        g.d.caps.eds3_clip_neg,
+        crate::nvn::device::DEPTH_ZERO.load(std::sync::atomic::Ordering::Relaxed),
+    );
     let Some(pipe) = super::perf::timed(super::perf::C::PipeLookNs, || g.gfx_pipeline(&key, &mods))
     else {
         super::perf::inc(super::perf::C::DrawsSkipped);

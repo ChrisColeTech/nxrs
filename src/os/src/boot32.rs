@@ -76,6 +76,20 @@ fn spare_name(a: u32) -> String {
         .unwrap_or_else(|| format!("nvn spare slot {a:#x}"))
 }
 
+/// `NXGFX_A32_CALLERS=<prefix>` (a diagnostic): whether a proc's callers are logged — its name starts with the
+/// prefix (`nvnTexture` takes the texture, view, builder and pool procs; a full name takes one proc). An empty
+/// prefix asks for nothing. A32-TARGETS found the game's texture-moving code with it: the call sites of
+/// nvnTextureInitialize, Compare, Finalize and nvnTexturePoolRegisterTexture were four neighbouring functions.
+fn callers_wanted(prefix: Option<&str>, name: &str) -> bool {
+    prefix.is_some_and(|p| !p.is_empty() && name.starts_with(p))
+}
+
+/// Whether this (proc, caller) pair is seen for the first time (`NXGFX_A32_CALLERS`: one line per pair).
+fn callers_first(name: &'static str, lr: u32) -> bool {
+    static SEEN: Mutex<Option<std::collections::HashSet<(&'static str, u32)>>> = Mutex::new(None);
+    SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(Default::default).insert((name, lr))
+}
+
 /// The NVN object guard (`NXGFX_A32_GUARD`, a diagnostic for AARCH32-PLAN §2.6's in-place-offset risk): the host's
 /// NVN objects live in the game's memory; a 32-bit SDK's inlined code may touch them at its own offsets.
 /// - `1` (game writes): after each call on an object (r0) its bytes, as far as the host's layout goes, are kept; at
@@ -454,6 +468,10 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
         } else if let Some(v) = switch.as_deref() {
             crate::log!("[RED] a32: NXGFX_A32_GUARD={v} is not a guard mode (1, hostwrite, all) — the guard stays off");
         }
+        let callers = std::env::var("NXGFX_A32_CALLERS").ok();
+        if let Some(p) = callers.as_deref() {
+            crate::log!("a32: each distinct caller of the NVN procs named {p}* is logged once (NXGFX_A32_CALLERS)");
+        }
         for e in nxgfx::nvn::procs32() {
             let address = take();
             known.insert(e.name, address);
@@ -461,12 +479,22 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
             let kind = mode.and_then(|_| guarded_kind(e.name));
             let (game, host) = mode.map_or((false, false), |m| (m.game, m.host));
             let name = e.name;
+            let traced = callers_wanted(callers.as_deref(), name);
             let call: run::HostCall = Box::new(move |fr: &mut run::Frame32| {
                 // SAFETY: the frame's own thread; the wrapper reads its arguments before any guest call it makes
                 unsafe {
                     let r: *mut [u32; 16] = fr.r();
                     let v: *mut [u32; 64] = fr.vfp();
                     let (obj, lr) = ((*r)[0], (*r)[14]);
+                    if traced && callers_first(name, lr) {
+                        crate::log!(
+                            "a32 callers: {name} from lr {lr:#010x} (r0 {:#010x} r1 {:#010x} r2 {:#010x} r3 {:#010x})",
+                            (*r)[0],
+                            (*r)[1],
+                            (*r)[2],
+                            (*r)[3]
+                        );
+                    }
                     let mut before = None;
                     if let Some(k) = kind {
                         if game {
@@ -674,6 +702,22 @@ pub fn bind_names(files: &[(String, u32, Vec<u8>)], raw_names: &[String], graphi
 #[cfg(test)]
 mod guard_tests {
     use super::*;
+
+    /// `NXGFX_A32_CALLERS`: a proc is traced when its name starts with the prefix; unset or empty traces nothing; a
+    /// (proc, caller) pair is reported once.
+    #[test]
+    fn callers_are_chosen_by_prefix_and_reported_once() {
+        assert!(callers_wanted(Some("nvnTexture"), "nvnTextureInitialize"));
+        assert!(callers_wanted(Some("nvnTexture"), "nvnTexturePoolRegisterTexture"));
+        assert!(callers_wanted(Some("nvnTextureInitialize"), "nvnTextureInitialize"));
+        assert!(!callers_wanted(Some("nvnTextureInitialize"), "nvnTextureFinalize"));
+        assert!(!callers_wanted(Some("nvnTexture"), "nvnBufferInitialize"));
+        assert!(!callers_wanted(Some(""), "nvnTextureInitialize"), "an empty prefix asks for nothing");
+        assert!(!callers_wanted(None, "nvnTextureInitialize"));
+        assert!(callers_first("nvnTestOnlyProc", 0x00b2_0c5c));
+        assert!(!callers_first("nvnTestOnlyProc", 0x00b2_0c5c), "the same pair again says nothing");
+        assert!(callers_first("nvnTestOnlyProc", 0x00b2_0994), "another caller of the same proc is new");
+    }
 
     /// docs/46 F2: a proc's object kind is its family, the longest name first — views and pools are not textures.
     #[test]

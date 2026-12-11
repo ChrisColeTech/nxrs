@@ -66,9 +66,10 @@ pub fn backable(a: u64) -> bool {
     off == 0 || a >= off
 }
 
-/// Whether the 32-bit space is backed (macOS): the guest's objects live in memory the game's own arm32 SDK code
-/// scribbles at its offsets, so the host keeps its per-object state in side tables instead of the objects (docs/43
-/// R19, the texture record).
+/// Whether the 32-bit space is backed (macOS): guest addresses are not host addresses, and a host boundary
+/// translates (`host_of`). The NVN buffer record still keeps its state in a table on this map (`pool::buf_view`,
+/// docs/43 R19); the texture record does not any more (A32-TARGETS: it is in the object on every map, docs/DECISIONS
+/// §11 D1 and D2).
 pub fn backed() -> bool {
     BACKING.load(std::sync::atomic::Ordering::Relaxed) != 0
 }

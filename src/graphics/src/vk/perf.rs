@@ -103,13 +103,15 @@ pub enum C {
     PresentsLean,
     /// (docs/46 F3) draws with no render target bound (every one, not only the first said)
     NoTargetDraws,
-    /// (docs/46 F3, the 32-bit lane) texture objects the replay's record could not resolve
+    /// (docs/46 F3, the 32-bit lane) texture objects the replay's record could not resolve (0 since A32-TARGETS: the
+    /// texture record is in the object, nothing to miss)
     RecordMisses,
-    /// TextureCompare calls on an object that does not resolve
+    /// TextureCompare calls on an object that does not resolve (0 since A32-TARGETS, as the record's)
     CompareMisses,
-    /// other texture / buffer procs on an object that does not resolve
+    /// buffer procs on an object that does not resolve (the backed map's buffer table, `pool::buf_view`)
     ProcMisses,
-    /// byte copies resolved by a descriptor several live textures share (`tex32_copy`, "took the earliest")
+    /// byte copies resolved by a descriptor several live textures share (the backed map's texture tables, removed by
+    /// A32-TARGETS: the texture record is in the object on every map, and this stays 0)
     DescAmbiguous,
     N,
 }
