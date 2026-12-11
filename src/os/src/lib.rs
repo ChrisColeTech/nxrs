@@ -31,6 +31,7 @@ pub mod mods;
 pub mod nvn;
 pub mod options;
 pub mod profile;
+pub mod savehome;
 pub mod sched;
 pub mod services;
 pub mod svc;

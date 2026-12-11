@@ -228,9 +228,8 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
             .collect::<Vec<_>>(),
     )?;
 
-    let save = std::env::var("NXOS_SAVE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| data.join("save"));
+    // NXOS_SAVE, else <data>/save; on macOS the per-user save folder, a save inside the build moved there (savehome)
+    let save = crate::savehome::resolve(data);
     let mods_info = files
         .iter()
         .map(|(name, base, size, raw)| {

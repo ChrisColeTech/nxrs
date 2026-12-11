@@ -26,6 +26,8 @@
 
 mod card3ds;
 mod cardnx;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod carry;
 mod cc;
 mod cheats;
 mod fpsfind;
