@@ -889,20 +889,26 @@ pub fn present_rgba(w: u32, h: u32, rgba: &[u8]) -> u64 {
                 let image =
                     unsafe { g.dev().create_image(&info, None) }.map_err(|e| e.to_string())?;
                 let req = unsafe { g.dev().get_image_memory_requirements(image) };
-                let a = g
-                    .alloc
-                    .lock()
-                    .unwrap()
-                    .allocate(&AllocationCreateDesc {
-                        name: "cpu picture",
-                        requirements: req,
-                        location: gpu_allocator::MemoryLocation::GpuOnly,
-                        linear: false,
-                        allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-                    })
-                    .map_err(|e| e.to_string())?;
-                unsafe { g.dev().bind_image_memory(image, a.memory(), a.offset()) }
-                    .map_err(|e| e.to_string())?;
+                let a = g.alloc.lock().unwrap().allocate(&AllocationCreateDesc {
+                    name: "cpu picture",
+                    requirements: req,
+                    location: gpu_allocator::MemoryLocation::GpuOnly,
+                    linear: false,
+                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                });
+                // a refusal gives back what was made (each present tries again)
+                let a = match a {
+                    Ok(a) => a,
+                    Err(e) => {
+                        unsafe { g.dev().destroy_image(image, None) };
+                        return Err(e.to_string());
+                    }
+                };
+                if let Err(e) = unsafe { g.dev().bind_image_memory(image, a.memory(), a.offset()) } {
+                    unsafe { g.dev().destroy_image(image, None) };
+                    let _ = g.alloc.lock().unwrap().free(a);
+                    return Err(e.to_string());
+                }
                 Ok(CpuImage {
                     image,
                     alloc: Some(a),

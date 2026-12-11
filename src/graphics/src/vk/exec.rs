@@ -3367,10 +3367,20 @@ fn block_alias(
             location: MemoryLocation::GpuOnly,
             linear: false,
             allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
-        })
-        .ok()?;
-    unsafe { g.dev().bind_image_memory(img, al.memory(), al.offset()) }.ok()?;
-    std::mem::forget(al); // kept for the process (one per format and size)
+        });
+    // a refusal below gives back what was made (each later use of the format and size tries again)
+    let Ok(al) = al else {
+        unsafe { g.dev().destroy_image(img, None) };
+        return None;
+    };
+    let undo = |al: gpu_allocator::vulkan::Allocation| {
+        unsafe { g.dev().destroy_image(img, None) };
+        let _ = g.alloc.lock().unwrap().free(al);
+    };
+    if unsafe { g.dev().bind_image_memory(img, al.memory(), al.offset()) }.is_err() {
+        undo(al);
+        return None;
+    }
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
@@ -3383,7 +3393,11 @@ fn block_alias(
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(fmt)
         .subresource_range(range);
-    let view = unsafe { g.dev().create_image_view(&vci, None) }.ok()?;
+    let Ok(view) = (unsafe { g.dev().create_image_view(&vci, None) }) else {
+        undo(al);
+        return None;
+    };
+    std::mem::forget(al); // kept for the process (one per format and size)
     let b = [vk::ImageMemoryBarrier2::default()
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)

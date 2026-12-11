@@ -250,6 +250,12 @@ pub fn table_only(identity: u64) -> bool {
     TABLE_ONLY.lock().unwrap().contains(&identity)
 }
 
+/// The pool's registration goes (`mem::release`): its identity leaves `TABLE_ONLY` (identities are never reused, so an
+/// entry was kept for every pool registration of the run).
+pub fn forget_pool(identity: u64) {
+    TABLE_ONLY.lock().unwrap().remove(&identity);
+}
+
 /// The device reads 0 from a sparse buffer's unbound memory (residencyNonResidentStrict).
 fn strict(g: &Gpu) -> bool {
     g.d.props.sparse_properties.residency_non_resident_strict != 0
