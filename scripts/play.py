@@ -25,9 +25,10 @@ Steps (one string each, run in order; `; S` waits S seconds after the step, `* N
     anything else          sent to the control pipe as is, the reply kept (press A, touch 640 360, threads, gfx...)
 
 The game is killed by PID at the time limit or when no frame is presented for --stall seconds (after the
-diagnostics `threads`, `gfx`, `counters`, `gaps` and a window shot). Saves: the title's save folder is copied
-into the run folder and given to the game through NXOS_SAVE (a scenario's `save = "build/saves/..."` copies that
-folder instead); --real-save uses the real one.
+diagnostics `threads`, `gfx`, `counters`, `gaps` and a window shot). Saves: the title's save folder (`real_save`:
+`<name>_data/save` in the build; on macOS the per-user folder the engine keeps it in) is copied into the run
+folder and given to the game through NXOS_SAVE (a scenario's `save = "build/saves/..."` copies that folder
+instead); --real-save uses the real one.
 """
 import argparse
 import ctypes
@@ -333,6 +334,59 @@ def game_exe(build_dir, name):
     return build_dir / name
 
 
+def program_id(data):
+    """The program id (16 lowercase hex digits) in a data folder's exefs/main.npdm (META: the ACI0 offset at 0x70;
+    ACI0: the id at +0x10), None without one: the engine's `savehome::program_id`."""
+    try:
+        npdm = (Path(data) / 'exefs' / 'main.npdm').read_bytes()
+    except OSError:
+        return None
+    if npdm[:4] != b'META' or len(npdm) < 0x74:
+        return None
+    aci = int.from_bytes(npdm[0x70:0x74], 'little')
+    if npdm[aci:aci + 4] != b'ACI0' or len(npdm) < aci + 0x18:
+        return None
+    pid = int.from_bytes(npdm[aci + 0x10:aci + 0x18], 'little')
+    return '%016x' % pid if pid else None
+
+
+def has_files(folder):
+    """Whether a folder holds a file at any depth (a missing folder holds none)."""
+    return any(p.is_file() for p in Path(folder).rglob('*')) if Path(folder).is_dir() else False
+
+
+def real_save(exe, env=None, macos=MACOS):
+    """The title's real save folder, to copy for a run (never to run on): `<data>/save` in the build, except on
+    macOS, where the engine keeps it per user (SAVE-HOME; os `savehome`): `<home>/games/<program id>/save`, <home>
+    being NXRS_DATA_DIR, else ~/Library/Application Support/nxrs. A save still inside the build (one the engine has
+    not moved out yet) is the real one while that folder holds no file, as it is for the engine."""
+    env = os.environ if env is None else env
+    exe = Path(exe)
+    data = exe.parent / (exe.stem + '_data')
+    in_build = data / 'save'
+    if not macos:
+        return in_build
+    root = (env.get('NXRS_DATA_DIR') or '').strip()
+    if not root and env.get('HOME'):
+        root = str(Path(env['HOME']) / 'Library' / 'Application Support' / 'nxrs')
+    pid = program_id(data)
+    if not root or not pid:
+        return in_build
+    home = Path(root) / 'games' / pid / 'save'
+    return in_build if has_files(in_build) and not has_files(home) else home
+
+
+def copy_save(real, folder):
+    """A run's own save: a copy of `real` in the run folder (an empty folder when there is none); the run gets it
+    as NXOS_SAVE, so the real one is never written and the engine moves no save."""
+    save = Path(folder) / 'save'
+    if Path(real).is_dir():
+        shutil.copytree(real, save)
+    else:
+        save.mkdir()
+    return save
+
+
 class Run:
     def __init__(self, folder, exe, steps, seconds, stall):
         self.folder, self.exe, self.steps = folder, exe, steps
@@ -477,14 +531,11 @@ def start(a, sc, name):
         env['NXGFX_FAULT_SHOTS'] = str(folder / 'faults')
     if not a.real_save:
         # a scenario's `save` (a folder under the repo, e.g. build/saves/...) starts from that save instead
-        real = ROOT / sc['save'] if sc.get('save') else exe.parent / (exe.stem + '_data') / 'save'
+        real = ROOT / sc['save'] if sc.get('save') else real_save(exe)
         if sc.get('save') and not real.is_dir():
             raise SystemExit('no save at %s (scenario %s)' % (real, name))
-        if real.is_dir():
-            shutil.copytree(real, folder / 'save')
-        else:
-            (folder / 'save').mkdir()
-        env['NXOS_SAVE'] = str(folder / 'save')
+        env['NXOS_SAVE'] = str(copy_save(real, folder))
+        save_from = str(real)
     env.update(dict(kv.split('=', 1) for kv in [*sc.get('env', []), *a.env]))
     args = ['--fullscreen=0', '--metrics=1'] + ['--' + o for o in [*sc.get('options', []), *a.option]]
     seconds = a.seconds or sc['seconds']
@@ -494,6 +545,8 @@ def start(a, sc, name):
                 steps=sc['steps'], checks=sc.get('checks', {}), started=stamp)
     if sc.get('route'):
         meta['route'] = sc['route']  # the scenario whose references this run's shots are held to
+    if not a.real_save:
+        meta['save_from'] = save_from  # the folder this run's save is a copy of
     (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
     print(folder, flush=True)
     run = Run(folder, exe, expand(sc['steps']), seconds, a.stall)

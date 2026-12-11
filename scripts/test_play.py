@@ -336,5 +336,79 @@ class Harness(unittest.TestCase):
         self.assertIsNotNone(play.exit_code(int(pid)), 'the game outlived its harness')
 
 
+class Saves(unittest.TestCase):
+    """Which folder a run's save is a copy of (SAVE-HOME: on macOS the engine keeps the save per user)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.exe = self.d / 'build' / 'Game.app' / 'Contents' / 'MacOS' / 'Game'
+        self.data = self.exe.parent / 'Game_data'
+        (self.data / 'exefs').mkdir(parents=True)
+        # main.npdm: META, the ACI0 offset at 0x70, the program id at ACI0 + 0x10
+        npdm = bytearray(0x80)
+        npdm[:4] = b'META'
+        npdm[0x70:0x74] = struct.pack('<I', 0x80)
+        (self.data / 'exefs' / 'main.npdm').write_bytes(
+            bytes(npdm) + b'ACI0' + bytes(12) + struct.pack('<Q', 0x0100EA80032EA000))
+        self.env = {'NXRS_DATA_DIR': str(self.d / 'home'), 'HOME': str(self.d / 'user')}
+        self.home = self.d / 'home' / 'games' / '0100ea80032ea000' / 'save'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def save(self, folder, text):
+        (folder / 'user1').mkdir(parents=True)
+        (folder / 'user1' / 'progress').write_text(text)
+
+    def test_the_program_id_is_the_npdms(self):
+        self.assertEqual(play.program_id(self.data), '0100ea80032ea000')
+        self.assertIsNone(play.program_id(self.d / 'none_data'))
+        (self.data / 'exefs' / 'main.npdm').write_bytes(b'METAshort')
+        self.assertIsNone(play.program_id(self.data))
+
+    def test_windows_and_linux_copy_the_builds_save(self):
+        self.save(self.home, 'home')
+        self.assertEqual(play.real_save(self.exe, self.env, macos=False), self.data / 'save')
+
+    def test_macos_copies_the_per_user_save(self):
+        # nothing anywhere: the per-user place (a run then starts from an empty save)
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.home)
+        # a save only in the build (the engine has not moved it out yet): that one, as the engine would use it
+        self.save(self.data / 'save', 'build')
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.data / 'save')
+        # folders without a file in the per-user place do not count
+        (self.home / 'user1').mkdir(parents=True)
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.data / 'save')
+        # both: the per-user one, the one the engine plays on
+        (self.home / 'user1' / 'progress').write_text('home')
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.home)
+
+    def test_macos_default_home_and_no_id(self):
+        env = {'HOME': str(self.d / 'user')}
+        self.assertEqual(play.real_save(self.exe, env, macos=True),
+                         self.d / 'user' / 'Library' / 'Application Support' / 'nxrs' / 'games' / '0100ea80032ea000'
+                         / 'save')
+        self.assertEqual(play.real_save(self.exe, {}, macos=True), self.data / 'save')  # no home at all
+        (self.data / 'exefs' / 'main.npdm').unlink()
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.data / 'save')  # no program id
+
+    def test_a_run_gets_a_copy_and_the_real_save_is_not_written(self):
+        self.save(self.home, 'real progress')
+        run = self.d / 'run'
+        run.mkdir()
+        mine = play.copy_save(play.real_save(self.exe, self.env, macos=True), run)
+        self.assertEqual(mine, run / 'save')
+        self.assertEqual((mine / 'user1' / 'progress').read_text(), 'real progress')
+        (mine / 'user1' / 'progress').write_text('what the run did')
+        (mine / 'user1' / 'new').write_text('x')
+        self.assertEqual((self.home / 'user1' / 'progress').read_text(), 'real progress')
+        self.assertEqual([p.name for p in (self.home / 'user1').iterdir()], ['progress'])
+        # no real save at all: the run starts on an empty folder of its own
+        other = self.d / 'run2'
+        other.mkdir()
+        self.assertEqual(list(play.copy_save(self.d / 'nowhere', other).iterdir()), [])
+
+
 if __name__ == '__main__':
     unittest.main()
