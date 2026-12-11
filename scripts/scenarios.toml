@@ -551,20 +551,21 @@ steps = ["wait 40", "shot title", "press R ; 5", "press R ; 3", "press Right ; 3
          "shot end"]
 
 # `shadow` with the waits this Mac needs (SONIC-P1, a proposal: `shadow` itself is unchanged). On macOS (Apple M5,
-# MoltenVK) with a warm pipeline cache the first program's title is up at ~65 s, not 40 s, the selection ~15 s
-# after the title is passed, and program 1 takes ~50 s to its own title, not 25 s: `shadow`'s presses land in the
-# loading screens there, the selection is still on Sonic Generations when A is pressed and program 1 starts as
-# Sonic Generations (build/play/20261211-100904-shadow). Same presses, same replays, same shots (plus one of
-# program 1's title), longer waits; the window is `shadow`'s (rail to end) moved by the same amount.
+# MoltenVK) with a warm pipeline cache the autosave notice is still up at 75 s and the title's music starts at
+# ~91 s, not before 40 s: `shadow`'s presses land in the loading screens, the selection is still on Sonic
+# Generations when its later A presses arrive, and the game starts program 1 (Sonic Generations) instead
+# (build/play/20261211-100904-shadow). Shadow Generations itself runs in program 0. The stage's music starts ~71 s
+# after New Game is confirmed (the intro movie is not decoded on macOS: black until then). Same presses, same
+# replays, same shots (plus one of Shadow's Story menu), longer waits; the window is `shadow`'s (rail to end).
 [shadow-mac]
 title = "SONIC X SHADOW GENERATIONS"
 about = "shadow with macOS waits: Shadow Generations, New Game, intro skipped, boost through Space Colony ARK"
-seconds = 370
-window = [259, 331]
+seconds = 390
+window = [278, 350]
 fps = 30
-steps = ["wait 75", "shot title", "press R ; 25", "press R ; 3", "press Right ; 3", "shot shadow",
-         "press A ; 60", "shot program 1", "press Down ; 3", "press A ; 30", "press A ; 40", "shot new game",
-         "replay skip_hold.txt ; 20", "shot rail", "wait 8", "replay shadow_boost.txt ; 12", "shot run 1",
+steps = ["wait 95", "shot title", "press R ; 12", "press R ; 3", "press Right ; 3", "shot shadow",
+         "press A ; 60", "shot story menu", "press Down ; 3", "press A ; 30", "press A ; 40", "shot new game",
+         "replay skip_hold.txt ; 32", "shot rail", "wait 8", "replay shadow_boost.txt ; 12", "shot run 1",
          "replay shadow_boost.txt ; 12", "shot run 2", "replay shadow_boost.txt ; 4", "shot ledge",
          "replay shadow_side.txt ; 2.6", "shot road", "replay shadow_rail.txt ; 7", "shot edge",
          "replay shadow_boost.txt ; 1.6", "replay shadow_rail.txt ; 12", "shot restart rail", "replay shadow_boost.txt ; 12",
