@@ -302,7 +302,8 @@ memory / IPC / info SVCs, the system counter, virtual cores, the process boot. S
 - Link **`nxos.lib`** (the `os` crate's staticlib; it contains the runtime) instead of `nxrt.lib`.
 - Entry: `int nxos_main(int argc, char **argv, const RtModule *mods, int count)`, same contract as `nxrt_main`;
   argv[1] (or `NXOS_DATA`) is the build's data folder (`exefs/`, the RomFS marker, `control.nacp`, optional
-  `profile.tsv`). Saves go to `<data>/save` (or `NXOS_SAVE`). `nxos_main_with(…, hook)` runs `hook` once the os layer
+  `profile.tsv`). Saves go to `<data>/save` (or `NXOS_SAVE`; on macOS to the per-user folder
+  `<home>/games/<program id>/save`, `savehome.rs`, the macOS table below). `nxos_main_with(…, hook)` runs `hook` once the os layer
   is set up, before the modules are bound: the place to register the graphics layer (below).
 - The process starts without rtld, in nn::init::Start's order (nxnative `main.c`), on the main guest thread.
 
@@ -3068,6 +3069,8 @@ inventory.
 | `SetProcessAffinityMask` / `sched_setaffinity` (`NXOS_HOST_CPUS`) | none: `limit_cpus` answers false and the boot log says the CPUs were not pinned (docs/46 F18) | runtime `macos.rs`, os `boot.rs` |
 | the control pipe `\\.\pipe\nxrs_ctl_<pid>` | the AF_UNIX socket `$XDG_RUNTIME_DIR`-or-`/tmp/nxrs_ctl_<pid>` (as Linux); `scripts/play.py` speaks it, runs the game in a process group of its own and ends it by PID, with an orphan watchdog for a killed harness (docs/46 F12) | front `ctl.rs`, `scripts/play.py` |
 | the game `<name>.exe` + `<name>_code.dll` | `<name>.app/Contents/MacOS/<name>` + `<name>_code.dylib`, ad-hoc signed | cli `pipeline.rs` |
+| the save root `<data>/save` (`NXOS_SAVE` overrides) | `<home>/games/<program id>/save`, outside the build (SAVE-HOME): `<home>` is `NXRS_DATA_DIR`, else `~/Library/Application Support/nxrs`; the id is `exefs/main.npdm`'s, 16 lower-case hex digits (a program of a multi-program title has its own); `NXOS_SAVE` overrides as elsewhere; a build without an id (and every 3DS title) keeps `<data>/save`. A save inside the build is moved out at the first start (copied, compared byte for byte, the build's renamed `save.moved-<UTC time>` with a `.txt` note; two saves that differ are both left and a `[RED] save:` line names them at every start). The log's `save:` line names the folder in use | os `savehome.rs`, `boot.rs`; front `lib.rs` (the 32-bit boot) |
+| a rebuild writes into the build folder and leaves the player's files | a rebuild replaces `<name>.app`; the previous bundle's `<name>.ini` and its data folder's `save`, `sdmc`, `cheats` (and `save.*` kept beside them) are renamed into the new bundle first (`Kept from the previous build: …`), the previous bundle steps aside as `<name>.app.old` until that is done, and an interrupted swap is finished by the next build | cli `carry.rs`, `pipeline.rs` (`package_macos`) |
 | the Vulkan loader on the system search | MoltenVK through the system search, then the Homebrew paths; `NXGFX_VULKAN_LIB` names the loader outright | graphics `vk/device.rs` |
 
 ## Linux (lane L, M10, 2026-11-20)

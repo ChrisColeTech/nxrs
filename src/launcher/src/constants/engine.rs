@@ -66,6 +66,10 @@ pub const SAVES_FOLDER: &str = "saves";
 pub const PLAYER_FOLDERS: [&str; 3] = ["save", "sdmc", "cheats"];
 pub const MODS_FOLDER: &str = "mods";
 pub const NPDM: &str = "exefs/main.npdm";
+/// macOS: the engine keeps a game's save in `<data folder>/games/<title id>/save`, outside the build
+/// (`save_home`; the engine's `savehome`).
+pub const GAMES_FOLDER: &str = "games";
+pub const SAVE_FOLDER: &str = "save";
 pub const NOT_A_BUILD: &str = "Not deleted: this folder is not a build of this game, or it holds the \
                                game's package: ";
 /// Before the migration's first write, the library file is copied here (once).
