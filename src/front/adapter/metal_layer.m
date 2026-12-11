@@ -51,33 +51,60 @@ void nxrs_metal_layer_resize(void *ns_view, void *ns_layer) {
 // copied here on the caller's thread; the layer is touched on the main thread only, where AppKit wants
 // it. contentsGravity aspect-fits the canvas into the client area, black around it (the GDI blit's
 // same shape). No-op while the window does not exist or the canvas is empty.
+// The 3DS present's software blit: the canvas's bytes are copied here (the caller's buffer dies when
+// blit returns), and the image is made and set on the main thread inside one block — every CF/ObjC
+// object on the thread AppKit wants it (docs/43 R19). A CAMetalLayer (the Switch lane's window) takes
+// no CGImage contents: the canvas goes onto a plain sublayer of it.
 void nxrs_ds_present(void *ns_view, const uint8_t *rgba, uint32_t w, uint32_t h) {
     if (ns_view == NULL || rgba == NULL || w == 0 || h == 0) return;
-    @autoreleasepool {
-        NSView *view = (__bridge NSView *)ns_view;
-        CALayer *layer = view.layer;
-        if (layer == nil) return;
-        CFIndex bytes = (CFIndex)w * h * 4;
-        CFDataRef data = CFDataCreate(NULL, rgba, bytes);
-        CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-        CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4,
-                                         CGColorSpaceCreateDeviceRGB(),
-                                         kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
-                                         provider, NULL, false, kCGRenderingIntentDefault);
-        CGDataProviderRelease(provider);
-        CFRelease(data);
-        if (image == NULL) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
+    CFIndex bytes = (CFIndex)w * h * 4;
+    CFDataRef data = CFDataCreate(NULL, rgba, bytes);
+    if (data == NULL) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSView *view = (__bridge NSView *)ns_view;
+            CALayer *layer = view.layer;
+            if (layer == nil) {
+                CFRelease(data);
+                return;
+            }
+            CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+            CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4, space,
+                                             kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
+                                             CGDataProviderCreateWithCFData(data), NULL, false,
+                                             kCGRenderingIntentDefault);
+            CGColorSpaceRelease(space);
+            if (image == NULL) {
+                CFRelease(data);
+                return;
+            }
             double scale = view.window.backingScaleFactor;
             if (scale <= 0.0) scale = 1.0;
-            layer.contentsScale = scale;
-            layer.contentsGravity = kCAGravityResizeAspect;
-            layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-            layer.contents = (__bridge id)image;
-        });
-        CGImageRelease(image);
-    }
+            if ([layer isKindOfClass:[CAMetalLayer class]]) {
+                CALayer *canvas = [CALayer layer];
+                canvas.contentsScale = scale;
+                canvas.contentsGravity = kCAGravityResizeAspect;
+                canvas.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+                canvas.frame = CGRectMake(0, 0, layer.bounds.size.width, layer.bounds.size.height);
+                canvas.contents = (__bridge id)image;
+                for (CALayer *s in layer.sublayers) {
+                    if ([s isKindOfClass:[CALayer class]] && ![s isKindOfClass:[CAMetalLayer class]]) {
+                        [s removeFromSuperlayer];
+                    }
+                }
+                [layer addSublayer:canvas];
+            } else {
+                layer.contentsScale = scale;
+                layer.contentsGravity = kCAGravityResizeAspect;
+                layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+                layer.contents = (__bridge id)image;
+            }
+            CGImageRelease(image);
+        }
+        CFRelease(data);
+    });
 }
+
 // Marks the app's window-state restoration as secure (macOS 12+): without this selector a run that crashed
 // leaves its saved window state behind, and the next launch stops inside NSPersistentUIRestorer's modal
 // "ignore persistent state?" alert on the main thread, before applicationDidFinishLaunching — the game's

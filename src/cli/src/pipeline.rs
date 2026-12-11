@@ -1634,7 +1634,9 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     // same loader `<name>.exe` the Switch games have
     let clang = cc::find_clang(a.cc.as_deref())?;
     let engine = cc::find_engine3ds(clang.gnu)?;
-    let (exe, dll) = (with(".exe"), with(&format!("_code.{}", dll_ext())));
+    // the loader's name: the same `<name>` the Switch builds emit (macOS's is inside the .app-less flat folder;
+    // Windows keeps `.exe`)
+    let (exe, dll) = (with(exe_ext()), with(&format!("_code.{}", dll_ext())));
     let t = Instant::now();
     // the link record (`relink`) describes a finished build: gone until this one's link succeeds
     crate::relink::forget(&with("_build"));

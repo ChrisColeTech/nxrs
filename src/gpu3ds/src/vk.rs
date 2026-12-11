@@ -195,11 +195,52 @@ impl Vk {
         unsafe { Self::create() }
     }
 
+    /// The Vulkan loader, the engine's search (`graphics/vk/device.rs vulkan_entry`): `NXGFX_VULKAN_LIB`
+    /// names it, then the dyld search, then the well-known paths — a shell's dyld search can miss
+    /// /usr/local/lib (the M5's doctor refused while the game loaded the loader from there).
+    fn vulkan_entry() -> Result<ash::Entry, String> {
+        if let Ok(p) = std::env::var("NXGFX_VULKAN_LIB") {
+            if !p.trim().is_empty() {
+                // SAFETY: the loader is kept for the process's lifetime
+                return unsafe { ash::Entry::load_from(p.trim()) }
+                    .map_err(|e| format!("Vulkan loader (NXGFX_VULKAN_LIB={p}): {e}"));
+            }
+        }
+        // SAFETY: as above
+        if let Ok(entry) = unsafe { ash::Entry::load() } {
+            return Ok(entry);
+        }
+        for p in ["/usr/local/lib/libvulkan.dylib", "/opt/homebrew/lib/libvulkan.dylib"] {
+            // SAFETY: as above
+            if let Ok(entry) = unsafe { ash::Entry::load_from(std::path::Path::new(p)) } {
+                return Ok(entry);
+            }
+        }
+        unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))
+    }
+
     unsafe fn create() -> Result<Vk, String> {
-        let entry = ash::Entry::load().map_err(|e| format!("vulkan loader: {e}"))?;
+        // the loader: the same search the other lanes use (NXGFX_VULKAN_LIB, the dyld search, then the
+        // well-known paths — a shell's dyld search can miss /usr/local/lib, docs/43 R19)
+        let entry = match Self::vulkan_entry() {
+            Ok(e) => e,
+            Err(e) => return Err(format!("vulkan loader: {e}")),
+        };
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        // MoltenVK is a portability driver: without VK_KHR_portability_enumeration the loader hides it and
+        // the instance finds no driver (the Switch lane's device.rs arms the same flag, docs/43 R19)
+        let mut exts: Vec<*const i8> = Vec::new();
+        #[cfg(target_os = "macos")]
+        exts.push(ash::khr::portability_enumeration::NAME.as_ptr());
+        let mut ci = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&exts);
+        #[cfg(target_os = "macos")]
+        {
+            ci = ci.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        }
         let instance = entry
-            .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+            .create_instance(&ci, None)
             .map_err(vkerr("instance"))?;
         let devices = instance.enumerate_physical_devices().map_err(vkerr("devices"))?;
         let want = std::env::var("NXGFX_GPU").ok().and_then(|w| w.trim().parse::<usize>().ok());
@@ -218,7 +259,17 @@ impl Vk {
                 chosen = Some((p, format!("{name} (device {i})")));
             }
         }
-        let (physical, name) = chosen.ok_or("no Vulkan 1.3 device matches NXGFX_GPU")?;
+        // no discrete GPU and nothing named: the first Vulkan 1.3 device (Apple silicon's integrated GPU,
+        // the only one a Mac has — the Switch lane's device.rs scores the same way)
+        let (physical, name) = chosen.or_else(|| {
+            devices.iter().enumerate().find(|(_, &p)| {
+                instance.get_physical_device_properties(p).api_version >= vk::API_VERSION_1_3
+            }).map(|(i, &p)| {
+                let props = instance.get_physical_device_properties(p);
+                let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+                (p, format!("{name} (device {i})"))
+            })
+        }).ok_or("no Vulkan 1.3 device")?;
         let family = instance
             .get_physical_device_queue_family_properties(physical)
             .iter()

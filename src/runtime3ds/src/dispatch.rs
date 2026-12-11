@@ -56,10 +56,69 @@ impl Dll {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+struct Dll(*mut c_void);
+
+#[cfg(target_os = "macos")]
+impl Dll {
+    fn load(path: &std::path::Path) -> Result<Dll, String> {
+        let cname = std::ffi::CString::new(path.to_string_lossy().into_owned())
+            .map_err(|_| "the code library's path has a NUL")?;
+        // safe: the handle stays in the Dll; generated code is never unloaded, it lives
+        // for the process like the tables and fn pointers handed out of it
+        let module = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if module.is_null() {
+            let e = unsafe { libc::dlerror() };
+            let why = if e.is_null() {
+                String::new()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(e) }.to_string_lossy().into_owned()
+            };
+            return Err(format!("could not load {}: {why}", path.display()));
+        }
+        Ok(Dll(module))
+    }
+
+    /// the already loaded image that holds `address` (its reference count left alone: the
+    /// image is the caller's own and lives for the process)
+    fn containing(address: *const c_void) -> Result<Dll, String> {
+        // safe: a lookup by address; dladdr answers for a loaded image only
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let found = unsafe { libc::dladdr(address, &mut info) };
+        if found == 0 || info.dli_fbase.is_null() {
+            return Err(format!("no loaded image holds {address:?}"));
+        }
+        // dladdr's fbase is the image's Mach-O header, which is not what dlopen hands back (an opaque
+        // handle; dlsym refuses it): the image is reopened by its own path, RTLD_NOLOAD answering for
+        // it while it stays loaded
+        let name = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NOLOAD) };
+        if handle.is_null() {
+            return Err(format!("the image holding {address:?} is not reopenable"));
+        }
+        Ok(Dll(handle))
+    }
+
+    fn symbol(&self, name: &str) -> Result<*const c_void, String> {
+        let cname = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+        // safe: dlsym on a live module
+        let mut address = unsafe { libc::dlsym(self.0, cname.as_ptr()) };
+        if address.is_null() {
+            // the executable image (the Windows shape: the loader statically links the generated code)
+            // exports nothing on macOS: RTLD_DEFAULT searches every loaded image, ours included
+            address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
+        }
+        if address.is_null() {
+            return Err(format!("the code has no {name}"));
+        }
+        Ok(address)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 struct Dll;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Dll {
     fn load(_path: &std::path::Path) -> Result<Dll, String> {
         Err("the code library loads on Windows hosts".into())

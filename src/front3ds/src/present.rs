@@ -6,6 +6,7 @@
 
 use crate::{pad, Running};
 use nxfront::ds::layout::{self, Arrangement, Surface};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,8 @@ pub static PIPE_TOUCH: Mutex<Option<((u16, u16), Instant)>> = Mutex::new(None);
 /// `NXGFX_FAULT_SHOTS=<folder>` (the harness's `--faults`): the anomaly a capture is owed for, set
 /// by the feed; the next present writes it (the Switch graphics' variable and line shape)
 pub static FAULT_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+/// the harness's `shot` command's path: the next present writes the composited canvas there (docs/43 R19)
+pub static SHOT: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// at most this many fault captures a run (a steady anomaly must not fill the disk)
 const FAULT_CAPTURES: u32 = 40;
@@ -123,6 +126,14 @@ fn run(running: &'static Running) {
                 let n = nxos::nvn::note_external_present();
                 frame_row(n, t0, last_present.map(|t| t.elapsed()));
                 last_present = Some(Instant::now());
+                // the harness's `shot` (play.py's sheets, the ctl): the composited canvas as a PNG (docs/43 R19)
+                if let Some(path) = SHOT.lock().unwrap().take() {
+                    let (w, h) = CAPTURE.canvas();
+                    match crate::ctl::write_png(&path, w, h, &layout::compose(CAPTURE, top.as_deref(), bottom.as_deref(), w, h)) {
+                        Ok(()) => nxfront::flog!("3ds screenshot: {} ({w}x{h})", path.display()),
+                        Err(e) => nxfront::flog!("[RED] 3ds screenshot {}: {e}", path.display()),
+                    }
+                }
                 if faults.dir.is_some() {
                     let (w, h) = CAPTURE.canvas();
                     faults.present(n, &layout::compose(CAPTURE, top.as_deref(), bottom.as_deref(), w, h), w, h);

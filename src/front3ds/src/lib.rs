@@ -63,6 +63,18 @@ pub unsafe extern "C" fn nxfront3ds_main(argc: i32, argv: *const *const core::ff
     // the screen layout (ds_layout) from the ini, F9 and the F1 page's Screens (before the window opens: a
     // title kept in split opens with its screen window)
     nxfront::ds::screens::enable();
+    // the harness's `shot` captures the 3DS present's composited canvas (docs/43 R19)
+    nxfront::capture::set_3ds_shot_handler(std::sync::Arc::new(|path| {
+        *crate::present::SHOT.lock().unwrap() = Some(path.to_path_buf());
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(2) {
+            if path.is_file() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }));
     nxfront::start();
     match boot() {
         Ok(stop) => nxfront::quit(&format!("the title stopped: {stop}")),
