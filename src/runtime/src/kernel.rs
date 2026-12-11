@@ -26,6 +26,9 @@ pub const R_OUT_OF_RANGE: u64 = 0xEE01;
 pub const R_BAD_HANDLE: u64 = 0xE401;
 pub const R_BAD_STATE: u64 = 0xFA01;
 pub const R_INVALID_ENUM: u64 = 0xF001;
+/// A lock, condition or address word the sync SVCs cannot touch: Horizon answers these with an invalid memory access,
+/// never a fault (Mario's nn::os lock on a garbage pointer hung the kernel's handoff in a fault storm, docs/43 R19).
+pub const R_INVALID_MEMORY: u64 = 0xDC01;
 pub const WAITERS_BIT: u32 = 0x4000_0000;
 pub const H_CUR_THREAD: u32 = 0xFFFF_8000;
 const H_FIRST: u32 = 0x1000;
@@ -213,6 +216,29 @@ fn ld32(a: u64) -> u32 {
     unsafe {
         (*(a as *const core::sync::atomic::AtomicU32)).load(core::sync::atomic::Ordering::SeqCst)
     }
+}
+
+/// The word at `a` (a host address, translated once at its SVC arm) is one the sync SVCs may read and write: either
+/// the region holding it is mapped read-write (a module's data segment, a stack, a physical map), or it is inside the
+/// heap region at all — the heap is reserved whole and its pages commit lazily on first touch, and the heap's grown
+/// extent lives in the os layer's state (`SetHeapSize`), which the kernel's tables do not follow. The caller answers
+/// a refusal with `R_INVALID_MEMORY` (Horizon's own behaviour for a bad address: the guest's word is left alone, and
+/// the kernel never faults on it — Mario's nn::os lock on a garbage pointer hung the unlock's handoff in a fault
+/// storm, docs/43 R19).
+fn sync_word(k: &Kernel, a: u64) -> bool {
+    let g = crate::a32::guest_of(a);
+    if k.space.query(g).perm == crate::mem::PERM_RW {
+        return true;
+    }
+    let h = k.space.heap;
+    if g >= h.base && g < h.end() {
+        return true;
+    }
+    // the refused word, once each: the guest's pointer that reached a sync SVC unmapped
+    crate::rt::log(&format!(
+        "sync SVC: the word at guest {g:#x} is in no mapped region (ResultInvalidMemoryAccess)"
+    ));
+    false
 }
 fn ld64(a: u64) -> u64 {
     unsafe {
@@ -1143,6 +1169,10 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             // keys stay consistent (docs/43 R19).
             let i = cur(imm);
             let (addr, tag) = (crate::a32::host_of(c.x[1]), c.x[2] as u32);
+            if !sync_word(k, addr) {
+                c.x[0] = R_INVALID_MEMORY;
+                return true;
+            }
             let mut g = lock(&k.g);
             let mut r = R_OK;
             let mut v = ld32(addr);
@@ -1171,8 +1201,15 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             c.x[0] = r;
         }
         0x1B => {
-            lock(&k.g).lock_handoff(c.x[0]);
-            c.x[0] = R_OK;
+            // The address is a guest pointer like the other sync arms: its host address here (a raw guest word was
+            // dereferenced on the backed map — Mario's unlock hung the kernel in a fault storm, docs/43 R19).
+            let addr = crate::a32::host_of(c.x[0]);
+            if !sync_word(k, addr) {
+                c.x[0] = R_INVALID_MEMORY;
+            } else {
+                lock(&k.g).lock_handoff(addr);
+                c.x[0] = R_OK;
+            }
         }
         0x1C => {
             // WaitProcessWideKeyAtomic(x0 lock address, x1 condition key, w2 tag, x3 timeout). The key is set
@@ -1185,6 +1222,10 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                 c.x[2] as u32,
                 c.x[3] as i64,
             );
+            if !sync_word(k, addr) || !sync_word(k, key) {
+                c.x[0] = R_INVALID_MEMORY;
+                return true;
+            }
             let mut g = lock(&k.g);
             st32(key, 1);
             {
@@ -1224,7 +1265,7 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                 t.as_ref()
                     .is_some_and(|t| t.wkind == Wait::CondVar && t.wkey == key)
             });
-            if !left {
+            if !left && sync_word(k, key) {
                 st32(key, 0);
             }
             c.x[0] = R_OK;
@@ -1235,6 +1276,10 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             let i = cur(imm);
             // x0 is a guest pointer: its host address once here (docs/43 R19)
             let (addr, ty, val, ns) = (crate::a32::host_of(c.x[0]), c.x[1] as u32, c.x[2] as i32, c.x[3] as i64);
+            if !sync_word(k, addr) {
+                c.x[0] = R_INVALID_MEMORY;
+                return true;
+            }
             let mut g = lock(&k.g);
             let mut v = ld32(addr);
             let mut ok = match ty {
@@ -1271,6 +1316,10 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             // equal, modify by the waiter count and wake. The address is a guest pointer: its host address once
             // here, the same the waiters recorded (docs/43 R19).
             let (addr, ty, val, cnt) = (crate::a32::host_of(c.x[0]), c.x[1] as u32, c.x[2] as i32, c.x[3] as i32);
+            if !sync_word(k, addr) {
+                c.x[0] = R_INVALID_MEMORY;
+                return true;
+            }
             let mut g = lock(&k.g);
             let nw = g
                 .threads

@@ -374,7 +374,21 @@ pub struct Thread32 {
     exited: bool,
     /// a taken-over function whose original the next entry runs (`call_current` from its host function)
     original: u32,
+    /// wall-ms of the thread's last event that left guest code (an SVC answered, a host call): a guest-only stretch
+    /// past the stall limit is named in the trace (a spin the preemption checkpoints never see leave guest code)
+    last_event: u64,
+    /// wall-ms the stall was last dumped at (one line a second at most)
+    stall_dump: u64,
 }
+
+/// Wall-ms since the process started (the stall watch's clock).
+fn guest_ms() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// A guest-only stretch past this (an SVC or a host call would have moved `last_event`) names the spin in the trace.
+const STALL_MS: u64 = 3000;
 
 /// How a `call` ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,6 +412,23 @@ static HOST: Host = Host {
 
 static HOST32: Switch32Host = Switch32Host { svc: host_svc, counter: host_counter, undefined: host_undefined };
 
+/// Names a thread's guest-only stretch in the trace (the spin's pc and lr, once a second at most).
+fn stall_watch(t: &mut Thread32) {
+    let now = guest_ms();
+    if now.saturating_sub(t.last_event) > STALL_MS && now.saturating_sub(t.stall_dump) > 1000 {
+        t.stall_dump = now;
+        let (pc, lr, sp) = (t.s.ctx.r[15] & !1, t.s.ctx.r[14], t.s.ctx.r[13]);
+        note(&format!(
+            "[t{:x}] guest-only {:.1} s: pc {} lr {} sp {:#010x}",
+            t.handle,
+            now.saturating_sub(t.last_event) as f64 / 1000.0,
+            named(pc),
+            named(lr),
+            sp
+        ));
+    }
+}
+
 impl Thread32 {
     /// A context over the given page tables: everything zero, VFP state default (FPSCR 0: round to nearest, no
     /// flush), the budget and the code's self-answered SVCs off.
@@ -413,6 +444,8 @@ impl Thread32 {
             stop: None,
             exited: false,
             original: 0,
+            last_event: 0,
+            stall_dump: 0,
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -519,6 +552,7 @@ impl Thread32 {
                 ctx.thumb = (ret & 1) as u8;
                 ctx.r[15] = ret & if ret & 1 != 0 { !1 } else { !3 };
             }
+            stall_watch(self);
             // a stop for the budget or the stack check, or after the host's own work: on from r15
         }
     }
@@ -531,6 +565,7 @@ impl Thread32 {
     fn host_call(&mut self, p: &Process32, h: &HostEntry) {
         let pc = h.address;
         let lr = self.s.ctx.r[14];
+        self.last_event = guest_ms();
         let first = {
             let mut calls = p.host_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let n = calls.entry(pc).or_insert(0);
@@ -750,16 +785,24 @@ unsafe extern "C" fn host_read16(ctx: *mut Context, a: u32) -> u16 {
     fault(ctx, "read16", a);
     0
 }
+/// A byte of a cross-page access at `a + i`: its page-table index and its offset in that page. `(a + i)` carries
+/// into the page index; the page and the offset are never added in one sum (the offset's carry is a page of indices,
+/// docs/43 R19).
+fn cross_page_byte(a: u32, i: u32) -> (usize, u32) {
+    let at = a as u64 + i as u64;
+    ((at >> 12) as usize & 0xFFFFF, (a + i) & 0xFFF)
+}
+
 unsafe extern "C" fn host_read32(ctx: *mut Context, a: u32) -> u32 {
     let p = &process().read_pages;
     if a & 0xFFF > 0xFFC && p[(a >> 12) as usize] != 0 && p[((a >> 12) + 1) as usize & 0xFFFFF] != 0 {
-        let mut v = 0u32;
-        for (i, b) in v.to_le_bytes().iter_mut().enumerate() {
-            let pg = ((a >> 12) + (a & 0xFFF) as u32 + i as u32) >> 12;
-            let off = (a + i as u32) & 0xFFF;
-            *b = *(p[pg as usize & 0xFFFFF] as *const u8).add(off as usize);
+        let v = 0u32;
+        let mut bytes = v.to_le_bytes();
+        for (i, b) in bytes.iter_mut().enumerate() {
+            let (pg, off) = cross_page_byte(a, i as u32);
+            *b = *(p[pg] as *const u8).add(off as usize);
         }
-        return v;
+        return u32::from_le_bytes(bytes);
     }
     fault(ctx, "read32", a);
     0
@@ -780,9 +823,8 @@ unsafe extern "C" fn host_write32(ctx: *mut Context, a: u32, v: u32) {
     let p = &process().write_pages;
     if a & 0xFFF > 0xFFC && p[(a >> 12) as usize] != 0 && p[((a >> 12) + 1) as usize & 0xFFFFF] != 0 {
         for (i, b) in v.to_le_bytes().into_iter().enumerate() {
-            let pg = ((a >> 12) + (a & 0xFFF) as u32 + i as u32) >> 12;
-            let off = (a + i as u32) & 0xFFF;
-            *(p[pg as usize & 0xFFFFF] as *mut u8).add(off as usize) = b;
+            let (pg, off) = cross_page_byte(a, i as u32);
+            *(p[pg] as *mut u8).add(off as usize) = b;
         }
         return;
     }
@@ -854,6 +896,7 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
     // the TLS for the 64-bit handlers (the IPC layer reads the command buffer through it): its host address where
     // the map is backed (docs/43 R19); the context's own TLS stays the guest value (TPIDRURO)
     let tls = super::host_of(t.s.ctx.tls as u64);
+    t.last_event = guest_ms();
     let row = super::svc::dispatch(number, &mut t.s.ctx.r, &mut |x| {
         // SAFETY: this thread's own kernel state, only it uses it
         let c = &mut *cpu;
@@ -909,5 +952,26 @@ mod tests {
         assert_eq!(r[0x203], 0);
         assert_eq!(w[0x200], 0, "read-only");
         assert_eq!(w[0x202], 0x4000_0000_0000 + 0x20_2000);
+    }
+
+    /// A cross-page access's bytes: the page index carries from the byte offset (Mario's 0xfff: a heap store at
+    /// 0x8db93ffd once read its page as 0x8e — the offset added to the page index in one sum — and its byte landed
+    /// at the null region, docs/43 R19).
+    #[test]
+    fn cross_page_bytes_carry_into_the_page_index() {
+        for (a, pg, off) in [
+            (0x8db93_ffd, 0x8db94, 0xffd),
+            (0x8db93_ffe, 0x8db94, 0xffe),
+            (0x8db93_fff, 0x8db94, 0xfff),
+            (0x8db94_000, 0x8db94, 0x0),
+            (0x0000_fff, 0x1, 0xfff),
+        ] {
+            for i in 0..4u32 {
+                let want_pg = ((a as u64 + i as u64) >> 12) as usize;
+                let (got_pg, got_off) = cross_page_byte(a, i);
+                assert_eq!((got_pg, got_off), (want_pg, (a + i) & 0xFFF), "a {a:#x} byte {i}");
+            }
+            let _ = (pg, off);
+        }
     }
 }
