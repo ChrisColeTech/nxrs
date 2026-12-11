@@ -245,6 +245,9 @@ nvn_fns! {
     }
     fn nvnMemoryPoolFinalize(p: *mut NVNmemoryPool) {
         let o = p as *mut pool_t;
+        // (docs/46 F4) the game-filled textures resolved over this pool go with it; on both maps (the identity map
+        // never fills one, so nothing is there to go, docs/DECISIONS.md §11 D2)
+        super::tex::fill32_forget_pool(o);
         if (*o).flags & mem_flags::VIRTUAL != 0 {
             if (*o).vmode != super::vpool::ALIAS { super::vpool::finalize(&mut *o); }
         } else if !(*o).mem.is_null() {
