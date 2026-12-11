@@ -168,7 +168,7 @@ membership, not a count.
 | `src/runtime/src/profile.rs` | 22 | Guest CPU profiler: suspend/sample/resume | rewrite | P2-M4 | M | cited |
 | `src/runtime/src/rt.rs` | 5 | Runtime services, logging, fatal, backtrace | portable | P2-M1 | S | missing |
 | `src/runtime/src/a32/code.rs` | 7 | 32-bit module code libraries | portable | P2-M2 | S | cited |
-| `src/runtime/src/a32/mod.rs` | 1 | the A32 process: `Space::a32` reserved at the guest addresses; macOS backs the map instead (R19) | portable | P2-M2 | S | cited |
+| `src/runtime/src/a32/mod.rs` | 2 | the A32 process: `Space::a32` reserved at the guest addresses; macOS backs the map instead (R19) | portable | P2-M2 | S | cited |
 | `src/runtime/src/bin/low4g_probe.rs` | 5 | Low-4GiB address-space probe tool | portable | P2-M2 | S | missing |
 | `src/runtime/src/bin/nxrt_dev.rs` | 1 | Development build glue and homebrew tests | portable | P2-M1 | S | missing |
 | `src/runtime/src/interp/mod.rs` | 1 | Interpreter trampoline (`nxrt_interp_owner`) | rewrite | P2-M3 | M | missing |
