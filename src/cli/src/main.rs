@@ -931,16 +931,24 @@ fn doctor() -> i32 {
         Ok(e) => check(true, format!("3DS engine library: {}", e.lib.display())),
         Err(e) => check(false, format!("3DS engine library: {e}")),
     }
+    // The Vulkan loader, resolved once for the loader check and the device list: on macOS the engine's own search
+    // (macos_vulkan_entry), elsewhere the dyld search. The drivers (MoltenVK, KosmicKrisp) are ICDs the loader
+    // finds itself.
+    let vulkan = if cfg!(target_os = "macos") {
+        macos_vulkan_entry()
+    } else {
+        // SAFETY: the loader lives for the doctor's run; every handle it makes is destroyed before return
+        unsafe { ash::Entry::load() }
+            .map(|e| (e, String::from("libvulkan (the dyld search)")))
+            .map_err(|e| e.to_string())
+    };
     if cfg!(target_os = "linux") {
         linux_checks(&mut check);
     } else if cfg!(target_os = "macos") {
-        // the loader the game's .app loads at run time: /usr/local/lib or the LunarG SDK's (dlopen's
-        // default search); the drivers (MoltenVK, KosmicKrisp) are ICDs the loader finds itself
-        check(
-            !unsafe { libc::dlopen(c"libvulkan.dylib".as_ptr(), libc::RTLD_NOW) }.is_null()
-                || !unsafe { libc::dlopen(c"libvulkan.1.dylib".as_ptr(), libc::RTLD_NOW) }.is_null(),
-            "Vulkan loader (libvulkan.dylib)".into(),
-        );
+        match &vulkan {
+            Ok((_, at)) => check(true, format!("Vulkan loader: {at}")),
+            Err(e) => check(false, format!("Vulkan loader: {e}")),
+        }
     } else {
         let sys = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
@@ -950,7 +958,7 @@ fn doctor() -> i32 {
             "Vulkan loader (vulkan-1.dll)".into(),
         );
     }
-    match vulkan_devices() {
+    match vulkan_devices(vulkan.as_ref().ok().map(|(e, _)| e)) {
         Ok(devs) if devs.is_empty() => check(false, "Vulkan: no device".into()),
         Ok(devs) => {
             for (name, api, driver, discrete) in &devs {
@@ -1094,13 +1102,43 @@ fn linux_checks(check: &mut dyn FnMut(bool, String)) {
     ));
 }
 
+/// The Vulkan loader on macOS, the engine's own search (`src/graphics/src/vk/device.rs`'s `vulkan_entry`):
+/// `NXGFX_VULKAN_LIB` names it, then the dyld search, then the well-known paths. A shell may not search
+/// /usr/local/lib for a bare `libvulkan.dylib` (this machine's doctor refused while the game itself loaded the
+/// loader from there, 2026-12-10), and the Homebrew loader lives at /opt/homebrew/lib. Returns the entry and where
+/// it was found.
+#[cfg(target_os = "macos")]
+fn macos_vulkan_entry() -> Result<(ash::Entry, String), String> {
+    let named = std::env::var("NXGFX_VULKAN_LIB")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|p| !p.is_empty());
+    if let Some(p) = named {
+        // SAFETY: the loader stays loaded for the doctor's run; the handles it makes are destroyed before return
+        return unsafe { ash::Entry::load_from(std::path::Path::new(&p)) }
+            .map(|e| (e, format!("NXGFX_VULKAN_LIB={p}")))
+            .map_err(|e| format!("NXGFX_VULKAN_LIB={p}: {e}"));
+    }
+    // SAFETY: as above
+    if let Ok(e) = unsafe { ash::Entry::load() } {
+        return Ok((e, "libvulkan.dylib (the dyld search)".into()));
+    }
+    for p in ["/usr/local/lib/libvulkan.dylib", "/opt/homebrew/lib/libvulkan.dylib"] {
+        // SAFETY: as above
+        if let Ok(e) = unsafe { ash::Entry::load_from(std::path::Path::new(p)) } {
+            return Ok((e, p.to_string()));
+        }
+    }
+    Err("not found: the dyld search failed and neither /usr/local/lib/libvulkan.dylib nor /opt/homebrew/lib/libvulkan.dylib loads".into())
+}
+
 /// Every Vulkan device: (name, API version, driver version as its vendor writes it, discrete).
-fn vulkan_devices() -> Result<Vec<(String, u32, String, bool)>> {
+fn vulkan_devices(entry: Option<&ash::Entry>) -> Result<Vec<(String, u32, String, bool)>> {
     use ash::vk;
     // SAFETY: the loader is loaded and released here; every handle made is destroyed before return
     unsafe {
-        let entry =
-            ash::Entry::load().map_err(|e| anyhow!("the Vulkan loader does not load: {e}"))?;
+        let entry = entry
+            .ok_or_else(|| anyhow!("the Vulkan loader does not load (see the Vulkan loader check)"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         // MoltenVK and KosmicKrisp are portability drivers: without VK_KHR_portability_enumeration the
         // loader hides them and create_instance fails with VK_ERROR_INCOMPATIBLE_DRIVER on macOS
