@@ -312,7 +312,8 @@ it. `docs/41` has the evidence.
 | `src/front3ds/src/present.rs` | 13 | 3DS present and fault captures (macOS: the software present onto the window's layer) | out of scope (3DS), builds on macOS now | — | S | cited |
 | `src/os3ds/src/bin/boot3ds_os.rs` | 1 | 3DS headless harness | out of scope (3DS) | — | S | missing |
 | `src/os3ds/src/bin/window/present.rs` | 5 | 3DS windowed harness | out of scope (3DS) | — | S | missing |
-| `src/runtime3ds/src/dispatch.rs` | 6 | 3DS DLL tables and dispatch | out of scope (3DS) | — | S | missing |
+| `src/runtime3ds/src/dispatch.rs` | 8 | 3DS DLL tables and dispatch (macOS: dlopen/dlsym and RTLD_DEFAULT for the exe-linked tables, R19's 3DS run) | out of scope (3DS), runs on macOS now | — | S | cited |
+| `src/gpu3ds/src/vk.rs` | 2 | the 3DS GPU's Vulkan: the loader search, the portability driver and the device fallback (R19's 3DS run) | out of scope (3DS), runs on macOS now | — | S | cited |
 | `src/runtime3ds/src/mem.rs` | 10 | 3DS 32-bit guest memory | out of scope (3DS) | — | S | missing |
 | `src/translator3ds/src/compile.rs` | 5 | 3DS C compile/link | out of scope (3DS) | — | S | missing |
 | `src/oracle/src/main.rs` | 1 | T-lane oracle (dynarmic) | out of scope (developer tool) | — | S | missing |
