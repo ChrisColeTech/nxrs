@@ -26,8 +26,9 @@ fn command(exe: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(BELOW_NORMAL | NO_WINDOW);
     }
-    // Linux: below normal priority as on Windows (nice 5 in the child before it runs the tool)
-    #[cfg(target_os = "linux")]
+    // Unix: below normal priority as on Windows (nice 5 in the child before it runs the tool): the BSD setpriority
+    // call is the same on Linux and macOS (docs/43 C10's resolution)
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: setpriority is async-signal-safe
@@ -81,7 +82,8 @@ impl Tools {
                 .join("../../build/tools/dmsh_xlate")
                 .join(XLATE),
         );
-        // Linux: the linux-x64 build of the tool (build_dmsh_xlate.sh) under build/tools/dmsh_xlate-linux
+        // Linux: the linux-x64 build of the tool (build_dmsh_xlate.sh) under build/tools/dmsh_xlate-linux; macOS:
+        // the same build with DMSH_RID=osx-arm64 lands in build/tools/dmsh_xlate (the tool path above finds it)
         #[cfg(not(windows))]
         xl.push(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))

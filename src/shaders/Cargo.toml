@@ -29,5 +29,6 @@ aes = "0.8"
 # SPIR-V -> WGSL for the web build (src/wgsl.rs, docs/35 W4)
 naga = { version = "30.0.2", default-features = false, features = ["spv-in", "wgsl-out"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# the shader translator's child: below normal priority (nice 5, `xlate.rs command`) — Linux and macOS (docs/43 C10)
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
