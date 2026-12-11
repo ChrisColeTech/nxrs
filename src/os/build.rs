@@ -13,6 +13,10 @@
 //! (scripts/build/linux-deps.sh: `<prefix>/lib/*.a`, `<prefix>/include`). They are linked `static=`, so rustc bundles
 //! them into the engine's staticlib and a game needs none of them installed (nxrs-build, built in the same cargo run,
 //! then links only ALSA: cc.rs `STATIC_CODECS`).
+//!
+//! macOS (arm64): third_party/{opus,vpx,dav1d}/macos-arm64/, static archives of the same versions built for macOS 12.0
+//! by scripts/build/macos-deps.sh (third_party/MACOS-ARCHIVES.md: flags, sizes, SHA-256). rustc bundles them into the
+//! staticlib as on Windows; a game's link names no codec library. H.264 / AAC are VideoToolbox's (media/macos.rs).
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -20,10 +24,8 @@ fn main() {
         linux();
         return;
     }
-    // macOS uses the same system libraries through pkg-config (Homebrew); H.264/AAC use VideoToolbox in
-    // `media/macos.rs`, but opus/vpx/dav1d are the same C decoders as Linux.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        linux();
+        macos();
         return;
     }
     // the web (docs/35): the archives here are x86-64 objects; wasm builds of libopus, libvpx and dav1d come with the
@@ -56,6 +58,37 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-lib=dylib=legacy_stdio_definitions");
     }
+}
+
+/// macOS: the arm64 archives of third_party/{opus,vpx,dav1d}/macos-arm64, linked `static=` under names of their own
+/// (so no Homebrew libopus / libvpx / libdav1d on the linker's path can be taken for them) and bundled by rustc into
+/// the engine's staticlib. No pkg-config, nothing of the system but libSystem. A missing archive stops the build.
+fn macos() {
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    assert!(
+        arch == "aarch64",
+        "nxos on macOS: the codec archives in src/os/third_party/*/macos-arm64 are arm64 only (target arch {arch}; docs/DECISIONS.md §11: no x86-64 build)"
+    );
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let here =
+        std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("third_party");
+    for (dir, lib, name) in [
+        ("opus", "libopus.a", "nxopus"),
+        ("vpx", "libvpx.a", "nxvpx"),
+        ("dav1d", "libdav1d.a", "nxdav1d"),
+    ] {
+        let src = here.join(dir).join("macos-arm64").join(lib);
+        println!("cargo:rerun-if-changed={}", src.display());
+        let dst = out.join(format!("lib{name}.a"));
+        std::fs::copy(&src, &dst).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e} (the macOS codec archives are committed there; scripts/build/macos-deps.sh codecs rebuilds them)",
+                src.display()
+            )
+        });
+        println!("cargo:rustc-link-lib=static={name}");
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
 }
 
 fn linux() {

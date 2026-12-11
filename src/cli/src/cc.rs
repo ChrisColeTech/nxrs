@@ -1039,7 +1039,9 @@ const MACOS_SYS_LIBS: &[&str] = &[
 
 /// The frameworks the whole engine's static library references on macOS. The front end (AppKit window, Metal,
 /// QuartzCore), the sound and media (AudioToolbox, AVFoundation, VideoToolbox) and the OS (IOKit for power/battery)
-/// are all in the system SDK; cpal's CoreAudio and CoreFoundation come via the `-framework` list too.
+/// are all in the system SDK; cpal's CoreAudio and CoreFoundation come via the `-framework` list too. No codec
+/// library is named: opus, libvpx and dav1d are inside the engine's static library (src/os/build.rs, the arm64
+/// archives of src/os/third_party), so a built game loads nothing but the system's libraries.
 const MACOS_ENGINE_LIBS: &[&str] = &[
     "-framework",
     "AppKit",

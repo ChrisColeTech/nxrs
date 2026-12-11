@@ -17,7 +17,7 @@ licenses: the "Credits and licenses" section of the repository README. The inter
 | `hle.rs` | takeovers by mangled name (`force`, `hle`, `alias`), logging stubs for imports nothing provides, the loaded modules' symbols |
 | `ipc/` | HIPC / CMIF messages (`hipc.rs`), host sessions, domains, control requests, `sm:`, services by name |
 | `nvn/` | `nvnBootstrapLoader`, the proc table (the graphics layer's procs, a logging stub for a name it lacks; no null device, rule 1.1.6), the hand-off to graphics (`bind_graphics`, the SDK major), the nv:: glue (`nv.rs`) |
-| `media/` | the sound card (`sink.rs`: WASAPI through cpal, every stream mixed, smooth slowdown, limiter, statistics, the recording tap), the capture device (`mic.rs`), libopus (`opus.rs`), libvpx VP9 (`vpx.rs`), dav1d AV1 (`av1.rs`), Media Foundation H.264 and AAC (`mf.rs`), pictures and their NV12 / RGBA layouts (`yuv.rs`), the MinGW CRT pieces the codec archives need (`crt.rs`); the archives in `third_party/` |
+| `media/` | the sound card (`sink.rs`: WASAPI through cpal, every stream mixed, smooth slowdown, limiter, statistics, the recording tap), the capture device (`mic.rs`), libopus (`opus.rs`), libvpx VP9 (`vpx.rs`), dav1d AV1 (`av1.rs`), Media Foundation H.264 and AAC (`mf.rs`), pictures and their NV12 / RGBA layouts (`yuv.rs`), the MinGW CRT pieces the codec archives need (`crt.rs`); the archives in `third_party/` (Windows x86-64 in each codec's folder, macOS arm64 in its `macos-arm64/`: `third_party/MACOS-ARCHIVES.md`) |
 | `clock.rs` | the guest clock and its rate (`set_rate`, for smooth recordings) |
 | `options.rs` | the settings os reads (`docked`, `language`, `keyboard_text`, `audio_slowdown`) through `nxconfig`, applied live |
 | `kobj.rs` | kernel events the host owns |

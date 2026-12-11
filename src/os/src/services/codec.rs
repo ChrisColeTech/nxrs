@@ -805,7 +805,6 @@ mod tests {
     /// Real Opus (ffmpeg + libopus: a 440 Hz left / 660 Hz right tone, 2 s, 96 kb/s, `testdata/media/tone.opus`)
     /// through the hwopus IPC service: single- and multi-stream sessions, the PCM checked sample for sample against
     /// libopus decoding the same packets, and against the tone itself.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn hwopus_ipc_decodes_real_opus_as_libopus() {
         let file = std::fs::read(concat!(
