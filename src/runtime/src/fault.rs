@@ -215,6 +215,7 @@ unsafe fn report(ep: *mut EXCEPTION_POINTERS) -> i32 {
     crate::rt::log(&s);
     write_minidump(ep);
     let _ = std::io::stderr().flush();
+    crate::process::run_exit_hook();
     std::process::exit(70);
 }
 
@@ -406,6 +407,7 @@ unsafe fn report(f: &mut crate::sys::Fault) -> bool {
     }
     crate::rt::log(&s);
     let _ = std::io::stderr().flush();
+    crate::process::run_exit_hook();
     std::process::exit(70);
 }
 

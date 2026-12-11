@@ -538,13 +538,17 @@ mod window {
         let (tx, rx) = mpsc::channel();
         let (title, default) = (title.to_string(), default.to_string());
         std::thread::spawn(move || unsafe {
-            let mut n = 0u32;
-            AddFontMemResourceEx(
-                FONT.as_ptr() as _,
-                FONT.len() as u32,
-                std::ptr::null(),
-                &mut n,
-            );
+            // the font once per process (each keyboard added another copy, never removed)
+            static FONT_ADDED: std::sync::Once = std::sync::Once::new();
+            FONT_ADDED.call_once(|| {
+                let mut n = 0u32;
+                AddFontMemResourceEx(
+                    FONT.as_ptr() as _,
+                    FONT.len() as u32,
+                    std::ptr::null(),
+                    &mut n,
+                );
+            });
             KB = Some(Kb {
                 title: w(&title),
                 text: default.encode_utf16().collect(),

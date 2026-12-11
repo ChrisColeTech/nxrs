@@ -171,6 +171,16 @@ pub unsafe fn prog_stage_keys(p: &prog_t) -> [Option<ShaderKey>; 6] {
     rec.key
 }
 
+/// A program serial's records go: its stage keys and kept control sections (`KEYS`, ~2 KB a stage) and its device
+/// compute size (`prog2`). Called where the serial ends (Finalize, and SetShaders giving the object a new serial);
+/// before, every SetShaders of the run kept its record.
+pub fn forget_keys(serial: u64) {
+    if let Some(m) = KEYS.lock().unwrap().as_mut() {
+        m.remove(&serial);
+    }
+    super::prog2::forget_program(serial);
+}
+
 /// Restores the process-side key state which is not part of the guest `NVNprogram` object.
 pub fn restore_prog_keys(serial: u64, keys: [Option<ShaderKey>; 6]) {
     KEYS.lock()
@@ -229,6 +239,34 @@ mod tests {
         assert_eq!(unsafe { prog_keys(&p) }, vec![key]);
     }
 
+    /// A serial's records go when it ends (Finalize, a new SetShaders): `KEYS` and the device compute size kept no
+    /// longer one record per SetShaders of the run.
+    #[test]
+    fn a_forgotten_serial_takes_its_records() {
+        let serial = 0xfffe_ffff_0000_0000 | std::process::id() as u64;
+        let other = serial + 1;
+        restore_prog_keys(serial, [None; 6]);
+        restore_prog_keys(other, [None; 6]);
+        // an NVN2 compute stage asking for device compute memory (control +0xa8 = 1)
+        let mut ctl = [0u8; 0x100];
+        ctl[0..4].copy_from_slice(&0x9876_1234u32.to_le_bytes());
+        ctl[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+        ctl[0x56] = stage::COMPUTE as u8;
+        ctl[0xa8] = 1;
+        // SAFETY: plain data; the control section is the buffer above
+        let mut sd: NVNshaderData = unsafe { core::mem::zeroed() };
+        sd.control = ctl.as_ptr();
+        unsafe { super::super::prog2::note_program(serial, &[sd]) };
+        let has = |s: u64| KEYS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&s));
+        let compute = super::super::prog2::device_compute_of;
+        assert!(has(serial) && compute(serial) != 0);
+        forget_keys(serial);
+        assert!(!has(serial), "its keys went");
+        assert_eq!(compute(serial), 0, "its device compute size went");
+        assert!(has(other), "another program's stay");
+        forget_keys(other);
+    }
+
     /// A stage whose shader failed to translate is keyed again, at most every `REKEY_EVERY`; a working one never.
     #[test]
     fn a_failed_stage_is_keyed_again_now_and_then() {
@@ -271,6 +309,7 @@ nvn_fns! {
     fn nvnProgramFinalize(p: *mut NVNprogram) {
         let o = &mut *(p as *mut prog_t);
         crate::vk::Gpu::with(|g| g.prog_forget(o.serial));
+        forget_keys(o.serial);
         o.magic = 0;
     }
     fn nvnProgramSetDebugLabel(p: *mut NVNprogram, s: *const u8) { let _ = (p, s); }
@@ -282,6 +321,7 @@ nvn_fns! {
         let o = &mut *(p as *mut prog_t);
         if o.serial != 0 {
             crate::vk::Gpu::with(|g| g.prog_forget(o.serial));
+            forget_keys(o.serial);
         }
         o.nstage = n as u32;
         for i in 0..n as usize {
