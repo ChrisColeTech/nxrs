@@ -571,6 +571,20 @@ steps = ["wait 95", "shot title", "press R ; 12", "press R ; 3", "press Right ; 
          "replay shadow_boost.txt ; 1.6", "replay shadow_rail.txt ; 12", "shot restart rail", "replay shadow_boost.txt ; 12",
          "shot end"]
 
+# MAC-MOVIES: `shadow-mac` up to New Game, then the intro movie is left to play instead of being skipped (VP9
+# through movie::Decoder: its decoder is made ~22 s after New Game is confirmed), with shots through it and one
+# after it. The window is the movie's first 30 s, for the frame rate while it decodes.
+[shadow-movie-mac]
+title = "SONIC X SHADOW GENERATIONS"
+about = "shadow-mac to New Game, then Shadow Generations' intro movie left to play: shots through it"
+seconds = 400
+window = [232, 262]
+fps = 30
+steps = ["wait 95", "shot title", "press R ; 12", "press R ; 3", "press Right ; 3", "shot shadow",
+         "press A ; 60", "shot story menu", "press Down ; 3", "press A ; 30", "press A ; 26", "shot movie 1",
+         "wait 4", "shot movie 2", "wait 5", "shot movie 3", "wait 8", "shot movie 4", "wait 12", "shot movie 5",
+         "wait 20", "shot movie 6", "wait 30", "shot movie 7", "wait 30", "shot movie 8", "wait 30", "shot end"]
+
 [sonic]
 title = "SONIC X SHADOW GENERATIONS"
 about = "Sonic Generations (successor process), intro skipped, run, jump and spin dash through Green Hill"
@@ -614,6 +628,28 @@ steps = ["wait 40", "shot boot", "press A ; 8 * 7", "wait 3", "shot character se
          "replay smash_fight.txt ; 30", "shot fight", "wait 30", "shot fight later", "wait 30", "shot fight end",
          "wait 100", "shot results", "wait 60", "shot second fight", "wait 60", "shot second fight later",
          "wait 60", "shot second fight end"]
+
+# MAC-MOVIES: Sonic Generations with this Mac's waits (a proposal: `sonic` itself is unchanged; its presses at
+# 40 s land in the loading screens here, build/play/20261211-132303-sonic-try1). The title, A to the game select
+# (Sonic Generations is the first choice), A: program 1 starts ~10 s later and shows its own title ~50 s after
+# that. Left alone for ~25 s the title plays its movie (VP9 through movie::Decoder, 1123 packets, ~38 s), returns
+# and plays it again: shots through the first play, one of the title between, one in the second play, then A
+# (leaves the movie), A (the menu) and `sonic`'s own way on: hold_a through the menus, classic_run_jump.
+# The window is in program 1's own seconds, as `sonic`'s (each program's metrics start at 0; program 0 ends at
+# ~106 s): Green Hill, after hold_a. The movie plays at ~64-102 s of program 1, which program 0's seconds overlap,
+# so its frame rate is read from program 1's metrics-*.csv (the second one), not from a window.
+[sonic-mac]
+title = "SONIC X SHADOW GENERATIONS"
+about = "Sonic Generations (program 1) with macOS waits: its title's movie left to play, then A and on as sonic"
+seconds = 420
+window = [226, 270]
+fps = 30
+steps = ["wait 95", "shot title", "press A ; 8", "shot select", "press A ; 60", "shot program 1",
+         "wait 22", "shot movie 1", "wait 6", "shot movie 2", "wait 7", "shot movie 3", "wait 7", "shot movie 4",
+         "wait 8", "shot movie 5", "wait 14", "shot title again", "wait 25", "shot movie again",
+         "press A ; 6", "shot after A", "press A ; 6", "shot menu", "replay hold_a.txt ; 8 * 8", "shot after hold",
+         "replay classic_run_jump.txt ; 12", "shot run 1", "replay classic_run_jump.txt ; 12", "shot run 2",
+         "replay classic_run_jump.txt ; 12", "shot run 3", "replay classic_run_jump.txt ; 12", "shot end"]
 
 [sonic3ds]
 title = "Sonic Generations"

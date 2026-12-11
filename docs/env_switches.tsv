@@ -282,7 +282,8 @@ NXOS_HOME_QUIT	switch	Home closes it. The ini's `home_quit=0` (or `NXOS_HOME_QUI
 NXOS_HOST_CPUS	switch	host cores the guest scheduler uses (1-63; default the machine's)	src/os/src/boot.rs
 NXOS_INIT_ARRAY	switch		src/os/src/boot.rs
 NXOS_LANG	switch	operation-mode notification; the language is the `language` setting (`NXOS_LANG` overrides).	src/os/src/services/oe.rs
-NXOS_MOVIE_DUMP	diagnostic	NXOS_MOVIE_DUMP=<dir>: the first pictures handed out, as PNG (a check of what the game was given)	src/os/src/services/movie.rs
+NXOS_MOVIE_DUMP	diagnostic	NXOS_MOVIE_DUMP=<dir>: the first pictures handed out (the first 8, then every 100th), as PNG and as the client's NV12 buffer (`.nv12`), and each VP8 / VP9 decoder's packets as `movie-<id>.ivf`, so the pictures can be checked against another decoder's (`ffmpeg -i`) of the same stream	src/os/src/services/movie.rs
+NXOS_MOVIE_NO_CODEC	diagnostic	NXOS_MOVIE_NO_CODEC=1: no movie::Decoder opens its codec, so each takes the failure path (red line, the client's error event, GetLastError): what a game does with a movie the host cannot decode	src/os/src/services/movie.rs
 NXOS_NICK	switch	(`NXOS_NICK` overrides): opened at launch, answered by the user picker, always registered. With `ask_user=1` and	src/os/src/services/account.rs
 NXOS_NS2_STRICT	switch	catch-all session for a name nobody registered (`Unknown`; `NXOS_NS2_STRICT=1` refuses it as for a Switch game).	src/os/src/ipc/mod.rs
 NXOS_NVN_BT	switch	`NXOS_NVN_BT=<proc>`: the first 64 calls of that proc log their arguments and the	src/os/src/nvn/mod.rs

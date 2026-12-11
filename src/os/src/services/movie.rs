@@ -202,6 +202,8 @@ struct St {
     hold: Vec<i16>,
     bt709: Option<bool>,
     full: bool,
+    /// no codec could be opened for this decoder: the error event was raised and GetLastError says so
+    failed: bool,
     /// events to signal: (event index), video: by the signaller thread; audio: by the caller
     events: Vec<usize>,
     // the decoder thread's work
@@ -375,6 +377,10 @@ unsafe fn deliver(c: *mut Cpu, d: &Dec) {
 // ---- decoding (the decoder's own thread)
 
 fn open_codec(d: &Dec, st: &St) -> Result<Codec, String> {
+    // NXOS_MOVIE_NO_CODEC=1: no codec opens, to see what a game does with a movie the host cannot decode
+    if std::env::var_os("NXOS_MOVIE_NO_CODEC").is_some_and(|v| v != "0") {
+        return Err("NXOS_MOVIE_NO_CODEC is set".into());
+    }
     match d.ty {
         T_VP9 => vpx::Vpx::vp9(st.w.max(0) as u32, st.h.max(0) as u32).map(Codec::Vpx),
         T_VP8 => vpx::Vpx::vp8(st.w.max(0) as u32, st.h.max(0) as u32).map(Codec::Vpx),
@@ -761,7 +767,17 @@ fn worker(d: Arc<Dec>) {
                         }
                     );
                 }
-                Err(e) => crate::log!("[RED] movie: decoder {:#x} cannot decode: {e}", d.obj),
+                Err(e) => {
+                    // The client is told, as the console's decoder tells it of a stream it cannot decode: its
+                    // error event (the fourth it registered), and GetLastError. Told nothing, a client goes on
+                    // playing a movie that has no pictures and draws the picture buffer it never got filled
+                    // (SONIC X SHADOW GENERATIONS: zeros, Y = U = V = 0, a solid green screen for the movie's
+                    // length; MAC-MOVIES). Told, that game stops feeding the decoder and shows its own backdrop
+                    // until the player leaves the movie.
+                    crate::log!("[RED] movie: decoder {:#x} cannot decode: {e}; the client's error event is signalled", d.obj);
+                    st.failed = true;
+                    st.events.push(3);
+                }
             }
         }
         pump(&d, &mut codec, &mut st);
@@ -1176,6 +1192,37 @@ mfn!(get_input, |c, a, d| {
     0
 });
 
+/// NXOS_MOVIE_DUMP: a VP8 / VP9 decoder's packets as they arrive, appended to `<dir>/movie-<id>.ivf` (an IVF another
+/// decoder reads: `ffmpeg -i`), so the pictures handed out can be checked against a reference decode of the same
+/// stream. The packet's number is its time (the clients here send no times).
+fn dump_ivf(d: &Dec, dir: &std::path::Path, w: i32, h: i32, n: u64, pkt: &[u8]) {
+    use std::io::Write;
+    let path = dir.join(format!("movie-{}.ivf", d.id));
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    let mut b = Vec::with_capacity(44 + pkt.len());
+    if n == 0 {
+        b.extend_from_slice(b"DKIF");
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(if d.ty == T_VP8 { b"VP80" } else { b"VP90" });
+        b.extend_from_slice(&(w.clamp(0, 65535) as u16).to_le_bytes());
+        b.extend_from_slice(&(h.clamp(0, 65535) as u16).to_le_bytes());
+        b.extend_from_slice(&30u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&[0; 8]);
+    }
+    b.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+    b.extend_from_slice(&n.to_le_bytes());
+    b.extend_from_slice(pkt);
+    let _ = f.write_all(&b);
+}
+
 mfn!(send_input, |c, a, d| {
     let (i, off, size, pts, flags) = (
         a[1] as i32,
@@ -1246,6 +1293,19 @@ mfn!(send_input, |c, a, d| {
         flags,
     });
     st.packets += 1;
+    if (d.ty == T_VP9 || d.ty == T_VP8) && size > 0 {
+        if let Some(dir) = std::env::var_os("NXOS_MOVIE_DUMP") {
+            let pkt = &d.inbuf[i][off as usize..off as usize + size as usize];
+            dump_ivf(
+                &d,
+                std::path::Path::new(&dir),
+                st.w,
+                st.h,
+                st.packets - 1,
+                pkt,
+            );
+        }
+    }
     if flags & EOS != 0 {
         st.in_eos = true;
     }
@@ -1485,6 +1545,7 @@ mfn!(get_output, |c, a, d| {
     }
     let pic = st.out[i].pic && st.out[i].frm.len() >= need;
     // NXOS_MOVIE_DUMP=<dir>: the first pictures handed out, as PNG (a check of what the game was given)
+    let mut raw = None;
     if pic {
         if let Ok(dir) = std::env::var("NXOS_MOVIE_DUMP") {
             static DUMPED: AtomicU64 = AtomicU64::new(0);
@@ -1508,10 +1569,16 @@ mfn!(get_output, |c, a, d| {
                     w,
                     h,
                 );
+                raw =
+                    Some(std::path::Path::new(&dir).join(format!("movie-{:x}-{n:04}.nv12", d.obj)));
             }
         }
     }
     nv12_out(&st, i, w, h, crate::guest::bytes_mut(p, need as u64));
+    // with the PNG, the client's buffer itself as it was filled (NV12, stride = width)
+    if let Some(path) = raw {
+        let _ = std::fs::write(path, crate::guest::bytes_mut(p, need as u64));
+    }
     drop(st);
     let _ = crate::guest::call(c, g().set_range, &[buf, 0, need as u64]);
     d.trace(12, || {
@@ -1585,8 +1652,10 @@ mfn!(release_output, |c, a, d| {
     0
 });
 
+/// GetLastError: none, or NO_IMPL for a decoder whose codec could not be opened (its error event was signalled).
 unsafe fn last_error(c: *mut Cpu) {
-    (*c).x[0] = 0;
+    let failed = dec_of((*c).x[0]).is_some_and(|d| d.st.lock().unwrap().failed);
+    (*c).x[0] = if failed { NO_IMPL } else { 0 };
 }
 
 /// The movie decoders' lines for the log.
@@ -1896,7 +1965,51 @@ mod tests {
 
     /// Real clips (ffmpeg, `testdata/media`) through the movie decoder's service path, every picture checked
     /// against ffmpeg's decode.
-    #[cfg(not(target_os = "macos"))]
+    /// A decoder whose codec cannot be opened (here: a type no codec exists for) tells its client: the error event
+    /// (3) is queued for the signaller, GetLastError is not "none", no picture is ever handed out, and the stream
+    /// still ends (inputs returned, end of stream flagged). Before MAC-MOVIES nothing was signalled and GetLastError
+    /// said 0: a game went on drawing its empty NV12 buffer (solid green) for the movie's whole length.
+    #[test]
+    fn a_decoder_without_a_codec_signals_the_error_event() {
+        unsafe {
+            let mut obj = [0u64; 4];
+            let o = obj.as_mut_ptr() as u64;
+            let d = make(o, 9, FMT_NV12, 1, 0, 0);
+            assert_eq!(call(last_error, &[o]), 0, "no error before a packet");
+            assert_eq!(call(start, &[o]), 0);
+            let (mut idx, mut left) = (0u32, 0u32);
+            assert_eq!(call(acquire_input, &[o, p(&mut idx), p(&mut left)]), 0);
+            crate::guest::write_bytes(d.input_addr(idx as usize), &[1, 2, 3, 4]);
+            assert_eq!(call(send_input, &[o, idx as u64, 0, 4, 0, EOS as u64]), 0);
+            let t0 = Instant::now();
+            let (mut i2, mut pts, mut flags, mut l2) = (0u32, 0u64, 0u32, 0u32);
+            while call(
+                acquire_output,
+                &[o, p(&mut i2), p(&mut pts), p(&mut flags), p(&mut l2)],
+            ) != 0
+            {
+                assert!(t0.elapsed().as_secs() < 10, "the end of stream never came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_ne!(flags & EOS, 0, "end of stream flagged");
+            {
+                let st = d.st.lock().unwrap();
+                assert!(st.failed);
+                assert!(!st.out[i2 as usize].pic, "no picture in the slot");
+                assert_eq!(st.frames, 0);
+            }
+            assert!(
+                SIGQ.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.dec == d.id && s.ev == 3),
+                "the error event is queued for the signaller"
+            );
+            assert_eq!(call(last_error, &[o]), NO_IMPL);
+            free(o);
+        }
+    }
+
     #[test]
     fn movie_vp9_clip_decodes_as_ffmpeg() {
         check(T_VP9, "clip_vp9.ivf", ivf_frames(&clip("clip_vp9.ivf")));

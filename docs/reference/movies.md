@@ -73,6 +73,12 @@ in the NVN proc table: the game imports them by name, so the OS layer binds them
   audio comes out as PCM16.
 - The codec archives are MinGW-built static libraries in `src/os/third_party/` (Windows); `src/os/src/media/crt.rs`
   supplies the C runtime pieces they expect. On Linux the system libraries are linked instead (`src/os/build.rs`).
+  On macOS the arm64 archives of `src/os/third_party/*/macos-arm64/` are linked the same way as the Windows ones
+  (opus 1.5.2, libvpx 1.14.0, dav1d 1.5.1 for macOS 12.0; `scripts/build/macos-deps.sh codecs` rebuilds them,
+  `src/os/third_party/MACOS-ARCHIVES.md` records them). H.264 and AAC on macOS (`media/macos.rs`, VideoToolbox /
+  AudioToolbox) are not wired: such a decoder refuses by name.
+- A decoder whose codec cannot be opened signals the client's error event and answers GetLastError with a failure
+  (`movie.rs`); `NXOS_MOVIE_NO_CODEC=1` makes every movie::Decoder fail that way, to see what a game does then.
 
 `nvdrv` itself answers the SDK's hardware path with NvError 3 so the decoder takes its own failure path
 (`src/os/src/services/nvdrv.rs`); the takeovers above stop games from reaching it.
