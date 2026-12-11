@@ -80,6 +80,14 @@ macOS only (`cfg(target_os = "macos")`; Windows and Linux constants are the same
 - `describe_taken` on macOS asks the kernel (`macos::kernel_region`, `mach_vm_region`) when the runtime's own
   table has nothing, so a "taken" error names the foreign mapping.
 
+Tests (`cargo test --release -p runtime`: 72 pass, 69 before; `-p os` 197):
+
+| Test (`mem::tests`) | Asserts | Against the old addresses |
+|---|---|---|
+| `macos_fixed_regions_are_outside_the_system_allocators_window` | both regions at or above 512 GiB, under the stack/heap block, host functions right after the kernel region | fails (`0x7f00000000: below 512 GiB is the system's`) |
+| `macos_fixed_regions_are_free` | both can be reserved in the test process | failed in 11 of 80 processes, the message naming the holder (`0x7c45400000..0x7f44000000, 0x2fec00000 bytes, no access, at most no access`); with the new addresses 0 of 200 |
+| `a_foreign_mapping_is_named` | `describe_taken` names an `mmap` made past the runtime, and still describes the runtime's own reservation | not run against the old function (it returned an empty string for any address outside the runtime's table) |
+
 Not changed: the module window (0x70_0000_0000, the translator's layout). It is below the allocator's lowest
 measured start (0x71_8200_0000), so a module window under ~6 GiB is clear of it by measurement, not by a documented
 bound.
