@@ -4,6 +4,7 @@ use super::entry::nvn_fns;
 use super::obj::*;
 use super::types::*;
 use crate::vk;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// A pool's CPU mapping: none for CPU_NO_ACCESS and VIRTUAL pools (their address is a GPU address only).
@@ -143,6 +144,68 @@ pub fn dpool_base_of(pool: *const dpool_t, tex: bool) -> i32 {
     }
 }
 
+// ---------- buffers ----------
+// The host's buffer state on a 32-bit SDK (the texture record's twin, docs/43 R19): the arm32 NVNbuffer's 4-byte
+// pool pointer puts its offset/size at +0x10/+0x18 (the host's buf_t keeps them at +0x18/+0x20, the arm64 layout),
+// so on the backed 32-bit map the host keeps its state here, keyed by the object's address, and writes the object
+// the arm32 fields the game's inline code reads (its magic, the pool's guest address at +4, offset +0x10, size
+// +0x18).
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy)]
+pub(crate) struct buf32 {
+    pub pool: *const pool_t,
+    pub off: i64,
+    pub size: u64,
+}
+unsafe impl Send for buf32 {}
+unsafe impl Sync for buf32 {}
+
+static BUF32: Mutex<Option<HashMap<usize, buf32>>> = Mutex::new(None);
+
+fn buf32_get(b: *const NVNbuffer) -> Option<buf32> {
+    let mut g = BUF32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.get_or_insert_with(HashMap::new).get(&(b as usize)).copied()
+}
+
+fn buf32_del(b: *const NVNbuffer) -> Option<buf32> {
+    let mut g = BUF32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.get_or_insert_with(HashMap::new).remove(&(b as usize))
+}
+
+fn buf32_put(b: *const NVNbuffer, x: buf32) {
+    let mut g = BUF32.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.get_or_insert_with(HashMap::new).insert(b as usize, x);
+}
+
+/// The host's `buf_t` view of a buffer object: the object's own bytes on the 64-bit lanes; the side table's on the
+/// backed 32-bit map (None: never initialized — the caller skips and says so).
+pub(crate) fn buf_view(b: *const NVNbuffer) -> Option<buf_t> {
+    if !nxrt::a32::backed() {
+        return Some(unsafe { *(b as *const buf_t) });
+    }
+    buf32_get(b).map(|x| buf_t {
+        magic: MAGIC_BUF,
+        pool: x.pool,
+        reserved: [0; 8],
+        off: x.off,
+        size: x.size,
+    })
+}
+
+fn buf_view_or_say(b: *const NVNbuffer, what: &str) -> Option<buf_t> {
+    match buf_view(b) {
+        Some(v) => Some(v),
+        None => {
+            crate::log::red_once(&format!(
+                "{what}: buffer {:#x} never initialized on the 32-bit map — skipped",
+                b as usize
+            ));
+            None
+        }
+    }
+}
+
 nvn_fns! {
     // ---------- memory pools ----------
     fn nvnMemoryPoolBuilderSetDefaults(b: *mut NVNmemoryPoolBuilder) {
@@ -234,36 +297,72 @@ nvn_fns! {
     fn nvnBufferBuilderGetSize(b: *const NVNbufferBuilder) -> usize { (*(b as *const buf_builder_t)).size as usize }
     fn nvnBufferInitialize(buf: *mut NVNbuffer, b: *const NVNbufferBuilder) -> NVNboolean {
         let bb = &*(b as *const buf_builder_t);
-        core::ptr::write_bytes(buf as *mut u8, 0, core::mem::size_of::<buf_t>());
         if bb.pool.is_null() || (*bb.pool).flags & mem_flags::PHYSICAL != 0 {
             return 0;
         }
+        if nxrt::a32::backed() {
+            // The object gets the arm32 fields the game's inline code reads (its magic, the pool's guest address at
+            // +4, offset +0x10, size +0x18 — the arm32 NVNbuffer's 4-byte pool pointer shifts them); the host's own
+            // state is the side table's.
+            let o = buf as *mut u8;
+            core::ptr::write_bytes(o, 0, core::mem::size_of::<buf_t>());
+            ((o).add(0) as *mut u32).write_unaligned(MAGIC_BUF);
+            ((o).add(4) as *mut u32).write_unaligned(nxrt::a32::guest_of(bb.pool as u64) as u32);
+            ((o).add(0x10) as *mut i64).write_unaligned(bb.off);
+            ((o).add(0x18) as *mut u64).write_unaligned(bb.size);
+            buf32_put(buf, buf32 { pool: bb.pool, off: bb.off, size: bb.size });
+            // (MEM4) a buffer has a GPU address: raw global memory may reach its pool (nxnative marks the whole pool)
+            vk::gmem::addressed((*bb.pool).mem as u64, (*bb.pool).size);
+            return 1;
+        }
+        core::ptr::write_bytes(buf as *mut u8, 0, core::mem::size_of::<buf_t>());
         *(buf as *mut buf_t) = buf_t { magic: MAGIC_BUF, pool: bb.pool, reserved: [0; 8], off: bb.off, size: bb.size };
         // (MEM4) a buffer has a GPU address: raw global memory may reach its pool (nxnative marks the whole pool)
         vk::gmem::addressed((*bb.pool).mem as u64, (*bb.pool).size);
         1
     }
-    fn nvnBufferFinalize(buf: *mut NVNbuffer) { (*(buf as *mut buf_t)).magic = 0; }
+    fn nvnBufferFinalize(buf: *mut NVNbuffer) {
+        if nxrt::a32::backed() {
+            buf32_del(buf);
+            return;
+        }
+        (*(buf as *mut buf_t)).magic = 0;
+    }
     fn nvnBufferSetDebugLabel(buf: *mut NVNbuffer, s: *const u8) { let _ = (buf, s); }
     fn nvnBufferGetAddress(buf: *const NVNbuffer) -> u64 {
-        let o = &*(buf as *const buf_t);
-        (*o.pool).mem as u64 + o.off as u64
+        let Some(o) = buf_view_or_say(buf, "BufferGetAddress") else { return 0 };
+        unsafe { (*o.pool).mem as u64 + o.off as u64 }
     }
     fn nvnBufferMap(buf: *const NVNbuffer) -> *mut u8 {
-        let o = &*(buf as *const buf_t);
-        let base = pool_cpu_map(&*o.pool);
-        if base.is_null() { base } else { base.add(o.off as usize) }
+        let Some(o) = buf_view_or_say(buf, "BufferMap") else { return core::ptr::null_mut() };
+        let base = pool_cpu_map(unsafe { &*o.pool });
+        if base.is_null() { base } else { unsafe { base.add(o.off as usize) } }
     }
-    fn nvnBufferGetSize(buf: *const NVNbuffer) -> usize { (*(buf as *const buf_t)).size as usize }
-    fn nvnBufferGetMemoryPool(buf: *const NVNbuffer) -> *mut NVNmemoryPool { (*(buf as *const buf_t)).pool as *mut NVNmemoryPool }
-    fn nvnBufferGetMemoryOffset(buf: *const NVNbuffer) -> isize { (*(buf as *const buf_t)).off as isize }
+    fn nvnBufferGetSize(buf: *const NVNbuffer) -> usize {
+        match buf_view_or_say(buf, "BufferGetSize") {
+            Some(o) => o.size as usize,
+            None => 0,
+        }
+    }
+    fn nvnBufferGetMemoryPool(buf: *const NVNbuffer) -> *mut NVNmemoryPool {
+        match buf_view_or_say(buf, "BufferGetMemoryPool") {
+            Some(o) => o.pool as *mut NVNmemoryPool,
+            None => core::ptr::null_mut(),
+        }
+    }
+    fn nvnBufferGetMemoryOffset(buf: *const NVNbuffer) -> isize {
+        match buf_view_or_say(buf, "BufferGetMemoryOffset") {
+            Some(o) => o.off as isize,
+            None => 0,
+        }
+    }
     fn nvnBufferFlushMappedRange(buf: *const NVNbuffer, off: isize, n: usize) {
-        let o = &*(buf as *const buf_t);
-        vk::mem::cpu_flushed((*o.pool).mem as u64 + o.off as u64 + off as u64, n as u64);
+        let Some(o) = buf_view_or_say(buf, "BufferFlushMappedRange") else { return };
+        unsafe { vk::mem::cpu_flushed((*o.pool).mem as u64 + o.off as u64 + off as u64, n as u64) };
     }
     fn nvnBufferInvalidateMappedRange(buf: *const NVNbuffer, off: isize, n: usize) {
-        let o = &*(buf as *const buf_t);
-        vk::mem::cpu_invalidate((*o.pool).mem as u64 + o.off as u64 + off as u64, n as u64);
+        let Some(o) = buf_view_or_say(buf, "BufferInvalidateMappedRange") else { return };
+        unsafe { vk::mem::cpu_invalidate((*o.pool).mem as u64 + o.off as u64 + off as u64, n as u64) };
     }
 
     // ---------- descriptor pools ----------
