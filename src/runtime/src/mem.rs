@@ -141,6 +141,11 @@ pub const PERM_RX: u32 = 5;
 /// Reserves [addr, addr+n) exactly there (no access), optionally write-watched.
 #[cfg(windows)]
 pub fn reserve(addr: u64, n: u64, watch: bool) -> bool {
+    // The backed 32-bit space (`NXRS_A32_BACKED=1`, docs/46 F1) is reserved already: its regions' reserves are
+    // no-ops over the backing window, as on macOS; commit/decommit/protect/readable translate (`a32::platform_addr`).
+    if crate::a32::platform_addr(addr).is_some() {
+        return true;
+    }
     let flags = MEM_RESERVE | if watch { MEM_WRITE_WATCH } else { 0 };
     let p = unsafe { VirtualAlloc(addr as _, n as usize, flags, PAGE_NOACCESS) };
     if !p.is_null() && p as u64 != addr {
@@ -168,6 +173,7 @@ pub fn commit(addr: u64, n: u64) -> bool {
     if n != 0 {
         commit_hook(addr, n);
     }
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     n == 0 || !unsafe { VirtualAlloc(addr as _, n as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
 }
 
@@ -188,6 +194,7 @@ fn commit_hook(addr: u64, n: u64) {
 
 #[cfg(windows)]
 pub fn decommit(addr: u64, n: u64) -> bool {
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     n == 0 || unsafe { VirtualFree(addr as _, n as usize, MEM_DECOMMIT) } != 0
 }
 
@@ -200,6 +207,7 @@ pub enum Prot {
 
 #[cfg(windows)]
 pub fn protect(addr: u64, n: u64, p: Prot) -> bool {
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     let p = match p {
         Prot::None => PAGE_NOACCESS,
         Prot::Read => PAGE_READONLY,
@@ -233,6 +241,7 @@ pub fn host_protect_readonly(addr: u64, n: u64) {
 /// Every byte of [addr, addr+n) is committed and readable.
 #[cfg(windows)]
 pub fn readable(addr: u64, n: u64) -> bool {
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     let mut a = addr;
     let end = addr.saturating_add(n.max(1));
     while a < end {
