@@ -173,9 +173,31 @@ fn tex32_view_of(x: tex32) -> tex_t {
 /// magic (the host wrote it at MemoryPoolInitialize); a zero descriptor or a foreign pool refuses.
 unsafe fn tex32_fill(t: *const NVNtexture) -> Option<tex32> {
     let o = t as *const tex_t;
-    let d = (*o).d;
+    let mut d = (*o).d;
     if d.width == 0 || d.height == 0 || d.format == 0 {
-        return None;
+        // The game-filled objects whose descriptor region the game's arm32 code leaves zero: its driver fields carry
+        // the description instead (the guard's dumps — a 1920×1080 render target and 48×48 textures): dimensions as
+        // u16s at +0x40, format as a u16 at +0x46, the target at +0x4a. The formats validate against the host's own
+        // NVN format table (0x34 = D32_SFLOAT, 0x3f = B10G11R11 — both known, 4 bytes per texel where colour).
+        let dims = ((t as *const u8).add(0x40) as *const u32).read_unaligned();
+        let (w, h) = (dims & 0xffff, dims >> 16);
+        let fmt = ((t as *const u8).add(0x46) as *const u16).read_unaligned() as i32;
+        if w == 0 || h == 0 || fmt == 0 {
+            return None;
+        }
+        let target = ((t as *const u8).add(0x4A) as *const u32).read_unaligned() as i32;
+        d = TexDesc {
+            target: if (1..=6).contains(&target) { target } else { target::T2D },
+            format: fmt,
+            flags: 0,
+            samples: 0,
+            width: w,
+            height: h,
+            depth: 1,
+            levels: 1,
+            stride: 0,
+            pkg_layout: 0,
+        };
     }
     let pool_guest = ((t as *const u8).add(0x28) as *const u32).read_unaligned();
     if pool_guest == 0 {
