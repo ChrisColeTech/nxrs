@@ -84,6 +84,25 @@ class Events(unittest.TestCase):
         self.assertEqual((near['skip-no-target'], near['stand-in'], near['no-target']), (50, 1, 1))
         self.assertNotIn('red', near)
 
+    def test_object_resolution_counters_are_periodic(self):
+        # docs/46 F3: the engine's per-frame object-resolution line, its totals turned into per-period counts
+        log = ('[   1.00] [vk] object resolution up to frame 60, per frame: 1.0 draws with no render target, 0.5 '
+               'record misses, 2.0 TextureCompare misses, 0.0 other proc misses, 1.0 ambiguous descriptor matches '
+               '(60 / 30 / 120 / 0 / 60 in all)\n'
+               '[   2.00] [vk] object resolution up to frame 120, per frame: 1.0 draws with no render target, 0.0 '
+               'record misses, 2.0 TextureCompare misses, 0.0 other proc misses, 0.0 ambiguous descriptor matches '
+               '(120 / 30 / 240 / 0 / 60 in all)\n')
+        ev, _ = play_events.parse(log.splitlines())
+        got = {(e[0], e[1]): e[2] for e in ev}
+        self.assertEqual(got[(1.0, 'no-target-draws')], 60)
+        self.assertEqual(got[(2.0, 'no-target-draws')], 60)
+        self.assertEqual(got[(2.0, 'record-miss')], 0)
+        self.assertEqual(got[(2.0, 'compare-miss')], 120)
+        self.assertEqual(got[(2.0, 'desc-ambiguous')], 0)
+        s = play_events.summary(ev, None)
+        self.assertEqual(s['compare-miss']['total'], 240)
+        self.assertNotIn('proc-miss', s)  # never moved: quiet periods only
+
 
 LOG3DS = '''\
 [front    1.00] 3ds totals up to frame 60: gap answers 4, interpreted blocks 0, guest faults 0, draws missing a stage 10 (in all)

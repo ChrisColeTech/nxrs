@@ -244,6 +244,8 @@ fn tex32_copy(t: *const NVNtexture) -> Option<tex32> {
         }
     }
     if same > 1 {
+        // (docs/46 F3) every ambiguous match counts (the per-frame line); the text is said three times per copy
+        crate::vk::perf::inc(crate::vk::perf::C::DescAmbiguous);
         static SAID: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
         let mut s = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let said = s.get_or_insert_with(HashMap::new);
@@ -264,6 +266,12 @@ pub(crate) fn tex_view_or_say(t: *const NVNtexture, what: &str) -> Option<tex_t>
     match tex_view(t) {
         Some(v) => Some(v),
         None => {
+            // (docs/46 F3) every miss counts (the per-frame line); the text is said once per object
+            crate::vk::perf::inc(match what {
+                "record" => crate::vk::perf::C::RecordMisses,
+                "TextureCompare" => crate::vk::perf::C::CompareMisses,
+                _ => crate::vk::perf::C::ProcMisses,
+            });
             let tag = unsafe { ((t as *const u8).add(TEX32_TAG_OFF) as *const u32).read_unaligned() };
             crate::log::red_once(&format!(
                 "{what}: texture {:#x} never initialized on the 32-bit map (a byte copy the game made without a proc flowing; its tag {tag:#010x}) — skipped",

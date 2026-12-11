@@ -76,49 +76,101 @@ fn spare_name(a: u32) -> String {
         .unwrap_or_else(|| format!("nvn spare slot {a:#x}"))
 }
 
-/// The NVN object guard (`NXGFX_A32_GUARD=1`, a diagnostic for AARCH32-PLAN §2.6's in-place-offset risk): the
-/// host's NVN objects live in the game's memory; a 32-bit SDK's inlined code may touch them at its own offsets. After
-/// each call on an object (r0) its bytes, as far as the host's layout goes, are kept; at the next call they are
-/// compared, and each changed byte range is logged once per kind and offset with the caller.
-#[derive(Clone, Copy)]
+/// The NVN object guard (`NXGFX_A32_GUARD`, a diagnostic for AARCH32-PLAN §2.6's in-place-offset risk): the host's
+/// NVN objects live in the game's memory; a 32-bit SDK's inlined code may touch them at its own offsets.
+/// - `1` (game writes): after each call on an object (r0) its bytes, as far as the host's layout goes, are kept; at
+///   the next call they are compared, and each changed byte range is logged once per kind and offset with the caller.
+/// - `hostwrite` (host writes, docs/46 F2): the object's bytes are kept before each call and compared after it, and
+///   each range the host's own proc wrote is logged once per kind, proc and offset — the bytes the host owns.
+/// - `all`: both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Guarded {
     kind: &'static str,
     size: usize,
 }
 
-fn guarded_kind(name: &str) -> Option<Guarded> {
-    use core::mem::size_of;
-    use nxgfx::nvn::obj::*;
-    let builder = name.contains("Builder");
-    let g = |kind, size| Some(Guarded { kind, size });
-    if name.starts_with("nvnCommandBuffer") {
-        g("NVNcommandBuffer", size_of::<cmd_t>())
-    } else if name.starts_with("nvnTexture") && !builder {
-        g("NVNtexture", size_of::<tex_t>())
-    } else if name.starts_with("nvnBuffer") && !builder {
-        g("NVNbuffer", size_of::<buf_t>())
-    } else if name.starts_with("nvnMemoryPool") && !builder {
-        g("NVNmemoryPool", size_of::<pool_t>())
-    } else if name.starts_with("nvnProgram") && !builder {
-        g("NVNprogram", size_of::<prog_t>())
-    } else if name.starts_with("nvnSampler") && !builder && !name.starts_with("nvnSamplerPool") {
-        g("NVNsampler", size_of::<samp_t>())
-    } else if name.starts_with("nvnDevice") && !builder {
-        g("NVNdevice", size_of::<dev_t>())
-    } else if name.starts_with("nvnWindow") && !builder {
-        g("NVNwindow", size_of::<win_t>())
-    } else if name.starts_with("nvnSync") {
-        g("NVNsync", size_of::<sync_t>())
-    } else if name.starts_with("nvnEvent") && !builder {
-        g("NVNevent", size_of::<ev_t>())
-    } else if name.starts_with("nvnQueue") && !builder {
-        g("NVNqueue", size_of::<queue_t>())
-    } else {
-        None
+/// What the guard watches (`NXGFX_A32_GUARD`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct GuardMode {
+    game: bool,
+    host: bool,
+}
+
+fn guard_mode(v: Option<&str>) -> Option<GuardMode> {
+    match v? {
+        "1" => Some(GuardMode { game: true, host: false }),
+        "hostwrite" => Some(GuardMode { game: false, host: true }),
+        "all" => Some(GuardMode { game: true, host: true }),
+        _ => None,
     }
 }
 
-static GUARD: Mutex<Option<HashMap<u32, Vec<u8>>>> = Mutex::new(None);
+/// The object a proc acts on is its first argument (r0); its kind is the type its name carries, the longest name
+/// first: `nvnTextureView*` acts on a texture view (16 bytes, often on the game's stack), `nvnTexturePool*` on a
+/// descriptor pool, `nvnTexture*` on a texture (docs/46 F2: the prefix match once filed all three as textures).
+/// Builders are not watched (their state is the host's at Initialize).
+fn guarded_kind(name: &str) -> Option<Guarded> {
+    use core::mem::size_of;
+    use nxgfx::nvn::obj::*;
+    // longest family first, so a family that is a prefix of another (Texture / TextureView) never takes its procs
+    let families: [(&str, Option<(&'static str, usize)>); 23] = [
+        ("CommandBuffer", Some(("NVNcommandBuffer", size_of::<cmd_t>()))),
+        ("MemoryPoolBuilder", None),
+        ("SamplerBuilder", None),
+        ("TextureBuilder", None),
+        ("ProgramBuilder", None),
+        ("WindowBuilder", None),
+        ("BufferBuilder", None),
+        ("DeviceBuilder", None),
+        ("EventBuilder", None),
+        ("QueueBuilder", None),
+        ("SamplerPool", Some(("NVNsamplerPool", size_of::<dpool_t>()))),
+        ("TexturePool", Some(("NVNtexturePool", size_of::<dpool_t>()))),
+        ("TextureView", Some(("NVNtextureView", size_of::<view_t>()))),
+        ("MemoryPool", Some(("NVNmemoryPool", size_of::<pool_t>()))),
+        ("Texture", Some(("NVNtexture", size_of::<tex_t>()))),
+        ("Sampler", Some(("NVNsampler", size_of::<samp_t>()))),
+        ("Program", Some(("NVNprogram", size_of::<prog_t>()))),
+        ("Buffer", Some(("NVNbuffer", size_of::<buf_t>()))),
+        ("Device", Some(("NVNdevice", size_of::<dev_t>()))),
+        ("Window", Some(("NVNwindow", size_of::<win_t>()))),
+        ("Event", Some(("NVNevent", size_of::<ev_t>()))),
+        ("Queue", Some(("NVNqueue", size_of::<queue_t>()))),
+        ("Sync", Some(("NVNsync", size_of::<sync_t>()))),
+    ];
+    let rest = name.strip_prefix("nvn")?;
+    for (family, kind) in families {
+        let Some(verb) = rest.strip_prefix(family) else { continue };
+        // the family ends where the verb starts (`nvnTextureGetWidth`, not a longer type's name)
+        if !verb.starts_with(|c: char| c.is_ascii_uppercase()) {
+            continue;
+        }
+        return kind.map(|(kind, size)| Guarded { kind, size });
+    }
+    None
+}
+
+/// The byte ranges `[start, end)` where `a` and `b` differ.
+fn changed_ranges(a: &[u8], b: &[u8]) -> Vec<(usize, usize)> {
+    let n = a.len().min(b.len());
+    let mut out = vec![];
+    let mut i = 0;
+    while i < n {
+        if a[i] == b[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && a[i] != b[i] {
+            i += 1;
+        }
+        out.push((start, i));
+    }
+    out
+}
+
+/// Kept bytes per (kind, object): a view and a texture may share an address on the game's stack at different times.
+static GUARD: Mutex<Option<HashMap<(&'static str, u32), Vec<u8>>>> = Mutex::new(None);
 
 /// The full byte image of the first object of each kind, before and after the game's own writes: the 32-bit SDK's
 /// layout to map the host's fields against (`NXGFX_A32_GUARD_DUMP=<path>`).
@@ -169,6 +221,33 @@ fn leak_key(s: &str) -> &'static str {
     leaked
 }
 
+/// The object's bytes as far as the host's layout goes, when they are mapped.
+unsafe fn guard_bytes(k: Guarded, obj: u32) -> Option<Vec<u8>> {
+    if obj == 0 || !run::mapped(obj, k.size as u32, false) {
+        return None;
+    }
+    Some(core::slice::from_raw_parts(nxrt::a32::host_of(obj as u64) as *const u8, k.size).to_vec())
+}
+
+/// `hostwrite`: the ranges the host's own proc wrote into the object (its bytes before the call against after it),
+/// once per kind, proc and offset — the evidence for which bytes the host owns on the 32-bit lane (docs/46 F2/F6).
+unsafe fn guard_host_writes(k: Guarded, obj: u32, name: &'static str, before: &[u8]) {
+    let Some(after) = guard_bytes(k, obj) else { return };
+    for (start, end) in changed_ranges(before, &after) {
+        static SAID: Mutex<Vec<(&'static str, &'static str, usize)>> = Mutex::new(Vec::new());
+        let mut s = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !s.contains(&(k.kind, name, start)) {
+            s.push((k.kind, name, start));
+            crate::log!(
+                "[RED] a32 guard hostwrite: {} {obj:#x} +{start:#x}..+{end:#x} written by the host in {name} ({:02x?} -> {:02x?})",
+                k.kind,
+                &before[start..end],
+                &after[start..end]
+            );
+        }
+    }
+}
+
 unsafe fn guard_snapshot(k: Guarded, obj: u32, name: &str) {
     if obj == 0 || !run::mapped(obj, k.size as u32, false) {
         return;
@@ -176,10 +255,10 @@ unsafe fn guard_snapshot(k: Guarded, obj: u32, name: &str) {
     let mut g = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let m = g.get_or_insert_with(HashMap::new);
     if name.ends_with("Finalize") {
-        m.remove(&obj);
+        m.remove(&(k.kind, obj));
     } else {
         m.insert(
-            obj,
+            (k.kind, obj),
             core::slice::from_raw_parts(nxrt::a32::host_of(obj as u64) as *const u8, k.size).to_vec(),
         );
     }
@@ -190,22 +269,13 @@ unsafe fn guard_check(k: Guarded, obj: u32, name: &str, lr: u32) {
         return;
     }
     let g = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(before) = g.as_ref().and_then(|m| m.get(&obj)) else { return };
+    let Some(before) = g.as_ref().and_then(|m| m.get(&(k.kind, obj))) else { return };
     let now = core::slice::from_raw_parts(nxrt::a32::host_of(obj as u64) as *const u8, k.size);
-    let changed = (0..k.size).any(|i| before[i] != now[i]);
-    if changed {
+    let ranges = changed_ranges(before, now);
+    if !ranges.is_empty() {
         guard_dump(k, obj, before, now);
     }
-    let mut i = 0;
-    while i < k.size {
-        if before[i] == now[i] {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < k.size && before[i] != now[i] {
-            i += 1;
-        }
+    for (start, i) in ranges {
         static SAID: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
         let mut s = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !s.contains(&(k.kind, start)) {
@@ -369,15 +439,27 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
             run::host_slot(next - 1)
         };
         let mut known = HashMap::new();
-        let guard = std::env::var("NXGFX_A32_GUARD").is_ok_and(|v| v == "1");
-        if guard {
-            crate::log!("a32: NVN object guard on (NXGFX_A32_GUARD=1): bytes the game changes in the host's objects between calls are logged");
+        let switch = std::env::var("NXGFX_A32_GUARD").ok();
+        let mode = guard_mode(switch.as_deref());
+        if let Some(m) = mode {
+            crate::log!(
+                "a32: NVN object guard on (NXGFX_A32_GUARD={}): {}",
+                switch.as_deref().unwrap_or_default(),
+                match (m.game, m.host) {
+                    (true, false) => "bytes the game changes in the host's objects between calls are logged",
+                    (false, true) => "bytes the host's procs write into the game's objects are logged",
+                    _ => "bytes the game changes between calls and bytes the host's procs write are logged",
+                }
+            );
+        } else if let Some(v) = switch.as_deref() {
+            crate::log!("[RED] a32: NXGFX_A32_GUARD={v} is not a guard mode (1, hostwrite, all) — the guard stays off");
         }
         for e in nxgfx::nvn::procs32() {
             let address = take();
             known.insert(e.name, address);
             let f = e.f;
-            let kind = guard.then(|| guarded_kind(e.name)).flatten();
+            let kind = mode.and_then(|_| guarded_kind(e.name));
+            let (game, host) = mode.map_or((false, false), |m| (m.game, m.host));
             let name = e.name;
             let call: run::HostCall = Box::new(move |fr: &mut run::Frame32| {
                 // SAFETY: the frame's own thread; the wrapper reads its arguments before any guest call it makes
@@ -385,12 +467,23 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
                     let r: *mut [u32; 16] = fr.r();
                     let v: *mut [u32; 64] = fr.vfp();
                     let (obj, lr) = ((*r)[0], (*r)[14]);
+                    let mut before = None;
                     if let Some(k) = kind {
-                        guard_check(k, obj, name, lr);
+                        if game {
+                            guard_check(k, obj, name, lr);
+                        }
+                        if host {
+                            before = guard_bytes(k, obj);
+                        }
                     }
                     f(r, v);
                     if let Some(k) = kind {
-                        guard_snapshot(k, obj, name);
+                        if let Some(b) = before.as_deref() {
+                            guard_host_writes(k, obj, name, b);
+                        }
+                        if game {
+                            guard_snapshot(k, obj, name);
+                        }
                     }
                 }
             });
@@ -576,4 +669,51 @@ pub fn bind_names(files: &[(String, u32, Vec<u8>)], raw_names: &[String], graphi
     binds.retain(|b| !natives.iter().any(|n| n.0 == b.name32));
     unimpl.retain(|u| !natives.iter().any(|n| n.0 == *u));
     Ok(Bound { index, binds, natives, unimpl })
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    /// docs/46 F2: a proc's object kind is its family, the longest name first — views and pools are not textures.
+    #[test]
+    fn procs_are_classed_by_their_family() {
+        let kind = |n: &str| guarded_kind(n).map(|g| g.kind);
+        assert_eq!(kind("nvnTextureViewSetLevels"), Some("NVNtextureView"));
+        assert_eq!(kind("nvnTextureViewSetDefaults"), Some("NVNtextureView"));
+        assert_eq!(kind("nvnTexturePoolRegisterTexture"), Some("NVNtexturePool"));
+        assert_eq!(kind("nvnSamplerPoolRegisterSampler"), Some("NVNsamplerPool"));
+        assert_eq!(kind("nvnTextureWriteTexels"), Some("NVNtexture"));
+        assert_eq!(kind("nvnTextureGetWidth"), Some("NVNtexture"));
+        assert_eq!(kind("nvnSamplerInitialize"), Some("NVNsampler"));
+        assert_eq!(kind("nvnMemoryPoolGetBufferAddress"), Some("NVNmemoryPool"));
+        assert_eq!(kind("nvnBufferGetAddress"), Some("NVNbuffer"));
+        assert_eq!(kind("nvnCommandBufferSetRenderTargets"), Some("NVNcommandBuffer"));
+        assert_eq!(kind("nvnQueueSubmitCommands"), Some("NVNqueue"));
+        assert_eq!(kind("nvnSyncWait"), Some("NVNsync"));
+        assert_eq!(kind("nvnWindowAcquireTexture"), Some("NVNwindow"));
+        assert_eq!(kind("nvnTextureBuilderSetFormat"), None, "builders are not watched");
+        assert_eq!(kind("nvnQueueBuilderSetDevice"), None);
+        assert_eq!(kind("nvnBlendStateSetDefaults"), None, "a state struct is no watched object");
+        assert_eq!(guarded_kind("nvnTextureViewSetLevels").map(|g| g.size), Some(16));
+        // every proc graphics implements classes to one kind at most, and the 32-bit table has views and pools
+        let kinds: Vec<_> = nxgfx::nvn::procs32().iter().filter_map(|e| guarded_kind(e.name)).map(|g| g.kind).collect();
+        assert!(kinds.contains(&"NVNtextureView") && kinds.contains(&"NVNtexturePool"));
+    }
+
+    #[test]
+    fn guard_modes() {
+        assert_eq!(guard_mode(None), None);
+        assert_eq!(guard_mode(Some("0")), None);
+        assert_eq!(guard_mode(Some("1")), Some(GuardMode { game: true, host: false }));
+        assert_eq!(guard_mode(Some("hostwrite")), Some(GuardMode { game: false, host: true }));
+        assert_eq!(guard_mode(Some("all")), Some(GuardMode { game: true, host: true }));
+    }
+
+    #[test]
+    fn changed_ranges_are_maximal_runs() {
+        assert_eq!(changed_ranges(&[0, 0, 0, 0], &[0, 0, 0, 0]), vec![]);
+        assert_eq!(changed_ranges(&[0, 1, 2, 3, 4], &[9, 1, 8, 8, 4]), vec![(0, 1), (2, 4)]);
+        assert_eq!(changed_ranges(&[0, 0], &[1, 1]), vec![(0, 2)]);
+    }
 }

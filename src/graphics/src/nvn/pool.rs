@@ -197,6 +197,8 @@ fn buf_view_or_say(b: *const NVNbuffer, what: &str) -> Option<buf_t> {
     match buf_view(b) {
         Some(v) => Some(v),
         None => {
+            // (docs/46 F3) every miss counts (the per-frame line); the text is said once per object
+            crate::vk::perf::inc(crate::vk::perf::C::ProcMisses);
             crate::log::red_once(&format!(
                 "{what}: buffer {:#x} never initialized on the 32-bit map — skipped",
                 b as usize

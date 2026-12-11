@@ -3471,6 +3471,8 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
             qs.rt_n,
             if qs.rt_depth.tex.is_some() { "set" } else { "none" }
         );
+        // (docs/46 F3) every such draw counts (the per-frame line); the text below is said once
+        super::perf::inc(super::perf::C::NoTargetDraws);
         if set == 0 && qs.rt_depth.tex.is_none() && !side_effects {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
