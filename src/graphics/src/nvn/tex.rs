@@ -138,14 +138,22 @@ pub(crate) fn tex_view(t: *const NVNtexture) -> Option<tex_t> {
     let x = match tex32_get(t) {
         Some(x) => x,
         None => {
-            // a byte copy the game made. Two shapes: a memcpy'd wrapper carries the tag at +0x00 (the original's
-            // serial — stale when the original has since been re-initialized or finalized), and a copy-constructed
-            // one carries only the game's members — its descriptor at +0x04 names the original either way.
+            // A byte copy the game made (a memcpy'd wrapper carries the tag at +0x00 — stale when the original has
+            // since been re-initialized — and a copy-constructed one carries nothing), or an object the game's own
+            // nn::gfx code filled directly (its packaged textures and transient targets skip the proc: the arm32
+            // SDK's game-side code maintains the driver fields itself, the object guard's map). Decode the object:
+            // the descriptor at +0x04 (the shared offsets), the storage's pool at +0x28 and its offset at +0x2c (the
+            // guard's dumps: the virtual pool's pointer 0x8c608048 and offset 0x04b5fa00 seen there).
             let tag = unsafe { ((t as *const u8).add(TEX32_TAG_OFF) as *const u32).read_unaligned() };
-            tex32_by_tag(tag).or_else(|| tex32_copy(t))?
+            tex32_by_tag(tag).or_else(|| tex32_copy(t)).or_else(|| unsafe { tex32_fill(t) })?
         }
     };
-    Some(tex_t {
+    Some(tex32_view_of(x))
+}
+
+/// The `tex_t` a side entry builds (the payload's 64-bit shape).
+fn tex32_view_of(x: tex32) -> tex_t {
+    tex_t {
         magic: MAGIC_TEX,
         d: x.d,
         has_layout: x.has_layout,
@@ -157,7 +165,41 @@ pub(crate) fn tex_view(t: *const NVNtexture) -> Option<tex_t> {
         off: x.off,
         layout: x.layout,
         serial: x.serial,
-    })
+    }
+}
+
+/// The host's view of an object the game filled itself (no `Initialize` flowed): the descriptor from the object's
+/// shared region, the storage from the object's pool pointer (+0x28) and offset (+0x2c). The pool validates by its
+/// magic (the host wrote it at MemoryPoolInitialize); a zero descriptor or a foreign pool refuses.
+unsafe fn tex32_fill(t: *const NVNtexture) -> Option<tex32> {
+    let o = t as *const tex_t;
+    let d = (*o).d;
+    if d.width == 0 || d.height == 0 || d.format == 0 {
+        return None;
+    }
+    let pool_guest = ((t as *const u8).add(0x28) as *const u32).read_unaligned();
+    if pool_guest == 0 {
+        return None;
+    }
+    let pool = nxrt::a32::host_of(pool_guest as u64) as *const pool_t;
+    if (*pool).magic != MAGIC_POOL {
+        static SAID: Mutex<Option<HashMap<usize, ()>>> = Mutex::new(None);
+        let mut s = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.get_or_insert_with(HashMap::new).insert(t as usize, ()).is_none() {
+            crate::log::red(&format!(
+                "texture {:#x}: the game-filled object's +0x28 pointer {pool_guest:#x} is no memory pool (magic {:#x}) — skipped",
+                t as usize,
+                (*pool).magic
+            ));
+        }
+        return None;
+    }
+    let off = ((t as *const u8).add(0x2C) as *const u32).read_unaligned() as i64;
+    let mem = if (*pool).mem.is_null() { core::ptr::null_mut() } else { (*pool).mem.add(off as usize) };
+    let l = layout::tex_layout(&d);
+    let x = tex32 { d, l, mem, pool: pool as *mut pool_t, off, has_layout: 0, layout: [0; 8], bits: 0, swz: 0, serial: super::new_serial() };
+    tex32_put(t, x);
+    Some(x)
 }
 
 /// A byte copy the game made of an initialized texture (its wrapper's copy constructor: member-wise, so the host's
@@ -402,6 +444,10 @@ nvn_fns! {
                 t,
                 tex32 { d, l, mem, pool: x.pool, off: x.off, has_layout: x.has_layout, layout: x.layout, bits: x.bits, swz: x.swz, serial: super::new_serial() },
             );
+            // The descriptor goes into the object's shared region (+0x04..+0x2b, which the game's arm32 wrapper
+            // leaves zero on its own objects): a byte copy the game makes later carries it, and the copy resolves
+            // through `tex32_fill` (its pool pointer and offset at +0x28/+0x2c are the game's own and survive too).
+            *(t as *mut tex_t) = tex_t { d, ..core::mem::zeroed() };
             return 1;
         }
         let s = ctb(b);
