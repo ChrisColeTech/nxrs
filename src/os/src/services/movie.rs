@@ -768,9 +768,12 @@ fn worker(d: Arc<Dec>) {
                     );
                 }
                 Err(e) => {
-                    // the client is told, as the console's decoder tells it of a stream it cannot decode: its
-                    // error event (the fourth it registered) and GetLastError. Told nothing, a client goes on
-                    // playing a movie with no pictures and draws its empty NV12 buffer (Y = U = V = 0: solid green)
+                    // The client is told, as the console's decoder tells it of a stream it cannot decode: its
+                    // error event (the fourth it registered), and GetLastError. Told nothing, a client goes on
+                    // playing a movie that has no pictures and draws the picture buffer it never got filled
+                    // (SONIC X SHADOW GENERATIONS: zeros, Y = U = V = 0, a solid green screen for the movie's
+                    // length; MAC-MOVIES). Told, that game stops feeding the decoder and shows its own backdrop
+                    // until the player leaves the movie.
                     crate::log!("[RED] movie: decoder {:#x} cannot decode: {e}; the client's error event is signalled", d.obj);
                     st.failed = true;
                     st.events.push(3);
@@ -1189,6 +1192,37 @@ mfn!(get_input, |c, a, d| {
     0
 });
 
+/// NXOS_MOVIE_DUMP: a VP8 / VP9 decoder's packets as they arrive, appended to `<dir>/movie-<id>.ivf` (an IVF another
+/// decoder reads: `ffmpeg -i`), so the pictures handed out can be checked against a reference decode of the same
+/// stream. The packet's number is its time (the clients here send no times).
+fn dump_ivf(d: &Dec, dir: &std::path::Path, w: i32, h: i32, n: u64, pkt: &[u8]) {
+    use std::io::Write;
+    let path = dir.join(format!("movie-{}.ivf", d.id));
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    let mut b = Vec::with_capacity(44 + pkt.len());
+    if n == 0 {
+        b.extend_from_slice(b"DKIF");
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(if d.ty == T_VP8 { b"VP80" } else { b"VP90" });
+        b.extend_from_slice(&(w.clamp(0, 65535) as u16).to_le_bytes());
+        b.extend_from_slice(&(h.clamp(0, 65535) as u16).to_le_bytes());
+        b.extend_from_slice(&30u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&[0; 8]);
+    }
+    b.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+    b.extend_from_slice(&n.to_le_bytes());
+    b.extend_from_slice(pkt);
+    let _ = f.write_all(&b);
+}
+
 mfn!(send_input, |c, a, d| {
     let (i, off, size, pts, flags) = (
         a[1] as i32,
@@ -1259,6 +1293,19 @@ mfn!(send_input, |c, a, d| {
         flags,
     });
     st.packets += 1;
+    if (d.ty == T_VP9 || d.ty == T_VP8) && size > 0 {
+        if let Some(dir) = std::env::var_os("NXOS_MOVIE_DUMP") {
+            let pkt = &d.inbuf[i][off as usize..off as usize + size as usize];
+            dump_ivf(
+                &d,
+                std::path::Path::new(&dir),
+                st.w,
+                st.h,
+                st.packets - 1,
+                pkt,
+            );
+        }
+    }
     if flags & EOS != 0 {
         st.in_eos = true;
     }
@@ -1498,6 +1545,7 @@ mfn!(get_output, |c, a, d| {
     }
     let pic = st.out[i].pic && st.out[i].frm.len() >= need;
     // NXOS_MOVIE_DUMP=<dir>: the first pictures handed out, as PNG (a check of what the game was given)
+    let mut raw = None;
     if pic {
         if let Ok(dir) = std::env::var("NXOS_MOVIE_DUMP") {
             static DUMPED: AtomicU64 = AtomicU64::new(0);
@@ -1521,10 +1569,16 @@ mfn!(get_output, |c, a, d| {
                     w,
                     h,
                 );
+                raw =
+                    Some(std::path::Path::new(&dir).join(format!("movie-{:x}-{n:04}.nv12", d.obj)));
             }
         }
     }
     nv12_out(&st, i, w, h, crate::guest::bytes_mut(p, need as u64));
+    // with the PNG, the client's buffer itself as it was filled (NV12, stride = width)
+    if let Some(path) = raw {
+        let _ = std::fs::write(path, crate::guest::bytes_mut(p, need as u64));
+    }
     drop(st);
     let _ = crate::guest::call(c, g().set_range, &[buf, 0, need as u64]);
     d.trace(12, || {
