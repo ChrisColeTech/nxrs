@@ -5,6 +5,11 @@ on this Apple Silicon Mac (an M5, macOS 27.2.1, arm64). The **engine** is still 
 changed. This ledger tracks the waves of `docs/40-MACOS-PORT-PLAN.md`; the plan remains the detailed document, and
 `docs/42-MACOS-HANDOFF.md` is the state-and-next-steps handoff. Decisions here are cited from `docs/40` §0.
 
+> **Corrected in `docs/46-CONSOLIDATED-FIX-PLAN.md` (2026-12-11).** The status line is stale: the engine was ported
+> after it (the engine's rows live in `docs/43` §8 as P2-M*, the open work in `docs/46` F1–F21). nxrs's base is
+> `d0849db` (`git merge-base macos main`); `2153924d` is psxrs's `origin/main`. Notes in place mark the rows the
+> code contradicts.
+
 ## Provenance tags
 
 - `measured` - produced by a command or a run on this Mac in this session.
@@ -17,15 +22,15 @@ changed. This ledger tracks the waves of `docs/40-MACOS-PORT-PLAN.md`; the plan 
 
 | Id | Decision | Provenance |
 |---|---|---|
-| D-M1 | Scope is the **engine + launcher**. `src/oracle` (x86_64 developer tool), the 3DS lane and web builds are out of scope; their existing Windows/Linux/web behaviour is unchanged. | plan (finding 13) |
+| D-M1 | Scope is the **engine + launcher**. `src/oracle` (x86_64 developer tool), the 3DS lane and web builds are out of scope; their existing Windows/Linux/web behaviour is unchanged. *docs/46: superseded — the 3DS lane (`dac8243`, `19ebf88`) and the A32 lane (`35abe97` onward) were ported; to revise.* | plan (finding 13) |
 | D-M2 | **arm64 native is the release target**; x86_64 is best-effort/untested. The floor is macOS 14.4 (proposed, owner to confirm). | plan (`docs/40` §0/§5) |
 | D-M3 | **Native macOS window decorations first.** The shared in-window menu/wordmark row stays, but AppKit draws the title bar and traffic lights. No frameless window, no emulated buttons, no traffic-light inset, no custom drag/edge resize. | measured (launcher L-M2) |
 | D-M4 | The launcher's process layer is selected by `target_os`, not `#[cfg(unix)]`: `linux_process` on Linux, new `macos_process` on macOS (Windows unchanged). The macOS backend uses `proc_listpids` + `proc_pidpath`, `SIGTERM` after a path re-check, and `process_group(0)` + `kill(-pgid)` for build trees. libc has no Apple `kinfo_proc`; do not parse `sysctl(KERN_PROC_ALL)`. | measured (build/tests) |
-| D-M5 | Output is `<name>` + `<name>_code.dylib` + `<name>_data`; `constants::engine::MODULE_SUFFIX` gained the `_code.dylib` arm and all fake-engine/test literals now use it. | measured |
-| D-M6 | Vulkan driver is **probe first**; preferred KosmicKrisp (conformant) with MoltenVK as fallback, because nxrs requires extensions MoltenVK may not expose. This deliberately differs from psxrs's default. | plan (`docs/40` §5.3) |
+| D-M5 | Output is `<name>` + `<name>_code.dylib` + `<name>_data`; `constants::engine::MODULE_SUFFIX` gained the `_code.dylib` arm and all fake-engine/test literals now use it. *docs/46: the engine emits `<name>.app/Contents/MacOS/<name>` with the dylib beside it (`pipeline.rs:2409-2471`), as 42 says.* | measured |
+| D-M6 | Vulkan driver is **probe first**; preferred KosmicKrisp (conformant) with MoltenVK as fallback, because nxrs requires extensions MoltenVK may not expose. This deliberately differs from psxrs's default. *docs/46: answered by measurement — MoltenVK (43 R1/R16); KosmicKrisp unavailable.* | plan (`docs/40` §5.3) |
 | D-M7 | Media uses AVFoundation/VideoToolbox/AudioToolbox; **no FFmpeg in the default macOS bundle**. A missing codec is a separate owner decision with size/licence numbers. | plan (finding 8) |
-| D-M8 | Reservations use `mach_vm_region` + `VM_FLAGS_FIXED` (Darwin has no `MAP_FIXED_NOREPLACE`); decommit uses `MADV_FREE_REUSABLE`/`MADV_FREE` (Linux's `MADV_DONTNEED` is not a Darwin decommit). | plan (findings 2/3) |
-| D-M9 | Packaging has one producer: `scripts/package_engine.py --platform macos`. `docs/40` §9 and CI consume its archive and do not restate the file list. | plan (finding 7) |
+| D-M8 | Reservations use `mach_vm_region` + `VM_FLAGS_FIXED` (Darwin has no `MAP_FIXED_NOREPLACE`); decommit uses `MADV_FREE_REUSABLE`/`MADV_FREE` (Linux's `MADV_DONTNEED` is not a Darwin decommit). *docs/46: the code has no `mach_vm_region` pre-check; a fixed `mach_vm_map` that fails on collision is the check (`macos.rs:6,250-257`).* | plan (findings 2/3) |
+| D-M9 | Packaging has one producer: `scripts/package_engine.py --platform macos`. `docs/40` §9 and CI consume its archive and do not restate the file list. *docs/46: not so today — `scripts/build/build_macos.sh:38-53` is a second producer and `package_engine.py:68-69` still refuses macOS arm64 (F19).* | plan (finding 7) |
 | D-M10 | PR CI is unsigned and needs no Apple secrets; notarization lives only in the release job (`APPLE_ID`/`APPLE_TEAM_ID`/`APPLE_APP_PASSWORD` or an API key) and fails closed. | plan (finding 14) |
 | D-M11 | Docs bookkeeping is part of each phase: `docs/PORT_PLAN.md`, `docs/INTERFACES.md`, `docs/DECISIONS.md`, `PORT_MAP.tsv`, `docs/env_switches.tsv`, and the launcher checklist. This ledger and the handoff are the macOS record. | plan (finding 15) |
 
@@ -44,6 +49,7 @@ plan's E-M numbering; launcher waves keep L-M.
 | L-M5 | native menus / update path | plan | — | Decide `.app`/zip shape or explicitly disable with a reason. |
 | L-M6 | `.app` + signing | **done** | D-M3/D-M10 | `dist/nxrs/nxrs.app` via `scripts/build/build_macos.sh` + `src/launcher/assets/Info.plist`; ad-hoc signed, `codesign -dv`/`-v` pass, `open` shows the window. |
 | L-M7 | launcher CI | plan | D-M10 | `macos-14` job builds/tests/smoke-starts; no secrets. |
+| E-M* | *docs/46 note* | — | — | *The E-M rows below are stale: E-M1/2/3/4/5/7/12/13 are in code (see `docs/43` §8 P2-M* and R15–R19); E-M6 phase 2, E-M9, E-M10, E-M11, E-M14 remain (docs/46 F17, F15, F13, F12, F19).* |
 | E-M1 | engine crates build on arm64 | plan | D-M1 | Includes the `std::arch` x86-intrinsic audit (finding 9). |
 | E-M2 | Mach-O asm boundary | plan | — | Mach-O symbol prefix and section directives. |
 | E-M3 | memory + faults | plan | D-M8 | Reservations/decommit as D-M8; `sigaction` + `ucontext` (ARM_THREAD_STATE64). |
@@ -83,7 +89,8 @@ The sixteen findings from the 2026-12-09 review are recorded in `docs/40-MACOS-P
 ## Evidence (this session, measured)
 
 Environment: macOS 27.2.1, arm64 (Apple M5), Apple clang 17. Rust was updated from 1.91.1 to stable **1.100.1**
-because the workspace requires 1.95 and eframe/rfd 0.37 need the newer toolchain.
+because the workspace requires 1.95 and eframe/rfd 0.37 need the newer toolchain. *(docs/46: rfd is 0.18,
+`src/launcher/Cargo.toml:33`; 1.95 is the launcher's `rust-version`, `Cargo.toml:9`.)*
 
 - `cd src/launcher && cargo build --release` - success.
 - `cargo test` - **130 passed, 0 failed** across the launcher's unit and integration binaries.
@@ -110,10 +117,10 @@ because the workspace requires 1.95 and eframe/rfd 0.37 need the newer toolchain
 | Id | Question | Status / blocking |
 |---|---|---|
 | Q-M1 | Confirm the macOS floor (14.4 vs 13.x). | Owner; non-blocking for the launcher. |
-| Q-M2 | Driver: probe then pick, or KosmicKrisp up front? | Owner; blocks E-M7 only. |
+| Q-M2 | Driver: probe then pick, or KosmicKrisp up front? | Owner; blocks E-M7 only. *docs/46: answered by measurement — MoltenVK.* |
 | Q-M3 | Is x86_64 wanted at all? | Owner; arm64 is the release target either way. |
 | Q-M4 | Which title is the Apple Silicon release gate? | Owner; blocks MAC-4…MAC-8. |
-| Q-M5 | Does the launcher ship as a bare binary until L-M6, or is `.app` required for the first handoff? | Non-blocking; the binary runs directly. |
+| Q-M5 | Does the launcher ship as a bare binary until L-M6, or is `.app` required for the first handoff? | Non-blocking; the binary runs directly. *docs/46: closed — L-M6 is done.* |
 | Q-M6 | Are the pre-existing over-limit test files (`model_tests.rs`, `sources_tests.rs`, `library_tests.rs`, `dlc_tests.rs`, `ini_tests.rs`, `tests/ui.rs`) to be split as part of the macOS work? | Out of scope unless the owner asks; recorded, not touched. |
 
 ## What is deliberately not done

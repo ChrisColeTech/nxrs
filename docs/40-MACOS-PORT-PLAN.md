@@ -11,6 +11,11 @@ unless prefixed `P/` (psxrs).
 Terminology: **arm64** = Apple Silicon = Rust `aarch64` = the Switch guest ISA. **x86_64** = Intel Mac = the
 other host ISA nxrs already targets on Linux.
 
+> **Corrected in `docs/46-CONSOLIDATED-FIX-PLAN.md` (2026-12-11).** This plan is history; the engine status is
+> `docs/43` (P2-M rows) and the open work is `docs/46` (F1–F21). The status line above is stale: the engine was
+> ported after it (E-M1/2/3/4/5/7/12/13 are in code). Notes in place below mark the claims the code contradicts.
+> (`2153924d` above is psxrs's `origin/main` and is right here; nxrs's own base is `d0849db`.)
+
 ## 0. Where the decisions stand (read this first; updated 2026-12-09)
 
 Several are recommendations for the owner to confirm, not settled facts. The row marked **probe** must be measured
@@ -20,12 +25,12 @@ before code is written against it.
 |---|---|---|
 | Host architecture | **arm64 native is the primary target; x86_64 builds but is best-effort/untested** | nxrs already has both host code paths (Linux x86-64 and aarch64); arm64 is where the reference works and where Apple ships |
 | Minimum macOS | **14.4** (align with psxrs D-M5) — to confirm | Only affects the linker `-target`/`MACOSX_DEPLOYMENT_TARGET` and the CI runner image; 13.x may work |
-| Vulkan driver | **Probe first (§5.3). Preferred: KosmicKrisp (conformant Vulkan-on-Metal); fallback: MoltenVK. Bundle libvulkan loader + the chosen ICD.** | This is the *opposite* of psxrs's default (P/docs/13 D-M6), because nxrs **requires** extensions MoltenVK may not expose (`device.rs:368-377`) |
+| Vulkan driver | **Probe first (§5.3). Preferred: KosmicKrisp (conformant Vulkan-on-Metal); fallback: MoltenVK. Bundle libvulkan loader + the chosen ICD.** | This is the *opposite* of psxrs's default (P/docs/13 D-M6), because nxrs **requires** extensions MoltenVK may not expose (`device.rs:368-377`). *docs/46: MoltenVK was measured and runs (43 R1); `vertex_input_dynamic_state` is optional (`device.rs:439`) and eds3's blend trio has a fallback (`device.rs:555`); no loader/ICD is bundled yet (`device.rs:214-237` searches the system and Homebrew — F19).* |
 | JIT / W^X / `allow-jit` entitlement | **Not needed** | nxrs is a static recompiler; no runtime `PROT_EXEC` mapping (§3) |
-| Code output | **`<name>` loader (no suffix) + `<name>_code.dylib` + `<name>_data`** | Mirror the Linux `.so` lane (§8 E-M12); `MODULE_SUFFIX` must gain a macOS arm (`engine.rs:85-87`) |
-| Signing | **Ad-hoc for local dev; Developer ID + notarization for release** | The game dylib is loaded from the app's own folder; same-team signing avoids the library-validation entitlement |
+| Code output | **`<name>` loader (no suffix) + `<name>_code.dylib` + `<name>_data`** | Mirror the Linux `.so` lane (§8 E-M12); `MODULE_SUFFIX` must gain a macOS arm (`engine.rs:85-87`). *docs/46: the output is `<name>.app/Contents/MacOS/<name>` + `_code.dylib`, ad-hoc signed (`pipeline.rs:2409-2471`); `MODULE_SUFFIX` is at `engine.rs:95-99`.* |
+| Signing | **Ad-hoc for local dev; Developer ID + notarization for release** | The game dylib is loaded from the app's own folder; same-team signing avoids the library-validation entitlement. *docs/46: superseded by 43 C12 — the launcher never loads the game's code library; only the game's own ad-hoc-signed loader `dlopen`s its sibling, so library validation never applies between them.* |
 | Pool write-watch | **Phase 1: snapshot / use-sync (already the web + non-Windows/Linux path); Phase 2: mprotect + SIGBUS push model** | `userfaultfd` does not exist on macOS (§8 E-M6) |
-| Guest fibers | **Custom arm64 context switch in `global_asm`** (not `ucontext`) | `makecontext`/`swapcontext` are deprecated and fragile on arm64 Darwin (§8 E-M4) |
+| Guest fibers | **Custom arm64 context switch in `global_asm`** (not `ucontext`) | `makecontext`/`swapcontext` are deprecated and fragile on arm64 Darwin (§8 E-M4). *docs/46: the premise was wrong — Linux already used the custom asm `nxrt_ctx_switch` (`fiber.rs:416,522`), no `swapcontext` anywhere; macOS reuses it (`fiber.rs:421`).* |
 | Movie/media codecs | **AVFoundation + VideoToolbox (+ AudioToolbox) primary; bundled FFmpeg only if a codec needs it** | Replaces Media Foundation (Windows) / libavcodec (Linux) (§8 E-M10) |
 | Launcher window chrome | **Native macOS decorations first** (traffic lights and title bar drawn by AppKit); the shared in-window menu row stays | Revised during the launcher implementation (ledger D-M3): a frameless window with emulated buttons would have to re-implement macOS 27 look, spacing and accessibility for no grammar gain. `title_bar_install.rs` stays Windows-only (§7 L-M2) |
 
@@ -84,13 +89,15 @@ decision, the §0 row above is changed too. This section is the record of what t
   apply. Only normal loading of the self-built `_code.dylib` remains (§9).
 - **The risk is not the CPU.** It is (a) getting a Vulkan implementation on Apple GPUs that satisfies nxrs's
   **required** device extensions, and (b) replacing the two Linux kernel services macOS lacks: `userfaultfd`
-  write-watch and `ucontext` fibers. Everything else is `cfg` plumbing and small backends.
+  write-watch and `ucontext` fibers. Everything else is `cfg` plumbing and small backends. *(docs/46: there were
+  no `ucontext` fibers — the custom asm switch was already in place; see §0.)*
 - **Work splits unevenly.** The launcher is small and mostly ready (§7). The engine is medium, with most files
   already having an `aarch64`/Unix shape to copy (§8). Graphics driver selection, write-watch and media are the
   three areas of real engineering (§8 E-M6/E-M7/E-M10, §11).
 - **Scope is the engine and launcher only.** `src/oracle` (an x86_64 developer tool), the 3DS lane and web
   builds are **out of scope**; their Windows/Linux/web behaviour is unchanged. The macOS gate is an NSP/XCI title
-  running on the engine, driven by the launcher.
+  running on the engine, driven by the launcher. *(docs/46: superseded — the 3DS lane (`dac8243`, `19ebf88`) and
+  the A32/Switch32 lane (`35abe97` onward, 43 R19) were ported to macOS after all; D-M1 needs revising.)*
 
 ## 2. The reference: psxrs's `macos` branch
 
@@ -151,7 +158,7 @@ The port strategy is therefore: **broaden the existing Unix paths where they are
 | `cli/src/mods.rs` | Generated C reads `"/proc/self/exe"` (`:225,256`) | Add an `_NSGetExecutablePath` arm and matching `C_DECLS`; `readlink` is Linux-only (§8.1) |
 | `shaders/src/xlate.rs` | Child priority only on `target_os="linux"` (`:31-39`) | Add a macOS arm or drop the nice deliberately; keep the Windows-only constants gated |
 | `scripts/play.py` | `taskkill` (`:75`) and a Windows named pipe (`:125`); docs say `py` | `kill`/`os.killpg` and an AF_UNIX socket path; `python3` in macOS examples (§8 E-M11) |
-| `runtime/src/fiber.rs` | Windows fibers; Linux `swapcontext` (`:418-528`); emscripten stub (`:386`) | Custom arm64 context switch (`stp/ldp` callee-saved + `sp`), not `ucontext` (§8 E-M4) |
+| `runtime/src/fiber.rs` | Windows fibers; Linux `swapcontext` (`:418-528`) *(docs/46: wrong — the asm `nxrt_ctx_switch`, `:416,522`)*; emscripten stub (`:386`) | Custom arm64 context switch (`stp/ldp` callee-saved + `sp`), not `ucontext` (§8 E-M4) |
 | `runtime/src/profile.rs` | Windows `SuspendThread`/`ResumeThread` (`:21-31,73`); Linux `SIGPROF` (`:75`) | Mach `thread_get_state`/`pthread_kill(SIGPROF)` (§8 E-M5) |
 | `runtime/src/process.rs` | Windows job object/`CreateProcess` (`:161`); Linux (`:222`) | `posix_spawn`/`fork`+`exec`, `RLIMIT_AS` or `task_info` watchdog (§8 E-M5) |
 | `runtime/src/kernel.rs` | Guest threads on host threads | `pthread_attr_setstack` + `mach_thread_self`; mostly `cfg` |
@@ -191,7 +198,9 @@ is the clang `-target arm64-apple-macos14.4` and the CI image (`macos-14`); 13.x
 
 ### 5.3 Vulkan on Apple GPUs — **probe before committing**
 
-nxrs treats these as **required** (`graphics/src/vk/device.rs:368-377`), failing device selection otherwise:
+nxrs treats these as **required** (`graphics/src/vk/device.rs:368-377`), failing device selection otherwise
+*(docs/46: stale — measured 2026-12-09/10, MoltenVK runs; `vertex_input_dynamic_state` became optional
+(`device.rs:439`), eds3's blend trio a capability with a fallback (`device.rs:555`); 43 R1/R16)*:
 
 - `VK_KHR_swapchain`
 - `VK_EXT_extended_dynamic_state2`
@@ -313,6 +322,8 @@ and `nxrs-build doctor` on macOS, as the Linux CI jobs do.
   - Local dev: ad-hoc (`codesign -s -`), no notarization.
   - Release: Developer ID sign the `.app` **and** the engine bundle binaries and the game `_code.dylib`; harden
     the runtime; notarize + staple.
+- *docs/46: the signing/library-validation items below are superseded by 43 C12 (the launcher never loads the
+  game's code library).*
 - **Entitlements:** none required for JIT (AOT, §1). The game `_code.dylib` lives inside/next to the app and is
   signed by the same team, so hardened-runtime **library validation** should pass without
   `com.apple.security.cs.disable-library-validation` — but that is a **release gate, not an assumption**. Verify
@@ -346,10 +357,10 @@ and `nxrs-build doctor` on macOS, as the Linux CI jobs do.
 
 | # | Risk / question | Impact | Mitigation / next step | Status |
 |---|---|---|---|---|
-| R1 | Chosen Vulkan driver lacks a **required** extension/feature (`device.rs:368-377,:494`) | Blocks all rendering | **Probe** both drivers (§5.3) before E-M7 | Open |
+| R1 | Chosen Vulkan driver lacks a **required** extension/feature (`device.rs:368-377,:494`) | Blocks all rendering | **Probe** both drivers (§5.3) before E-M7 | Open — *docs/46: resolved, 43 R1/R16 (MoltenVK)* |
 | R2 | `VK_EXT_external_memory_host` behaviour on Metal is limited | Only `host` pool; correctness unknown | Use default copy/use-sync pools on macOS; keep `host` opt-in | Known, contained |
 | R3 | No `userfaultfd`: write-watch push model harder | Frame-time regression if left on snapshot | Phase 1 use-sync (functional), Phase 2 `mprotect`+`SIGBUS` (§8 E-M6) | Plan |
-| R4 | `ucontext` fibers unreliable on arm64 Darwin | Boot/stability | Custom `global_asm` context switch (§8 E-M4) | Plan |
+| R4 | `ucontext` fibers unreliable on arm64 Darwin | Boot/stability | Custom `global_asm` context switch (§8 E-M4) | Plan — *docs/46: no risk; the asm switch already existed (`fiber.rs:416,522`)* |
 | R5 | Mach-O symbol prefix/directives in asm | Link errors / crashes | Dedicated `target_os="macos"` asm arms (§8 E-M2) | Plan |
 | R6 | FP/codegen differences vs Linux arm64 (contraction, `-mcpu`) | Guest bit-exactness | Verify `-ffp-contract`; use the same FPCR handling; diff translated C | Open |
 | R7 | Media codecs on macOS (H.264/AAC fine; VP9/AV1 not in AVFoundation in all versions) | Some movies silent/black | VideoToolbox for H.264/HEVC + AudioToolbox; bundle FFmpeg only if a title needs more | Open |

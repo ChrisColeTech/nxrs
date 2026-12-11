@@ -3,8 +3,15 @@
 The 32-bit (AArch32) lane's state at the end of 2026-12-11, for whoever picks it up next. It
 follows `docs/43-MACOS-PORT-PLAN-PART-2.md` (R15–R19 are the macOS lane's rows; R19 is this
 lane's), `docs/reference/arm32.md` §3.6 in nxnative for the record convention, and the
-`docs/43` briefs for the delegated waves. All work below is on `macos`, `b5895ce` → `7ea598d`
+`docs/43` briefs for the delegated waves. All work below is on `macos`, `b5895ce` → `7b35da5`
 (this doc); nothing pushed.
+
+> **Corrected in `docs/46-CONSOLIDATED-FIX-PLAN.md` (2026-12-11).** Three hashes here were rewritten away
+> (filter-branch, amend) and are fixed in place: `370a508` → `4c1eb2a`, `ed1dabd` → `ce367d8`, `7ea598d` →
+> `7b35da5`. §2's root cause is unproven (the same in-place records rendered NSMBU on Windows, A32-W8/W9, and the
+> macOS picture was black before the side tables — docs/46 F1); §4's map mixes texture, view and pool objects
+> (docs/46 F2); §5's convention is nxrs's own decision, not nxnative's (nxnative keeps records in place and
+> corrects layouts, `aarch32-plan.md:189,204,436`); §5's ranked steps are superseded by docs/46 F1–F9.
 
 ## 1. Goal and where it stands
 
@@ -14,7 +21,7 @@ gameplay — and the honest report of what else remains.
 
 **Now** (`build/play/20261211-nsmbu-guard/`, the state at `4c1eb2a`):
 
-| | start of 2026-12-11 (`b5895ce`) | now (`370a508`) |
+| | start of 2026-12-11 (`b5895ce`) | now (`4c1eb2a`) |
 |---|---|---|
 | boot | SDK `DT_INIT` → `nnMain` → NVN device → the stop `nvnTexturePoolRegisterTexture` | **3600–8580 frames presented at 60 fps pacing**; audren 67.5 s; 13 guest threads synchronized |
 | a frame | 0 draws | 235 draws / 43 passes / 143 pipelines; replay 2.6 ms of 16.67 ms; GPU 1.4–2.4 ms; present 0.01 ms |
@@ -54,8 +61,8 @@ uploads landing nowhere — the frame draws nothing.
 | `6b07438` | **The texture record's host state → side tables** (`TEX32` keyed by object address; `TXB32` for the builder, consumed at `Initialize`): on the backed 32-bit map the host writes nothing into the object but a u32 tag at +0x00 (the serial's low word — the object's head is free), and `tex_view`/`tex_view_or_say` build the 64-bit payload at snap time. `SetRenderTargets`' depth pointers translate (abi32); DLSS/window/query/pool reads route through the view. |
 | `6594530` | The descriptor written into the object's shared region (+0x04..+0x2b) at Initialize: the game's **memcpy'd** byte copies carry it and resolve through `tex32_fill` (their pool pointer +0x28 and offset +0x2c are the game's own and survive). Copy-resolution misses 6368 → 191; the WriteTexels uploads resolve. |
 | `6d9c2c3` | **The buffer record** (`BUF32` mirroring the texture's): on the backed map the object gets the arm32 fields (magic, the pool's guest address at +4, offset +0x10, size +0x18) and the host keeps pool/offset/size in the side table; `BufferGetAddress`/`Map`/`Get*`/the flush procs read `buf_view`. |
-| `370a508`→`4c1eb2a` (WIP) | **`tex32_fill` decodes the game-filled objects** — the game's arm32 nn::gfx code fills its own textures past the descriptor (its packaged and transient textures skip the Initialize proc): dimensions as u16s at +0x40, format as a u16 at +0x46, the target at +0x4a, the storage's pool at +0x28 and its offset at +0x2c. The formats validate against the host's own NVN table (0x34 = `D32_SFLOAT` — the 1920×1080 game-filled object is the depth buffer; 0x3f = `B10G11R11` — the 48×48 colour textures). |
-| `ed1dabd`, `e227da6`, `4dc8645` | docs/43 R19 updated at each step (the counts, the object map, the results). |
+| `4c1eb2a` (committed; was `370a508` before the rewrite) | **`tex32_fill` decodes the game-filled objects** — the game's arm32 nn::gfx code fills its own textures past the descriptor (its packaged and transient textures skip the Initialize proc): dimensions as u16s at +0x40, format as a u16 at +0x46, the target at +0x4a, the storage's pool at +0x28 and its offset at +0x2c. The formats validate against the host's own NVN table (0x34 = `D32_SFLOAT` — the 1920×1080 game-filled object is the depth buffer; 0x3f = `B10G11R11` — the 48×48 colour textures). |
+| `ce367d8`, `e227da6`, `4dc8645` | docs/43 R19 updated at each step (the counts, the object map, the results). |
 
 ## 4. The arm32 object map (what the dumps established)
 
@@ -73,10 +80,18 @@ For a 0x80 texture object:
 
 Three object kinds flow through the texture procs: **Initialized** ones (side-tabled, fully
 working); **game-filled** ones (the arm32 driver fields, decoded by `tex32_fill` since
-`370a508`); and **empty wrapper copies** (all zeros but the +0x7c counter — the game's own
+`4c1eb2a`); and **empty wrapper copies** (all zeros but the +0x7c counter — the game's own
 nn::gfx wrappers passed to `TextureCompare` and once as a colour target; ~171 misses, the
 one `a draw with no render target bound (1 colour slots, 0 with a texture)` fault at 0.89 s).
 Their identity lives in the arm32 wrapper geometry this pass has not decoded.
+
+*docs/46 (F2, F6): this map is not reliable as stated. The guard classed every `nvnTexture*` proc's r0 as a
+texture, so most hits (965 `nvnTextureViewSetLevels`, 681 `nvnTextureViewSetDefaults`, 85
+`nvnTexturePoolRegisterTexture`, 56 real texture procs) are views and pools; the 1920×1080 object `0x8f389434` was
+only seen at `nvnTextureViewSetLevels`. "+0x00..+0x28 free" contradicts the code: the host writes the tag at
++0x00 (`tex.rs:89`) and, since `6594530`, the whole 0x80 object at Initialize (`tex.rs:472`), whose `TexDesc`
+(+0x04..+0x2b) overlaps the game's pool pointer at +0x28 and kills the tag. The target at +0x4a is a u16. The
+no-render-target fault is reported through a `Once`, so "the one fault" is one report, not one draw.*
 
 ## 5. Why the shape is wrong (the owner's stop call)
 
@@ -147,7 +162,8 @@ it: `run.sh <name>.log`, then `fullres <path>` / `shot <path>` through
 - **dmsh_xlate provenance** (R18): the pinned nxnative source is still not on this machine —
   the local export (2026-11-14) predates its A32 NVN work, which is why the arm32 record
   decode has no reference implementation to port; the rebuild-from-pinned-checkout owner
-  decision stands.
+  decision stands. *(docs/46: "predates its A32 NVN work" is misleading — no A32 NVN code exists in nxnative at
+  all (`aarch32-plan.md:93` "Missing"); its A32 files were added locally 2026-12-02/03, partly ported from nxrs.)*
 - docs/43 R16–R18 (the descriptor limits, the guest-memory reads, the shader toolchain) are
   resolved there and were not touched this session.
 

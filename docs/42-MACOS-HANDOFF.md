@@ -6,6 +6,11 @@ Handoff for the next session. The plan is `docs/40-MACOS-PORT-PLAN.md`; the deci
 
 **Branch:** `macos` (local; this session's commit is the tip, not pushed).
 **Base:** `2153924d`.
+
+> **Corrected in `docs/46-CONSOLIDATED-FIX-PLAN.md` (2026-12-11).** The base is `d0849db` (`git merge-base macos
+> main`); `2153924d` is psxrs's `origin/main`. "This session's commit is the tip" and "E-M1…E-M14 being ported by
+> the other wave" are stale: that wave landed under `docs/43`'s P2-M numbering. The previous handoff's §5 traps,
+> which §5 below said "still apply" after they were overwritten, are restored at the end of §5.
 **Scope of this session:** launcher only — the `.app` bundle + signing (L-M6), the engine-discovery and
 game-bundle layout code (L-M4), and the `.app`/`Contents/MacOS` game-executable resolution that the other
 wave's engine CLI now emits. No engine source was changed.
@@ -100,6 +105,9 @@ Startup steps go to `$TMPDIR/nxrs-startup.log`.
 2. **Engine bundle for L-M4**: once the engine wave builds `nxrs-build` + `libnxfront.a` + `libnxrt.a` +
    `tools/dmsh_xlate` + `tools/spirv-val`, re-run `build_macos.sh` and confirm `nxrs-build contract` /
    `doctor` inside `dist/nxrs/nxrs-engine/`. Until then "self-contained" is verified only structurally.
+   *docs/46: `tools/spirv-val` left the engine bundle in `e79694f` (`build_macos.sh:6,47` still looks for it);
+   the script also copies `libnxfront3ds.a`. The precondition is met (`target/release` has the engine) but the step
+   was never re-run — `dist/nxrs/nxrs-engine/` is the empty Dec-9 tree, so the L-M4 gate is unverified (F19).*
 3. **L-M7** (CI): unsigned `macos-14` job; notarization in the release job only (D-M10).
 4. **Engine:** the other wave's E-M1…E-M14 (do not start here).
 5. **Docs bookkeeping:** D-M11 as phases land.
@@ -123,6 +131,24 @@ All of §5 from the previous handoff still applies, plus:
 - **The 200-line floor minus the previous over-limit files.** `sources_tests.rs` (236), `library_tests.rs`
   (205), `ini_tests.rs` (216) were already over 200 as tests (250 is their limit); `model/game.rs` was
   trimmed to 199 to stay under the source file's 200.
+
+The previous handoff's §5, restored from `git show 68f4ad0:docs/42-MACOS-HANDOFF.md` (docs/46):
+
+- **`#[cfg(unix)]` is not "portable".** It exposed Linux `SYS_pidfd_open`/`SYS_pidfd_send_signal` on macOS. Gate
+  syscall-specific modules with `target_os`, as the style guide says.
+- **libc has no Apple `kinfo_proc`.** Use `proc_listpids` + `proc_pidpath`; parsing `sysctl(KERN_PROC_ALL)` needs
+  a hand-written struct layout.
+- **`#[cfg(unix)]` also hid test assumptions.** The fake engine and CLI/relink tests wrote `.so` files; on macOS
+  the launcher looked for `.dylib`. Always ask `constants::engine` for suffixes.
+- **The `Close` button is a test-visible difference.** With native decorations the custom caption must not
+  paint, or the window will have two sets of buttons. `os_draws_caption()` is the single switch.
+- **`with_decorations(cfg!(windows))` was wrong for macOS**: it made the window frameless on every non-Windows
+  host. The correct expression is `!cfg!(target_os = "linux")` (Windows and macOS native, Linux frameless).
+- **Pre-existing over-limit files were not touched.** `model_tests.rs` (206), `sources_tests.rs` (231),
+  `library_tests.rs` (206), `dlc_tests.rs` (243), `ini_tests.rs` (215), `tests/ui.rs` (256). Splitting them is
+  separate work; do not mix it into the macOS diff.
+- **Do not run `cargo build --release` from the repository root for the launcher.** It uses the engine workspace
+  and writes to a different target; the launcher is its own workspace.
 
 ## 6. Blocked / open
 

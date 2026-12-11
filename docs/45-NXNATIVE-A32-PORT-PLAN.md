@@ -12,6 +12,27 @@ the transfer is the conventions, stated precisely below.
 
 Everything here is on `macos` at `7b35da5`. Docs only; no source changes in this deliverable.
 
+> **Corrected in `docs/46-CONSOLIDATED-FIX-PLAN.md` (2026-12-11); the phases (§4) are superseded by docs/46 F1–F9.**
+> - **Premise.** nxnative does not keep host state out of guest bytes: its NVN layer keeps records in place
+>   (`nvn_obj.h:2`; `arm32.md:60`'s "as today"; `aarch32-plan.md:189` "Most NVN records are opaque byte storage and
+>   can keep the existing implementation") and its plan corrects layouts from the guard's findings (`:204`, `:436`).
+>   Side-tables-only is nxrs's own decision (docs/46 F7), and the "rejected alternative" in §5 is nxnative's plan.
+> - **Provenance.** nxnative's A32 lane is partly a port of nxrs (`hle32.c:2`, `hle_a32rt.c:4`,
+>   `translate.py:2-3`); it has no token, host-slot or guard implementation. `nxnative-main` is not the pinned
+>   checkout (43 R18): its A32 files were added locally on 2026-12-02/03.
+> - **Root cause.** Unproven (docs/46 F1): the same in-place records rendered NSMBU on Windows.
+> - **Line cites.** `aarch32-plan.md:202-203`/`:203` → `:204` (the token rows are `:201-202`); `:435-436` →
+>   `:436`; `:444` (takeovers) → `:526` or `:288`. `hle_nvn.c` is `dm/gfx/nvn/hle_nvn.c`; its top-5 line is
+>   `:2666-2670`, the `DM_DETCLOCK_PACE` branch `:1935-1940`, the present-queue wait `:1944-1945`. nxrs
+>   `svc.rs:159-170` → `:151-152`, and `svc.rs` has no pointer switch (row 12). `tex.rs:469` → `:472`;
+>   `tex32_copy` starts at `:232`; `abi.rs:4-5` → `:7-8`.
+> - **`translate.py`** lowers scalar VFP and FP-ARMv8 (`translate.py:1136+`); its docstring (`:4-6`) is stale. Not
+>   porting it still holds. **`dm_a32_query_memory`** (row 11) is a hard-coded approximation (no heap, no holes),
+>   not a reference for boundary tests.
+> - **§2.7:** nxrs already has `docs/env_switches.tsv`; the A32 rows were what was missing (added by docs/46 F20).
+> - **Phase A's gate** ("zero host-originated ranges") was not measurable — the guard diffs between host calls;
+>   `NXGFX_A32_GUARD=hostwrite` (docs/46 F2) is what measures it.
+
 ## 1. What nxnative's A32 lane is (the five layers)
 
 `docs/aarch32-plan.md:24-30` fixes the architecture; every nxrs piece below maps onto it:
