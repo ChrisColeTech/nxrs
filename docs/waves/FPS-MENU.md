@@ -153,3 +153,92 @@ and `shown <n>` (images shown so far).
 - 2026-12-11 11:15 — read the protocol, the guides, docs/43 (L-M5, R11), nxnative's menu, setter, limiter restore and
   present cap, and nxrs's fpslock / fstep / present / window / control code. The full build of the base in the
   worktree: 51 s, clean. This document written before any code.
+- 11:19 — **baseline** `build/play/20261211-111859-base` (the title's app as built from the merged A32-TARGETS code,
+  warm pipeline caches): completed 83/83, on route at all 5 checks, FPS in [172, 185] s mean 54.7 (5 % low 33.2),
+  0 red lines, gate 315. Sheets read: the course's timer 397 / 396 / 395 / 390 / 384 at 176 / 177 / 178 / 182 / 186 s.
+  Its log has no `fps lock` or `frame step` line: no rate mechanism, as assumed.
+- 11:25 — the implementation (see "As built"). **A slip:** `cargo fmt -p os -p front -p config -p graphics`
+  reformatted 100 files of those crates (they are not rustfmt-clean); the 90 that are not this wave's were restored
+  with `git checkout`, and the formatter's unrelated hunks in the wave's own files were put back by hand with the
+  editor (one is left: `window_macos.rs` gained its final newline). Nothing of it is in a commit. After that only
+  `rustfmt --check` on single files was used.
+- 11:28 — the title rebuilt from the worktree (`nxrs-build build … --update …`, 26 s); `.ini` and save backed up to
+  `build/backup/20261211-112843-pre-build/` and restored, `diff -rq` clean (so at each later build: `113849`,
+  `115326`, `115749`).
+- 11:32 — **`20261211-113153-fps1`** (`nsmbu-fps`, the first run after the rebuild): 106/106, on route 5/5, 0 red
+  lines, pictures right. Early measurement 3: `menu: Frame Rate added to the menu bar` (winit's main menu was there
+  at `resumed`). Measurement 1: each switch took effect at the next present (`fps toggle:` lines 7 to 11 ms after
+  the command) with no swap-chain rebuild and no long frame at the switch. **Found:** under `fps 30` only 19.9
+  images a second were shown while the game presented 50.9: `fps_limit=30`'s rule (an image at least 1/30 s − 2 ms
+  after the last shown one) shows fewer than 30 when the frames come unevenly, and this run's frames did (median
+  11.7 ms with 25 to 70 ms frames between; see the next entry). Fixed for the live cap: `due_30`, a 1/30 s clock
+  that keeps its phase (`graphics/vk/present.rs`); the ini's own rule is left as it was (see Proposals).
+- 11:40 — `20261211-114027-fps2` (`nsmbu-fps`, again the first run after a rebuild): 106/106, on route, 0 red
+  lines; under `fps 30` 28.1 shown of 51.6 presents a second. Both first-after-rebuild runs have the uneven frames
+  from about 80 to 100 s on, before any switch (replay spikes of 28 to 56 ms, short frames after them; presents
+  51 a second against the baseline's 56 to 57). The two later runs on the same build do not have it, and neither
+  has `final` below, which is also a first run after a rebuild, so the rebuild's lost pipeline caches alone do not
+  explain it; wave SONIC-P1 was running its title on the same GPU during the morning and I did not record when.
+  Cause not established; these two runs are not compared with the baseline for frame times.
+- 11:44 — **`20261211-114413-menu1`** (`nsmbu-fps-menu`: every switch the menu's own row through AppKit): 101/101,
+  on route 5/5, 0 red lines, gate as the baseline's kind. `menu` at 15 s: `bar: [app menu] [Frame Rate]`, rows
+  `Native` (checked), `30 fps`, `60 fps`; after each `menu click` the check is on the clicked row. Stretches
+  (from `status`): no toggle 79.6 to 99.7 s 59.2 presents and 59.2 shown a second; `30 fps` 165.2 to 186.0 s 55.6
+  presents and 28.0 shown; Native 56.0 / 56.0; `60 fps` 57.2 / 57.1; Native 54.9 / 55.0. Frame times of the 46
+  presents around each switch: 14 to 20 ms, no long frame (one 63 ms frame 24 presents after `30 fps`, of the kind
+  the baseline has there). By guest seconds against the baseline, the same: 160 to 181 s 56.6 presents a second
+  (baseline 56.3), median 16.63 ms (16.61), frames over 25 ms 15 (16). Sheets read: the course's timer 397 / 396 /
+  395 / 390 / 385 at 176 / 177 / 178 / 182 / 186 s under the 30 cap, the baseline's 397 / 396 / 395 / 390 / 384:
+  the game's speed is unchanged.
+- 11:48 — **`20261211-114805-fps3`** (`nsmbu-fps`, warm): 106/106, on route 5/5, 0 red lines. No toggle 58.9 / 58.9;
+  `fps 30` 56.0 presents and 28.2 shown a second; `fps 0` 56.1 / 56.1; `fps 60` 53.1 / 53.1 (a 362 ms frame 18
+  presents after the switch: Mario's death and the course's reload, which the baseline has there too, 355 ms);
+  `fps 0` 57.1 / 57.1. After the last shot `fps 30`, then `run fps_limit 0`: `fps toggle: 30 fps -> Native: the
+  ini's fps_limit changed after the pick` and 7 to 9 ms frames (unlimited, as F4 gives), then `run fps_limit 1`:
+  16 ms frames again, `fps_target 0`, `fps_cap 60`. Gate 1329 against the baseline's 315: 630 of them in the last
+  period, the 2 s unlimited stretch this scenario ends with.
+- 11:50 — the menu by hand (`build/play/20261211-menu-hand/`): **this session has neither screen-recording nor
+  accessibility permission** (`screencapture`: "could not create image from display"; System Events: "not allowed
+  assistive access"), so no picture of the menu bar and no mouse click. What stands in: `menu` reads the main menu
+  and the rows from AppKit, `menu click` sends a row's action as a click does, and `menu hold <s>` (added for
+  this) pops the menu up on the main thread, where AppKit asks the delegate for the rows and runs its menu
+  tracking loop, and closes it after the time. First try (`hand-1-menu-stuck-open.txt`): the pop-up was started
+  from a main-queue block, which kept the main queue's later blocks (the timer's close, `menu`, `menu click`)
+  waiting, so the menu stayed open for the remaining 90 s of the run: the game presented 60 a second through all of
+  it, windowed and after `fullscreen 1`, and quit cleanly. Fixed (a run-loop block), second try (`hand.txt`):
+  6 s open windowed, 60 presents each second; `menu` answered while it was open; `menu click 30`: +181 presents
+  and +90 shown in 3.0 s; `fullscreen 1`, the rows unchanged, `menu click native` took effect there, the menu
+  open 4 s in fullscreen, 60 presents a second.
+- 12:00 — **`20261211-120029-final`** (plain `nsmbu` on the final build, no toggle: the −1 path): 83/83, on route
+  5/5, 0 red lines, gate 252 (baseline 315), FPS in the window mean 56.0 (baseline 54.7), no `fps toggle` line;
+  160 to 210 s by guest seconds 57.5 presents a second (baseline 56.8), frames over 25 ms 29 (37). The title's
+  `.ini` and save are byte-identical to the first backup (`diff -rq`).
+
+## As built
+
+- `src/os/src/fps.rs` (new): `set_target`, `live_target`, `accept` (the setter's rule), `effective`,
+  `display_cap_of` / `display_step` / `present` (the display rule, each present), `menu_items_of` / `menu_items`,
+  `parse` / `command` / `register_controls` (the control command `fps`).
+- `src/os/src/fpslock.rs`: `target()` = the live target, else `startup_target()` (the old `target`); `find` keeps
+  the places at target 0; `Place` / `Saved` (the snapshots); `Mem` / `rows_tick` (the rows' write and restore over
+  the guest's memory or a test's); `restore_special`; `engine()`.
+- `src/os/src/profile.rs`: `try_get` (the menu can ask before the boot without settling the profile at defaults).
+- `src/config/src/lib.rs`: `set_fps_cap_live`, `fps_cap_live`, `fps_cap_hz`.
+- `src/graphics/src/vk/present.rs`: the pacing and the shown-image rule read `fps_cap_hz()`; `due_30` for the
+  live 30 cap. The images shown were already counted (`presented()`); no new counter.
+- `src/front`: `adapter/menu.m`, `src/menu_macos.rs`, `build.rs` (both shims), `window_macos.rs` (installed at
+  `resumed`, a Switch title only), `ctl.rs` (`status` fields, `fps`, `menu`), `lib.rs` (the title says
+  `showing <n> fps` while the toggle's cap is in force).
+- `scripts`: `play.py` / `play_report.py` (`route = "<scenario>"`: a scenario held to another's references),
+  `scenarios.toml` (`nsmbu-fps`, `nsmbu-fps-menu`), `test_play.py`.
+- Different from the plan: the first measurement was taken with the built setter, not with `run fps_limit` on the
+  base (the code was ready by then and gives the shown count the base's `status` lacks); `menu` grew `hold`.
+
+## Proposals (not done here)
+
+1. `fps_limit=30` in the `.ini` uses the spacing rule that showed 20 images a second on uneven frames; `due_30`
+   could serve it too. Left alone because it changes behaviour on Windows and Linux with no live target set.
+2. 120: nxrs has no counterpart of nxnative's 120 path; `120 fps` (shown only with `fps_max 120`) writes the limiters
+   as `NXOS_FPS_TARGET=120` does, and the display still paces 1/60 s slots unless `fps_limit` is 120 or more.
+   Whether the row then shows 120 needs a run of one of the six `fps_max 120` titles; until then the row is
+   unverified.

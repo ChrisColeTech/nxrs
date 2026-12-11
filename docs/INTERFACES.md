@@ -1667,7 +1667,7 @@ presents). `fps [0|native|30|60|120]` (os `fps.rs`, a Switch title's) sets the f
 run, as the macOS Frame Rate menu does, and answers `fps_target`, `fps_live` (−1 = none set), `fps_cap`,
 `fps_mechanism` (1 / 0 / ? before the first present); alone it only answers. macOS: `menu` answers the menu bar's
 titles and the Frame Rate rows as AppKit holds them (`<target> <checked> <title>`), `menu click <n>` chooses a row
-through AppKit as a click does.
+through AppKit as a click does, `menu hold <seconds>` opens the menu on the main thread for that long.
 **Graphics: register `pause`, `resume`, `step`, `passdump`, `hide`... there.**
 
 **Metrics** (`metrics=1` / `NXRS_METRICS=1`): `metrics-<time>.csv` once a second (frames, FPS, CPU, private memory,
