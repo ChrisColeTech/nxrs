@@ -39,8 +39,8 @@ pub const TARGET_LINUX: &str = if cfg!(target_arch = "aarch64") {
     "x86_64-unknown-linux-gnu"
 };
 /// macOS (Apple silicon): Apple clang, the system frameworks, the engine built for the host (`libnxfront.a`,
-/// `libnxrt.a`). x86_64 macOS is best-effort only (docs/43 R12).
-#[cfg(target_os = "macos")]
+/// `libnxrt.a`). x86_64 macOS is best-effort only (docs/43 R12). Defined on every host, as `TARGET_LINUX` is: its
+/// users are `cfg!(target_os = "macos")` branches, which every host compiles.
 pub const TARGET_MACOS: &str = "aarch64-apple-darwin";
 
 /// The game code's processor baseline: x86-64-v3 (AVX2, FMA, BMI2); AArch64 Linux: ARMv8.2-A with FP16, RCpc,
@@ -51,7 +51,6 @@ pub const MARCH: &str = if cfg!(target_arch = "aarch64") {
     "-march=x86-64-v3"
 };
 /// macOS: Apple clang has no `-march=armv8.2-a+...` syntax; `-mcpu=apple-m1` is the accepted baseline (docs/43 §6.5).
-#[cfg(target_os = "macos")]
 pub const MARCH_MACOS: &str = "-mcpu=apple-m1";
 
 /// The game-code flags: -O1 without the vectorizers, frame pointers or debug info (measured: fewer instructions than
@@ -1117,7 +1116,7 @@ fn link_so(
 /// @rpath/<name>_code.dylib` lets the loader find it beside itself; the generated code's calls into the runtime
 /// bind inside the image with `-Bind_at_load` off and the runtime's own symbol visibility (as `-Bsymbolic` does on
 /// Linux). Ad-hoc signing (`codesign -s -`) happens after the bundle is assembled (pipeline.rs).
-#[cfg(target_os = "macos")]
+/// Compiled on every host (as `link_so` is): `link_dll` calls it from a `cfg!(target_os = "macos")` branch.
 fn link_dylib(
     clang: &Clang,
     objs: &[PathBuf],

@@ -229,7 +229,7 @@ impl Vk {
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         // MoltenVK is a portability driver: without VK_KHR_portability_enumeration the loader hides it and
         // the instance finds no driver (the Switch lane's device.rs arms the same flag, docs/43 R19)
-        let mut exts: Vec<*const i8> = Vec::new();
+        let mut exts: Vec<*const std::ffi::c_char> = Vec::new();
         #[cfg(target_os = "macos")]
         exts.push(ash::khr::portability_enumeration::NAME.as_ptr());
         let mut ci = vk::InstanceCreateInfo::default()

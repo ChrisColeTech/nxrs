@@ -68,11 +68,11 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Media
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# Switch 2 controllers over Bluetooth LE: BlueZ's D-Bus API (input/switch2_ble.rs)
+zbus = "5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
-# Switch 2 controllers over Bluetooth LE: BlueZ's D-Bus API (input/switch2_ble.rs)
-zbus = "5"
 
 # Linux: the FFmpeg shim (src/media/ffdec.c) is compiled with cc against the system's libavcodec, found with
 # pkg-config like the system libopus, libvpx and libdav1d (build.rs)

@@ -1108,8 +1108,7 @@ fn linux_checks(check: &mut dyn FnMut(bool, String)) {
 /// `NXGFX_VULKAN_LIB` names it, then the dyld search, then the well-known paths. A shell may not search
 /// /usr/local/lib for a bare `libvulkan.dylib` (this machine's doctor refused while the game itself loaded the
 /// loader from there, 2026-12-10), and the Homebrew loader lives at /opt/homebrew/lib. Returns the entry and where
-/// it was found.
-#[cfg(target_os = "macos")]
+/// it was found. Compiled on every host: the doctor calls it from a `cfg!(target_os = "macos")` branch.
 fn macos_vulkan_entry() -> Result<(ash::Entry, String), String> {
     let named = std::env::var("NXGFX_VULKAN_LIB")
         .ok()

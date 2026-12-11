@@ -346,10 +346,10 @@ fn reg_string(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// Steam's library folders off Windows: Lossless Scaling has no Linux or macOS build, and there is no Steam
-/// registry/VDF to search, so the list is empty and `find_in_steam` finds nothing (the DLL lookup still checks the
-/// game folder and `lsfg_dll`).
-#[cfg(not(windows))]
+/// Steam's library folders on macOS (and any host that is neither Windows nor Linux, which have their own search
+/// above): Lossless Scaling has no macOS build, and there is no Steam registry/VDF to search, so the list is empty
+/// and `find_in_steam` finds nothing (the DLL lookup still checks the game folder and `lsfg_dll`).
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn steam_libraries() -> Vec<PathBuf> {
     Vec::new()
 }
