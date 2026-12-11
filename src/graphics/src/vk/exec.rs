@@ -8250,6 +8250,10 @@ struct VinLayout<'a> {
     divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT>,
     streams_used: u32,
     need_zero: bool,
+    /// the vertex buffer the unused attributes read (the highest binding the device allows, docs/43 R17): 31 on
+    /// NVIDIA (`maxVertexInputBindings` 32), 30 on MoltenVK (31 — binding 31 crossed Metal's 31 vertex buffers and
+    /// its vertex descriptor asserted)
+    zero_bind: u32,
     hash: u64,
 }
 
@@ -8262,6 +8266,14 @@ fn vin_layout(g: &Gpu, qs: &QState, vs: &Module) -> VinLayout<'static> {
     let mut divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> = Vec::new();
     let mut streams_used = 0u32;
     let mut need_zero = false;
+    // the highest vertex binding the device allows: the unused attributes' buffer (see VinLayout::zero_bind)
+    let zero_bind = g
+        .d
+        .props
+        .limits
+        .max_vertex_input_bindings
+        .min(32)
+        .saturating_sub(1);
     for &(loc, kind) in &vs.inputs {
         let a = va_st(if (loc as usize) < qs.nvattr {
             qs.vattr[loc as usize]
@@ -8296,14 +8308,14 @@ fn vin_layout(g: &Gpu, qs: &QState, vs: &Module) -> VinLayout<'static> {
             attrs.push(
                 vk::VertexInputAttributeDescription2EXT::default()
                     .location(loc)
-                    .binding(31)
+                    .binding(zero_bind)
                     .format(f)
                     .offset(0),
             );
             classic_attrs.push(
                 vk::VertexInputAttributeDescription::default()
                     .location(loc)
-                    .binding(31)
+                    .binding(zero_bind)
                     .format(f)
                     .offset(0),
             );
@@ -8349,14 +8361,14 @@ fn vin_layout(g: &Gpu, qs: &QState, vs: &Module) -> VinLayout<'static> {
     if need_zero {
         binds.push(
             vk::VertexInputBindingDescription2EXT::default()
-                .binding(31)
+                .binding(zero_bind)
                 .stride(0)
                 .input_rate(vk::VertexInputRate::VERTEX)
                 .divisor(1),
         );
         classic_binds.push(
             vk::VertexInputBindingDescription::default()
-                .binding(31)
+                .binding(zero_bind)
                 .stride(0)
                 .input_rate(vk::VertexInputRate::VERTEX),
         );
@@ -8385,6 +8397,7 @@ fn vin_layout(g: &Gpu, qs: &QState, vs: &Module) -> VinLayout<'static> {
         divisors,
         streams_used,
         need_zero,
+        zero_bind,
         hash: key,
     }
 }
@@ -8421,7 +8434,7 @@ fn vertex_input(g: &Gpu, sub: &mut Sub, qs: &QState, vs: &Module) {
     }
     if layout.need_zero {
         let z = zero_buffer(g, sub);
-        bufs.push((31, z, 0));
+        bufs.push((layout.zero_bind, z, 0));
     }
     // what this command buffer has set already is not set again
     let mut last = qs.vin_last.borrow_mut();
