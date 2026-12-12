@@ -1271,13 +1271,16 @@ mod released_slot_tests {
 }
 
 /// Whether a texture's upload from its storage goes through the GPU deswizzle: block-linear, not ASTC (its blocks are
-/// decoded on the GPU from CPU-deswizzled rows), no 3-byte expansion, big enough, every level in whole words.
+/// decoded on the GPU from CPU-deswizzled rows), no 3-byte expansion, no BC decode on the CPU (`tex::bcdec`: the
+/// image is RGBA8, and the GPU path would copy the deswizzled blocks into it as if they were its texels), big
+/// enough, every level in whole words.
 fn gpu_deswizzle_ok(im: &Image) -> bool {
     let t = im.tex;
     let linear = t.d.flags as u32 & (tex_flags::LINEAR | tex_flags::LINEAR_RENDER_TARGET) != 0;
     !linear
         && im.tf.astc.is_none()
         && im.tf.expand3 == 0
+        && im.tf.bcdec.is_none()
         && t.l.size >= crate::tex::deswizzle_gpu::MIN_BYTES
         && t.l.size < (1 << 31)
         && crate::tex::deswizzle_gpu::fits(
@@ -3651,6 +3654,12 @@ impl Gpu {
                         || !matches!(f.kind, Kind::Depth | Kind::DepthStencil | Kind::Stencil)
                     {
                         fmt = f.vk;
+                    }
+                    // a BC texture decoded into RGBA8 (`tex::bcdec`): the view names the block format (every
+                    // model texture of NSMBU is sampled through such a view), which this image is not and the
+                    // device does not have; the view is of the decoded format, sRGB as the view asked
+                    if im.tf.bcdec.is_some() {
+                        fmt = crate::tex::bcdec::Bc::decoded_view_format(im.format, f.vk);
                     }
                 }
             }

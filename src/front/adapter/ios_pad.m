@@ -32,8 +32,21 @@ int nxrs_ios_pad_state(uint64_t *buttons, int32_t axes[4]) {
     return atomic_load(&g_pads);
 }
 
-typedef struct { int bit; CGFloat x, y, r; const char *label; } Control;   // x, y: fractions of the view from its
-                                                                           // right or left and bottom or top edge
+// The pad's look: its size and opacity in percent (NXRS_IOS_PAD_SIZE 50..200, NXRS_IOS_PAD_OPACITY 10..100 in
+// Documents/env.txt; nxrs_ios_pad_set_look for a menu).
+static _Atomic int g_size_pct = 100, g_opacity_pct = 100;
+
+static int clamp_pct(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// The layout's unit in points: a face button is 1.5 units across, the stick's base 3.2. 42.7 points (a 64-point
+// face button) times the size setting, on any screen; less only where the safe area cannot hold it: both clusters
+// with their shoulder rows need 7.2 units of height, and side by side with minus and plus 15.5 units of width.
+double nxrs_ios_pad_unit(double short_side, double long_side, int size_pct) {
+    double u = 64.0 / 1.5 * clamp_pct(size_pct, 50, 200) / 100.0;
+    if (u > short_side / 7.2) u = short_side / 7.2;
+    if (u > long_side / 15.5) u = long_side / 15.5;
+    return u;
+}
 @interface NxrsPadView : UIView
 @end
 
@@ -78,14 +91,22 @@ typedef struct { int bit; CGFloat x, y, r; const char *label; } Control;   // x,
     return self;
 }
 
-// Where each control is: sized from the shorter side, kept inside the safe area (the notch, the home indicator).
+// Where each control is. Sizes are in points, for a thumb, the same on every device (the first form took a tenth
+// of the screen's short side as its unit, so an iPad's buttons were twice an iPhone's: 123 points across against
+// 59): a face button 64 points across, the stick's base 136, times the size setting. Only a screen too small for
+// that (a small phone) shrinks them. Both clusters sit in the bottom corners of the safe area, where the thumbs of
+// two hands holding the device are; the shoulders above them, minus and plus beside them at the bottom.
 - (void)layoutSubviews {
     [super layoutSubviews];
     UIEdgeInsets in = self.safeAreaInsets;
     CGRect s = UIEdgeInsetsInsetRect(self.bounds, in);
-    CGFloat u = MIN(s.size.width, s.size.height) / 10;   // a button's radius is about a tenth of the short side
-    CGFloat right = CGRectGetMaxX(s), left = CGRectGetMinX(s), bottom = CGRectGetMaxY(s), top = CGRectGetMinY(s);
-    CGPoint face = CGPointMake(right - 2.6 * u, bottom - 2.8 * u);   // the centre of the A B X Y diamond
+    CGFloat u = nxrs_ios_pad_unit(MIN(s.size.width, s.size.height), MAX(s.size.width, s.size.height), atomic_load(&g_size_pct));
+    CGFloat right = CGRectGetMaxX(s), left = CGRectGetMinX(s), bottom = CGRectGetMaxY(s);
+    CGFloat m = 0.6 * u, sr = 1.6 * u;                                // the margin to the safe area; the stick's radius
+    CGPoint face = CGPointMake(right - m - 2.25 * u, bottom - m - 2.25 * u);   // the centre of the A B X Y diamond
+    CGPoint stick = CGPointMake(left + m + sr, face.y);               // level with the diamond
+    CGFloat shoulders = bottom - m - 4.5 * u - 0.9 * u;               // the row above both clusters (the diamond
+                                                                      // is 4.5 units high)
     for (UILabel *b in _buttons) {
         CGPoint c; CGFloat r = 0.75 * u;
         switch (b.tag) {
@@ -93,18 +114,19 @@ typedef struct { int bit; CGFloat x, y, r; const char *label; } Control;   // x,
             case B: c = CGPointMake(face.x, face.y + 1.5 * u); break;
             case X: c = CGPointMake(face.x, face.y - 1.5 * u); break;
             case Y: c = CGPointMake(face.x - 1.5 * u, face.y); break;
-            case L: c = CGPointMake(left + 1.2 * u, top + 0.9 * u); r = 0.65 * u; break;
-            case ZL: c = CGPointMake(left + 2.9 * u, top + 0.9 * u); r = 0.65 * u; break;
-            case R: c = CGPointMake(right - 1.2 * u, top + 0.9 * u); r = 0.65 * u; break;
-            case ZR: c = CGPointMake(right - 2.9 * u, top + 0.9 * u); r = 0.65 * u; break;
-            case MINUS: c = CGPointMake(CGRectGetMidX(s) - 1.1 * u, top + 0.8 * u); r = 0.5 * u; break;
-            default: c = CGPointMake(CGRectGetMidX(s) + 1.1 * u, top + 0.8 * u); r = 0.5 * u; break;
+            case L: c = CGPointMake(left + m + 0.65 * u, shoulders); r = 0.65 * u; break;
+            case ZL: c = CGPointMake(left + m + 2.35 * u, shoulders); r = 0.65 * u; break;
+            case R: c = CGPointMake(right - m - 0.65 * u, shoulders); r = 0.65 * u; break;
+            case ZR: c = CGPointMake(right - m - 2.35 * u, shoulders); r = 0.65 * u; break;
+            case MINUS: c = CGPointMake(left + m + 2 * sr + 1.1 * u, bottom - m - 0.5 * u); r = 0.5 * u; break;
+            default: c = CGPointMake(right - m - 4.5 * u - 1.1 * u, bottom - m - 0.5 * u); r = 0.5 * u; break;
         }
         b.frame = CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r);
         b.layer.cornerRadius = r;
+        b.font = [UIFont boldSystemFontOfSize:MAX(11, 0.48 * u)];
     }
-    CGFloat sr = 1.6 * u;
-    _stickBase.frame = CGRectMake(left + 1.0 * u, bottom - 1.0 * u - 2 * sr, 2 * sr, 2 * sr);
+    self.alpha = atomic_load(&g_opacity_pct) / 100.0;
+    _stickBase.frame = CGRectMake(stick.x - sr, stick.y - sr, 2 * sr, 2 * sr);
     _stickBase.layer.cornerRadius = sr;
     if (![[_held objectEnumerator].allObjects containsObject:@(-1)]) [self knobTo:_stickBase.center];
 }
@@ -218,9 +240,19 @@ static void pads_changed(void) {
     fprintf(stderr, "[front] controls: %d controller(s) connected; the on-screen pad is %s\n", n, g_view.hidden ? "hidden" : "shown");
 }
 
+// The pad's size and opacity in percent (held to 50..200 and 10..100), laid out again at once. Any thread.
+void nxrs_ios_pad_set_look(int size_pct, int opacity_pct) {
+    atomic_store(&g_size_pct, clamp_pct(size_pct, 50, 200));
+    atomic_store(&g_opacity_pct, clamp_pct(opacity_pct, 10, 100));
+    dispatch_async(dispatch_get_main_queue(), ^{ [g_view setNeedsLayout]; });
+}
+
 // Puts the pad over a winit UIView (above the Metal view) and starts watching for controllers. Once; main thread.
 void nxrs_ios_pad_install(void *ui_view) {
     if (ui_view == NULL || g_view != nil) return;
+    const char *sz = getenv("NXRS_IOS_PAD_SIZE"), *op = getenv("NXRS_IOS_PAD_OPACITY");
+    if (sz && *sz) atomic_store(&g_size_pct, clamp_pct(atoi(sz), 50, 200));
+    if (op && *op) atomic_store(&g_opacity_pct, clamp_pct(atoi(op), 10, 100));
     UIView *parent = (__bridge UIView *)ui_view;
     g_view = [[NxrsPadView alloc] initWithFrame:parent.bounds];
     [parent addSubview:g_view];

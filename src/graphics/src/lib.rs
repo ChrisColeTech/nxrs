@@ -86,6 +86,15 @@ pub fn prewarm(threads: usize) -> vk::pipe::PrewarmReport {
     }
     match vk::Gpu::get() {
         Ok(g) => {
+            if !vk::pipe::prewarm_possible(g) {
+                // seen on an A14 iPad: 267 keys, 267 `Render pipeline compile failed ... Function requires
+                // stage_in attributes but no descriptor was set` from Metal over 16 s, and no pipeline a draw
+                // could use
+                crate::vklog!(
+                    "prewarm: not run: this driver has the vertex input or the blend state inside each pipeline, and the key file records neither"
+                );
+                return Default::default();
+            }
             let r = vk::pipe::prewarm(g, threads);
             vk::pipe::prewarm_profile(g, r.keys);
             r

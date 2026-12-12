@@ -70,6 +70,13 @@ impl Bc {
         })
     }
 
+    /// The format of a view of a decoded image (`image`, what `decoded_format` gave it) that the game asks for as
+    /// `asked`: a block format's decoded form (BC3 sRGB over a BC3 image is RGBA8 sRGB), never the block format
+    /// itself, which the device does not have and the image's memory is not. Anything else keeps the image's.
+    pub fn decoded_view_format(image: vk::Format, asked: vk::Format) -> vk::Format {
+        Bc::decoded_format(asked).unwrap_or(image)
+    }
+
     pub fn block_bytes(self) -> usize {
         match self {
             Bc::Bc1 | Bc::Bc4 { .. } => 8,
@@ -382,6 +389,52 @@ fn bc7(b: &[u8]) -> [[u8; 4]; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_of_a_decoded_image_never_names_a_block_format() {
+        use vk::Format as F;
+        // the game's view names the block format (the image's own, or its sRGB twin): the view is RGBA8 of that kind
+        assert_eq!(
+            Bc::decoded_view_format(F::R8G8B8A8_UNORM, F::BC3_UNORM_BLOCK),
+            F::R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            Bc::decoded_view_format(F::R8G8B8A8_UNORM, F::BC3_SRGB_BLOCK),
+            F::R8G8B8A8_SRGB
+        );
+        assert_eq!(
+            Bc::decoded_view_format(F::R8G8B8A8_SRGB, F::BC1_RGBA_UNORM_BLOCK),
+            F::R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            Bc::decoded_view_format(F::R8G8B8A8_UNORM, F::BC7_SRGB_BLOCK),
+            F::R8G8B8A8_SRGB
+        );
+        assert_eq!(
+            Bc::decoded_view_format(F::R8G8B8A8_SNORM, F::BC5_SNORM_BLOCK),
+            F::R8G8B8A8_SNORM
+        );
+        assert_eq!(
+            Bc::decoded_view_format(F::R8G8B8A8_UNORM, F::BC4_UNORM_BLOCK),
+            F::R8G8B8A8_UNORM
+        );
+        // a format with no decoder (BC6H) or no blocks keeps the image's
+        assert_eq!(
+            Bc::decoded_view_format(F::R8G8B8A8_UNORM, F::BC6H_UFLOAT_BLOCK),
+            F::R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            Bc::decoded_view_format(F::R8G8B8A8_SRGB, F::R8G8B8A8_UNORM),
+            F::R8G8B8A8_SRGB
+        );
+        // every block format this module decodes gives a view that is not a block format
+        for f in (131..=146).map(F::from_raw) {
+            assert!(
+                Bc::of(Bc::decoded_view_format(F::R8G8B8A8_UNORM, f)).is_none(),
+                "{f:?}"
+            );
+        }
+    }
 
     #[test]
     fn bc1_gives_its_two_colours_the_thirds_and_transparent_black() {

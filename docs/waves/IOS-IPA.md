@@ -408,6 +408,52 @@ Owner, through the lead: the iPad build had no on-screen pad and no controller s
   stay in the `.ini`); no right stick or D-pad on screen; no audio-session set-up (cpal's default session played
   sound on the iPad, per the lead's log); no thermal state.
 
+## 8g. The black models on the iPad (2026-12-12, a second agent): views of decoded textures, and two more
+
+**The lead's run of `2937f1d`** (`…/scratchpad/ipad-docs/r4/run.log`, `captures/shot-0040.png`, `shot-0070.png`,
+read): over 70 s, the 2D layer right, every 3D model black or dark and flat. The log: 110
+`[mvk-error] VK_ERROR_FORMAT_NOT_SUPPORTED: VkFormat VK_FORMAT_BC3_UNORM_BLOCK / BC1 / BC5 / BC4 / BC7`, five
+`[RED] a view of a R8G8B8A8_UNORM image as BC…_BLOCK has no usage the image allows (storage)`, and 267
+`Render pipeline compile failed … Function requires stage_in attributes but no descriptor was set`.
+
+**Reproduced on this Mac** with a macOS build of the title made from this branch in a folder of its own
+(`<title>/nxrs-ios-mactest/<name>`, never `nxrs/`; `nxrs-build build … --outdir`) and `NXGFX_BC=decode`:
+`build/play/20261212-110059-bc-decode-before` stops at the first such view with Metal's own words, `source texture
+pixelFormat (MTLPixelFormatRGBA8Unorm) not compatible with texture view pixelFormat (MTLPixelFormatBC3_RGBA)`.
+
+| Cause | Where | Correction |
+|---|---|---|
+| **1. A texture view that names its format.** The game registers its model textures through views with a format set (1075 `nvnTextureViewSetFormat` in a minute; the 2D layer's textures have none). `raw_view_format` took the view's format, the BC one, for an image that is RGBA8: the device refuses the view (the mvk line), the slot is never written, the shader samples the zero stand-in: black. | `vk/image.rs` `raw_view_format` | a view of a decoded image is of the decoded format, sRGB or not as the view asked (`tex::bcdec::Bc::decoded_view_format`) |
+| **2. The GPU deswizzle took decoded textures.** Seen only once cause 1 was gone (`build/play/20261212-110603-bc-decode`, sheet read: text, the tree's bark and the ground in 4-texel stripes): a texture of 256 KiB or more is deswizzled by a compute pass and its *blocks* copied into the image as if they were RGBA8 texels. On the iPad's picture this is the flat dark tower and hills. | `vk/image.rs` `gpu_deswizzle_ok` | not for a decoded image: it is deswizzled and decoded on the CPU (`decode_parts_of`) |
+| **3. The prewarm built pipelines no draw can use.** The key file's keys carry no vertex layout and no blend state; on MoltenVK both are inside each pipeline, so every key was built without a vertex layout, refused by Metal (the 267 lines, 16 s of compiles at the start) and could match no draw anyway. Not a cause of the black. On the Mac's native build the same keys were skipped only because their shaders are not on disk. | `lib.rs` `prewarm`, `vk/pipe.rs` `disk_keys_buildable` | not run where the vertex input or the blend trio is not dynamic state; one log line says so |
+
+**Proof here.** After the three: `build/play/20261212-111053-bc-decode` (`NXGFX_BC=decode`) against
+`build/play/20261212-110146-bc-off` (the same build without it), both sheets read: the title with its logo and
+"Press L + R to start", the file select, "Is this OK?", the castle, the airship, the same route at the same
+seconds. Pixel by pixel (`scratchpad/tools/cmp.py`, the harness's PNG reader): the still screen `02-after_start`
+(file select) differs in 0.14% of its pixels by more than 8 of 255, mean difference 0.07; `03-menu_1` 0.9% (Mario
+is animated); the others are moving scenes. No red line, no Metal assertion in the 60 s with decode on: on a Mac
+with decode forced, any block-format view of a decoded image stops the run, so none is left on this route.
+Tests: `a_view_of_a_decoded_image_never_names_a_block_format`,
+`disk_keys_are_built_ahead_only_where_vertex_input_and_blend_are_dynamic`; graphics 403 passed (398 at the base),
+`--features gpu-tests --test bcdec` 3 passed. **Not proved:** the iPad's picture, and that no mvk BC line is left
+there (the Mac has BC formats: a stray format *query* would not show here; the only places found that hand a BC
+format to the device were these views).
+
+**The on-screen pad's size (the owner, from the iPad: it works, it is too big).** Its unit was a tenth of the
+screen's short side: a face button 123 points across on the iPad, 59 on an iPhone. Now in points, the same on
+every device: a face button 64 points, the stick's base 136, times `NXRS_IOS_PAD_SIZE` percent (50 to 200), less
+only where the safe area cannot hold it; `NXRS_IOS_PAD_OPACITY` percent (10 to 100); both in `Documents/env.txt`
+until the gear menu sets them (`nxrs_ios_pad_set_look`). Both clusters sit in the bottom corners of the safe area,
+the shoulders above them, minus and plus beside them at the bottom. Read: `build/ios/pad-iphone.png` (iPhone 17
+Pro) and `build/ios/pad-ipad.png` (iPad (A16): the simulator shows the landscape app scaled into its portrait
+screen, so the picture's points are 0.7 of real ones).
+
+**Slip.** `rustfmt` on `src/graphics/src/lib.rs` formatted every module it names (70 files). The 65 untouched
+ones were restored with `git checkout`, `vk/image.rs` and `vk/pipe.rs` restored and edited again, the module order
+in `lib.rs` put back by hand; the commit's diff holds only the intended lines. A crate root is not given to
+`rustfmt`.
+
 ## 8f. Handover (2026-12-12): what is built, what is next, what the plan does not say
 
 **State at this commit.** The NSMBU device output under `nxrs-ios/` is built from it (ad-hoc signed; the lead
