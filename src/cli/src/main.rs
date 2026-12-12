@@ -291,6 +291,7 @@ fn run_v1(args: Vec<String>) -> i32 {
         web: false,
         shaders_from: None,
         ios: None,
+        sign: None,
     };
     build(&o, &b)
 }
@@ -493,6 +494,11 @@ enum Cmd {
         /// title that makes its shaders at run time; a web build cannot translate them in the browser
         #[arg(long)]
         shaders_from: Option<PathBuf>,
+        /// with --target ios: `none` (the default), the unsigned .ipa for a sideloading tool to sign; or an
+        /// identity's SHA-1 (40 hex digits, as `ios-identities` lists them): signed with exactly that identity and
+        /// its provisioning profile, or the build fails (docs/LAUNCHER_CONTRACT.md, iOS builds)
+        #[arg(long)]
+        sign: Option<String>,
     },
     /// Link a built game again with the engine libraries beside nxrs-build (after a change to the host: runtime,
     /// os, graphics, front end), from the objects its last full build kept: no source package, no translation, no
@@ -716,6 +722,7 @@ fn run_v2(args: Vec<String>) -> i32 {
             interp_only,
             target,
             shaders_from,
+            sign,
         } => {
             if let Some(n) = pkg.program {
                 std::env::set_var("NXRS_PROGRAM_INDEX", n.to_string());
@@ -738,6 +745,7 @@ fn run_v2(args: Vec<String>) -> i32 {
                 interp_only,
                 web: target.as_deref() == Some("web"),
                 ios: target.as_deref().and_then(ios::Target::parse),
+                sign,
                 shaders_from,
             };
             build(&o, &b)

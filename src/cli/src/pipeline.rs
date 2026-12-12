@@ -55,6 +55,8 @@ pub struct BuildArgs {
     /// `--target ios` / `ios-sim` (docs/47 P6): an app for a device (an unsigned `.ipa`) or for the simulator, into
     /// `<input folder>/nxrs-ios/<name>` or `nxrs-ios-sim/<name>` by default
     pub ios: Option<crate::ios::Target>,
+    /// `--sign <sha1>|none` with `--target ios` (docs/LAUNCHER_CONTRACT.md, iOS builds): None or `none`, unsigned
+    pub sign: Option<String>,
 }
 
 /// What the build produced.
@@ -1378,9 +1380,12 @@ fn build_a32(
         }
     };
     game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
+    let code_folder = if ios_app.is_some() { "../Frameworks" } else { "code32" };
     let table: String = layout
         .iter()
-        .map(|m| format!("{}\t{:#x}\tcode32/{}.{}\n", m.name, m.base, m.name, dll_ext()))
+        // an iOS app keeps its code libraries where every signing tool looks for nested code, `<app>/Frameworks`
+        // (the table's paths are relative to its folder, the data folder inside the app)
+        .map(|m| format!("{}\t{:#x}\t{code_folder}/{}.{}\n", m.name, m.base, m.name, dll_ext()))
         .collect();
     crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
     let ini = with(".ini");
@@ -1417,7 +1422,14 @@ fn build_a32(
             cc::GEN3DS_FLAGS[..3].join(" "),
             a.jobs.max(1)
         ));
-        let code = data.join("code32");
+        let code = match &ios_app {
+            Some(app) => {
+                // (a build from before the libraries moved left them in the data folder)
+                let _ = std::fs::remove_dir_all(data.join("code32"));
+                app.join("Frameworks")
+            }
+            None => data.join("code32"),
+        };
         std::fs::create_dir_all(&code)?;
         let (mut compiled, mut total) = (0, 0);
         for m in &layout {
@@ -1522,19 +1534,34 @@ fn build_a32(
         }
         crate::ios::finish_app(target, app, &info, &[crate::ios::ENTITLEMENT_MEMORY])?;
         let libraries: Vec<String> =
-            layout.iter().map(|m| format!("{name}_data/code32/{}.{}", m.name, dll_ext())).collect();
+            layout.iter().map(|m| format!("Frameworks/{}.{}", m.name, dll_ext())).collect();
+        // `--sign <sha1>` (docs/LAUNCHER_CONTRACT.md, iOS builds): exactly that identity or the build fails; there
+        // is no fallback to another identity or to an unsigned package. `none` or no option: unsigned
+        let signed = match a.sign.as_deref().filter(|s| !s.eq_ignore_ascii_case("none")) {
+            Some(sha1) if target == crate::ios::Target::Device => {
+                let s = crate::ios::sign_app(app, sha1, &bundle_id, &libraries, None)?;
+                out.say(&format!("  signed as {} ({}), profile {}", s.team_name, s.team_id, s.profile.display()));
+                Some(s)
+            }
+            Some(_) => bail!("--sign with an identity is for --target ios (a simulator app is ad-hoc signed)"),
+            None => None,
+        };
         let ipa = if target == crate::ios::Target::Device {
             let ipa = outdir.join(format!("{name}.ipa"));
             out.say(&format!("Packing {} ...", ipa.display()));
             let bytes = crate::ios::write_ipa(app, &ipa)?;
-            out.say(&format!("  {} MB, unsigned (the executable and the code libraries ad-hoc signed)", bytes >> 20));
+            out.say(&format!(
+                "  {} MB, {}",
+                bytes >> 20,
+                if signed.is_some() { "signed" } else { "unsigned (the executable and the code libraries ad-hoc signed)" }
+            ));
             Some(ipa)
         } else {
             None
         };
         std::fs::write(
             outdir.join("build.json"),
-            crate::ios::build_json(target, &info, app, ipa.as_deref(), &libraries),
+            crate::ios::build_json(target, &info, app, ipa.as_deref(), &libraries, signed.as_ref()),
         )?;
         return Ok(Built { exe, data, timings });
     }

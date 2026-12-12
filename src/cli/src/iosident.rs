@@ -334,15 +334,16 @@ fn security(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&run.stdout).into_owned())
 }
 
+/// (also what `build --target ios --sign <sha1>` looks its identity up in, `ios::sign_app`)
 #[cfg(target_os = "macos")]
-fn keychain() -> Result<Vec<Identity>, String> {
+pub fn keychain() -> Result<Vec<Identity>, String> {
     let listed = security(&["find-identity", "-p", "codesigning"])?;
     let certificates = security(&["find-certificate", "-a", "-Z", "-p"])?;
     Ok(identities(&listed, &certificates))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain() -> Result<Vec<Identity>, String> {
+pub fn keychain() -> Result<Vec<Identity>, String> {
     Err("iOS apps are built and signed on a Mac".to_string())
 }
 

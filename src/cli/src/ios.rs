@@ -748,8 +748,16 @@ pub fn build_json(
     app: &Path,
     ipa: Option<&Path>,
     libraries: &[String],
+    signed: Option<&Signed>,
 ) -> String {
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let signature = match signed {
+        Some(s) => {
+            serde_json::json!({"identity": s.sha1, "teamId": s.team_id, "teamName": s.team_name,
+            "profile": s.profile.display().to_string()})
+        }
+        None => serde_json::json!("ad-hoc (no identity)"),
+    };
     serde_json::to_string_pretty(&serde_json::json!({
         "contract": crate::CONTRACT,
         "target": t.folder(),
@@ -762,13 +770,270 @@ pub fn build_json(
         "executable": info.exe,
         "data": format!("{}_data", info.exe),
         "code_libraries": libraries,
-        "signature": "ad-hoc (no identity)",
-        "entitlements": if t == Target::Device { vec![ENTITLEMENT_MEMORY] } else { vec![] },
+        "signature": signature,
+        // (a signed app's entitlements are its profile's)
+        "entitlements": if t == Target::Device && signed.is_none() { vec![ENTITLEMENT_MEMORY] } else { vec![] },
         "ipa": ipa.map(|p| p.display().to_string()),
         "ipa_bytes": ipa.map(size),
     }))
     .unwrap_or_default()
         + "\n"
+}
+
+// ---------------------------------------------------------------- `--sign <sha1>`
+
+/// How a signed app was signed.
+#[derive(Clone, Debug)]
+pub struct Signed {
+    pub sha1: String,
+    pub team_id: String,
+    pub team_name: String,
+    pub profile: PathBuf,
+}
+
+/// What signing needs to know of a provisioning profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Profile {
+    pub path: PathBuf,
+    pub team_id: String,
+    /// `<team id>.<bundle id>`, or `<team id>.*` for a wildcard profile
+    pub app_id: String,
+    /// `YYYY-MM-DDTHH:MM:SSZ`
+    pub expires: String,
+    /// the SHA-1 (upper-case hex) of each certificate the profile allows
+    pub certificates: Vec<String>,
+}
+
+/// The identity `--sign <sha1>` names, or why the build cannot be signed with it. Never another identity.
+pub fn pick_identity<'a>(
+    list: &'a [crate::iosident::Identity],
+    sha1: &str,
+    now: &str,
+) -> Result<&'a crate::iosident::Identity> {
+    let want = sha1.trim().to_ascii_uppercase();
+    if want.len() != 40 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("--sign takes an identity's SHA-1 (40 hex digits, as nxrs-build ios-identities lists them) or none, not {sha1:?}");
+    }
+    let id = list
+        .iter()
+        .find(|i| i.sha1.eq_ignore_ascii_case(&want))
+        .ok_or_else(|| {
+            anyhow!(
+                "no code-signing identity with SHA-1 {want} is in the keychain: nothing was signed"
+            )
+        })?;
+    if !id.not_after.is_empty() && id.not_after.as_str() < now {
+        bail!(
+            "the identity {want} ({}) expired on {}: nothing was signed",
+            id.team_name,
+            id.not_after
+        );
+    }
+    if !id.valid {
+        bail!(
+            "the keychain does not accept the identity {want} ({}) for code signing{}: nothing was signed",
+            id.team_name,
+            if id.problem.is_empty() { String::new() } else { format!(" ({})", id.problem) }
+        );
+    }
+    Ok(id)
+}
+
+/// The profile that lets `identity` sign `bundle_id`: of its team, for this bundle id (exactly, before a wildcard),
+/// not expired, and naming the certificate. The reason when there is none.
+pub fn pick_profile<'a>(
+    profiles: &'a [Profile],
+    identity: &crate::iosident::Identity,
+    bundle_id: &str,
+    now: &str,
+) -> Result<&'a Profile> {
+    let team = &identity.team_id;
+    let of_team: Vec<&Profile> = profiles.iter().filter(|p| &p.team_id == team).collect();
+    if of_team.is_empty() {
+        bail!("no provisioning profile of the team {} ({team}) is on this Mac: Xcode makes one for a registered device (docs/47 §D1); nothing was signed", identity.team_name);
+    }
+    let exact = format!("{team}.{bundle_id}");
+    let wild = format!("{team}.*");
+    let for_app: Vec<&Profile> = [&exact, &wild]
+        .iter()
+        .flat_map(|id| of_team.iter().copied().filter(move |p| &&p.app_id == id))
+        .collect();
+    if for_app.is_empty() {
+        bail!("the team {} ({team}) has no provisioning profile for the bundle id {bundle_id} on this Mac ({} of its profiles are for other apps); nothing was signed", identity.team_name, of_team.len());
+    }
+    let live: Vec<&Profile> = for_app
+        .iter()
+        .copied()
+        .filter(|p| p.expires.as_str() >= now)
+        .collect();
+    if live.is_empty() {
+        bail!("the provisioning profile for {bundle_id} expired ({}): Xcode renews it with the device attached; nothing was signed", for_app[0].expires);
+    }
+    live.into_iter()
+        .find(|p| p.certificates.iter().any(|c| c.eq_ignore_ascii_case(&identity.sha1)))
+        .ok_or_else(|| anyhow!("the provisioning profile for {bundle_id} does not name the certificate {}: nothing was signed", identity.sha1))
+}
+
+/// Reads one `.mobileprovision` (`security cms -D`, then `plutil` for the fields; each certificate's SHA-1 by
+/// `shasum`). None when it is not a profile these tools read.
+fn read_profile(path: &Path, work: &Path) -> Option<Profile> {
+    let plist = work.join("profile.plist");
+    let decoded = Command::new("security")
+        .args(["cms", "-D", "-i"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !decoded.status.success() {
+        return None;
+    }
+    std::fs::write(&plist, &decoded.stdout).ok()?;
+    let field = |key: &str| {
+        run(
+            Command::new("plutil")
+                .args(["-extract", key, "raw", "-o", "-"])
+                .arg(&plist),
+            "plutil",
+        )
+        .ok()
+    };
+    let mut certificates = vec![];
+    for n in 0..16 {
+        let Some(b64) = field(&format!("DeveloperCertificates.{n}")) else {
+            break;
+        };
+        let der = work.join("certificate.b64");
+        std::fs::write(&der, b64).ok()?;
+        let sum = run(
+            Command::new("sh")
+                .arg("-c")
+                .arg("base64 -D -i \"$0\" | shasum -a 1")
+                .arg(&der),
+            "shasum",
+        )
+        .ok()?;
+        certificates.push(
+            sum.split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase(),
+        );
+    }
+    Some(Profile {
+        path: path.to_path_buf(),
+        team_id: field("TeamIdentifier.0")?,
+        app_id: field("Entitlements.application-identifier")?,
+        expires: field("ExpirationDate")?,
+        certificates,
+    })
+}
+
+/// Where Xcode keeps provisioning profiles.
+fn profile_dirs() -> Vec<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    vec![
+        home.join("Library/Developer/Xcode/UserData/Provisioning Profiles"),
+        home.join("Library/MobileDevice/Provisioning Profiles"),
+    ]
+}
+
+/// Signs a device app with exactly the identity `sha1` (docs/LAUNCHER_CONTRACT.md, iOS builds; the order of
+/// docs/waves/IOS-IPA.md): each code library in `Frameworks/` first, the profile in as `embedded.mobileprovision`,
+/// the app last with the profile's entitlements; then `codesign --verify --deep --strict` and the team read back.
+/// Any failure is the build's failure: there is no other identity and no unsigned result. `profiles`: the folders
+/// to look for a profile in (None: Xcode's).
+pub fn sign_app(
+    app: &Path,
+    sha1: &str,
+    bundle_id: &str,
+    libraries: &[String],
+    profiles: Option<&[PathBuf]>,
+) -> Result<Signed> {
+    let now = crate::iosident::utc(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    let keychain = crate::iosident::keychain()
+        .map_err(|e| anyhow!("the keychain could not be read ({e}): nothing was signed"))?;
+    let identity = pick_identity(&keychain, sha1, &now)?;
+    let work = app.with_extension("signing");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    let dirs = profiles
+        .map(<[PathBuf]>::to_vec)
+        .unwrap_or_else(profile_dirs);
+    let found: Vec<Profile> = dirs
+        .iter()
+        .flat_map(|d| files_of(d))
+        .filter(|p| p.extension().is_some_and(|x| x == "mobileprovision"))
+        .filter_map(|p| read_profile(&p, &work))
+        .collect();
+    let profile = pick_profile(&found, identity, bundle_id, &now).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&work);
+    })?;
+    let result = (|| -> Result<()> {
+        let _ = Command::new("xattr").arg("-cr").arg(app).status();
+        for lib in libraries {
+            run(
+                Command::new("codesign")
+                    .args(["--force", "--sign", &identity.sha1])
+                    .arg(app.join(lib)),
+                "codesign (a code library)",
+            )?;
+        }
+        std::fs::copy(&profile.path, app.join("embedded.mobileprovision"))?;
+        let decoded = work.join("profile.plist");
+        std::fs::write(
+            &decoded,
+            Command::new("security")
+                .args(["cms", "-D", "-i"])
+                .arg(&profile.path)
+                .output()?
+                .stdout,
+        )?;
+        let entitlements = work.join("entitlements.plist");
+        run(
+            Command::new("plutil")
+                .args(["-extract", "Entitlements", "xml1", "-o"])
+                .arg(&entitlements)
+                .arg(&decoded),
+            "plutil (the profile's entitlements)",
+        )?;
+        run(
+            Command::new("codesign")
+                .args(["--force", "--sign", &identity.sha1, "--entitlements"])
+                .arg(&entitlements)
+                .arg(app),
+            "codesign (the app)",
+        )?;
+        run(
+            Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(app),
+            "codesign --verify",
+        )?;
+        let shown = Command::new("codesign").args(["-dv"]).arg(app).output()?;
+        let shown = String::from_utf8_lossy(&shown.stderr).into_owned();
+        let team = shown
+            .lines()
+            .find_map(|l| l.strip_prefix("TeamIdentifier="))
+            .unwrap_or_default();
+        if team != identity.team_id {
+            bail!(
+                "the signed app's team reads back as {team:?}, not {}",
+                identity.team_id
+            );
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result?;
+    Ok(Signed {
+        sha1: identity.sha1.clone(),
+        team_id: identity.team_id.clone(),
+        team_name: identity.team_name.clone(),
+        profile: profile.path.clone(),
+    })
 }
 
 // ---------------------------------------------------------------- the probe app
@@ -803,6 +1068,168 @@ pub fn probe(t: Target, outdir: &Path) -> Result<Vec<PathBuf>> {
         written.push(ipa);
     }
     Ok(written)
+}
+
+/// `--sign`: which identity and which profile, and every way it refuses. No real identity, team or fingerprint
+/// appears here; the signing itself (a real identity and its profile) is not exercised by any test.
+#[cfg(test)]
+mod sign_tests {
+    use super::*;
+    use crate::iosident::Identity;
+
+    const A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const NOW: &str = "2026-06-01T00:00:00Z";
+
+    fn identity(sha1: &str, team: &str, valid: bool, not_after: &str) -> Identity {
+        Identity {
+            sha1: sha1.into(),
+            name: format!("Development: someone ({team})"),
+            team_id: team.into(),
+            team_name: format!("Team {team}"),
+            not_before: "2025-01-01T00:00:00Z".into(),
+            not_after: not_after.into(),
+            valid,
+            problem: if valid {
+                String::new()
+            } else {
+                "CSSMERR_TP_CERT_EXPIRED".into()
+            },
+        }
+    }
+
+    fn profile(team: &str, app: &str, expires: &str, certs: &[&str]) -> Profile {
+        Profile {
+            path: PathBuf::from(format!("/profiles/{team}-{app}.mobileprovision")),
+            team_id: team.into(),
+            app_id: format!("{team}.{app}"),
+            expires: expires.into(),
+            certificates: certs.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn sign_picks_exactly_the_named_identity_or_refuses() {
+        let list = [
+            identity(A, "TEAMAAAAAA", true, "2027-01-01T00:00:00Z"),
+            identity(B, "TEAMBBBBBB", true, "2027-01-01T00:00:00Z"),
+        ];
+        assert_eq!(pick_identity(&list, B, NOW).unwrap().team_id, "TEAMBBBBBB");
+        // either case, as the contract says
+        assert_eq!(
+            pick_identity(&list, &A.to_lowercase(), NOW).unwrap().sha1,
+            A
+        );
+        // an unknown fingerprint is never answered with another identity
+        let e = pick_identity(&list, "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", NOW)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("no code-signing identity") && e.contains("nothing was signed"),
+            "{e}"
+        );
+        // a name or a prefix is not a fingerprint
+        for bad in ["Apple Development", "AAAA", ""] {
+            assert!(pick_identity(&list, bad, NOW)
+                .unwrap_err()
+                .to_string()
+                .contains("40 hex digits"));
+        }
+    }
+
+    #[test]
+    fn sign_refuses_an_expired_or_unaccepted_identity() {
+        let list = [
+            identity(A, "TEAMAAAAAA", true, "2026-01-01T00:00:00Z"),
+            identity(B, "TEAMBBBBBB", false, "2027-01-01T00:00:00Z"),
+        ];
+        assert!(pick_identity(&list, A, NOW)
+            .unwrap_err()
+            .to_string()
+            .contains("expired on 2026-01-01"));
+        let e = pick_identity(&list, B, NOW).unwrap_err().to_string();
+        assert!(
+            e.contains("does not accept") && e.contains("CSSMERR_TP_CERT_EXPIRED"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn sign_needs_a_live_profile_of_the_team_for_the_bundle_id_naming_the_certificate() {
+        let id = identity(A, "TEAMAAAAAA", true, "2027-01-01T00:00:00Z");
+        let live = "2026-06-05T00:00:00Z";
+        // none of the team (another team's profile for the same app is not taken)
+        let other = [profile("TEAMBBBBBB", "com.x.game", live, &[A])];
+        assert!(pick_profile(&other, &id, "com.x.game", NOW)
+            .unwrap_err()
+            .to_string()
+            .contains("no provisioning profile of the team"));
+        // of the team, for another app
+        let wrong = [profile("TEAMAAAAAA", "com.x.other", live, &[A])];
+        assert!(pick_profile(&wrong, &id, "com.x.game", NOW)
+            .unwrap_err()
+            .to_string()
+            .contains("no provisioning profile for the bundle id com.x.game"));
+        // expired
+        let old = [profile(
+            "TEAMAAAAAA",
+            "com.x.game",
+            "2026-05-01T00:00:00Z",
+            &[A],
+        )];
+        assert!(pick_profile(&old, &id, "com.x.game", NOW)
+            .unwrap_err()
+            .to_string()
+            .contains("expired"));
+        // not naming this certificate
+        let cert = [profile("TEAMAAAAAA", "com.x.game", live, &[B])];
+        assert!(pick_profile(&cert, &id, "com.x.game", NOW)
+            .unwrap_err()
+            .to_string()
+            .contains("does not name the certificate"));
+        // the exact app id before a wildcard; a wildcard when there is no exact one
+        let both = [
+            profile("TEAMAAAAAA", "*", live, &[A]),
+            profile("TEAMAAAAAA", "com.x.game", live, &[A]),
+        ];
+        assert_eq!(
+            pick_profile(&both, &id, "com.x.game", NOW).unwrap().app_id,
+            "TEAMAAAAAA.com.x.game"
+        );
+        assert_eq!(
+            pick_profile(&both[..1], &id, "com.x.game", NOW)
+                .unwrap()
+                .app_id,
+            "TEAMAAAAAA.*"
+        );
+    }
+
+    /// The whole step against this Mac's keychain with a fingerprint no certificate has: refused, nothing changed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sign_app_with_an_unknown_fingerprint_fails_and_leaves_the_app_alone() {
+        let dir = std::env::temp_dir().join(format!("nxrs-sign-test-{}", std::process::id()));
+        let app = dir.join("Payload").join("X.app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("x"), b"x").unwrap();
+        let e = sign_app(
+            &app,
+            "0000000000000000000000000000000000000000",
+            "com.x.game",
+            &[],
+            Some(&[]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("no code-signing identity") || e.contains("keychain"),
+            "{e}"
+        );
+        assert!(
+            !app.join("embedded.mobileprovision").exists() && !app.join("_CodeSignature").exists()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
