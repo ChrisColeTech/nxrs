@@ -57,6 +57,9 @@ pub struct BuildArgs {
     pub ios: Option<crate::ios::Target>,
     /// `--sign <sha1>|none` with `--target ios` (docs/LAUNCHER_CONTRACT.md, iOS builds): None or `none`, unsigned
     pub sign: Option<String>,
+    /// `--ios-layout app|folder` with an iOS target (docs/48 §4.2): the app (and a device's `.ipa`), or the game
+    /// folder `<name>.nxrsgame` for the mobile launcher
+    pub ios_layout: crate::ios_folder::Layout,
 }
 
 /// What the build produced.
@@ -1286,26 +1289,48 @@ fn build_a32(
         None => default_outdir(&a.input, &name),
     }))?;
     std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
-    let ios_app = a.ios.map(|t| crate::ios::app_dir(t, &outdir, &name));
+    // the game folder form (docs/48 §4.2): `<name>.nxrsgame` with `code/` and `data/`, no app around it
+    let ios_folder = match (a.ios, a.ios_layout) {
+        (Some(t), crate::ios_folder::Layout::Folder) => {
+            crate::ios_folder::layout_goes_with(a.ios_layout, Some(t), a.sign.as_deref()).map_err(|e| anyhow!(e))?;
+            Some(outdir.join(format!("{name}{}", crate::ios_folder::SUFFIX)))
+        }
+        _ => None,
+    };
+    let ios_app = match &ios_folder {
+        Some(_) => None,
+        None => a.ios.map(|t| crate::ios::app_dir(t, &outdir, &name)),
+    };
     if let Some(app) = &ios_app {
         std::fs::create_dir_all(app).with_context(|| format!("creating {}", app.display()))?;
+    }
+    if let Some(folder) = &ios_folder {
+        std::fs::create_dir_all(folder.join("code")).with_context(|| format!("creating {}", folder.display()))?;
     }
     let base = match &ios_app {
         Some(app) => app.join(&name),
         None => outdir.join(&name),
     };
     let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
-    let (exe, dll, data) = (
-        with(exe_ext()),
-        with(&format!("_code.{}", dll_ext())),
-        with("_data"),
-    );
+    let (exe, dll, data) = match &ios_folder {
+        Some(folder) => (
+            folder.join("code").join("engine.dylib"),
+            with(&format!("_code.{}", dll_ext())),
+            folder.join("data"),
+        ),
+        None => (
+            with(exe_ext()),
+            with(&format!("_code.{}", dll_ext())),
+            with("_data"),
+        ),
+    };
     if !a.no_build {
         check_writable(&[&exe, &dll])?;
     }
     let build_dir = match &game.applied {
         // (an iOS build's generated C and objects stay outside the app)
-        _ if ios_app.is_some() => outdir.join(format!("{name}_build")),
+        // (the app and the folder form share it: a second form of the same title costs the link and the data)
+        _ if a.ios.is_some() => outdir.join(format!("{name}_build")),
         Applied::Separate(_) => with(&format!("_build_v{}", game.exefs.version.unwrap_or(0))),
         Applied::LeftOut => with("_build_base"),
         _ => with("_build"),
@@ -1380,17 +1405,33 @@ fn build_a32(
         }
     };
     game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
-    let code_folder = if ios_app.is_some() { crate::ios::CODE_FOLDER } else { "code32" };
+    // a game folder's table lies beside the libraries it names, in `code/` (docs/48 §4.2)
+    let code_folder = if ios_folder.is_some() {
+        "."
+    } else if ios_app.is_some() {
+        crate::ios::CODE_FOLDER
+    } else {
+        "code32"
+    };
     let table: String = layout
         .iter()
         // an iOS app keeps its code libraries where every signing tool looks for nested code, `<app>/Frameworks`
         // (the table's paths are relative to its folder, the data folder inside the app)
         .map(|m| format!("{}\t{:#x}\t{code_folder}/{}.{}\n", m.name, m.base, m.name, dll_ext()))
         .collect();
-    crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
+    match &ios_folder {
+        Some(folder) => {
+            crate::write_if_changed(&folder.join("code").join("a32.tsv"), table.as_bytes())?;
+            // (a folder written before the table moved)
+            let _ = std::fs::remove_file(data.join("a32.tsv"));
+        }
+        None => {
+            crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
+        }
+    }
     let ini = with(".ini");
     // (an iOS app's settings file is made in its Documents folder at the first start: the bundle is read-only)
-    if !ini.exists() && ios_app.is_none() {
+    if !ini.exists() && a.ios.is_none() {
         std::fs::write(&ini, ini_text(&name))?;
     }
     timings.push(("data", t.elapsed().as_secs_f64()));
@@ -1422,13 +1463,14 @@ fn build_a32(
             cc::GEN3DS_FLAGS[..3].join(" "),
             a.jobs.max(1)
         ));
-        let code = match &ios_app {
-            Some(app) => {
+        let code = match (&ios_folder, &ios_app) {
+            (Some(folder), _) => folder.join("code"),
+            (None, Some(app)) => {
                 // (a build from before the libraries moved left them in the data folder)
                 let _ = std::fs::remove_dir_all(data.join("code32"));
                 app.join("Frameworks")
             }
-            None => data.join("code32"),
+            (None, None) => data.join("code32"),
         };
         std::fs::create_dir_all(&code)?;
         let (mut compiled, mut total) = (0, 0);
@@ -1458,7 +1500,8 @@ fn build_a32(
             let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
             cc::link_code_dll(clang, &objs, &obj, &lib)?;
             // iOS loads only signed code: each module library gets an ad-hoc signature where it lies in the app
-            if a.ios.is_some() {
+            // (a game folder's libraries are stripped and signed when the folder is finished)
+            if ios_app.is_some() {
                 crate::ios::sign_library(&lib)?;
             }
             out.say(&format!("  {}: {} of {} units compiled, the rest reused; {}", m.name, rep.compiled, rep.units, lib.display()));
@@ -1472,6 +1515,13 @@ fn build_a32(
         out.say(&format!("  with {} (nxfront32_main)", engine.lib.file_name().unwrap().to_string_lossy()));
         let obj = Host::Front32.obj_dir(&build_dir);
         std::fs::create_dir_all(&obj)?;
+        // a game folder: the engine as a library of its own, entered through `nxrs_mobile_start` (docs/48 §4.3)
+        if let (Some(target), Some(_)) = (a.ios, &ios_folder) {
+            crate::ios_folder::link_engine(target, crate::ios_folder::KIND_A32, &obj, &exe)?;
+            out.progress("link", 1, 1);
+            timings.push(("link", t.elapsed().as_secs_f64()));
+            return Ok(());
+        }
         let src = obj.join("nxrs_main32.c");
         crate::write_if_changed(&src, cc::main32_c(cfg!(windows)).as_bytes())?;
         let unit = cc::Unit {
@@ -1519,6 +1569,36 @@ fn build_a32(
     timings.push(("shaders", shader_secs));
     timings.push(("total", t_all.elapsed().as_secs_f64()));
     out.say(&format!("Built {}", exe.display()));
+    // iOS, the game folder: cover, notices, the libraries stripped and signed, `game.json`
+    if let (Some(target), Some(folder)) = (a.ios, &ios_folder) {
+        let version = control_version(&data).unwrap_or_else(|| "1.0".into());
+        let shown = title_of_control(&data).unwrap_or_else(|| title.clone());
+        let id = match a.sign.as_deref().filter(|s| !s.eq_ignore_ascii_case("none")) {
+            Some(sha1) if target == crate::ios::Target::Device => Some(crate::ios_folder::identity(sha1)?),
+            _ => None,
+        };
+        let signer = id
+            .as_ref()
+            .map_or(crate::ios_folder::Signer::AdHoc, crate::ios_folder::Signer::Identity);
+        let meta = crate::ios_folder::Meta {
+            title: &shown,
+            title_id: game.exefs.title_id.unwrap_or(0),
+            version: &version,
+            name: &name,
+            arch: "a32",
+            update: game.exefs.version.map(|v| format!("{version} (v{v})")),
+            dlc: vec![],
+        };
+        out.say(&format!("Finishing {} ...", folder.display()));
+        let json = crate::ios_folder::finish(target, folder, &meta, &signer, &|m: &str| out.say(m))?;
+        match &id {
+            Some(i) => out.say(&format!("  code signed as {} ({})", i.team_name, i.team_id)),
+            None => out.say("  code signed ad-hoc (the simulator's)"),
+        }
+        out.say(&format!("  {}", json.display()));
+        std::fs::write(outdir.join("build.json"), crate::ios_folder::build_json(target, folder, &meta, &signer))?;
+        return Ok(Built { exe, data, timings });
+    }
     // iOS: the app around the executable (plist, icon, notices, the ad-hoc signature), and a device build's `.ipa`
     if let (Some(target), Some(app)) = (a.ios, &ios_app) {
         let version = control_version(&data).unwrap_or_else(|| "1.0".into());

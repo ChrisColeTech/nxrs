@@ -36,6 +36,8 @@ mod cheats;
 mod fpsfind;
 // iOS outputs (docs/47 P6): made on a Mac (Xcode's clang, codesign); the other hosts compile it and refuse by name
 mod ios;
+// the game folder form of an iOS build, for the mobile launcher (docs/48 §4.2)
+mod ios_folder;
 mod mods;
 mod out;
 mod pipeline;
@@ -292,6 +294,7 @@ fn run_v1(args: Vec<String>) -> i32 {
         shaders_from: None,
         ios: None,
         sign: None,
+        ios_layout: ios_folder::Layout::App,
     };
     build(&o, &b)
 }
@@ -303,13 +306,17 @@ fn fail(e: &anyhow::Error) -> i32 {
 
 /// `ios-probe` (docs/47 M0): the probe app for a device or the simulator; the paths written.
 #[cfg(target_os = "macos")]
-fn ios_probe(target: &str, outdir: &Path) -> Result<Vec<PathBuf>> {
+fn ios_probe(target: &str, outdir: &Path, layout: ios_folder::Layout, sign: Option<&str>) -> Result<Vec<PathBuf>> {
     let t = ios::Target::parse(target).ok_or_else(|| anyhow!("--target {target}: ios or ios-sim"))?;
-    ios::probe(t, outdir)
+    match layout {
+        ios_folder::Layout::App => ios::probe(t, outdir),
+        // the probe as a game folder (docs/48 §4.2): what a launcher or the reference host runs first
+        ios_folder::Layout::Folder => ios_folder::probe(t, outdir, sign).map(|f| vec![f]),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn ios_probe(_target: &str, _outdir: &Path) -> Result<Vec<PathBuf>> {
+fn ios_probe(_target: &str, _outdir: &Path, _layout: ios_folder::Layout, _sign: Option<&str>) -> Result<Vec<PathBuf>> {
     Err(anyhow!("ios-probe: an iOS app is built on a Mac with Xcode's iOS platform"))
 }
 
@@ -499,6 +506,11 @@ enum Cmd {
         /// its provisioning profile, or the build fails (docs/LAUNCHER_CONTRACT.md, iOS builds)
         #[arg(long)]
         sign: Option<String>,
+        /// with --target ios or ios-sim: `app` (the default): the app, and a device's .ipa; `folder`: the game
+        /// folder <name>.nxrsgame for the nxrs mobile launcher (game.json, code/ with the engine as engine.dylib,
+        /// data/), its code signed with --sign's identity for a device (required) and ad-hoc for the simulator
+        #[arg(long, value_parser = ["app", "folder"])]
+        ios_layout: Option<String>,
     },
     /// Link a built game again with the engine libraries beside nxrs-build (after a change to the host: runtime,
     /// os, graphics, front end), from the objects its last full build kept: no source package, no translation, no
@@ -583,6 +595,21 @@ enum Cmd {
         /// where the app goes (default: nxrs-ios/probe-<target> in the current folder)
         #[arg(long)]
         outdir: Option<PathBuf>,
+        /// `folder`: the probe as a game folder, <outdir>/nxrs-probe.nxrsgame, for the mobile launcher
+        #[arg(long, value_parser = ["app", "folder"])]
+        ios_layout: Option<String>,
+        /// with --ios-layout folder and --target ios: the identity (SHA-1) that signs the folder's engine library
+        #[arg(long)]
+        sign: Option<String>,
+    },
+    /// Sign an iOS game folder's code libraries again with an identity (a renewed certificate), without
+    /// rebuilding: game.json's hashes and signing entry are rewritten, everything else is kept.
+    IosResign {
+        /// the game folder (<name>.nxrsgame)
+        folder: PathBuf,
+        /// the identity's SHA-1 (40 hex digits, as `ios-identities` lists them)
+        #[arg(long)]
+        sign: String,
     },
     /// (development) A 32-bit (AArch32) program's modules: Elf32 symbols and relocations, the functions
     /// discovery finds from them and how much of the text they reach (A32-W1; nothing is written).
@@ -672,6 +699,7 @@ const SUBCOMMANDS: &[&str] = &[
     "shader-xlate",
     "pad-bridge",
     "ios-probe",
+    "ios-resign",
     "a32-info",
     "a32-build",
     "translate",
@@ -723,9 +751,19 @@ fn run_v2(args: Vec<String>) -> i32 {
             target,
             shaders_from,
             sign,
+            ios_layout,
         } => {
             // an identity signs an iOS device build and nothing else: refused, not ignored
             if let Err(e) = ios::sign_goes_with(sign.as_deref(), target.as_deref()) {
+                return usage_error(&e);
+            }
+            // a game folder is an iOS build's, and a device's needs an identity: refused before anything is built
+            let ios_layout = ios_layout.as_deref().and_then(ios_folder::Layout::parse).unwrap_or_default();
+            if let Err(e) = ios_folder::layout_goes_with(
+                ios_layout,
+                target.as_deref().and_then(ios::Target::parse),
+                sign.as_deref(),
+            ) {
                 return usage_error(&e);
             }
             if let Some(n) = pkg.program {
@@ -751,6 +789,7 @@ fn run_v2(args: Vec<String>) -> i32 {
                 ios: target.as_deref().and_then(ios::Target::parse),
                 sign,
                 shaders_from,
+                ios_layout,
             };
             build(&o, &b)
         }
@@ -827,10 +866,21 @@ fn run_v2(args: Vec<String>) -> i32 {
             Err(e) => fail(&e),
         },
         Cmd::PadBridge => pad_bridge(),
-        Cmd::IosProbe { target, outdir } => {
+        Cmd::IosResign { folder, sign } => match ios_folder::resign(&folder, &sign) {
+            Ok(signed) => {
+                for s in signed {
+                    out::line(&format!("signed {s}"));
+                }
+                out::line(&folder.join("game.json").display().to_string());
+                0
+            }
+            Err(e) => fail(&e),
+        },
+        Cmd::IosProbe { target, outdir, ios_layout, sign } => {
             let outdir =
                 outdir.unwrap_or_else(|| PathBuf::from("nxrs-ios").join(format!("probe-{target}")));
-            match ios_probe(&target, &outdir) {
+            let layout = ios_layout.as_deref().and_then(ios_folder::Layout::parse).unwrap_or_default();
+            match ios_probe(&target, &outdir, layout, sign.as_deref()) {
                 Ok(written) => {
                     for p in written {
                         out::line(&p.display().to_string());

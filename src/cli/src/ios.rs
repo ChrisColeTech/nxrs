@@ -197,7 +197,7 @@ int main(int argc, char **argv) {
 }
 "#;
 
-fn run(cmd: &mut Command, what: &str) -> Result<String> {
+pub(crate) fn run(cmd: &mut Command, what: &str) -> Result<String> {
     let out = cmd.output().with_context(|| format!("running {what}"))?;
     if !out.status.success() {
         bail!(
@@ -466,16 +466,11 @@ fn files_of(dir: &Path) -> Vec<PathBuf> {
 /// The notices of what is linked into every iOS executable; a bundle without one of them is refused.
 pub const LEGAL_REQUIRED: &[&str] = &["MoltenVK.txt", "libopus.txt", "libvpx.txt", "dav1d.txt"];
 
-/// Finishes `<app>` around an executable already in it: `Info.plist`, `PkgInfo`, `legal/`, then the signature
-/// (ad-hoc only): a device build's executable alone, carrying `entitlements`; a simulator app whole.
-pub fn finish_app(t: Target, app: &Path, info: &AppInfo, entitlements: &[&str]) -> Result<()> {
-    let icon = app.join(ICONS[0].1).is_file();
-    std::fs::write(app.join("Info.plist"), info_plist_with(t, info, icon))?;
-    std::fs::write(app.join("PkgInfo"), b"APPL????")?;
-    let legal = app.join("legal");
-    std::fs::create_dir_all(&legal)?;
-    let sources = legal_sources();
-    for src in &sources {
+/// The notices into `legal` (an app's, or a game folder's): every source's, and a refusal when one of what every
+/// iOS engine links is missing.
+pub(crate) fn copy_legal(legal: &Path) -> Result<()> {
+    std::fs::create_dir_all(legal)?;
+    for src in &legal_sources() {
         let name = src.file_name().unwrap();
         let name = if name == "LICENSE" {
             "nxrs.txt".into()
@@ -489,6 +484,16 @@ pub fn finish_app(t: Target, app: &Path, info: &AppInfo, entitlements: &[&str]) 
             bail!("the licence notice {need} was not found (legal/ beside nxrs-build, or the tree's LICENSES/): an app that links it cannot be packed without it");
         }
     }
+    Ok(())
+}
+
+/// Finishes `<app>` around an executable already in it: `Info.plist`, `PkgInfo`, `legal/`, then the signature
+/// (ad-hoc only): a device build's executable alone, carrying `entitlements`; a simulator app whole.
+pub fn finish_app(t: Target, app: &Path, info: &AppInfo, entitlements: &[&str]) -> Result<()> {
+    let icon = app.join(ICONS[0].1).is_file();
+    std::fs::write(app.join("Info.plist"), info_plist_with(t, info, icon))?;
+    std::fs::write(app.join("PkgInfo"), b"APPL????")?;
+    copy_legal(&app.join("legal"))?;
     let exe = app.join(info.exe);
     // codesign refuses a file with Finder information or a quarantine attribute
     let _ = Command::new("xattr").arg("-cr").arg(app).status();
