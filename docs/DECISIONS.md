@@ -428,3 +428,17 @@ During a wave, a title still belongs to one wave at a time (docs/31 §2). The le
 macOS merge includes a regression run of both titles on the merged `macos`. No push until both pass: Sonic
 reaches its route without regression, and NSMBU boots and presents frames with no new faults (non-black only
 once F9 lands).
+
+## 12. The iOS lane (wave IOS-IPA, 2026-12-11; plan and evidence: docs/47, docs/waves/IOS-IPA.md)
+
+| # | Decision | Why |
+|---|---|---|
+| I1 | An iOS app is one static executable (the engine, MoltenVK and the codecs inside it), built by nxrs-build with Xcode's clang; no Xcode project, no Swift | An app runs only code inside its signed bundle; one executable is the simplest form of that and what nxnative does. The macOS loader-and-library pair has nothing to load from |
+| I2 | A 32-bit title's module libraries stay dynamic libraries, in `<app>/Frameworks`, each signed | Every module exports the same names, so they cannot be linked into one image; `Frameworks` is where signing tools look for nested code |
+| I3 | The renderer stays NVN on Vulkan, through MoltenVK 1.4.2 linked statically | One renderer on every platform; nxnative's NVN on Metal would be a second one |
+| I4 | The window is winit's iOS backend, shared with macOS (`window_macos.rs`), with a UIKit Metal-layer view inside its view | It gives the life-cycle events and the safe area; the fallback is an own shell shaped like nxnative's |
+| I5 | Nothing is written into the bundle: log, settings, save, captures in `Documents`; caches in `Library/Caches` | A device's bundle is read-only and signed; `Documents` is what the Files app shows |
+| I6 | Only 32-bit titles are built for iOS so far; a 64-bit title is refused by name | A 64-bit guest address is a host address fixed at build time, and a device has no place for the module window; the layout waits for a device's probe log |
+| I7 | The iOS simulator is a vehicle for everything before the renderer, never for a picture | Its GPU's descriptor limits are under the shared pipeline layout's (docs/47 C2.6) |
+| I8 | Unsigned is the default output; `--sign <sha1>` signs with exactly that identity or fails | The launcher's contract (docs/LAUNCHER_CONTRACT.md, iOS builds); no team or fingerprint is in source |
+| I9 | Deployment target iOS 17.0, compiled for `-mcpu=apple-m1` | MoltenVK asks 15.0; the device floor (A17 Pro, M1) runs 17; a newer CPU target makes dav1d use instructions an M1 lacks |

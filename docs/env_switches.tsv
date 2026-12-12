@@ -320,6 +320,9 @@ NXRS_HOST_PROF	switch	`NXRS_HOST_PROF=<start s>,<seconds>[,<file>]` samples one 
 NXRS_HOST_PROF_STACK	diagnostic	`NXRS_HOST_PROF_STACK=1`: each host-profile sample carries its unwound stack (return addresses into the game image, after ` | `); `NXRS_HOST_PROF_THREAD` may name several threads, comma-separated	src/runtime/src/hostprof.rs
 NXRS_HOST_PROF_THREAD	switchand writes where it was. The thread is found by its name (`NXRS_HOST_PROF_THREAD`, default `vk replay`: graphics'	src/runtime/src/hostprof.rs
 NXRS_INI	path	the settings file (default `<exe name>.ini` beside the executable)	src/front/src/lib.rs
+NXRS_IOS_PROBE	switch	(iOS, in the app's `Documents/env.txt`) the probe instead of the game: a test picture, and the device's address space, memory limit and GPU in `Documents/run.log`; `NXRS_IOS_PROBE=fault` also ends it with a deliberate fault after 5 s, to show the fault report arrives (docs/47 C2.3)	src/cli/src/ios.rs, src/front/src/probe.rs
+NXRS_IOS_STDERR	diagnostic	(iOS) set at launch (`SIMCTL_CHILD_NXRS_IOS_STDERR=1`): the log stays on stderr instead of `Documents/run.log`	src/cli/src/ios.rs
+NXRS_ENGINE_IOS_LIB	path	the engine library an iOS build links (default: `ios/libnxfront.a` or `ios-sim/libnxfront.a` beside nxrs-build, else the development tree's `target/<rust target>/release`)	src/cli/src/ios.rs
 NXRS_INPUT_RECORD	switch	without HidHide), `NXRS_INPUT_RECORD=<file>` / `NXRS_INPUT_REPLAY=<file>` (record / replay),	src/os/src/input/mod.rs
 NXRS_INPUT_REPLAY	switch	without HidHide), `NXRS_INPUT_RECORD=<file>` / `NXRS_INPUT_REPLAY=<file>` (record / replay),	src/os/src/input/mod.rs
 NXRS_INTERP_ONLY	switch	owner holds it (`dispatch::nxrt_dispatch_resolve`): before, a fatal miss. With `NXRS_INTERP_ONLY=1`, or a build	src/runtime/src/interp/mod.rs

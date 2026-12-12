@@ -422,6 +422,28 @@ the message says which; no other identity is used. The same rule is checked agai
 Not in this version: installing on a device, a device list, re-signing a built `.ipa`, a signing choice per game,
 `--target ios-sim` in the launcher, a headless `--build-ios`.
 
+**What the engine writes for `--target ios`** (IOS-IPA, 2026-12-12; docs/47 P6, `src/cli/src/ios.rs`). Only a
+32-bit (AArch32) title so far; a 64-bit one fails with `Cannot build … for iOS yet` (docs/47 §B2).
+
+```
+<iosDir>/<outputName>.ipa             the zip of Payload/ (unsigned, or signed with --sign <sha1>)
+<iosDir>/build.json                   what was built (below)
+<iosDir>/Payload/<outputName>.app/    <outputName> (the one executable), Info.plist, PkgInfo, the icon PNGs, legal/,
+                                      Frameworks/<module>.dylib (a 32-bit title's code), <outputName>_data/ (a32.tsv,
+                                      exefs, romfs, shaders, control.nacp)
+<iosDir>/<outputName>_build/          generated C and objects, kept for the next build
+```
+
+`build.json`: `{"contract", "target": "ios"|"ios-sim", "triple", "minimum_ios", "bundle_id":
+"com.nxrs.t<title id>", "name", "version", "app", "executable", "data", "code_libraries": ["Frameworks/…"],
+"signature": "ad-hoc (no identity)" | {"identity", "teamId", "teamName", "profile"}, "entitlements", "ipa",
+"ipa_bytes"}`. `--target ios-sim` writes `<base>/nxrs-ios-sim/<outputName>/<outputName>.app` (no `Payload`, no
+`.ipa`) for `xcrun simctl install`; `--sign` with an identity is refused there. The profile `--sign <sha1>` needs is
+looked for where Xcode keeps them (`~/Library/Developer/Xcode/UserData/Provisioning Profiles`,
+`~/Library/MobileDevice/Provisioning Profiles`): of the identity's team, for the bundle id (an exact app id before
+a wildcard), not expired, naming the certificate. `nxrs-build ios-probe --target ios|ios-sim [--outdir]` builds the
+probe app (`com.nxrs.probe`) the same way, without a title.
+
 ### Release layout (`scripts/package-release.py --nxrs-engine <engine checkout>`)
 
 ```

@@ -638,6 +638,28 @@ pub fn add_fault_hook(h: FaultHook) {
     HOOKS[i].store(h as usize, Ordering::Release);
 }
 
+/// The pc, sp and fp a signal interrupted, from its `ucontext_t` (Darwin arm64; libc declares no Darwin
+/// `ucontext_t`, so the two offsets are spelled out: `uc_mcontext` at 48 in `__darwin_ucontext`, and in
+/// `__darwin_mcontext64` the exception state's 16 bytes, then `__x[29]`, `__fp`, `__lr`, `__sp`, `__pc`).
+#[cfg(target_arch = "aarch64")]
+unsafe fn interrupted(uc: *mut libc::c_void) -> Option<(u64, u64, u64)> {
+    if uc.is_null() {
+        return None;
+    }
+    let mc = *(uc as *const u8).add(48).cast::<*const u64>();
+    if mc.is_null() {
+        return None;
+    }
+    let ss = mc.add(2); // past __es (far, esr, exception)
+    let (fp, sp, pc) = (*ss.add(29), *ss.add(31), *ss.add(32));
+    Some((pc, sp, fp))
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe fn interrupted(_uc: *mut libc::c_void) -> Option<(u64, u64, u64)> {
+    None
+}
+
 unsafe extern "C" fn handler(sig: i32, si: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     let errno = *libc::__error();
     let addr = if sig == libc::SIGSEGV || sig == libc::SIGBUS {
@@ -645,8 +667,13 @@ unsafe extern "C" fn handler(sig: i32, si: *mut libc::siginfo_t, uc: *mut libc::
     } else {
         0
     };
-    let st = state_self();
-    let (pc, sp, fp) = st.map(|s| (s.pc, s.sp, s.fp)).unwrap_or((0, 0, 0));
+    // The interrupted pc, sp and fp: from the signal's own context where its layout is known (arm64). The thread's
+    // state read back from the kernel inside the handler is the handler's (its pc is in the `thread_get_state` trap,
+    // in libsystem_kernel), which made every fault look like one "in another module": the crash reporter then left
+    // it to the default action and wrote nothing (found with the iOS probe's deliberate fault, docs/waves/IOS-IPA.md)
+    let (pc, sp, fp) = interrupted(uc)
+        .or_else(|| state_self().map(|s| (s.pc, s.sp, s.fp)))
+        .unwrap_or((0, 0, 0));
     let mut f = Fault {
         sig,
         addr,

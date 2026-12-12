@@ -66,6 +66,26 @@ scripts/build/build.ps1 -Run
 
 This builds the app into `dist/nxrs` and starts it.
 
+### An iOS build (experimental)
+
+**No title has run on an iOS device yet.** What exists (docs/47, docs/waves/IOS-IPA.md): on an Apple-silicon Mac
+with Xcode and its iOS platform, a 32-bit title builds as an iOS app, packed as an `.ipa`; in the iOS simulator it
+starts and stops where the renderer needs a real GPU. 64-bit titles are not built for iOS.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+cargo build --release -p nxrs-cli -p front -p runtime
+cargo build --release -p front --target aarch64-apple-ios --target aarch64-apple-ios-sim
+target/release/nxrs-build build <game>.nsp --target ios --shaders-from <the native build's data folder>
+```
+
+The result is `<the game's folder>/nxrs-ios/<name>/<name>.ipa`, unsigned: install it with a sideloading tool, which
+signs it with your Apple ID (`--sign <SHA-1>` signs with an identity from `nxrs-build ios-identities` instead, and
+needs a development profile for it). Expected device floor, not yet shown on one: an iPhone with an A17 Pro or
+newer, an iPad with an M1 or newer, iOS 17. The app's log, settings and save are in its Documents folder (the Files
+app). `nxrs-build ios-probe --target ios` builds a small probe app that writes a device's address space, memory
+limit and GPU into its `Documents/run.log`: the first thing to run on a new device.
+
 ## Credits
 
 Built on mkw-recomp, LAS Recomp, totk-pc-recomp, nxnative, Ryujinx and others; see [LICENSES](LICENSES/). HD rumble

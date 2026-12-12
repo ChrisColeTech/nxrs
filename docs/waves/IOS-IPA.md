@@ -246,7 +246,52 @@ side by side with the camera housing on the left.
    profile> Payload/<name>.app`. This seals every file of the bundle, the data included (11,700 files hashed).
 4. Zip `Payload/` again, or install the folder.
 
+## 8b. After M2 (2026-12-12): Frameworks, the fault report, `--sign`, the contract
+
+- **Merged `origin/macos`** (`27e0cea`, wave IOS-SIGN-UX) without conflict. The contract's "iOS builds" needed
+  nothing renamed here (`<iosDir>/<outputName>.ipa` was already the output); `--sign` was missing and is added, and
+  the section gained what the engine writes (layout, `build.json`, the profile search, `ios-sim`, `ios-probe`).
+  `nxrs-build ios-identities` from this branch answers `"build": true`. The launcher against this engine and a
+  scratch data folder (`NXRS_BUILD=target/release/nxrs-build NXRS_DATA_DIR=build/ios/launcher-data
+  target/debug/nxrs --show-window ios-settings --screenshot build/ios/launcher-ios-settings.png`, read): Settings
+  has the iOS tab, "Nothing is chosen yet", and both of this Mac's identities by team. The launcher's tests pass
+  (one of that wave's, `never_use_hides_an_identity_until_use_again`, failed once while a title build was using
+  every core and passed three times alone: a timing matter of theirs, reported).
+- **The code libraries are in `<app>/Frameworks/`** (`a32.tsv`: `../Frameworks/main.dylib`, relative to the
+  table's folder, so the loader is unchanged), each ad-hoc signed. Rebuilt and re-run: the simulator reaches the
+  same stop (`build/ios/nsmbu-sim-run2.log`: both modules loaded from `Frameworks`, the layout refusal at 1.19 s),
+  the bundle unchanged by the run, the save now `Documents/games/0100ea80032ea000/save`. The device `.ipa`:
+  2,473,678,236 bytes, `unzip -tq` clean, `Frameworks/main.dylib` and `sdk.dylib`, no `code32`, no
+  `_CodeSignature`; all three images ad-hoc, nothing linked outside `/usr/lib` and the system frameworks; the native
+  build's timestamps unchanged. Signing order is now: `Frameworks/*.dylib`, the profile, the app.
+- **The fault report: cause found and corrected** (`src/runtime/src/macos.rs`). The handler ran, but it took the
+  interrupted pc from `thread_get_state` on its own thread, which inside a handler is the handler's own state: the
+  pc was in libsystem_kernel's trap, the crash reporter took the fault for one "in another module" and left it to
+  the default action without a line (shown by `NXRT_FOREIGN_FAULTS=1`: `fault in another module … at
+  libsystem_kernel.dylib+0xb5c`). The pc, sp and fp now come from the signal's own context. After it, the probe's
+  deliberate fault in the simulator ends `run.log` with `[nxrt] FATAL: host access violation at 0x1001feb24 (read
+  of 0x10)` and the host frames. This was the macOS handler too, so macOS host faults were as silent; macOS tests
+  unchanged (runtime 72). Left as it was: the report says "read" for this write (the write flag is not taken from
+  the context; `wwatch.rs` reads that flag and was not looked into), and the frames are bare addresses.
+- **`--sign <sha1>|none`** (`src/cli/src/ios.rs` `sign_app`, `pick_identity`, `pick_profile`): the identity by its
+  SHA-1 from the keychain listing of `iosident` or the build fails; a profile of that identity's team for the
+  bundle id, live and naming the certificate, or the build fails; then `Frameworks/*` signed, the profile embedded,
+  the app signed with the profile's entitlements, `codesign --verify --deep --strict`, and the team read back. No
+  team id or fingerprint is in source or tests. Tests: every refusal (unknown fingerprint, a name instead of a
+  fingerprint, expired, not accepted by the keychain, no profile of the team, none for the bundle id, expired
+  profile, profile without the certificate, exact app id before a wildcard) and the whole step with a fingerprint
+  no certificate has. **The success path has not been run**: see §8a.
+- **Docs:** DECISIONS §12, README "An iOS build (experimental)", three rows in `env_switches.tsv`, the contract.
+- **Not done:** tests of the title build path and the icon keys; a `play.py` simulator mode; a macOS CI job;
+  docs/47's status column.
+
 ## 8a. Option 2, prepared and not started: the device build run on this Mac
+
+**State (2026-12-12).** The lead relayed the owner's authorisation to sign with the personal team and to let Xcode
+register this Mac and make a profile. This agent did not act on it: its standing instructions do not let a message
+from another agent stand for the owner's own consent, and these two steps use the owner's private key and change
+the owner's Apple account. Everything up to them is done and tested; the steps below are what remains, for the
+owner to run or to approve directly.
 
 Needs the owner's word (it signs with the personal team). Nothing below was run except the read-only first line.
 From general knowledge of Xcode's tools, unverified here.
