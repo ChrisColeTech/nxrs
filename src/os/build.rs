@@ -26,6 +26,7 @@ fn main() {
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         apple("macos-arm64", "scripts/build/macos-deps.sh codecs");
+        gc_shim();
         return;
     }
     // iOS (docs/47 P4): the same three archives built for a device (`ios-arm64`) and for the simulator
@@ -36,6 +37,7 @@ fn main() {
             if sim { "ios-arm64-sim" } else { "ios-arm64" },
             "scripts/build/ios-deps.sh codecs",
         );
+        gc_shim();
         return;
     }
     // the web (docs/35): the archives here are x86-64 objects; wasm builds of libopus, libvpx and dav1d come with the
@@ -138,6 +140,23 @@ fn linux() {
         .chain(avutil.include_paths)
         .collect();
     ffdec(&includes);
+}
+
+/// macOS and iOS: src/input/gc_apple.m, the GameController and CoreHaptics shim of `input/gc_apple.rs`, compiled
+/// for the target and bundled into the staticlib. A game's link names the two frameworks (cc.rs, ios.rs); the
+/// crate's own tests and tools get them from here.
+fn gc_shim() {
+    let src = "src/input/gc_apple.m";
+    println!("cargo:rerun-if-changed={src}");
+    cc::Build::new()
+        .file(src)
+        .opt_level(2)
+        .flag("-fobjc-arc")
+        .flag("-Wno-unguarded-availability-new")
+        .compile("nxrs_gc");
+    for f in ["GameController", "CoreHaptics", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={f}");
+    }
 }
 
 /// src/media/ffdec.c, the H.264 / AAC decoder over libavcodec, compiled against `includes`.

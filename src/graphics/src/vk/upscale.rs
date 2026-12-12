@@ -6,7 +6,7 @@
 use super::queue::Sub;
 use super::Gpu;
 use ash::vk;
-use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
 use gpu_allocator::MemoryLocation;
 use std::sync::Mutex;
 
@@ -159,7 +159,7 @@ fn make_target(g: &Gpu, w: u32, h: u32) -> Result<Target, String> {
             requirements: req,
             location: MemoryLocation::GpuOnly,
             linear: false,
-            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: super::image_scheme(image),
         })
         .map_err(|e| e.to_string())?;
     unsafe { dev.bind_image_memory(image, a.memory(), a.offset()) }.map_err(|e| e.to_string())?;

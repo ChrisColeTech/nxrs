@@ -19,6 +19,7 @@
 //! `NXRS_KEYS=<steps>` (scripted presses), `NXRS_MOTION_GAIN`.
 
 pub mod bridge;
+pub mod gc_apple;
 pub mod hidio;
 pub mod layout;
 pub mod motion;
@@ -1238,6 +1239,14 @@ impl Inputs {
             if xinput::state(i).is_some() {
                 // a WinMM stand-in for the same pad goes
                 self.devs.retain(|d| !matches!(d.kind, Kind::Mm(_)));
+                // macOS and iOS: the framework's own name for the pad in that slot
+                #[cfg(target_vendor = "apple")]
+                let name = format!(
+                    "{} {}",
+                    gc_apple::name(i).unwrap_or_else(|| "Controller".into()),
+                    i + 1
+                );
+                #[cfg(not(target_vendor = "apple"))]
                 let name = format!("XInput pad {}", i + 1);
                 ilog!(
                     "{name} connected (backend=XInput {})",

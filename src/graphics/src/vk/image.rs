@@ -13,7 +13,7 @@ use crate::nvn::types::{target, tex_flags, NVNcopyRegion};
 use crate::tex::format::{self, Kind, TexFormat};
 use crate::tex::{deswizzle, layout};
 use ash::vk;
-use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
 use gpu_allocator::MemoryLocation;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -1294,6 +1294,21 @@ fn gpu_deswizzle_ok(im: &Image) -> bool {
         )
 }
 
+/// One log line per NVN format the device does not have and what its images are made as instead, at the first
+/// texture of that format (`format substituted: …`): a device's log then says by itself which formats of the
+/// title it lacks.
+fn note_substitute(nvn: i32, want: vk::Format, made: vk::Format, how: &str) {
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let mut s = SEEN.lock().unwrap();
+    if s.contains(&nvn) {
+        return;
+    }
+    s.push(nvn);
+    crate::vklog!(
+        "format substituted: NVN {nvn:#x} {want:?} is not a format of this device (or is switched off): its images are {made:?} ({how})"
+    );
+}
+
 fn decode_parts(im: &Image, storage: &[u8]) -> Vec<Part> {
     decode_parts_of(&DecodeIn::of(im), storage)
 }
@@ -1386,7 +1401,7 @@ fn decode_parts_of(im: &DecodeIn, storage: &[u8]) -> Vec<Part> {
                 let slice = rb * lh.div_ceil(bh) as usize;
                 rows_data
                     .chunks(slice.max(1))
-                    .flat_map(|s| crate::tex::bcdec::decode(bc, s, rb, lw, lh))
+                    .flat_map(|s| crate::tex::bcdec::decode_packed(bc, s, rb, lw, lh))
                     .collect()
             } else if !im.astc && im.expand3 != 0 {
                 expand3(&rows_data, im.expand3 as usize)
@@ -2682,6 +2697,7 @@ impl Gpu {
                 _ => None,
             };
             if let Some(f) = fallback.filter(|f| !self.d.format_features(*f).is_empty()) {
+                note_substitute(t.d.format, tf.vk, f, "the device's own depth format");
                 tf.vk = f;
                 feat = self.d.format_features(tf.vk);
             }
@@ -2700,15 +2716,16 @@ impl Gpu {
                 crate::tex::bcdec::Bc::decoded_format(tf.vk),
             ) {
                 if !self.d.format_features(f).is_empty() {
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        crate::vklog!(
-                            "BC textures are decoded on the CPU into RGBA8 ({}; first: {:?}, NVN {:#x})",
-                            if bc_forced { "NXGFX_BC=decode" } else { "the device has no BC formats" },
-                            tf.vk,
-                            t.d.format
-                        )
-                    });
+                    note_substitute(
+                        t.d.format,
+                        tf.vk,
+                        f,
+                        if bc_forced {
+                            "decoded on the CPU at upload, NXGFX_BC=decode"
+                        } else {
+                            "decoded on the CPU at upload"
+                        },
+                    );
                     tf.vk = f;
                     tf.bcdec = Some(bc);
                     feat = self.d.format_features(f);
@@ -2857,7 +2874,7 @@ impl Gpu {
                     requirements: req,
                     location: MemoryLocation::GpuOnly,
                     linear: false,
-                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                    allocation_scheme: super::image_scheme(image),
                 });
                 match a {
                     Ok(a) => a,
@@ -3516,7 +3533,7 @@ impl Gpu {
             requirements: req,
             location: MemoryLocation::GpuOnly,
             linear: false,
-            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: super::image_scheme(image),
         });
         let Ok(a) = a else {
             unsafe { self.dev().destroy_image(image, None) };
@@ -4449,7 +4466,7 @@ impl Gpu {
                 requirements: req,
                 location: MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                allocation_scheme: super::image_scheme(image),
             }) else {
                 unsafe { self.dev().destroy_image(image, None) };
                 continue;
@@ -5585,7 +5602,7 @@ impl Gpu {
             requirements: req,
             location: MemoryLocation::GpuOnly,
             linear: false,
-            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: super::image_scheme(image),
         });
         let Ok(a) = a else {
             unsafe { self.dev().destroy_image(image, None) };

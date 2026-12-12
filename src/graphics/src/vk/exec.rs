@@ -3366,7 +3366,7 @@ fn block_alias(
             requirements: req,
             location: MemoryLocation::GpuOnly,
             linear: false,
-            allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: super::image_scheme(img),
         });
     // a refusal below gives back what was made (each later use of the format and size tries again)
     let Ok(al) = al else {
@@ -4849,7 +4849,7 @@ fn dummy_view(g: &Gpu, sub: &mut Sub, target: i32, storage: bool) -> vk::ImageVi
                     requirements: req,
                     location: MemoryLocation::GpuOnly,
                     linear: false,
-                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                    allocation_scheme: super::image_scheme(i),
                 })
                 .unwrap();
             unsafe { g.dev().bind_image_memory(i, a.memory(), a.offset()) }.unwrap();
@@ -12350,7 +12350,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                 let texels: Vec<u8> = src
                     .chunks(slice_bytes.max(1))
                     .take(slices)
-                    .flat_map(|s| crate::tex::bcdec::decode(bc, s, row_bytes, ext.width, ext.height))
+                    .flat_map(|s| crate::tex::bcdec::decode_packed(bc, s, row_bytes, ext.width, ext.height))
                     .collect();
                 let (b, o) = sub.stage_bytes(g, &texels);
                 let r = vk::BufferImageCopy {

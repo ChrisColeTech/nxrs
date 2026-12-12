@@ -113,7 +113,10 @@ static SCRATCH_FREE: Mutex<Spare<Buf>> = Mutex::new(Spare::new());
 fn scratch_keep() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("NXGFX_SCRATCH_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
+        std::env::var("NXGFX_SCRATCH_KEEP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(super::small_or(1, 4))
     })
 }
 
@@ -179,7 +182,9 @@ pub fn spares_line() -> String {
 fn give_stage(g: &Gpu, stage: &mut Vec<Buf>) {
     for b in stage.drain(..) {
         let over = if b.size == STAGE_CHUNK {
-            STAGE_FREE.lock().unwrap().give(b, STAGE_KEEP)
+            // where memory is small, 12 (96 MB): what the submissions in flight pass among themselves (with 4,
+            // NSMBU made 130 new chunks a second), not the 32 a large upload leaves behind
+            STAGE_FREE.lock().unwrap().give(b, super::small_or(12, STAGE_KEEP))
         } else {
             Some(b)
         };

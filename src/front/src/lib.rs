@@ -15,7 +15,8 @@ pub mod ds;
 pub mod help;
 pub mod keys;
 pub mod lsfg;
-#[cfg(target_os = "macos")]
+// the Frame Rate rows and their setter: the menu bar's on macOS, the on-screen pad's gear on iOS
+#[cfg(target_vendor = "apple")]
 pub mod menu_macos;
 pub mod metrics;
 // the front end without a game (docs/47 M0): built where the window owns the main thread

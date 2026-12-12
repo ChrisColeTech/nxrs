@@ -96,8 +96,9 @@ pub const FRAMEWORKS: &[&str] = &[
     "VideoToolbox",
     "CoreVideo",
     "CoreMedia",
-    // physical controllers (front/adapter/ios_pad.m)
+    // physical controllers and their rumble (os/src/input/gc_apple.m; front/adapter/ios_pad.m watches for them)
     "GameController",
+    "CoreHaptics",
 ];
 
 /// The app's `main`: where an iOS app keeps what it writes, then the engine's entry (`NXRS_ENTRY`).

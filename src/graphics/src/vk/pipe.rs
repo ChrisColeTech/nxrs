@@ -220,6 +220,7 @@ impl Pipes {
         let dir = cache_dir();
         let data = dir
             .as_ref()
+            .filter(|_| super::pcache::on())
             .and_then(|p| std::fs::read(p.join("pipeline-cache.bin")).ok())
             .filter(|data| super::pcache::header_ok(data, &d.props))
             .unwrap_or_default();

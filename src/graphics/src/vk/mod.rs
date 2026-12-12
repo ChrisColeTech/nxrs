@@ -144,6 +144,11 @@ impl Gpu {
             ),
         })
         .map_err(|e| format!("allocator: {e}"))?;
+        if small_memory() {
+            crate::vklog!(
+                "memory: a host with little memory (iOS, or NXGFX_SMALL_MEM=1): every texture and buffer has device memory of its own instead of a share of a 256 MiB or 64 MiB block; 12 spare staging chunks and 1 spare scratch chunk kept"
+            );
+        }
         let layout = layout::Layout::new(&d)?;
         let tables = tables::Tables::new(&d, &layout)?;
         let q = queue::Queue::new(&d)?;
@@ -221,7 +226,7 @@ impl Gpu {
                         requirements: req,
                         location: loc,
                         linear: true,
-                        allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                        allocation_scheme: buffer_scheme(*buf),
                     })
                 };
                 result.map_err(|e| format!("allocation {name} ({size} bytes): {e}"))
@@ -304,12 +309,69 @@ impl Gpu {
 /// MEM3 had set 64 (smaller blocks waste less when scenes free textures among each other's), but a burst of new
 /// textures then made four times the device allocations: OoT `oot-saved` 47.2 / 13.9 FPS against 59.3 / 54.5 at 256,
 /// with steady memory unchanged (22.8 vs 22.7 GB; MEM3's saving came from the shared spares), lead 2026-11-29.
+///
+/// Found 2026-12-12: the allocator in use (gpu-allocator 0.27.0) ignores the sizes it is given (`Allocator::new`
+/// stores `AllocationSizes::default()`), so its blocks are 256 MiB device-local and 64 MiB host-visible whatever
+/// this says, on every host. Left as it is here; `small_memory` does not rely on it.
 fn device_block_mb() -> u64 {
     std::env::var("NXGFX_VK_BLOCK_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(256)
         .clamp(4, 256)
+}
+
+/// A host whose process has little memory to live in: iOS (an iPad with 4 GB gives an app 2.8 GB for everything:
+/// the game's own memory, the GPU's, this layer's), or any host under `NXGFX_SMALL_MEM=1` (to see the same on a
+/// Mac; `=0`: never). There:
+///
+/// | | elsewhere | here | why |
+/// |---|---|---|---|
+/// | a texture's or a buffer's device memory (`image_scheme`, `buffer_scheme`) | a share of a 256 MiB block (64 MiB host-visible) | an allocation of its own, of its size | with under 256 MiB of room left a block is refused, and every image, pool and buffer that needed a new one is not made (seen on an A14 iPad: black models, skipped draws, zeroed uniforms); and the blocks' unused parts were 60 to 440 MB |
+/// | image arenas (`arena`) | 256 MiB each | not used | the same; an image's own memory goes back with it anyway |
+/// | spare staging chunks kept (`queue`) | 32 (256 MiB) | 12 (96 MiB) | they were 256 MiB held for the next upload burst; fewer than the submissions in flight use makes new chunks every frame |
+/// | spare scratch chunks kept | 4 (256 MiB) | 1 (64 MiB) | |
+pub fn small_memory() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        small_memory_of(std::env::var("NXGFX_SMALL_MEM").ok().as_deref(), cfg!(target_os = "ios"))
+    })
+}
+
+/// `small_memory` from the switch's value and the target.
+fn small_memory_of(switch: Option<&str>, ios: bool) -> bool {
+    match switch.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => ios,
+    }
+}
+
+/// `small` where memory is small, `usual` elsewhere.
+pub fn small_or<T>(small: T, usual: T) -> T {
+    if small_memory() {
+        small
+    } else {
+        usual
+    }
+}
+
+/// How an image's memory is allocated: from the allocator's blocks, or as its own where memory is small.
+pub fn image_scheme(image: ash::vk::Image) -> AllocationScheme {
+    if small_memory() {
+        AllocationScheme::DedicatedImage(image)
+    } else {
+        AllocationScheme::GpuAllocatorManaged
+    }
+}
+
+/// The same for a buffer.
+pub fn buffer_scheme(buffer: ash::vk::Buffer) -> AllocationScheme {
+    if small_memory() {
+        AllocationScheme::DedicatedBuffer(buffer)
+    } else {
+        AllocationScheme::GpuAllocatorManaged
+    }
 }
 
 /// Bytes of host-visible (system) memory this layer's buffers hold, and allocations refused over the cap.

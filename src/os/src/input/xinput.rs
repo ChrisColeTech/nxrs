@@ -470,20 +470,35 @@ pub fn rumble(i: u32, low: u16, high: u16) -> u32 {
     linux::rumble(i, low, high)
 }
 
-// The web/macOS: the browser's gamepads reach the game through the page's input block (docs/35 W3), and the macOS
-// GameController backend is not written yet; no pad is connected here.
-#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
+// The web: the browser's gamepads reach the game through the page's input block (docs/35 W3); no pad is connected
+// here.
+#[cfg(target_os = "emscripten")]
 pub fn dll() -> Option<&'static str> {
     None
 }
-#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
+#[cfg(target_os = "emscripten")]
 pub fn state(_i: u32) -> Option<Gamepad> {
     None
 }
 /// ERROR_DEVICE_NOT_CONNECTED, as XInput answers for an empty slot.
-#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
+#[cfg(target_os = "emscripten")]
 pub fn rumble(_i: u32, _low: u16, _high: u16) -> u32 {
     1167
+}
+
+// macOS and iOS: the same surface over Apple's GameController framework (`gc_apple.rs`): its four slots are the
+// four users.
+#[cfg(target_vendor = "apple")]
+pub fn dll() -> Option<&'static str> {
+    Some("GameController.framework")
+}
+#[cfg(target_vendor = "apple")]
+pub fn state(i: u32) -> Option<Gamepad> {
+    super::gc_apple::state(i)
+}
+#[cfg(target_vendor = "apple")]
+pub fn rumble(i: u32, low: u16, high: u16) -> u32 {
+    super::gc_apple::rumble(i, low, high)
 }
 
 #[cfg(all(test, target_os = "linux"))]

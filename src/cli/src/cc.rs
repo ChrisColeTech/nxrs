@@ -1099,6 +1099,11 @@ const MACOS_ENGINE_LIBS: &[&str] = &[
     // winit's keyboard layout and key mapping (Carbon's HIToolbox)
     "-framework",
     "Carbon",
+    // controllers and their rumble (os/src/input/gc_apple.m)
+    "-framework",
+    "GameController",
+    "-framework",
+    "CoreHaptics",
 ];
 
 /// Whether this engine was built with the codecs inside it (`NXRS_CODECS` when nxrs-build and the engine libraries

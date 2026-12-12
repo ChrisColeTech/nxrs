@@ -5,9 +5,12 @@
 //! `format BC3_UNORM_BLOCK … is not supported by the device`, and every such texture black). There the image is made
 //! RGBA8 and each level is decoded here when it is uploaded (`vk::image`), the way a 3-component format is expanded.
 //!
-//! Every format decodes to four bytes a texel: BC4 as (r, 0, 0, 1) and BC5 as (r, g, 0, 1), which is what sampling
-//! the block format gives, so no shader or swizzle changes with it. The signed forms give signed bytes (for an
-//! `R8G8B8A8_SNORM` image). The cost is memory: 4 to 8 times the block format's.
+//! A block's texels are four bytes each: BC4 as (r, 0, 0, 1) and BC5 as (r, g, 0, 1), which is what sampling the
+//! block format gives. The image keeps only the channels the format has (`decode_packed`): `R8` for BC4, `R8G8`
+//! for BC5, RGBA8 for the rest; sampling `R8` gives (r, 0, 0, 1) and `R8G8` (r, g, 0, 1) too, so no shader or
+//! swizzle changes with it. The signed forms give signed bytes (for the `_SNORM` formats). The cost is memory:
+//! 2 times the block format's for BC4, 4 for BC5, 8 for BC1 and 4 for BC2, BC3 and BC7. (BC4 and BC5 were RGBA8
+//! at first: NSMBU's 1024x1024x63 BC4 array alone was 252 MB on a 4 GB iPad instead of 63.)
 //!
 //! BC7's two-subset partitions and anchors are the encoder's (`shaders/bc7_encode.comp`); the three-subset ones are
 //! the format's fixed tables. The GPU tests hold every decoder to a GPU's own (`tests/bcdec.rs`).
@@ -53,11 +56,15 @@ impl Bc {
         })
     }
 
-    /// The uncompressed format a decoded image has: RGBA8, sRGB where the block format is, signed where it is.
+    /// The uncompressed format a decoded image has: the format's own channels (R8 for BC4, R8G8 for BC5, RGBA8
+    /// for the rest), sRGB where the block format is, signed where it is.
     pub fn decoded_format(f: vk::Format) -> Option<vk::Format> {
         use vk::Format as F;
         Some(match (Bc::of(f)?, f) {
-            (Bc::Bc4 { signed: true } | Bc::Bc5 { signed: true }, _) => F::R8G8B8A8_SNORM,
+            (Bc::Bc4 { signed: true }, _) => F::R8_SNORM,
+            (Bc::Bc4 { signed: false }, _) => F::R8_UNORM,
+            (Bc::Bc5 { signed: true }, _) => F::R8G8_SNORM,
+            (Bc::Bc5 { signed: false }, _) => F::R8G8_UNORM,
             (
                 _,
                 F::BC1_RGB_SRGB_BLOCK
@@ -72,9 +79,18 @@ impl Bc {
 
     /// The format of a view of a decoded image (`image`, what `decoded_format` gave it) that the game asks for as
     /// `asked`: a block format's decoded form (BC3 sRGB over a BC3 image is RGBA8 sRGB), never the block format
-    /// itself, which the device does not have and the image's memory is not. Anything else keeps the image's.
+    /// itself, which the device does not have and the image's memory is not. Anything else keeps the image's, and
+    /// so does a block format whose decoded texel is not the image's size (a BC3 view of a BC4 texture's R8 image).
     pub fn decoded_view_format(image: vk::Format, asked: vk::Format) -> vk::Format {
-        Bc::decoded_format(asked).unwrap_or(image)
+        use vk::Format as F;
+        let bytes = |f: vk::Format| match f {
+            F::R8_UNORM | F::R8_SNORM => 1,
+            F::R8G8_UNORM | F::R8G8_SNORM => 2,
+            _ => 4,
+        };
+        Bc::decoded_format(asked)
+            .filter(|&f| bytes(f) == bytes(image))
+            .unwrap_or(image)
     }
 
     pub fn block_bytes(self) -> usize {
@@ -85,13 +101,33 @@ impl Bc {
     }
 }
 
+impl Bc {
+    /// Bytes a texel of the decoded image has (`decoded_format`): the channels the block format carries.
+    pub fn texel_bytes(self) -> usize {
+        match self {
+            Bc::Bc4 { .. } => 1,
+            Bc::Bc5 { .. } => 2,
+            _ => 4,
+        }
+    }
+}
+
 /// Decodes one level: `blocks` holds block rows of `row_bytes` each (a row of 4x4 blocks, left to right), for a
 /// level `w` x `h` texels. Returns `w * h * 4` bytes, rows top first. Blocks missing from a short buffer decode as
 /// zero.
 pub fn decode(bc: Bc, blocks: &[u8], row_bytes: usize, w: u32, h: u32) -> Vec<u8> {
+    decode_n(bc, blocks, row_bytes, w, h, 4)
+}
+
+/// The same level as the decoded image holds it: `texel_bytes` a texel, the first channels of `decode`'s four.
+pub fn decode_packed(bc: Bc, blocks: &[u8], row_bytes: usize, w: u32, h: u32) -> Vec<u8> {
+    decode_n(bc, blocks, row_bytes, w, h, bc.texel_bytes())
+}
+
+fn decode_n(bc: Bc, blocks: &[u8], row_bytes: usize, w: u32, h: u32, n: usize) -> Vec<u8> {
     let (w, h) = (w as usize, h as usize);
     let bb = bc.block_bytes();
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = vec![0u8; w * h * n];
     for by in 0..h.div_ceil(4) {
         for bx in 0..w.div_ceil(4) {
             let at = by * row_bytes + bx * bb;
@@ -102,7 +138,7 @@ pub fn decode(bc: Bc, blocks: &[u8], row_bytes: usize, w: u32, h: u32) -> Vec<u8
             for (i, t) in texels.iter().enumerate() {
                 let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4);
                 if x < w && y < h {
-                    out[(y * w + x) * 4..][..4].copy_from_slice(t);
+                    out[(y * w + x) * n..][..n].copy_from_slice(&t[..n]);
                 }
             }
         }
@@ -411,8 +447,17 @@ mod tests {
             F::R8G8B8A8_SRGB
         );
         assert_eq!(
-            Bc::decoded_view_format(F::R8G8B8A8_SNORM, F::BC5_SNORM_BLOCK),
-            F::R8G8B8A8_SNORM
+            Bc::decoded_view_format(F::R8G8_UNORM, F::BC5_SNORM_BLOCK),
+            F::R8G8_SNORM
+        );
+        assert_eq!(
+            Bc::decoded_view_format(F::R8_UNORM, F::BC4_UNORM_BLOCK),
+            F::R8_UNORM
+        );
+        // a block format of another texel size than the image's keeps the image's (the view would not fit it)
+        assert_eq!(
+            Bc::decoded_view_format(F::R8_UNORM, F::BC3_UNORM_BLOCK),
+            F::R8_UNORM
         );
         assert_eq!(
             Bc::decoded_view_format(F::R8G8B8A8_UNORM, F::BC4_UNORM_BLOCK),
@@ -476,9 +521,27 @@ mod tests {
         );
         assert_eq!(
             Bc::decoded_format(vk::Format::BC5_SNORM_BLOCK),
-            Some(vk::Format::R8G8B8A8_SNORM)
+            Some(vk::Format::R8G8_SNORM)
+        );
+        assert_eq!(
+            Bc::decoded_format(vk::Format::BC4_UNORM_BLOCK),
+            Some(vk::Format::R8_UNORM)
         );
         assert_eq!(Bc::decoded_format(vk::Format::BC6H_UFLOAT_BLOCK), None);
+        // the image holds only the channels the format has: BC5 two bytes a texel, BC4 one, the first of the four
+        let mut one = [0u8; 16];
+        one[0] = 200; // red: every texel 200
+        one[8] = 100; // green: every texel 100
+        let rg = decode_packed(Bc::Bc5 { signed: false }, &one, 16, 4, 4);
+        assert_eq!(rg.len(), 4 * 4 * 2);
+        assert!(rg.chunks(2).all(|t| t == [200, 100]));
+        let r = decode_packed(Bc::Bc4 { signed: false }, &one[..8], 8, 4, 4);
+        assert_eq!(r, vec![200u8; 16]);
+        assert_eq!(decode_packed(Bc::Bc1, &one[..8], 8, 4, 4).len(), 4 * 4 * 4);
+        assert_eq!(
+            (Bc::Bc4 { signed: true }.texel_bytes(), Bc::Bc5 { signed: true }.texel_bytes(), Bc::Bc7.texel_bytes()),
+            (1, 2, 4)
+        );
     }
 
     #[test]

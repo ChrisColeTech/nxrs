@@ -95,9 +95,11 @@ pub fn mem_of(a: &Allocation) -> u64 {
     vk::Handle::as_raw(unsafe { a.memory() })
 }
 
-/// Whether an image made now on this thread goes into an arena.
+/// Whether an image made now on this thread goes into an arena. Never where memory is small (`vk::small_memory`):
+/// every image there has device memory of its own, which goes back to the driver with the image as an arena's
+/// does, without a 256 MiB block to hold it.
 pub fn wanted() -> bool {
-    super::poolreads::release_on() && POOL_MAKE.with(|c| c.get() > 0)
+    !super::small_memory() && super::poolreads::release_on() && POOL_MAKE.with(|c| c.get() > 0)
 }
 
 fn new_allocator(g: &super::Gpu) -> Option<Allocator> {
@@ -285,6 +287,19 @@ mod tests {
         b.live = 0;
         b.n = 0;
         assert!(!b.sparse(), "empty: dropped at its last free, nothing to move");
+    }
+
+    /// Memory of their own for every texture and buffer, no arenas and few spares are iOS's (a 256 MiB block was
+    /// refused on a 4 GB iPad with less than that left); the switch gives the same anywhere, or the usual on iOS.
+    #[test]
+    fn small_memory_is_ios_or_the_switch() {
+        use super::super::small_memory_of as small;
+        assert!(!small(None, false));
+        assert!(small(None, true));
+        assert!(small(Some("1"), false));
+        assert!(!small(Some("0"), true));
+        assert!(small(Some("maybe"), true), "any other value: the target's default");
+        assert!(!small(Some("maybe"), false));
     }
 
     /// The scope marks images made on this thread only while it lives (nested scopes count).

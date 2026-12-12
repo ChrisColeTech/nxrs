@@ -35,11 +35,17 @@ mod shim {
         /// bring up the modal restore prompt on the main thread (docs/43 R19).
         #[cfg(target_os = "macos")]
         pub fn nxrs_secure_restorable_state();
-        /// iOS (adapter/ios_pad.m): the on-screen pad over the view and the GameController watch; then the state
-        /// of both each tick (buttons as `keys::HELD`'s low 16 bits, sticks -32767..32767, up positive); returns
-        /// the number of controllers connected.
+        /// iOS (adapter/ios_pad.m): the on-screen pad over the view, with its gear menu (the Frame Rate rows and
+        /// their setter, `menu_macos`; Quit); then the pad's state each tick (buttons as `keys::HELD`'s low 16
+        /// bits, sticks -32767..32767, up positive); returns the number of controllers connected (their own
+        /// input is the input layer's, `nxos::input::gc_apple`).
         #[cfg(target_os = "ios")]
-        pub fn nxrs_ios_pad_install(view: *mut c_void);
+        pub fn nxrs_ios_pad_install(
+            view: *mut c_void,
+            items: Option<extern "C" fn(*mut crate::menu_macos::Row, i32) -> i32>,
+            pick: Option<extern "C" fn(i32)>,
+            quit: Option<extern "C" fn()>,
+        );
         #[cfg(target_os = "ios")]
         pub fn nxrs_ios_pad_state(buttons: *mut u64, axes: *mut i32) -> i32;
     }
@@ -239,8 +245,8 @@ pub fn poll_input() {
         None
     };
     let (b, a) = keys::state(held, m);
-    // iOS: the on-screen pad and the controllers (GameController) are player 1's buttons and sticks beside a
-    // hardware keyboard's; a stick the pad deflects replaces the keys' (docs/47 P5)
+    // iOS: the on-screen pad is player 1's buttons and sticks beside a hardware keyboard's; a stick the pad
+    // deflects replaces the keys' (docs/47 P5). Controllers are the input layer's own (`input::gc_apple`)
     #[cfg(target_os = "ios")]
     let (b, a) = {
         let (mut pb, mut pa) = (0u64, [0i32; 4]);
@@ -605,8 +611,15 @@ impl App {
                     {
                         let (mut b, mut a) = (0u64, [0i32; 4]);
                         // SAFETY: winit's view, on the main thread; two out-parameters of the shim's sizes
+                        // a 3DS title has none of the rate machinery: no Frame Rate rows in its menu
+                        let switch = !crate::NO_SWITCH_GRAPHICS.load(Ordering::Acquire);
                         let pads = unsafe {
-                            shim::nxrs_ios_pad_install(view);
+                            shim::nxrs_ios_pad_install(
+                                view,
+                                switch.then_some(crate::menu_macos::items as _),
+                                switch.then_some(crate::menu_macos::pick as _),
+                                Some(ios_menu_quit),
+                            );
                             shim::nxrs_ios_pad_state(&mut b, a.as_mut_ptr())
                         };
                         crate::flog!(
@@ -644,6 +657,13 @@ impl App {
             let _ = tx.send(());
         }
     }
+}
+
+/// iOS: Quit in the pad's menu (main thread): the game ends as the control command `quit` ends it, from a thread
+/// of its own (the exit waits for a screenshot's writer and the caches, and never returns).
+#[cfg(target_os = "ios")]
+extern "C" fn ios_menu_quit() {
+    std::thread::spawn(|| crate::quit("Quit in the on-screen pad's menu"));
 }
 
 impl ApplicationHandler<Task> for App {

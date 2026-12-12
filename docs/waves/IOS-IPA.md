@@ -454,6 +454,86 @@ ones were restored with `git checkout`, `vk/image.rs` and `vk/pipe.rs` restored 
 in `lib.rs` put back by hand; the commit's diff holds only the intended lines. A crate root is not given to
 `rustfmt`.
 
+## 8h. The iPad after §8g: out of memory, not formats (2026-12-12)
+
+**The lead's run of `a36881e`** (`…/ipad-docs/r5/run.log`, `captures/shot-0040.png`, `shot-0070.png`, read): no BC
+line and no view line left, some model textures there (Toad's head), most models, the furniture and the near
+pillars black, the title's background gone. The log names it, and it is not a format:
+
+- `[mvk-error] VK_ERROR_OUT_OF_DEVICE_MEMORY: vkAllocateMemory(): Could not allocate VkDeviceMemory of size
+  268435456 bytes`, first at 12.7 s, 319,145 lines by the end; then the engine's own consequences, each a kind of
+  black: `allocation pool (… bytes): Out of memory` (a memory pool with no buffer: `uniform bank … is in no memory
+  pool: zeros bound`, lights and material colours zero), `a draw with no render target bound … skipped` (12.8 a
+  frame: the title's background), `its slot names texture ser…, which has no image now … a zero stand-in is bound`.
+- The memory lines: `room to the app's memory limit` 2844 MB at the start, 1046 MB at 10 s, 341 MB at 20 s, 254 MB
+  at 70 s. With less than 256 MiB left, a 256 MiB block cannot be had, and every allocation that needed a new
+  block failed, a 4 KiB pool included. The run before (r4) had 112 MB left and only looked better because its
+  textures were not decoded.
+
+| Where the memory went | Seen | Correction |
+|---|---|---|
+| **MoltenVK's pipeline cache.** Its content is the generated Metal source of every pipeline's shaders: `pipeline-cache.bin: 246938680 bytes loaded` in r4, `418750519` in r5 (127 MB on this Mac after five short runs of 172 pipelines), held by the driver for the life of the cache. And it saved nothing: with 419 MB loaded, r5 still spent 26.5 s making 197 pipelines (the time is Metal's compile, which Metal caches itself). | r4, r5 logs | On iOS the driver's cache is not used: no file read or written (an older one is removed), pipelines made without a cache object (`vk/pcache.rs` `on`; `NXGFX_PCACHE=1` / `=0` either way) |
+| **Blocks of 256 MiB.** The allocator asks the device for 256 MiB at a time (and image arenas the same): the last quarter gigabyte of room is unusable, and the failure is total. | the mvk line's size | Where memory is small (`vk::small_memory`: iOS, or `NXGFX_SMALL_MEM=1`): every texture and buffer has device memory of its own, of its size (`image_scheme`, `buffer_scheme`), and image arenas are not used. Smaller blocks were tried first and did nothing: gpu-allocator 0.27.0 ignores the sizes it is given (`Allocator::new` stores `AllocationSizes::default()`), so `NXGFX_VK_BLOCK_MB` has no effect on any host either (reported, not changed) |
+| **Spare chunks.** 32 staging chunks (256 MB) kept after the big uploads, up to 4 scratch chunks (256 MB). | `staging 32 = 256 MB` | 12 and 1 where memory is small (4 staging chunks made 130 new ones a second: the submissions in flight pass about that many among themselves) |
+| **BC4 and BC5 decoded into four bytes a texel.** `uploading texture ser96 (1024x1024x63 format 0x49, 31 MB) took 1.19 s`: a 63-layer BC4 array, 252 MB as RGBA8. | r5 log | BC4 is decoded into `R8`, BC5 into `R8G8` (signed where the format is): 63 MB for that array. Sampling gives the same (r, 0, 0, 1) and (r, g, 0, 1) as the block formats, so nothing else changes (`bcdec::decode_packed`) |
+
+**Added for the next device log** (the lead's request): one line per NVN format the device lacks and what its
+images are made as, at the first texture of the format (`format substituted: NVN 0x49 BC4_UNORM_BLOCK … its images
+are R8_UNORM (decoded on the CPU at upload)`; the depth fallbacks too), and the memory line now says how many
+blocks the allocator holds and the largest. This title's formats, from the Mac run with decode on: BC3 0x44, BC4
+0x49, BC1 0x42, BC5 0x4b, BC7 0x4d, BC5 signed 0x4c.
+
+**The A14's format table against this title, from the two device logs:** the only refusals in r4 were the five BC
+formats (`format … is not supported by the device` never appears for another; a refusal is always a red line), and
+r5 has none. Depth: r4 has no `no render target` line at all, so the title's depth targets (NVN `0x34` and `0x32`
+in r5's lines) were made there before memory ran out (24-bit depth falls to the device's 32-bit float on every
+Metal device, the Mac included). So no format is left unanswered; a "pretend to be an A14" switch for formats would add
+nothing the decode switch does not already give, and was not built. What the Mac could not show is the memory
+limit, and `NXGFX_SMALL_MEM=1 NXGFX_PCACHE=0 NXGFX_BC=decode` now runs the Mac build with the device's sizes.
+
+**Proof here** (the macOS build of §8g's folder with those three switches, `build/play/20261212-115617-ios-like`,
+82 s, sheet read: title, file select, "Is this OK?", the castle, the airship, the tree, the acorns, all textured
+and lit, no red line but the exit's): the allocator holds `503 MB in blocks (856 blocks, the largest 64 MB), 503 MB
+allocated`, where the same route without the switches holds `896 MB in blocks` for 549 MB allocated
+(`20261212-110146-bc-off`) and with decode alone 896 MB for 453; staging 12 chunks kept, 16 made in all (with 4
+kept: 9,936 made in 76 s, `20261212-113118-ios-like`); the last pacing lines 60.0, 59.3, 56.8, 60.0 FPS. Two runs
+of this configuration give the same still screen to the pixel; against the run without the switches the file
+select differs in 1.3% of its pixels, all of them the pulsing cursor brackets and the drifting clouds (crops
+read). Tests: `the_cache_is_not_used_on_ios_unless_asked_for`, `small_memory_is_ios_or_the_switch`, BC4 and BC5
+packed in `bc4_and_bc5_ramps_and_the_level_layout`, the view test with `R8` and `R8G8` images; graphics 405
+passed, `--features gpu-tests --test bcdec` 3 passed.
+
+**Controllers and the whole pad, in the same build** (docs/47 P5; §8e's first form is gone):
+
+- *`src/os/src/input/gc_apple.rs` and `gc_apple.m`*: Apple's GameController framework behind the surface the
+  input thread reads XInput's users through (`xinput::state` / `rumble` on Apple targets), for macOS and iOS:
+  four slots, a controller keeps its slot while connected, values taken in the framework's handler on a queue
+  of the shim's; buttons by position; home; rumble through CoreHaptics (the low motor on the left handle, the
+  high one on the right, one continuous event each whose intensity follows the game's). So slots, the button
+  layout, press-to-join, merge and the rumble settings are the ones every host has, and the Mac build has
+  controllers. Not built: motion (the axes' signs need a pad to check against), lights, adaptive triggers.
+  The game's link names GameController and CoreHaptics on both (`cc.rs`, `ios.rs`). Tests (pure mapping):
+  `face_buttons_keep_their_positions`, `every_other_button_reaches_its_place`,
+  `triggers_and_sticks_are_scaled_and_held_to_their_range`,
+  `an_empty_slot_is_xinputs_not_connected_and_a_pad_without_haptics_is_quiet`; os 232 passed (228 at the base).
+  **No controller was connected to this Mac** (`nxinput list`: four empty users, backend
+  `GameController.framework`): nothing of it is proved on hardware, on either system.
+- *The on-screen pad* (`front/adapter/ios_pad.m`, rewritten): both sticks, the D-pad (one region: a finger
+  sliding over it changes direction, diagonals included), A B X Y, L ZL ZR R, minus and plus, in the bottom
+  corners; it no longer reads controllers, only counts them to hide its controls. *The gear* (top centre,
+  always there): a menu made again at every open with Frame Rate (the macOS menu's rows and setter,
+  `menu_macos::items` / `pick`, now built on iOS too), On-Screen Pad (show, size Small / Normal / Large /
+  Larger, opacity 100 / 70 / 40 / 20%, kept in the app's defaults; `Documents/env.txt` still wins at start),
+  and Quit. No FPS counter row: the engine has no FPS overlay to switch, and a row that does nothing is not
+  shown. Read: `build/ios/pad-iphone.png`, `build/ios/pad-ipad.png` (probe app, both simulators). **Not
+  proved:** a tap on the gear (the simulator cannot be tapped from here), the D-pad and right stick under a
+  finger.
+
+**Not proved:** that the iPad now stays inside its limit. The game's own memory is most of the footprint and is
+not this layer's to shrink; the next log's `room to the app's memory limit` lines and `memory:` line say how much
+is left. If it is still short: the sharp upscale's three 24 MB images (`upscale` ini key), the 475 pool mirrors
+(154 MB), and the 1.33x of mip chains decoded whole are the next places.
+
 ## 8f. Handover (2026-12-12): what is built, what is next, what the plan does not say
 
 **State at this commit.** The NSMBU device output under `nxrs-ios/` is built from it (ad-hoc signed; the lead

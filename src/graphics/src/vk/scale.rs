@@ -140,7 +140,7 @@ pub fn bounce(g: &Gpu, fmt: vk::Format, e: vk::Extent3D, layers: u32) -> Option<
             requirements: req,
             location: gpu_allocator::MemoryLocation::GpuOnly,
             linear: false,
-            allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: super::image_scheme(img),
         })
         .ok()?;
     unsafe { g.dev().bind_image_memory(img, a.memory(), a.offset()) }.ok()?;
