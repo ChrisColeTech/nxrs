@@ -453,6 +453,48 @@ class IosSimulator(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     play_sim.check_app(bad)
 
+    def test_a_host_is_told_the_folder_and_the_games_switches_in_its_own_way(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / 'lib' / 'Game.nxrsgame'
+            folder.mkdir(parents=True)
+            game = {'format': 1, 'interface': 1, 'titleId': '0100ea80032ea000', 'name': 'Game', 'platform': 'ios-sim'}
+            (folder / 'game.json').write_text(json.dumps(game))
+            self.assertEqual(play_sim.game_of(folder), ('0100ea80032ea000', 'Game'))
+            env = {'NXRS_METRICS': '/run', 'NXOS_SWKBD': 'auto', 'PATH': '/usr/bin', 'NXRS_BAD': 'a;b'}
+            # the reference host: the folder itself, the NX* variables as switches, the log on stderr
+            self.assertEqual(play_sim.host_args('com.nxrs.host', folder, env),
+                             ['-folder', str(folder), '-env', 'NXOS_SWKBD=auto;NXRS_METRICS=/run;NXRS_IOS_STDERR=1'])
+            self.assertEqual(play_sim.host_args('org.me.host', folder, {})[3], 'NXRS_IOS_STDERR=1')
+            # the mobile launcher: the folder's parent as the games folder, and the game to play by its id
+            args = play_sim.host_args('com.example.nxrs.mobile', folder, env)
+            self.assertEqual(args[:4], ['-gamesFolder', str(folder.parent), '-play', '0100ea80032ea000.Game'])
+            self.assertEqual(args[4:6], ['-switches', 'NXOS_SWKBD=auto;NXRS_METRICS=/run;NXRS_IOS_STDERR=1'])
+            # a device folder, and something that is no folder, are refused with the reason
+            game['platform'] = 'ios'
+            (folder / 'game.json').write_text(json.dumps(game))
+            with self.assertRaises(SystemExit) as e:
+                play_sim.game_of(folder)
+            self.assertIn('--target ios-sim --ios-layout folder', str(e.exception))
+            with self.assertRaises(SystemExit):
+                play_sim.game_of(Path(d) / 'nothing')
+
+    def test_only_a_simulator_host_is_taken(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            plist = ('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                     '<key>CFBundleSupportedPlatforms</key><array><string>%s</string></array></dict></plist>')
+            sim = d / 'NxrsHost.app'
+            sim.mkdir()
+            (sim / 'Info.plist').write_text(plist % 'iPhoneSimulator')
+            self.assertEqual(play_sim.check_host(sim), sim)
+            dev = d / 'Device.app'
+            dev.mkdir()
+            (dev / 'Info.plist').write_text(plist % 'iPhoneOS')
+            with self.assertRaises(SystemExit):
+                play_sim.check_host(dev)
+            with self.assertRaises(SystemExit):
+                play_sim.check_host(d / 'missing.app')
+
 
 if __name__ == '__main__':
     unittest.main()

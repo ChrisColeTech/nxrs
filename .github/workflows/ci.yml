@@ -398,6 +398,18 @@ jobs:
         run: |
           cargo test --locked --jobs 4 -p os gc_apple
           cargo test --locked --jobs 4 -p front window
+      # docs/48 N5: the game folder (game.json, the checksum list, the refusals, signing again; `ios` above takes
+      # `ios_folder` and `ios_host` with it), the hosted start's path rules, and the reference host, which is one
+      # Objective-C file that needs no engine library: compiled for the simulator and its link line read back
+      - name: The hosted start's rules (the run's folders from a host's structure)
+        run: cargo test --locked --jobs 4 -p front hosted
+      - name: The reference host of a game folder builds for the simulator
+        run: |
+          cargo run --locked --jobs 4 -p nxrs-cli --bin nxrs-build -- ios-host --target ios-sim --outdir target/ios-host
+          test -x target/ios-host/NxrsHost.app/nxrshost
+          plutil -lint target/ios-host/NxrsHost.app/Info.plist
+          codesign --verify target/ios-host/NxrsHost.app
+          ! otool -L target/ios-host/NxrsHost.app/nxrshost | grep -i -E "nxfront|MoltenVK"
 
   oracle:
     name: dynarmic oracle (T-lane, on request)

@@ -511,7 +511,14 @@ class Run:
 
 def start(a, sc, name):
     sim = getattr(a, 'ios_sim', None)
-    if sim:
+    host = getattr(a, 'host', None)
+    if host or getattr(a, 'folder', None):
+        # a game folder in a host (play_sim.py): the host's .app is what is launched, the folder what it runs
+        if not (sim and host and a.folder):
+            raise SystemExit('--host and --folder go together, with --ios-sim <device>')
+        exe = play_sim.check_host(host)
+        play_sim.game_of(a.folder)
+    elif sim:
         # an iOS simulator build (play_sim.py): its .app folder, installed and launched in that simulator
         if not a.exe:
             raise SystemExit('--ios-sim needs --exe <the simulator build\'s .app folder>')
@@ -557,6 +564,10 @@ def start(a, sc, name):
         meta['route'] = sc['route']  # the scenario whose references this run's shots are held to
     if sim:
         meta['ios_sim'] = sim
+    if host:
+        # the host takes the folder and the game's variables as launch arguments; the engine has no command line
+        args = play_sim.host_args(play_sim.bundle_id(exe), a.folder, {k: v for k, v in env.items() if k.startswith('NX')})
+        meta.update(host=str(exe), folder=str(a.folder), args=args)
     if sim or not a.real_save:
         meta['save_from'] = save_from  # the folder this run's save is a copy of
     (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
@@ -597,6 +608,12 @@ def start(a, sc, name):
     result = dict(outcome=outcome, exit_code=code, seconds=round(time.monotonic() - run.t0, 1),
                   steps_done=run.steps_done, steps=len(run.steps), step_error=run.step_error)
     (folder / 'result.json').write_text(json.dumps(result, indent=1), encoding='utf-8')
+    if host:
+        # what the host and the engine wrote in the simulator's container, kept beside the run
+        files = play_sim.hosted_files(sim, play_sim.bundle_id(exe), play_sim.game_of(a.folder)[0])
+        for src, name in ((files / 'run.log', 'hosted-run.log'), (files.parent.parent / 'host.log', 'host.log')) if files else ():
+            if src.is_file():
+                shutil.copyfile(src, folder / name)
     print(play_report.write(folder))
     return folder
 
@@ -696,6 +713,12 @@ def main():
     ap.add_argument('--ios-sim', metavar='DEVICE',
                     help='macOS: run an iOS simulator build (--exe its .app folder) in that booted simulator, by '
                          'name or UDID (play_sim.py); a Switch title stops at the renderer\'s device check there')
+    ap.add_argument('--host', metavar='APP',
+                    help='with --ios-sim and --folder: the host that runs a game folder, as its simulator .app: the '
+                         'reference host (nxrs-build ios-host --target ios-sim) or the mobile launcher\'s debug build')
+    ap.add_argument('--folder', metavar='FOLDER',
+                    help='with --ios-sim and --host: the game folder (<name>.nxrsgame, built with --target ios-sim '
+                         '--ios-layout folder) the host runs')
     ap.add_argument('--label')
     a = ap.parse_args()
     if a.list or not a.scenario:

@@ -77,3 +77,61 @@ def launch(device, app, args, env, log):
             break
         time.sleep(.2)
     raise SystemExit('%s did not start in the simulator %s (see run.log)' % (bundle, device))
+
+
+# ---------------------------------------------------------------- a game folder in a host (docs/48 N5)
+#
+#     python3 scripts/play.py <scenario> --ios-sim <device> --host <host .app> --folder <name>.nxrsgame
+#
+# The host is the reference host (`nxrs-build ios-host --target ios-sim`: NxrsHost.app) or the mobile launcher's
+# simulator build (NxrsMobile.app, a debug build: it takes a games folder by path only there). Either one reads
+# the folder's code into its own storage and starts the folder's engine inside itself; the engine's control
+# socket, metrics and screenshots are then this Mac's, as for a simulator app of a title.
+
+def check_host(app):
+    """A host's simulator app folder, or the reason it is not one. (A host built by Xcode has a binary
+    Info.plist: read through plutil.)"""
+    app = Path(app)
+    if not app.is_dir() or app.suffix != '.app' or not (app / 'Info.plist').is_file():
+        raise SystemExit('--host needs a host\'s simulator .app folder (got %s)' % app)
+    r = subprocess.run(['plutil', '-convert', 'xml1', '-o', '-', str(app / 'Info.plist')], capture_output=True,
+                       text=True)
+    if 'iPhoneSimulator' not in r.stdout:
+        raise SystemExit('%s is not a simulator build: a host for a device runs on a device only' % app)
+    return app
+
+
+def game_of(folder):
+    """(title id, name) of a simulator game folder, from its game.json, or the reason it cannot be run here."""
+    import json
+    folder = Path(folder)
+    try:
+        game = json.loads((folder / 'game.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        raise SystemExit('--folder needs a game folder (<name>.nxrsgame with a game.json): %s (%s)' % (folder, e))
+    if game.get('platform') != 'ios-sim':
+        raise SystemExit('%s was built for %s: the simulator runs only a folder built with --target ios-sim '
+                         '--ios-layout folder' % (folder, game.get('platform')))
+    return str(game.get('titleId', '')), str(game.get('name', ''))
+
+
+def host_args(bundle, folder, env):
+    """A host's launch arguments for one game folder. The reference host (`<prefix>.host`) is told the folder and
+    the game's switches (the NX* variables, and the log on stderr so it comes back on simctl's output); the
+    mobile launcher is told the folder's parent as its games folder and the game to play, and the same switches."""
+    folder = Path(folder)
+    switches = ';'.join('%s=%s' % kv for kv in sorted(env.items()) if kv[0].startswith('NX') and ';' not in kv[1])
+    switches = ';'.join(s for s in (switches, 'NXRS_IOS_STDERR=1') if s)
+    if bundle.endswith('.host'):
+        return ['-folder', str(folder), '-env', switches]
+    title_id, name = game_of(folder)
+    return ['-gamesFolder', str(folder.parent), '-play', '%s.%s' % (title_id, name), '-switches', switches,
+            '-freshLibrary', '1']
+
+
+def hosted_files(device, bundle, title_id):
+    """Where a host keeps a game's own files in the simulator: `<container>/Documents/games/<title id>` (run.log,
+    the settings file, the save); None when the container cannot be found."""
+    r = subprocess.run(['xcrun', 'simctl', 'get_app_container', device, bundle, 'data'], capture_output=True,
+                       text=True)
+    return Path(r.stdout.strip()) / 'Documents' / 'games' / title_id if r.returncode == 0 and r.stdout.strip() else None

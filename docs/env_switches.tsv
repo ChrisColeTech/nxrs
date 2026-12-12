@@ -302,11 +302,13 @@ NXOS_WWATCH_CHANGED	diagnostic	`NXOS_WWATCH_CHANGED=1`: the write watch (control
 NXOS_WWATCH_LINES	diagnostic	`NXOS_WWATCH_LINES=<n>`: the most writes a write watch logs (default 600)	src/os/src/wwatch.rs
 NXRS_A32_BACKED	diagnostic	`NXRS_A32_BACKED=1` (Linux and Windows; docs/46 F1): a 32-bit game's address space is backed off-identity by one host window (a guest address is guest + the window's base), as macOS always does, instead of reserved at the guest addresses; default off (the identity map). For telling a cause of the backed map from the rest	src/runtime/src/a32/mod.rs
 NXRS_BUILD	switch	`NXRS_BUILD`: a development nxrs-build (a file or its folder).	src/launcher/src/constants/engine.rs, src/launcher/tests/common/mod.rs, src/launcher/tests/process.rs
-NXRS_CFLAGS	switch	`NXRS_CFLAGS`: extra compiler flags for the game code, split on white space (e.g. `-march`	src/cli/src/pipeline.rs
+NXRS_CACHE_DIR	path	The folder for a title's rebuildable files (pipeline keys, shader recipes, the ASTC pack). Set by the hosted start on iOS from the host's `cache_dir` (docs/48 §4.3)	src/front/src/hosted.rs, src/os/src/nvn/mod.rs
+NXRS_CFLAGS	switch`NXRS_CFLAGS`: extra compiler flags for the game code, split on white space (e.g. `-march`	src/cli/src/pipeline.rs
 NXRS_CHEAT_0000ABCD	test	a patch-set name the runtime's patchset unit test declares (not read at run time)	src/runtime/src/patchset.rs
 NXRS_CHEAT_FFFFFFFF	test	a patch-set name the runtime's patchset unit test declares (not read at run time)	src/runtime/src/patchset.rs
 NXRS_CLANG	switch	Where clang is looked for, in order: `NXRS_CLANG`; `--cc` when it names a clang; the bundled one beside nxrs	src/cli/src/cc.rs
 NXRS_CLOSE_QUIT	switch	NXRS_CLOSE_QUIT=0 (scripted runs): a single close is logged and ignored; a second one within 10 s	src/front/src/window.rs, src/front/src/window_linux.rs
+NXRS_CODE_DIR	path	Where a 32-bit title's module table (`a32.tsv`) and its libraries are. Set by the hosted start on iOS from the host's `code_dir` (docs/48 §4.3): a game folder's code is read into the app's own storage, apart from its data	src/front/src/hosted.rs, src/front/src/lib.rs
 NXRS_CONTROLLER_BACKGROUND	switch	NXRS_CONTROLLER_BACKGROUND=1: the keyboard counts out of focus too (keys posted by a test script)	src/front/src/window.rs, src/front/src/window_linux.rs, src/os/src/input/mod.rs
 NXRS_CONTROLLER_SELFTEST	switch	Switches: `NXRS_CONTROLLER_TRACE=1` (every change and output), `NXRS_CONTROLLER_SELFTEST=1` (lights, low motor	src/os/src/input/mod.rs
 NXRS_CONTROLLER_TRACE	diagnostic	Switches: `NXRS_CONTROLLER_TRACE=1` (every change and output), `NXRS_CONTROLLER_SELFTEST=1` (lights, low motor	src/os/src/input/mod.rs, src/os/src/services/hid.rs
@@ -318,7 +320,8 @@ NXRS_DUMP_FRAMES	diagnostic	NXRS_DUMP_FRAMES=<ret>[,<ret>..]: the 16 words at th
 NXRS_EMSDK	path	The Emscripten SDK for `nxrs-build build --target web` (docs/35): `NXRS_EMSDK`, else `emsdk` beside nxrs-build, else the development tree's `build\tools\emsdk`.	src/cli/src/cc.rs
 NXRS_ENGINE_LIB	switch	found, the MSVC engine library beside nxrs-build or `NXRS_ENGINE_LIB`), else the bundled llvm-mingw when it is	src/cli/src/cc.rs
 NXRS_ESC_QUIT	switch	NXRS_ESC_QUIT=0 (scripted runs): Esc is logged and ignored; the foreground state says	src/front/src/window.rs, src/front/src/window_linux.rs
-NXRS_FNPROF	diagnostic	`NXRS_FNPROF=<file>`: record every guest function entered at least once and rewrite the file every 5 s with their addresses (the web build's hot set, docs/35 W0(c)).	src/runtime/src/rt.rs
+NXRS_FILES_DIR	path	The folder for what a desktop build writes beside the game (captures, threads.txt, traces). Set by the hosted start on iOS from the host's `files_dir` (docs/48 §4.3); not read anywhere else	src/front/src/hosted.rs, src/front/src/lib.rs
+NXRS_FNPROF	diagnostic`NXRS_FNPROF=<file>`: record every guest function entered at least once and rewrite the file every 5 s with their addresses (the web build's hot set, docs/35 W0(c)).	src/runtime/src/rt.rs
 NXRS_GNU_LIBS	switch	The folder of the gnullvm engine libraries: `NXRS_GNU_LIBS`, else `gnu\` beside nxrs.	src/cli/src/cc.rs
 NXRS_GUEST_FILE	switch	(Apple systems, a 32-bit title) the guest's memory in unlinked sparse files mapped shared over its window, whose pages are not in the footprint iOS ends an app at: `1` on, `0` off; unset: on iOS when the guest's memory and the engine's own (1.5 GB) do not fit the room to the memory limit at start, on macOS off (docs/47 A3)	src/runtime/src/guestfile.rs
 NXRS_GUEST_FILE_CHUNK	switch	Each guest file's size (default 1G, at least 64M; bytes or whole K / M / G)	src/runtime/src/guestfile.rs
