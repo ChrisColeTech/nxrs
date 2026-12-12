@@ -238,7 +238,7 @@ NXGFX_UPLOAD_TRACE	diagnostic`NXGFX_UPLOAD_TRACE=1` (diagnosis): the pool summar
 NXGFX_UPLOAD_UNLOCKED	switch	MKW-SPIKE: a lane's upload of a texture from its storage (64 KB and up, not of a sparse pool) is read, laid out and its ASTC disk-cache entry looked up with the images' lock released, then recorded as before; dropped if the image or texture storage changed meanwhile. Opt-in (`1`; the lead turned it off by default after the one MKW run with it on that reset the GPU, cause not found); default: all of it under the images' lock, as before	src/graphics/src/vk/image.rs
 NXGFX_USE_SYNC	switch	Chunk tracking (USE-SYNC; needs `NXGFX_SEAL`): every watched mirror that shares no page, lies in one allocation and has had no write-back landing for `NXGFX_SEAL_FRAMES` is made read-only even when the CPU writes it; a store opens only its 64 KiB chunk, and the scans ask a tracked pool's open chunks only. `1` (default) on; `verify` also peeks every tracked pool's closed chunks at every scanning sync and logs a page written there (a store the chunk scan missed) red, then takes it; `0` off (whole quiet pools only, as SCAN-COST left it)	src/graphics/src/vk/seal.rs, src/graphics/src/vk/mem.rs
 NXGFX_USE_SYNC_QUIET	switch	Frames an open chunk stays open after it was last found written (default 8): chunks written every frame or every other frame stay open (no fault a frame), a chunk written once is protected again after this many quiet frames	src/graphics/src/vk/seal.rs
-NXGFX_UPSCALE	switch`NXGFX_UPSCALE=standard` (or the ini's `upscale=standard`) keeps the linear blit; `NXGFX_SHARPNESS` 0..1 (0.5).	src/graphics/src/vk/upscale.rs
+NXGFX_UPSCALE	switch	`NXGFX_UPSCALE=standard` (or the ini's `upscale=standard`) keeps the linear blit, which is iOS's default (`upscale=sharp` or `NXGFX_UPSCALE=sharp` asks for the sharp pass there); `NXGFX_SHARPNESS` 0..1 (0.5).	src/graphics/src/vk/upscale.rs
 NXGFX_VALIDATION	diagnostic	`1` turns the Vulkan validation layer on (the GPU tests set it)	src/graphics/src/vk/device.rs, src/graphics/src/vk/newndve/gpu_tests.rs, src/graphics/tests/common/mod.rs
 NXGFX_VIN_SKIP	switch	NXGFX_VIN_SKIP=0: vertex input set up at every draw.	src/graphics/src/vk/exec.rs
 NXGFX_VIN_TEST_DIR	test		src/graphics/src/vk/shader.rs
@@ -320,11 +320,17 @@ NXRS_ENGINE_LIB	switch	found, the MSVC engine library beside nxrs-build or `NXRS
 NXRS_ESC_QUIT	switch	NXRS_ESC_QUIT=0 (scripted runs): Esc is logged and ignored; the foreground state says	src/front/src/window.rs, src/front/src/window_linux.rs
 NXRS_FNPROF	diagnostic	`NXRS_FNPROF=<file>`: record every guest function entered at least once and rewrite the file every 5 s with their addresses (the web build's hot set, docs/35 W0(c)).	src/runtime/src/rt.rs
 NXRS_GNU_LIBS	switch	The folder of the gnullvm engine libraries: `NXRS_GNU_LIBS`, else `gnu\` beside nxrs.	src/cli/src/cc.rs
+NXRS_GUEST_FILE	switch	(Apple systems, a 32-bit title) the guest's memory in unlinked sparse files mapped shared over its window, whose pages are not in the footprint iOS ends an app at: `1` on, `0` off; unset: on iOS when the guest's memory and the engine's own (1.5 GB) do not fit the room to the memory limit at start, on macOS off (docs/47 A3)	src/runtime/src/guestfile.rs
+NXRS_GUEST_FILE_CHUNK	switch	Each guest file's size (default 1G, at least 64M; bytes or whole K / M / G)	src/runtime/src/guestfile.rs
+NXRS_GUEST_FILE_DIR	path	Where the guest files are made (default: the user's temporary folder, an app's `tmp`)	src/runtime/src/guestfile.rs
+NXRS_GUEST_FILE_MIN_FREE	switch	The free space on the guest files' disk under which the game is stopped, exit code 87 (default 2G; 0 never)	src/runtime/src/guestfile.rs
+NXRS_GUEST_FILE_PUNCH	switch	`0`: what the game gives back keeps its disk blocks (default: punched out of the files, and it reads 0 again)	src/runtime/src/guestfile.rs
 NXRS_HOME_QUIT_TEXT	switch	any line with `NXRS_CTRL_PROMPT_TEXT`, `NXRS_HOME_QUIT_TEXT`, `NXRS_USER_PROMPT_TEXT` (the lines of a prompt, one per	src/os/src/ui_text.rs
 NXRS_HOST_PROF	switch	`NXRS_HOST_PROF=<start s>,<seconds>[,<file>]` samples one host thread about 2000 times a second for that window	src/runtime/src/hostprof.rs
 NXRS_HOST_PROF_STACK	diagnostic	`NXRS_HOST_PROF_STACK=1`: each host-profile sample carries its unwound stack (return addresses into the game image, after ` | `); `NXRS_HOST_PROF_THREAD` may name several threads, comma-separated	src/runtime/src/hostprof.rs
 NXRS_HOST_PROF_THREAD	switchand writes where it was. The thread is found by its name (`NXRS_HOST_PROF_THREAD`, default `vk replay`: graphics'	src/runtime/src/hostprof.rs
 NXRS_INI	path	the settings file (default `<exe name>.ini` beside the executable)	src/front/src/lib.rs
+NXRS_IOS_BUNDLE_PREFIX	build	The prefix of an iOS app's bundle id, `<prefix>.t<title id>` (default `com.nxrs`); `nxrs-build build --bundle-prefix` is the same	src/cli/src/ios.rs
 NXRS_IOS_PAD	player	(iOS, in the app's `Documents/env.txt`) the on-screen pad: `1` keeps it on screen while a controller is connected, `0` never shows it (default: shown until a controller connects)	src/front/adapter/ios_pad.m
 NXRS_IOS_PAD_OPACITY	player	(iOS, in the app's `Documents/env.txt`) the on-screen pad's opacity in percent, 10 to 100 (default 100)	src/front/adapter/ios_pad.m
 NXRS_IOS_PAD_SIZE	player	(iOS, in the app's `Documents/env.txt`) the on-screen pad's size in percent, 50 to 200 (default 100: a face button 64 points across and the stick's base 136 on every device; a screen too small for the size asked shrinks it)	src/front/adapter/ios_pad.m
@@ -358,6 +364,7 @@ NXRS_MOD_A	test	a patch-set name the runtime's patchset unit test declares (not 
 NXRS_MOD_T_A	test	a name the mods unit test declares (not read at run time)	src/os/src/mods.rs
 NXRS_MOTION_GAIN	switch	`NXRS_KEYS=<steps>` (scripted presses), `NXRS_MOTION_GAIN`.	src/os/src/input/mod.rs
 NXRS_NAME	switch	the game name the front end uses for its files and window (default the executable's name)	src/front/src/lib.rs
+NXRS_MEMORY_LINE	diagnostic	(macOS) `1`: the lines iOS always writes: every 10 s `memory …` with the footprint and its parts (anonymous in memory, compressed, the rest, file pages outside it), every 5 s `threads:` (each thread's CPU a second, its share on performance cores, its priority)	src/front/src/lib.rs
 NXRS_NO_ACTIVATE	switch	NXRS_NO_ACTIVATE=1 (scripted runs): the window shows without taking the focus from whoever works at the PC	src/cli/src/pipeline.rs, src/front/src/window.rs, src/front/src/window_linux.rs, src/os/src/services/notice.rs
 NXRS_NO_CAPTURE_BOOT	switch	set: the build does not boot the game to capture the NROs it loads	src/cli/src/pipeline.rs
 NXRS_NO_NINTENDO_HID	switch	is not in front), `NXRS_NO_SONY_HID=1` / `NXRS_NO_NINTENDO_HID=1` (skip those native paths, e.g. under DS4Windows	src/os/src/input/mod.rs, src/os/src/input/xinput.rs
@@ -365,6 +372,7 @@ NXRS_NO_PROFILE_PATCHES	path	The translator's patch table for this program, or N
 NXRS_NO_SONY_HID	switch	is not in front), `NXRS_NO_SONY_HID=1` / `NXRS_NO_NINTENDO_HID=1` (skip those native paths, e.g. under DS4Windows	src/os/src/input/mod.rs, src/os/src/input/xinput.rs
 NXRS_NO_XMON	switch	- the global exclusive monitor: on for Switch programs, off for Switch 2 ones (`NXRS_XMON=1` / `NXRS_NO_XMON=1`);	src/runtime/src/process.rs
 NXRS_NRO_CAPTURE	diagnostic	Boots the built game with `NXRS_NRO_CAPTURE` (os ro: the image of a LoadModule with no built copy is written to	src/cli/src/pipeline.rs, src/os/src/services/ro.rs
+NXRS_OPTIONS	switch	`NXRS_OPTIONS="key=value key=value"`: ini options for this run only, as `--key=value` on the command line; the route for an app with no command line (a device: a line of `Documents/env.txt`, e.g. `NXRS_OPTIONS=docked=0`)	src/front/src/lib.rs
 NXRS_PATCH_MKW_ASPECT	switch	with `NXRS_PATCH_MKW_ASPECT=1` widens each camera that is 16:9 (Hor+) and fits the 2D layouts in the middle 16:9	src/os/src/gamefix/mkw.rs, src/os/src/gamefix/mkw_view.rs
 NXRS_PATCH_MKW_CAMERA	switch	`0` / `1`: Mario Kart World's camera patch off / on (on by default)	src/os/src/gamefix/mkw.rs
 NXRS_PATCH_MKW_DISPLAY	switch	shows more vertically. `NXRS_PATCH_MKW_DISPLAY=1` gives the display size (what the picture is cropped to) the	src/os/src/gamefix/mkw.rs
@@ -381,6 +389,7 @@ NXRS_PROD_KEYS	path	prod.keys for builds and games (else the launcher's keys fol
 NXRS_PROGRAM_INDEX	switch	unless `NXRS_PROGRAM_INDEX` (the cli's `--program`) names another	src/cli/src/main.rs, src/translator/src/package/app.rs
 NXRS_RELAUNCH	switch	index (`NXRS_PREV_PROGRAM`); a relaunch (`param` None) passes neither (`NXRS_RELAUNCH=1`).	src/os/src/services/oe.rs
 NXRS_RUNTIME_LIB	switch	The runtime library the code DLL links: `NXRS_RUNTIME_LIB`, else `nxrt.lib` beside nxrs (`gnu\libnxrt.a`).	src/cli/src/cc.rs
+NXRS_SAMPLE	diagnostic	(Apple systems) `1` (the guest's threads and `vk replay`) or thread-name prefixes, comma-separated: every 10 s a `hostsample:` line a thread, where its time goes by module and function, on a core and waiting. What `profile=1` cannot say for a 32-bit title	src/runtime/src/hostsample.rs
 NXRS_SCREEN_GRAB	switch	window's own content, through PrintWindow, whatever is in front of it. NXRS_SCREEN_GRAB=1 restores the screen copy.	src/front/src/capture.rs
 NXRS_SECONDS	test	the run ends after that many seconds (harness runs)	src/front/src/lib.rs
 NXRS_SLEEP_SPIN_US	switch	SleepThread sleeps as long as asked: the host's sleep for all but its last `NXRS_SLEEP_SPIN_US` microseconds (default 1000), then yields until the time is up (the host timer alone woke ~0.6 ms late: 20 us sleeps took 0.58 ms); `0`: the host's sleep alone	src/runtime/src/kernel.rs
