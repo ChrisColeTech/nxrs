@@ -182,6 +182,8 @@ with `nxfront3ds.lib` (the 3DS engine, beside nxrs-build or `NXRS_ENGINE3DS_LIB`
 `<name>.exe` (3DS-RUN), with the Switch build's `Compiling` / `compiled n/m` / `Linking` lines and
 `@progress compile` / `link` stages. Play runs `<name>.exe` exactly as for a Switch title.
 | Build > Web | the same with `--outdir <webDir>`, then `--shaders-from <buildDir>\<name>_data` (when the game has a build folder) and `--target web` last (`model::args::build_web`); below |
+| Build > iOS | the same with `--outdir <iosDir>`, then `--shaders-from <buildDir>\<name>_data` (when the game has a build folder), then `--target ios --sign <sha1>\|none` last (`model::ios_build::args`); iOS builds, below (added 2026-12-11, IOS-SIGN-UX; the target itself is IOS-IPA's) |
+| Signing identities (finding the tools, Settings > iOS) | `ios-identities`: one JSON document on stdout, exit 0; iOS builds, below (added 2026-12-11, IOS-SIGN-UX) |
 | Update probe | `update-info --game <source> [--keys <prod.keys>] <pkg>...` |
 | DLC | `dlc sync --datadir <buildDir>\<name>_data [--keys <prod.keys>] [<pkg>...]` (Play, Install DLC, Remove, after a build) |
 | Version | `contract` |
@@ -353,6 +355,72 @@ the default browser when its `http` ProgId is Chrome, Edge, Brave, Chromium, Viv
 shaders) and opens its address in a tab; Chrome's
 "Install as app" gives it an app window. The server lives as long as the launcher: closing the launcher stops the
 game's data streaming.
+
+### iOS builds (`--target ios`, docs/47; the signing choice: IOS-SIGN-UX, 2026-12-11)
+
+The launcher's part of an iOS build is which identity signs it. The owner chooses once (Settings > **iOS**), sees
+the choice before every iOS build, and the launcher never picks between identities itself. nxrs-build reads the
+keychain and signs; the launcher never does either.
+
+**`nxrs-build ios-identities`** (no arguments; `src/cli/src/iosident.rs`). One JSON document on stdout, exit 0
+whenever it can answer, on every host:
+
+```json
+{"format": 1, "build": true, "reason": "",
+ "identities": [{"sha1": "<40 upper-case hex>", "name": "<certificate common name>",
+                 "teamId": "<certificate OU>", "teamName": "<certificate O>",
+                 "notBefore": "2026-01-02T03:04:05Z", "notAfter": "2027-01-02T03:04:05Z",
+                 "valid": true, "expired": false, "problem": ""}]}
+```
+
+- **`build` is the capability signal.** True when this nxrs-build's `build --target` takes `ios` (read from its
+  own command definition: the value must be among `--target`'s possible values) and the host is macOS. **The
+  launcher shows Settings > iOS and Build's iOS button only when it is true**; an nxrs-build without the verb
+  exits 2 (an unknown subcommand), and no answer within 5 s, another exit code or other text all mean the same:
+  no iOS. Nothing else depends on the answer.
+- `reason`: one sentence when `build` is false (`this nxrs-build has no --target ios`; off macOS `iOS apps are
+  built and signed on a Mac`) or the keychain could not be listed; else empty.
+- `identities`: every code-signing identity (a certificate with its private key) in the user's keychains, in the
+  keychain's order, valid or not; empty off macOS. `sha1` is the certificate's SHA-1 and the only name an identity
+  has in this contract. `teamId` and `teamName` are the certificate subject's OU and O, `name` its CN: a
+  certificate's name can carry another team's e-mail address or a person's name, so the launcher leads with the
+  team. `valid`: the keychain accepts it for code signing now. `expired`: `notAfter` has passed. `problem`: the
+  keychain's reason for one it refuses (`CSSMERR_TP_CERT_EXPIRED`), else empty. Readers ignore fields they do not
+  know and refuse a newer `format`.
+- It only reads: `security find-identity -p codesigning` and `security find-certificate -a -Z -p`, matched by
+  SHA-1. No private key is used, nothing is signed, nothing is written, and neither command prompts.
+
+The launcher asks where it looks for its tools (at start, F5, after Settings' Apply, Settings > iOS > Refresh), off
+the UI thread.
+
+**Build > iOS** runs the build's invocation with `--outdir <iosDir>`, `<iosDir>` = `<base>/nxrs-ios/<outputName>`
+beside the game's `<base>/nxrs/<outputName>`, then `--shaders-from` as for web, then `--target ios --sign <value>`
+last. As for web, the native build is not touched and the library entry does not change. The run's lines,
+`@progress` and `@result` are a build's; its log is `<iosDir>/<outputName>.build.log`. Success: exit 0 **and**
+`<iosDir>/<outputName>.ipa` exists.
+
+**`--sign <sha1>|none`** (with `--target ios`; the launcher always passes it):
+
+- `none`: the unsigned `.ipa` (its executable ad-hoc signed to carry the entitlements, docs/47 P6), for a
+  sideloading tool to sign.
+- `<sha1>`: the identity's 40 hex digits in either case, never a name or a name's prefix. nxrs-build signs with
+  exactly that identity. It fails (exit 1, `@result\terror\t<reason>`) when that identity is not a valid one in the
+  keychain, or when anything else signing needs is missing (a provisioning profile for the team and the bundle
+  id): it never falls back to another identity, and never to an unsigned build.
+- Without `--sign` the build is unsigned, as before the option.
+
+**What the launcher keeps** (`library.json`, a top-level key written only when something is set, as `psxrsBuild`):
+`"iosSigning": {"identity": "<SHA-1>" | "none", "hidden": ["<SHA-1>", …]}`. No `identity`: nothing is chosen yet.
+`hidden`: identities marked *Never use* (not offered, not asked about; the keychain keeps them).
+
+**What the launcher does with it.** Nothing chosen: the first iOS build asks (one of the offered identities, or
+unsigned), saves the answer and builds; it never takes the first identity. Unsigned or a valid identity: a box
+says `Signing as <team name> (<team id>)` or `Unsigned`, with **Change signing…** (Settings > iOS) and **Build**.
+A saved identity that expired, that the keychain refuses, or that is no longer there: the build does not start and
+the message says which; no other identity is used. The same rule is checked again when the build starts.
+
+Not in this version: installing on a device, a device list, re-signing a built `.ipa`, a signing choice per game,
+`--target ios-sim` in the launcher, a headless `--build-ios`.
 
 ### Release layout (`scripts/package-release.py --nxrs-engine <engine checkout>`)
 

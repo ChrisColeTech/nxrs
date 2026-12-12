@@ -1,6 +1,8 @@
 # IOS-SIGN-UX - Choosing the iOS signing identity in the launcher
 
-**Status: plan (2026-12-11); results in section 8 when built.** Branch `IOS-SIGN-UX`, worktree
+**Status: built and verified with the fake engine and this Mac's real keychain (2026-12-11); results in
+section 8. Not shown to anyone yet: `--target ios` does not exist at this base, so the launcher hides all of it
+until IOS-IPA's engine answers `"build": true`.** Branch `IOS-SIGN-UX`, worktree
 `/Users/chris/Projects/nxrs-ios-sign-ux`, base `5ddbac7`. The launcher, one read-only engine verb and the
 contract text. Wave IOS-IPA (docs/47) owns `nxrs-build --target ios`, the packaging and the act of signing; nothing
 here signs, and nothing here writes to a keychain.
@@ -136,16 +138,16 @@ valid now, does not start whatever asked for it. The build's console starts with
 
 | File | What |
 |---|---|
-| `src/cli/src/iosident.rs` (new), `main.rs` (4 places) | the verb |
-| `docs/LAUNCHER_CONTRACT.md`, `src/launcher/PLAN.md`, this file | the contract and plan text |
-| `constants/ios.rs`, `words_ios.rs` (new); `words_settings.rs`, `words_target.rs`, `timing.rs` | names and words |
-| `model/ios_identity.rs`, `ios_signing.rs`, `ios_tests.rs` (new); `args.rs`, `library.rs`, `library_json.rs` | the answer, the choice, its JSON, `build_ios` |
+| `src/cli/src/iosident.rs`, `iosident_tests.rs`, `iosident_certs.txt` (new), `main.rs` (4 places) | the verb, its tests, three certificates made for them |
+| `docs/LAUNCHER_CONTRACT.md`, this file, `docs/images/dialogs/settings-5*.png`, `build-ios*.png` | the contract text, the captures |
+| `constants/ios.rs`, `words_ios.rs` (new); `timing.rs` | names and words |
+| `model/ios_identity.rs`, `ios_signing.rs`, `ios_build.rs`, `ios_tests.rs`, `ios_settings_tests.rs` (new); `library.rs`, `library_json.rs` | the answer, the choice and its JSON, the build's folder and arguments |
 | `services/ios_identities.rs` (new); `toolchain.rs` | the run, `Toolchain::ios` |
-| `flows/ios.rs` (new); `action.rs`, `dispatch.rs`, `target.rs`, `build.rs`, `build_engine.rs`, `build_finish.rs`, `runs.rs`, `relink.rs`, `web.rs`, `settings.rs`, `tools.rs` | the build's target becomes Native / Web / Ios; the ask, the refusal, the finish |
+| `flows/ios.rs`, `ios_ask.rs` (new); `action.rs`, `dispatch.rs`, `target.rs`, `build.rs`, `build_engine.rs`, `build_finish.rs`, `runs.rs`, `relink.rs`, `web.rs`, `settings.rs`, `tools.rs` | the build's target becomes Native / Web / Ios (`runs::Target`, was `web: bool`); the two boxes, the refusal, the finish |
 | `ui/windows/settings_ios.rs` (new); `settings.rs`, `mod.rs`, `ui/widgets/rail.rs` (a phone icon) | the tab |
-| `cli/startup.rs`, `flags.rs` | `--show-window ios-settings` (captures) |
+| `cli/startup.rs`, `flags.rs` | `--show-window ios-settings` and `build-ios` (captures) |
 | `src/bin/fake_engine/ios.rs` (new), `fake_engine.rs` | `ios-identities` from `ios-identities.json` beside it (none: exit 2), `--target ios` writes `<name>.ipa` naming its `--sign` |
-| `tests/ios_sign.rs`, `tests/ui_ios.rs` (new) | below |
+| `tests/ios_sign.rs`, `ios_ask.rs`, `ui_ios.rs`, `ui_ios_build.rs`, `common/ios.rs` (new); `common/mod.rs` | below |
 
 ## 6. Tests
 
@@ -169,6 +171,51 @@ lengths of every file added or changed; `cargo test -p nxrs-cli`; `cargo check -
 `security find-identity -v -p codesigning` compared before and after; pictures of the tab (chosen, expired) from
 the launcher's own `--screenshot` with the fake engine and a scratch data folder.
 
-## 8. Results
+## 8. Results (2026-12-11)
 
-(filled in when built)
+**Built as planned**, with these differences from sections 1-6:
+
+- The status line and the select are as in 4.1; the select's shown text is cut with an ellipsis when the line
+  is longer than the field (team first, so the team is what stays), and the status line under it says the whole.
+- The Refresh button stays named Refresh while it waits (disabled), instead of a "Reading the keychain…" line.
+- `src/launcher/PLAN.md` needed no change (it does not describe the web target either).
+- `Action::Settings(5)` with an engine that has no iOS shows Play, the last entry there is; the Draft keeps the
+  tab asked for, so a window opened before the engine answered turns to iOS when it does.
+
+**The engine on this Mac** (`target/debug/nxrs-build ios-identities`, exit 0, nothing on stderr, no dialog;
+`security find-identity -v -p codesigning` byte-identical before and after):
+
+`{"format": 1, "build": false, "reason": "this nxrs-build has no --target ios", "identities": [2 rows]}`: two
+identities, both `valid` and not `expired`, each with the team id and name docs/47 §D1 found for it by hand with
+`openssl` (the one whose common name is a person's name is the company's team; the one whose common name is an
+e-mail address is the personal team), valid to December 2027. The rows themselves are the owner's data and are in
+the wave's report to the lead, not here. `build` is false, as it must be at this base; with that engine the
+launcher shows no iOS entry and no iOS button (captured, below).
+
+**Tests.** Launcher: 154 passed, 0 failed (base 133; 21 new in `model::ios_tests` 4, `model::ios_settings_tests`
+3, `tests/ios_sign.rs` 5, `ios_ask.rs` 2, `ui_ios.rs` 4, `ui_ios_build.rs` 3); `cargo clippy --all-targets -- -D
+warnings` clean on macOS and, as a check, for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`; `cargo fmt
+--check` clean. Every file added or changed is within 200 lines (250 for tests) wrapped at 100 columns; the
+closest are `src/bin/fake_engine.rs` (200) and `flows/build.rs` (194, was 196). `nxrs-cli`: 67 passed, 2 ignored
+(base 62 and 2; 5 new in `iosident::tests`); `cargo check -p nxrs-cli --all-targets` finishes for both other
+targets with no warning from `nxrs-cli` (a C compiler and an archiver that build nothing, as CI-GREEN).
+
+One of five whole-suite runs failed one test this wave does not touch: `tests/process.rs`
+`matches_running_executable_by_full_path` (line 166: the process list did not hold the test's own process). It
+passed in the other four runs and in six runs of that file alone; `services/platform` is unchanged. Reported, not
+investigated.
+
+**Pictures** (the launcher's own `--screenshot`, the fake engine with the three invented identities, a scratch
+data folder; read): `docs/images/dialogs/settings-5.png` (chosen), `settings-5-expired.png` (the red line),
+`build-ios.png` ("Signing as Jo Example (PERSONAL01)", Change signing… and Build), `build-ios-ask.png` (the first
+build's question, a button per team and Don't sign). They are whole-window pictures of the macOS build, not the
+PrintWindow captures of the other files there. With the real engine of today the same flags give Settings > Play
+and a Build box with Native and Web only.
+
+**Owed by others.** IOS-IPA: `ios` among `build --target`'s possible values (that alone turns `build` true and
+the launcher's iOS entries on), `--sign <sha1>|none` as the contract spells it, `<iosDir>/<name>.ipa` on
+success. Until then nothing of this is visible outside the tests.
+
+**Not shown by any test or run:** a real signed build (no engine has the target), the tab with the real
+keychain's two identities on screen (the gate hides it today; the engine's answer for them is above), Windows
+and Linux test runs (compiled and clippy-checked here, run by CI).
