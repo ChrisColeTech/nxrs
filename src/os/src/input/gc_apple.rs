@@ -95,7 +95,24 @@ mod shim {
         pub fn nxrs_gc_state(i: c_int, out: *mut Raw) -> c_int;
         pub fn nxrs_gc_name(i: c_int, out: *mut c_char, cap: c_int) -> c_int;
         pub fn nxrs_gc_rumble(i: c_int, low: f32, high: f32) -> c_int;
+        pub fn nxrs_gc_motion(i: c_int, out: *mut f32) -> c_int;
     }
+}
+
+/// The shim's motion sample (acceleration in G with gravity in it, rotation in rad / s, the controller's frame: x to
+/// its right, y toward its top, z out of its face) as a motion stream takes it. The framework's frame is the Switch
+/// frame and its units are the stream's, so the values go through; a controller with no gyroscope turns at 0.
+pub fn to_switch(raw: &[f32; 6]) -> ([f32; 3], [f32; 3]) {
+    ([raw[0], raw[1], raw[2]], [raw[3], raw[4], raw[5]])
+}
+
+/// Slot `i`'s motion now: (acceleration, rotation) in the Switch frame; None when the slot is empty or its
+/// controller has no motion sensors (an Xbox pad).
+#[cfg(target_vendor = "apple")]
+pub fn motion(i: u32) -> Option<([f32; 3], [f32; 3])> {
+    let mut raw = [0f32; 6];
+    // SAFETY: the shim writes six floats
+    (unsafe { shim::nxrs_gc_motion(i as i32, raw.as_mut_ptr()) } != 0).then(|| to_switch(&raw))
 }
 
 /// Slot `i`'s pad, None when no controller holds it.
@@ -140,6 +157,19 @@ mod tests {
     use super::*;
 
     /// The framework's names are positions, and so are the engine's: bottom is the Switch's B place, right its A.
+    /// A controller lying flat and still reaches a motion stream as the Switch frame has it (gravity 0, 0, -1, no
+    /// rotation), and a turn about its own axes keeps its axis and sign.
+    #[test]
+    fn motion_goes_through_in_the_switch_frame() {
+        let (acc, rad) = to_switch(&[0.0, 0.0, -1.0, 0.0, 0.0, 0.0]);
+        assert_eq!((acc, rad), ([0.0, 0.0, -1.0], [0.0; 3]));
+        let (acc, rad) = to_switch(&[0.1, -0.2, -0.9, 1.0, 2.0, -3.0]);
+        assert_eq!((acc, rad), ([0.1, -0.2, -0.9], [1.0, 2.0, -3.0]));
+        let mut s = crate::input::motion::Stream::default();
+        s.add(1.0, acc, rad, 1.0);
+        assert!(s.fresh(1.0));
+    }
+
     #[test]
     fn face_buttons_keep_their_positions() {
         let pos = |bit: u32| {

@@ -157,6 +157,17 @@ fn gc_shim() {
     for f in ["GameController", "CoreHaptics", "Foundation"] {
         println!("cargo:rustc-link-lib=framework={f}");
     }
+    // iOS: src/desk_ios.m, the UIKit alerts of `desk_ios.rs` (dialogs, the text prompt)
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        let src = "src/desk_ios.m";
+        println!("cargo:rerun-if-changed={src}");
+        cc::Build::new()
+            .file(src)
+            .opt_level(2)
+            .flag("-fobjc-arc")
+            .compile("nxrs_desk_ios");
+        println!("cargo:rustc-link-lib=framework=UIKit");
+    }
 }
 
 /// src/media/ffdec.c, the H.264 / AAC decoder over libavcodec, compiled against `includes`.

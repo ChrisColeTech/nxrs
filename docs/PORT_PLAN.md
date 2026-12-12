@@ -546,7 +546,7 @@ Actions:
 | `hle_account.c`, `hle_account_users.c`, `account_users.h` | 291 | `nx-hle::account` | PORT | |
 | `user_select_mac.h` | 26 | `nx-front` | REWRITE | egui |
 | `hle_fs.c` | 1,506 | `nx-fs` | PORT | RomFS via `nx-package` (the build's extracted copy; older builds in place) |
-| `romfs_image.h`, `romfs_identity.h` | 181 | — | DROP | iOS RomFS image; we read in place |
+| `romfs_image.h`, `romfs_identity.h` | 181 | — | DROP (revised 2026-12-12: still not ported, no longer "iOS is out") | iOS RomFS image; we read in place. The iOS build (docs/47, wave IOS-IPA) carries the RomFS folder inside the app and reads it in place too; an image outside the `.ipa` is docs/47 P11, not built |
 | `save_sync.c/.h` | 842 | — | DROP | iCloud |
 | `hle_hid.c`, `dm_input.h`, `hle_touch.c`, `hle_haptics.c/.h` | 2,223 | `nx-hle::hid`, `nx-input` | PORT | |
 | `haptics_apple.h/.m`, `motion_apple.h`, `motion_pro_mac.h`, `pad_hid_mac.h`, `pad_jc1_mac.h`, `pad_switch2_apple.h/.m` | about 2,800 | `nx-input` | REWRITE | hidapi; WinRT BLE from mkw-recomp `switch2_win.c` (DONOR) |
@@ -641,9 +641,9 @@ Actions:
 | `nso.py`, `nso_code.py`, `nso_fnmap.py`, `nso_syms.py`, `nso2elf.py`, `sdis.py` | 581 | `nx-loader`, dev tools | PORT |
 | `insn_census.py`, `loader_census.py`, `coverage_report.py` | 329 | `nx-aot` | PORT (with mkw-recomp `lift_coverage.py`) |
 | `nro_collect.py` | 164 | `nx-aot` | PORT |
-| `jit_capture.py` | 283 | — | DROP (iOS) |
+| `jit_capture.py` | 283 | — | DROP (iOS). Revised 2026-12-12: still dropped, for another reason: the iOS build exists (docs/47) and takes the shaders a run made on another host (`--shaders-from`), since nothing is translated or compiled on the device |
 | `romfs.py`, `nacp.py` | 378 | `nx-package` | PORT |
-| `romfs_image.py`, `tree_tar.py`, `vol_space.py` | 403 | — | DROP (iOS packaging) |
+| `romfs_image.py`, `tree_tar.py`, `vol_space.py` | 403 | — | DROP (iOS packaging). Revised 2026-12-12: iOS packaging is built, in `nxrs-build` itself (`src/cli/src/ios.rs`: the app, `Payload/`, the `.ipa`, `--sign`); these three scripts stay unported (the RomFS goes into the app as a folder) |
 | `nx_extract/` | 574 + binary | `nx-package` | REWRITE (packages read by nx-package; the build extracts the RomFS itself, `package::extract`) |
 | `shader_cache.py`, `shader_lib.py` | 788 | `nx-shader` | PORT |
 | `make_shared_fonts.py`, `make_ext_font.py` | 206 | `nx-hle::pl` | PORT |
@@ -664,12 +664,12 @@ Actions:
 | `dm/games/<id>/` × 192 (README, `game.tsv`, `shader_*.tsv`, `pso_*.tsv`, `bf_want.tsv`, …) | `nx-profiles/games/` | DATA |
 | `patches.py` × 27 | `patches.toml` | DATA via a dev-side exporter |
 | `game.py`, `settings.py`, `settings.tsv`, `profile_guess.py` | `nx-profiles` | PORT |
-| `scripts/build_ipa_from_nsp.py` | `nx-cli build` | PORT the pipeline; DROP IPA |
+| `scripts/build_ipa_from_nsp.py` | `nx-cli build` | PORT the pipeline; DROP IPA. Revised 2026-12-12 (the owner's request of 2026-12-11, docs/47): the IPA is built: `nxrs-build build <package> --target ios` (32-bit titles so far), `--target ios-sim` for the simulator |
 | `scripts/pack_nup.py`, `pack_dump.py` | `nx-package` | PORT |
 | `scripts/regress.py`, `bench.py`, `bug_report.py` | `nx-harness` | PORT |
 | `scripts/cheat_anchor.py` | — | DEFER |
 | `scripts/clean_metal_cache.py`, `push_romfs.sh` | — | DROP |
-| `dm/mac`, `dm/ios`, `dm/sanitizers` | — | DROP |
+| `dm/mac`, `dm/ios`, `dm/sanitizers` | — | DROP. Revised 2026-12-12: `dm/ios` is no longer out of scope: what it does is rewritten in the engine for the iOS target (docs/47 and `docs/waves/IOS-IPA.md` §8f say item by item what is built: the app's `main`, files in `Documents`, the on-screen pad, GameController pads, the audio session, alerts, memory in files, packaging and signing); none of its code is ported. `dm/mac` and `dm/sanitizers` stay dropped |
 | `docs/reference/*.md` (13 files) | `nxrs/docs/reference` | DATA + extend in the same symptom/cause/fix format |
 | `docs/*.md`, `env_switches.tsv`, `agents/` | `nxrs/docs` | REWRITE / DATA |
 | `third_party/dav1d`, `libvpx`, `stb_vorbis`, `flip`, `vulkan-headers`, `macnativegames` | `nx-video`, `nx-harness` | `dav1d` crate; own `vpx-sys`; `lewton`; FLIP via `cc`; `ash`; notices kept |

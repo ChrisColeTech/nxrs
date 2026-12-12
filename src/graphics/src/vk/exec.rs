@@ -10734,7 +10734,10 @@ pub fn run(g: &Gpu, sub: &mut Sub, qs: &mut QState, stream: &[u8]) -> Option<usi
 /// submissions, the first once the records up to `kick_cut` are translated, so the GPU works on the frame's first
 /// part while the rest is translated and encoded. In one submission the GPU got nothing until all of it was ready:
 /// on an iPad (A14) 5 ms after the pool sync, of a frame whose length is that wait plus the GPU's 16 ms
-/// (docs/waves/IOS-IPA.md §8k). `NXGFX_KICK_AT=<percent>` (33): the share of the stream's draws before the cut.
+/// (docs/waves/IOS-IPA.md §8k). `NXGFX_KICK_AT=<percent>` (25): the share of the stream's draws before the cut. A
+/// quarter leaves the rest enough draws to be translated in segments on the lanes (`translate_min`); with a third,
+/// New Super Mario Bros. U Deluxe's rest fell under it and was translated on the replay thread alone, which cost
+/// more than the early start gave in handheld mode (45.0 frames a second against 48.1 without, 50.6 with 25).
 pub fn kick_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("NXGFX_KICK").as_deref() {
@@ -10746,7 +10749,7 @@ pub fn kick_on() -> bool {
 
 pub fn kick_percent() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| env_usize("NXGFX_KICK_AT", 33).clamp(1, 99))
+    *N.get_or_init(|| env_usize("NXGFX_KICK_AT", 25).clamp(1, 99))
 }
 
 /// The fewest draws a stream has for a hand-over in two parts (a smaller one is translated in less time than a

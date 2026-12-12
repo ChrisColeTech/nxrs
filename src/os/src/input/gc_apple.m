@@ -248,3 +248,40 @@ int nxrs_gc_rumble(int i, float low, float high) {
     });
     return 0;
 }
+
+// Slot `i`'s motion sensors, as the framework gives them in the controller's frame (x to its right, y toward its top,
+// z out of its face; lying flat, gravity is 0, 0, -1): out[0..3] the acceleration in G with gravity in it, out[3..6]
+// the rotation in rad / s. 0: no controller in the slot or it has no motion; 1: both; 2: acceleration alone. A
+// controller whose sensors wait to be switched on (a DualSense, a DualShock 4, a Switch Pro pad) has them on from
+// the first call.
+int nxrs_gc_motion(int i, float out[6]) {
+    if (i < 0 || i >= SLOTS || !out) return 0;
+    os_unfair_lock_lock(&g_lock);
+    GCController *c = (__bridge GCController *)g_slot[i].controller;
+    os_unfair_lock_unlock(&g_lock);
+    GCMotion *m = c.motion;
+    if (m == nil) return 0;
+    if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+        if (m.sensorsRequireManualActivation && !m.sensorsActive) m.sensorsActive = YES;
+        GCAcceleration a = m.acceleration;
+        if (m.hasGravityAndUserAcceleration) {
+            GCAcceleration g = m.gravity, u = m.userAcceleration;
+            a.x = g.x + u.x;
+            a.y = g.y + u.y;
+            a.z = g.z + u.z;
+        }
+        out[0] = (float)a.x;
+        out[1] = (float)a.y;
+        out[2] = (float)a.z;
+        if (!m.hasRotationRate) {
+            out[3] = out[4] = out[5] = 0;
+            return 2;
+        }
+        GCRotationRate r = m.rotationRate;
+        out[3] = (float)r.x;
+        out[4] = (float)r.y;
+        out[5] = (float)r.z;
+        return 1;
+    }
+    return 0;
+}

@@ -293,6 +293,9 @@ pub fn start_keys() {
 }
 
 fn register_commands() {
+    // iOS: the alerts' commands (a route answers a dialog with them)
+    #[cfg(target_os = "ios")]
+    crate::desk::register_commands();
     nxconfig::ctl::register(
         "press",
         "<keys>[~seconds]: presses player 1's keys (A+B, LUp, L0.5/-1 ...), 0.15 s by default",

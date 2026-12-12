@@ -258,6 +258,15 @@ fn register() {
             crate::menu_macos::command,
         );
     }
+    #[cfg(target_os = "ios")]
+    register("fpscounter", "0 | 1: the FPS counter over the game, as the gear menu's row", |a| {
+        match a.first().copied() {
+            Some("1") => crate::window::show_fps_counter(true),
+            Some("0") => crate::window::show_fps_counter(false),
+            _ => return "fpscounter 0 | 1".into(),
+        }
+        "ok".into()
+    });
     register("shot", "[path]: the window as shown, now (PNG); a bare file name goes into the captures folder", |a| {
         let p = match a.first() {
             // a name alone (a scripted route on a device, which knows no folder): beside the other captures
