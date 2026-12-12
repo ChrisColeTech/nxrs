@@ -2,7 +2,7 @@
 //! other through contract v2 (`--target web`, into the game's web folder); Play serves that folder from
 //! the launcher's own web server and opens it in a Chromium browser.
 
-use super::runs::BuildRun;
+use super::runs::{BuildRun, Target};
 use super::{App, Outcome};
 use crate::constants::{web as c, words_build as w, words_web as ww};
 use crate::model::fill::fill;
@@ -14,7 +14,7 @@ use crate::services::web_serve::{self, WebServer};
 
 impl App {
     pub fn start_web_build(&mut self) {
-        self.start_build_kind(true);
+        self.start_build_kind(Target::Web);
     }
 
     /// The engine's log of a web build, in its web folder.
@@ -28,14 +28,27 @@ impl App {
     /// A web build's end: its folder checked; the native build and the library entry stay as they were.
     pub(super) fn finish_web_build(&mut self, run: BuildRun, code: Option<i32>) {
         let done = code == Some(0) && web_serve::has_web_build(&web_dir(&run.game));
+        let words = (ww::DONE.to_string(), ww::MISSING_FILES, ww::JOB_DONE);
+        self.finish_beside(run, code, done, words);
+    }
+
+    /// The end of a build beside the native one (web, iOS): `done` says its files are there; the
+    /// words are its (complete, incomplete, status bar) lines.
+    pub(super) fn finish_beside(
+        &mut self,
+        run: BuildRun,
+        code: Option<i32>,
+        done: bool,
+        (complete, missing, job_done): (String, &str, &str),
+    ) {
         let detail = if run.job.cancelled() {
             w::CANCELLED.to_string()
         } else if code != Some(0) {
             fill(w::FAILED, &[&code.unwrap_or(-1).to_string()])
         } else if done {
-            ww::DONE.to_string()
+            complete
         } else {
-            ww::MISSING_FILES.to_string()
+            missing.to_string()
         };
         let ok = done && !run.job.cancelled();
         run.job.log_line(&detail);
@@ -47,7 +60,7 @@ impl App {
         }
         .into();
         self.bar = None;
-        self.job_label = if ok { ww::JOB_DONE } else { w::JOB_STOPPED }.into();
+        self.job_label = if ok { job_done } else { w::JOB_STOPPED }.into();
         self.refresh_facts();
         if self.closing {
             self.close_now = true;
