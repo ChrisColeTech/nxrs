@@ -408,6 +408,9 @@ last. As for web, the native build is not touched and the library entry does not
   keychain, or when anything else signing needs is missing (a provisioning profile for the team and the bundle
   id): it never falls back to another identity, and never to an unsigned build.
 - Without `--sign` the build is unsigned, as before the option.
+- `--sign <sha1>` with any other target (none, `web`, `ios-sim`) is refused before anything is built: exit code 2
+  and one line naming the option and the target (`nxrs-build: error: --sign <sha1> without --target ios: …`). It
+  was ignored there before 2026-12-12. `--sign none` goes with every target.
 
 **What the launcher keeps** (`library.json`, a top-level key written only when something is set, as `psxrsBuild`):
 `"iosSigning": {"identity": "<SHA-1>" | "none", "hidden": ["<SHA-1>", …]}`. No `identity`: nothing is chosen yet.

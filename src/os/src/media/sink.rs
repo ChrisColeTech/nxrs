@@ -721,7 +721,8 @@ impl Mixer {
         }
         mute_fade(
             &mut self.level,
-            MUTED.load(Ordering::Relaxed) || mute_run(),
+            // a held game (iOS: the app is not in front, `clock::set_hold`) is silent until it runs again
+            MUTED.load(Ordering::Relaxed) || mute_run() || crate::clock::held(),
             out,
         );
     }
@@ -849,6 +850,15 @@ fn tick(now: Instant) {
     }
 }
 
+/// Asked by the front end: the output stream is closed and opened again (`reopen_output`).
+static REOPEN: AtomicBool = AtomicBool::new(false);
+
+/// The output stream is opened again, as after a lost device. iOS: an interruption (a call, an alarm) stops the
+/// stream with the audio session, and nothing starts it again when the session is active once more.
+pub fn reopen_output() {
+    REOPEN.store(true, Ordering::SeqCst);
+}
+
 fn device_thread() {
     let lost = Arc::new(AtomicBool::new(false));
     let mut failures = 0;
@@ -866,7 +876,8 @@ fn device_thread() {
                         "off"
                     }
                 );
-                while !lost.load(Ordering::SeqCst) {
+                REOPEN.store(false, Ordering::SeqCst);
+                while !lost.load(Ordering::SeqCst) && !REOPEN.swap(false, Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 drop(stream);

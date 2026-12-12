@@ -20,6 +20,27 @@ is small: the engine's static libraries built for `aarch64-apple-ios-sim`, linke
 that shows a frame in the iOS Simulator on this Mac, and the same link for `aarch64-apple-ios` packed as
 an unsigned `.ipa` whose layout a test checks (§F).
 
+**Status of each package (2026-12-12; the evidence and the item-by-item table are `docs/waves/IOS-IPA.md` §8f).**
+The text below is the plan as written on 2026-12-11; where the work departed from it, this table and the wave
+document are right.
+
+| Package | Status |
+|---|---|
+| P0 toolchain | done |
+| P1 engine compiles for iOS | done (both triples) |
+| P2 memory layout, probe | done for 32-bit titles and the simulator; the 64-bit device layout is not built (needs a device's probe lines; a 64-bit title is refused by name) |
+| P3 MoltenVK | done; runs on an A14 iPad |
+| P4 codecs | done (linked; no movie played on iOS yet) |
+| P5 front end | built: winit window, landscape, on-screen pad (both sticks, D-pad, gear menu with Frame Rate, pad settings, Quit), controllers through `gc_apple` (macOS too), audio session, hold in the background, thermal state in the log, idle timer. Not built: system alerts and the text prompt (`desk_ios`), an FPS counter (the engine has none), motion, TV-out |
+| P6 `--target ios` / `ios-sim`, `--sign` | done for 32-bit titles; `relink` for iOS not built (a full build reuses every object, 19 s) |
+| P7 files | done; the backup exclusion of large folders is not built |
+| P8 harness | simulator mode built (`play.py --ios-sim`, `scripts/play_sim.py`); a device has no route but `NXRS_SHOTS` and `Documents/run.log` |
+| P9 CI | job `apple` in `ci.yml`, on request only; not yet run on a hosted runner |
+| P10 docs | done except the DROP rows of `docs/PORT_PLAN.md` |
+| P11 | not started (64-bit titles, a second program, RomFS outside the `.ipa`, guest memory in files) |
+| C2.1 textures | superseded: BC is decoded on the CPU where the device lacks it (§8d, §8g, §8h); ASTC pass-through not built |
+| Device floor | lower than stated here: an A14 with 4 GB runs the renderer; memory, not the GPU, is the limit there (§8h) |
+
 Words used: **device** = a real iPhone or iPad; **simulator** = Xcode's iOS Simulator on this Mac;
 **sideloading** = installing an app outside the App Store with a tool that signs it with the player's own
 Apple ID; **entitlement** = a signed permission in the app's signature; **backed map** = nxrs's 32-bit

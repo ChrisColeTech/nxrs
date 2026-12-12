@@ -48,6 +48,7 @@ from pathlib import Path
 import play_events
 import play_report
 import play_route
+import play_sim
 
 WINDOWS = sys.platform == 'win32'
 MACOS = sys.platform == 'darwin'
@@ -509,9 +510,16 @@ class Run:
 
 
 def start(a, sc, name):
-    exe = Path(a.exe) if a.exe else library_exe(sc['title'])
-    if not exe.is_file():
-        raise SystemExit('no game executable at %s (build it first)' % exe)
+    sim = getattr(a, 'ios_sim', None)
+    if sim:
+        # an iOS simulator build (play_sim.py): its .app folder, installed and launched in that simulator
+        if not a.exe:
+            raise SystemExit('--ios-sim needs --exe <the simulator build\'s .app folder>')
+        exe = play_sim.check_app(a.exe)
+    else:
+        exe = Path(a.exe) if a.exe else library_exe(sc['title'])
+        if not exe.is_file():
+            raise SystemExit('no game executable at %s (build it first)' % exe)
     stamp = time.strftime('%Y%m%d-%H%M%S')
     folder = RUNS / ('%s-%s' % (stamp, a.label or name))
     folder.mkdir(parents=True)
@@ -529,7 +537,9 @@ def start(a, sc, name):
         # fault-triggered captures: the presented frame (and the one before) at every anomaly / image-check trip
         (folder / 'faults').mkdir()
         env['NXGFX_FAULT_SHOTS'] = str(folder / 'faults')
-    if not a.real_save:
+    if sim:
+        save_from = 'the simulator container\'s own save (no copy: it is never the Mac\'s)'
+    elif not a.real_save:
         # a scenario's `save` (a folder under the repo, e.g. build/saves/...) starts from that save instead
         real = ROOT / sc['save'] if sc.get('save') else real_save(exe)
         if sc.get('save') and not real.is_dir():
@@ -545,19 +555,27 @@ def start(a, sc, name):
                 steps=sc['steps'], checks=sc.get('checks', {}), started=stamp)
     if sc.get('route'):
         meta['route'] = sc['route']  # the scenario whose references this run's shots are held to
-    if not a.real_save:
+    if sim:
+        meta['ios_sim'] = sim
+    if sim or not a.real_save:
         meta['save_from'] = save_from  # the folder this run's save is a copy of
     (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
     print(folder, flush=True)
     run = Run(folder, exe, expand(sc['steps']), seconds, a.stall)
     with (folder / 'run.log').open('wb') as log:
         # Linux / macOS: a session (and process group) of its own, so `kill` ends the game with what it started
-        proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent, env=env,
-                                start_new_session=not WINDOWS)
+        if sim:
+            # `simctl launch` lives as long as the app and carries its output; the app itself is a process of this
+            # Mac with a PID of its own, which the control socket and the kill go by
+            proc, app_pid = play_sim.launch(sim, exe, args, dict(os.environ, **play_sim.child_env(env)), log)
+        else:
+            proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent,
+                                    env=env, start_new_session=not WINDOWS)
+            app_pid = proc.pid
     CHILDREN[proc.pid] = proc
-    run.pid = run.root = proc.pid
-    run.job = bind_to_harness(proc.pid)  # kept open until this process ends: the game cannot outlive the harness
-    run.note(started=str(exe), pid=proc.pid, bound_to_harness=run.job is not None)
+    run.pid = run.root = app_pid
+    run.job = bind_to_harness(app_pid)  # kept open until this process ends: the game cannot outlive the harness
+    run.note(started=str(exe), pid=app_pid, bound_to_harness=run.job is not None)
     try:
         outcome, code = run.watch(proc)
     except KeyboardInterrupt:
@@ -675,6 +693,9 @@ def main():
     ap.add_argument('--ab-lanes', action='store_true',
                     help='run twice, NXGFX_TRANSLATE_THREADS=0 then the default lanes; ab.md compares anomaly '
                          'counts, route checks and FPS')
+    ap.add_argument('--ios-sim', metavar='DEVICE',
+                    help='macOS: run an iOS simulator build (--exe its .app folder) in that booted simulator, by '
+                         'name or UDID (play_sim.py); a Switch title stops at the renderer\'s device check there')
     ap.add_argument('--label')
     a = ap.parse_args()
     if a.list or not a.scenario:

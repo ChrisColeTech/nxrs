@@ -4,8 +4,9 @@
 //! macOS (docs/43 §4.4): `metal_layer.m` (`window_macos.rs` hands graphics the `CAMetalLayer` for the Metal surface)
 //! and `menu.m` (the Frame Rate menu in the menu bar, `menu_macos.rs`), compiled with the macOS SDK.
 //!
-//! iOS (docs/47 P5): `ios_view.m` (the same `CAMetalLayer` functions over winit's `UIView`), compiled with the
-//! iphoneos or iphonesimulator SDK for the deployment target of the game's own objects (`IOS_MIN`, cc.rs).
+//! iOS (docs/47 P5): `ios_view.m` (the same `CAMetalLayer` functions over winit's `UIView`), `ios_pad.m` (the
+//! on-screen pad and its menu) and `ios_app.m` (the audio session, the background, the thermal state), compiled
+//! with the iphoneos or iphonesimulator SDK for the deployment target of the game's own objects (`IOS_MIN`, cc.rs).
 //!
 //! Other targets build nothing here (the shims and their FFI are compiled out).
 
@@ -29,13 +30,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             "ios" => {
                 let sim = std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim");
                 (
-                    &["ios_view", "ios_pad"],
+                    &["ios_view", "ios_pad", "ios_app"],
                     if sim { "iphonesimulator" } else { "iphoneos" },
                     Some(format!(
                         "arm64-apple-ios{IOS_MIN}{}",
                         if sim { "-simulator" } else { "" }
                     )),
-                    &["UIKit", "Metal", "QuartzCore", "Foundation", "GameController"],
+                    &[
+                        "UIKit",
+                        "Metal",
+                        "QuartzCore",
+                        "Foundation",
+                        "GameController",
+                        "AVFoundation",
+                    ],
                 )
             }
             _ => return Ok(()),

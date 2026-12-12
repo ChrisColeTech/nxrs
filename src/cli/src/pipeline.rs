@@ -1380,7 +1380,7 @@ fn build_a32(
         }
     };
     game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
-    let code_folder = if ios_app.is_some() { "../Frameworks" } else { "code32" };
+    let code_folder = if ios_app.is_some() { crate::ios::CODE_FOLDER } else { "code32" };
     let table: String = layout
         .iter()
         // an iOS app keeps its code libraries where every signing tool looks for nested code, `<app>/Frameworks`
@@ -1522,7 +1522,7 @@ fn build_a32(
     // iOS: the app around the executable (plist, icon, notices, the ad-hoc signature), and a device build's `.ipa`
     if let (Some(target), Some(app)) = (a.ios, &ios_app) {
         let version = control_version(&data).unwrap_or_else(|| "1.0".into());
-        let bundle_id = format!("com.nxrs.t{:016x}", game.exefs.title_id.unwrap_or(0));
+        let bundle_id = crate::ios::title_bundle_id(game.exefs.title_id.unwrap_or(0));
         let info = crate::ios::AppInfo {
             exe: &name,
             bundle_id: &bundle_id,
@@ -1533,8 +1533,7 @@ fn build_a32(
             out.say("  no icon in the title's control data: the app has none");
         }
         crate::ios::finish_app(target, app, &info, &[crate::ios::ENTITLEMENT_MEMORY])?;
-        let libraries: Vec<String> =
-            layout.iter().map(|m| format!("Frameworks/{}.{}", m.name, dll_ext())).collect();
+        let libraries = crate::ios::library_paths(layout.iter().map(|m| m.name.as_str()));
         // `--sign <sha1>` (docs/LAUNCHER_CONTRACT.md, iOS builds): exactly that identity or the build fails; there
         // is no fallback to another identity or to an unsigned package. `none` or no option: unsigned
         let signed = match a.sign.as_deref().filter(|s| !s.eq_ignore_ascii_case("none")) {

@@ -33,6 +33,28 @@ pub enum Target {
     Sim,
 }
 
+/// Whether `--sign <value>` goes with `--target <target>`: an identity's fingerprint signs a device app and nothing
+/// else. With any other target (a native build, `web`, `ios-sim`) it was silently ignored, and the build's
+/// output looked like what had been asked for; it is refused with the reason instead. `none` (and no `--sign`)
+/// goes with every target: it asks for nothing.
+pub fn sign_goes_with(sign: Option<&str>, target: Option<&str>) -> Result<(), String> {
+    let Some(s) = sign.filter(|s| !s.eq_ignore_ascii_case("none")) else {
+        return Ok(());
+    };
+    match target {
+        Some("ios") => Ok(()),
+        Some("ios-sim") => Err(format!(
+            "--sign {s} with --target ios-sim: a simulator app is signed ad-hoc and takes no identity; leave --sign out (or --sign none)"
+        )),
+        Some(t) => Err(format!(
+            "--sign {s} with --target {t}: only an iOS device build (--target ios) is signed with an identity"
+        )),
+        None => Err(format!(
+            "--sign {s} without --target ios: only an iOS device build is signed with an identity; a build for this computer is not"
+        )),
+    }
+}
+
 impl Target {
     pub fn parse(s: &str) -> Option<Target> {
         match s {
@@ -745,6 +767,23 @@ pub fn sign_library(lib: &Path) -> Result<()> {
     .map(|_| ())
 }
 
+/// A title's bundle id: `com.nxrs.t<title id, 16 hex digits, lower case>`.
+pub fn title_bundle_id(title_id: u64) -> String {
+    format!("com.nxrs.t{title_id:016x}")
+}
+
+/// Where a title's code libraries are, relative to the data folder inside the app (what `a32.tsv` names, and the
+/// folder every signing tool looks into for nested code).
+pub const CODE_FOLDER: &str = "../Frameworks";
+
+/// The same libraries relative to the app (what a signer and `build.json` name): `Frameworks/<module>.dylib`.
+pub fn library_paths<'a>(modules: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    modules
+        .into_iter()
+        .map(|m| format!("Frameworks/{m}.dylib"))
+        .collect()
+}
+
 /// `build.json` beside a title's app: what was built, for the launcher and for whoever signs it.
 pub fn build_json(
     t: Target,
@@ -1398,6 +1437,150 @@ mod tests {
             std::fs::read(app.join("standin")).unwrap()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a title's build adds to the probe's: its bundle id from its title id, its code libraries under
+    /// `Frameworks` (as the module table inside the data folder and as a signer see them), and `build.json`.
+    #[test]
+    fn a_titles_app_names_its_id_its_libraries_and_what_was_built() {
+        assert_eq!(title_bundle_id(0x0100_EA80_032E_A000), "com.nxrs.t0100ea80032ea000");
+        assert_eq!(title_bundle_id(0), "com.nxrs.t0000000000000000");
+        let libs = library_paths(["main", "sdk"]);
+        assert_eq!(libs, ["Frameworks/main.dylib", "Frameworks/sdk.dylib"]);
+        // the table's folder is `<app>/<name>_data`: one level up is the app, where `Frameworks` is
+        assert_eq!(
+            std::path::Path::new("X.app/x_data").join(CODE_FOLDER).join("main.dylib").components().count(),
+            5
+        );
+        assert!(CODE_FOLDER.starts_with("../") && CODE_FOLDER.ends_with("Frameworks"));
+
+        let dir = std::env::temp_dir().join(format!("nxrs-buildjson-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipa = dir.join("t.ipa");
+        std::fs::write(&ipa, [0u8; 1234]).unwrap();
+        let info = AppInfo {
+            exe: "Title 0100EA80032EA000v0",
+            bundle_id: &title_bundle_id(0x0100_EA80_032E_A000),
+            display: "A Title",
+            version: "1.0.2",
+        };
+        let app = dir.join("Payload/t.app");
+        let read = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+        // a device build, unsigned: the .ipa and its size, the memory entitlement, no identity
+        let j = read(build_json(Target::Device, &info, &app, Some(&ipa), &libs, None));
+        assert_eq!(j["target"], "ios");
+        assert_eq!(j["triple"], Target::Device.triple());
+        assert_eq!(j["minimum_ios"], IOS_MIN);
+        assert_eq!(j["bundle_id"], "com.nxrs.t0100ea80032ea000");
+        assert_eq!((&j["name"], &j["version"]), (&"A Title".into(), &"1.0.2".into()));
+        assert_eq!(j["executable"], "Title 0100EA80032EA000v0");
+        assert_eq!(j["data"], "Title 0100EA80032EA000v0_data");
+        assert_eq!(j["code_libraries"], serde_json::json!(["Frameworks/main.dylib", "Frameworks/sdk.dylib"]));
+        assert_eq!(j["signature"], "ad-hoc (no identity)");
+        assert_eq!(j["entitlements"], serde_json::json!([ENTITLEMENT_MEMORY]));
+        assert_eq!(j["ipa_bytes"], 1234);
+        assert!(j["ipa"].as_str().unwrap().ends_with("t.ipa"));
+        // a simulator app: no .ipa, no entitlement
+        let j = read(build_json(Target::Sim, &info, &app, None, &libs, None));
+        assert_eq!(j["target"], "ios-sim");
+        assert!(j["ipa"].is_null() && j["ipa_bytes"].is_null());
+        assert_eq!(j["entitlements"], serde_json::json!([]));
+        // a signed device build names who signed it; its entitlements are its profile's, not listed here
+        let signed = Signed {
+            sha1: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+            team_id: "TEAM000000".into(),
+            team_name: "A Team".into(),
+            profile: dir.join("a.mobileprovision"),
+        };
+        let j = read(build_json(Target::Device, &info, &app, Some(&ipa), &libs, Some(&signed)));
+        assert_eq!(j["signature"]["identity"], "0123456789ABCDEF0123456789ABCDEF01234567");
+        assert_eq!(j["signature"]["teamId"], "TEAM000000");
+        assert_eq!(j["signature"]["teamName"], "A Team");
+        assert!(j["signature"]["profile"].as_str().unwrap().ends_with("a.mobileprovision"));
+        assert_eq!(j["entitlements"], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The icon: the plist names the two loose files by their stems, for the phone and for the iPad, only when
+    /// the bundle has them; `add_icon` makes them at 120 and 152 pixels from the title's picture, and a bundle
+    /// finished after it carries the keys.
+    #[test]
+    fn the_icon_keys_name_the_files_add_icon_writes() {
+        let info = AppInfo {
+            exe: "standin",
+            bundle_id: "com.nxrs.standin",
+            display: "Stand In",
+            version: "1.0",
+        };
+        let none = info_plist_with(Target::Device, &info, false);
+        assert!(!none.contains("CFBundleIcons"));
+        assert_eq!(none, info_plist(Target::Device, &info));
+        let with = info_plist_with(Target::Device, &info, true);
+        for key in ["<key>CFBundleIcons</key>", "<key>CFBundleIcons~ipad</key>", "CFBundlePrimaryIcon", "CFBundleIconFiles"] {
+            assert!(with.contains(key), "{key}");
+        }
+        assert!(with.contains("<string>AppIcon60x60</string>") && with.contains("<string>AppIcon76x76</string>"));
+        // the files' names are the stems with UIKit's suffixes, and the sizes are twice the points
+        assert_eq!(ICONS.len(), 2);
+        assert_eq!(ICONS[0], ("AppIcon60x60", "AppIcon60x60@2x.png", 120));
+        assert_eq!(ICONS[1], ("AppIcon76x76", "AppIcon76x76@2x~ipad.png", 152));
+        for (stem, file, _) in ICONS {
+            assert!(file.starts_with(stem));
+        }
+        // no picture: no icon, and nothing written
+        let dir = std::env::temp_dir().join(format!("nxrs-icon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!add_icon(&dir, &dir.join("missing.dat")).unwrap());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        #[cfg(target_os = "macos")]
+        {
+            // a picture of the repository's stands in for a title's (sips reads the content, not the name)
+            let picture = dir.join("icon_AmericanEnglish.dat");
+            std::fs::copy(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/images/dialogs/about.png"),
+                &picture,
+            )
+            .unwrap();
+            let app = stand_in(&dir);
+            assert!(add_icon(&app, &picture).unwrap());
+            for (_, file, px) in ICONS {
+                let out = tool(
+                    Command::new("sips")
+                        .args(["-g", "pixelWidth", "-g", "pixelHeight", "-g", "format"])
+                        .arg(app.join(file)),
+                );
+                assert!(out.contains(&format!("pixelWidth: {px}")), "{file}: {out}");
+                assert!(out.contains(&format!("pixelHeight: {px}")), "{file}: {out}");
+                assert!(out.contains("format: png"), "{file}: {out}");
+            }
+            finish_app(Target::Device, &app, &info, &[ENTITLEMENT_MEMORY]).unwrap();
+            let plist = std::fs::read_to_string(app.join("Info.plist")).unwrap();
+            assert!(plist.contains("<key>CFBundleIcons~ipad</key>"));
+            let lint = tool(Command::new("plutil").arg("-lint").arg(app.join("Info.plist")));
+            assert!(lint.contains("OK"), "{lint}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--sign <fingerprint>` is refused by name unless the build is an iOS device build; `none` asks for nothing.
+    #[test]
+    fn sign_with_an_identity_is_for_a_device_build_only() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert!(sign_goes_with(Some(sha), Some("ios")).is_ok());
+        for target in [None, Some("web"), Some("ios-sim")] {
+            let e = sign_goes_with(Some(sha), target).unwrap_err();
+            assert!(e.contains("--sign") && e.contains(sha), "{e}");
+            assert!(e.contains("--target ios"), "{e}");
+        }
+        assert!(sign_goes_with(Some(sha), None).unwrap_err().contains("without --target ios"));
+        assert!(sign_goes_with(Some(sha), Some("ios-sim")).unwrap_err().contains("ad-hoc"));
+        for target in [None, Some("web"), Some("ios-sim"), Some("ios")] {
+            assert!(sign_goes_with(None, target).is_ok());
+            assert!(sign_goes_with(Some("none"), target).is_ok());
+            assert!(sign_goes_with(Some("NONE"), target).is_ok());
+        }
     }
 
     #[test]

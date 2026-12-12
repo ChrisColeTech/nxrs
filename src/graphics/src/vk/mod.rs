@@ -144,9 +144,13 @@ impl Gpu {
             ),
         })
         .map_err(|e| format!("allocator: {e}"))?;
-        if small_memory() {
+        if small_memory() || own_memory() != (false, false) {
+            let (images, buffers) = own_memory();
             crate::vklog!(
-                "memory: a host with little memory (iOS, or NXGFX_SMALL_MEM=1): every texture and buffer has device memory of its own instead of a share of a 256 MiB or 64 MiB block; 12 spare staging chunks and 1 spare scratch chunk kept"
+                "memory: little memory {} (iOS, or NXGFX_SMALL_MEM=1: 12 spare staging chunks and 1 spare scratch chunk kept); device memory of their own instead of a share of a block: images {}, buffers {} (NXGFX_OWN_MEM=images|all|none)",
+                if small_memory() { "yes" } else { "no" },
+                if images { "yes" } else { "no" },
+                if buffers { "yes" } else { "no" }
             );
         }
         let layout = layout::Layout::new(&d)?;
@@ -327,7 +331,7 @@ fn device_block_mb() -> u64 {
 ///
 /// | | elsewhere | here | why |
 /// |---|---|---|---|
-/// | a texture's or a buffer's device memory (`image_scheme`, `buffer_scheme`) | a share of a 256 MiB block (64 MiB host-visible) | an allocation of its own, of its size | with under 256 MiB of room left a block is refused, and every image, pool and buffer that needed a new one is not made (seen on an A14 iPad: black models, skipped draws, zeroed uniforms); and the blocks' unused parts were 60 to 440 MB |
+/// | a texture's device memory (`image_scheme`; buffers keep their blocks, `own_memory`) | a share of a 256 MiB block | an allocation of its own, of its size | with under 256 MiB of room left a block is refused, and every image, pool and buffer that needed a new one is not made (seen on an A14 iPad: black models, skipped draws, zeroed uniforms); and the blocks' unused parts were 60 to 440 MB |
 /// | image arenas (`arena`) | 256 MiB each | not used | the same; an image's own memory goes back with it anyway |
 /// | spare staging chunks kept (`queue`) | 32 (256 MiB) | 12 (96 MiB) | they were 256 MiB held for the next upload burst; fewer than the submissions in flight use makes new chunks every frame |
 /// | spare scratch chunks kept | 4 (256 MiB) | 1 (64 MiB) | |
@@ -356,9 +360,35 @@ pub fn small_or<T>(small: T, usual: T) -> T {
     }
 }
 
-/// How an image's memory is allocated: from the allocator's blocks, or as its own where memory is small.
+/// What has device memory of its own instead of a share of a block: (images, buffers). `NXGFX_OWN_MEM=images`,
+/// `all` or `none`; default: images where memory is small, nothing elsewhere.
+///
+/// Buffers keep their blocks. With memory of their own (the first form of `small_memory`), an A14 iPad lost its
+/// device 18 s in, at the title's first scene change: `MTLCommandBuffer ... execution failed (code 9): Invalid
+/// Resource`. A buffer in a block outlives its `free`: the block's Metal buffer stays while anything else is in
+/// it, so a binding that still names the freed range (a slot of the update-after-bind sets no draw reads any
+/// more) names a live object. A buffer of its own is gone at its free, and Metal refuses a command buffer whose
+/// argument buffers name it. The Mac's GPU did not refuse it (60 s under Metal's API validation, clean). The
+/// textures are where the memory is (two thirds of the allocator), and an image's Metal texture always was its
+/// own.
+pub fn own_memory() -> (bool, bool) {
+    static V: OnceLock<(bool, bool)> = OnceLock::new();
+    *V.get_or_init(|| own_memory_of(std::env::var("NXGFX_OWN_MEM").ok().as_deref(), small_memory()))
+}
+
+/// `own_memory` from the switch's value and whether memory is small.
+fn own_memory_of(switch: Option<&str>, small: bool) -> (bool, bool) {
+    match switch.map(str::trim) {
+        Some("all") => (true, true),
+        Some("images") => (true, false),
+        Some("none") => (false, false),
+        _ => (small, false),
+    }
+}
+
+/// How an image's memory is allocated: from the allocator's blocks, or as its own (`own_memory`).
 pub fn image_scheme(image: ash::vk::Image) -> AllocationScheme {
-    if small_memory() {
+    if own_memory().0 {
         AllocationScheme::DedicatedImage(image)
     } else {
         AllocationScheme::GpuAllocatorManaged
@@ -367,7 +397,7 @@ pub fn image_scheme(image: ash::vk::Image) -> AllocationScheme {
 
 /// The same for a buffer.
 pub fn buffer_scheme(buffer: ash::vk::Buffer) -> AllocationScheme {
-    if small_memory() {
+    if own_memory().1 {
         AllocationScheme::DedicatedBuffer(buffer)
     } else {
         AllocationScheme::GpuAllocatorManaged

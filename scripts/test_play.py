@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import play  # noqa: E402
 import play_events  # noqa: E402
 import play_report  # noqa: E402
+import play_sim  # noqa: E402
 import play_route  # noqa: E402
 
 
@@ -408,6 +409,49 @@ class Saves(unittest.TestCase):
         other = self.d / 'run2'
         other.mkdir()
         self.assertEqual(list(play.copy_save(self.d / 'nowhere', other).iterdir()), [])
+
+
+class IosSimulator(unittest.TestCase):
+    """play_sim.py: the pieces of the simulator mode that need no simulator."""
+
+    def test_the_games_variables_go_to_simctl_as_child_variables(self):
+        env = {'NXRS_METRICS': '/run', 'NXGFX_BC': 'decode', 'NXOS_SWKBD': 'auto', 'PATH': '/usr/bin', 'HOME': '/h'}
+        self.assertEqual(play_sim.child_env(env), {
+            'SIMCTL_CHILD_NXRS_METRICS': '/run', 'SIMCTL_CHILD_NXGFX_BC': 'decode',
+            'SIMCTL_CHILD_NXOS_SWKBD': 'auto',
+            'SIMCTL_CHILD_NXRS_IOS_STDERR': '1',  # the log comes back on simctl's output
+        })
+
+    def test_the_apps_pid_is_read_from_the_simulators_launchctl_list(self):
+        listing = ('PID\tStatus\tLabel\n'
+                   '-\t0\tcom.apple.springboard.services\n'
+                   '97530\t0\tUIKitApplication:com.nxrs.probe[14b5][rb-legacy]\n'
+                   '-\t0\tUIKitApplication:com.nxrs.t0100ea80032ea000[aa11][rb-legacy]\n'
+                   '412\t0\tUIKitApplication:com.nxrs.probe2[1][rb-legacy]\n')
+        self.assertEqual(play_sim.pid_in(listing, 'com.nxrs.probe'), 97530)
+        self.assertEqual(play_sim.pid_in(listing, 'com.nxrs.probe2'), 412)
+        self.assertIsNone(play_sim.pid_in(listing, 'com.nxrs.t0100ea80032ea000'))  # listed, not running
+        self.assertIsNone(play_sim.pid_in(listing, 'com.nxrs.other'))
+        self.assertIsNone(play_sim.pid_in('', 'com.nxrs.probe'))
+
+    def test_only_a_simulator_builds_app_folder_is_taken(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            plist = ('<plist><dict><key>CFBundleSupportedPlatforms</key><array><string>%s</string></array>'
+                     '</dict></plist>')
+            sim = d / 'Game.app'
+            sim.mkdir()
+            (sim / 'Info.plist').write_text(plist % 'iPhoneSimulator')
+            self.assertEqual(play_sim.check_app(sim), sim)
+            dev = d / 'Device.app'
+            dev.mkdir()
+            (dev / 'Info.plist').write_text(plist % 'iPhoneOS')
+            with self.assertRaises(SystemExit) as e:
+                play_sim.check_app(dev)
+            self.assertIn('--target ios-sim', str(e.exception))
+            for bad in (d / 'missing.app', d, sim / 'Info.plist'):
+                with self.assertRaises(SystemExit):
+                    play_sim.check_app(bad)
 
 
 if __name__ == '__main__':

@@ -60,6 +60,21 @@ impl Bc {
     /// for the rest), sRGB where the block format is, signed where it is.
     pub fn decoded_format(f: vk::Format) -> Option<vk::Format> {
         use vk::Format as F;
+        if !packed() {
+            // `NXGFX_BC_PACK=0`: four bytes a texel for every format, as at first
+            return Some(match (Bc::of(f)?, f) {
+                (Bc::Bc4 { signed: true } | Bc::Bc5 { signed: true }, _) => F::R8G8B8A8_SNORM,
+                (
+                    _,
+                    F::BC1_RGB_SRGB_BLOCK
+                    | F::BC1_RGBA_SRGB_BLOCK
+                    | F::BC2_SRGB_BLOCK
+                    | F::BC3_SRGB_BLOCK
+                    | F::BC7_SRGB_BLOCK,
+                ) => F::R8G8B8A8_SRGB,
+                _ => F::R8G8B8A8_UNORM,
+            });
+        }
         Some(match (Bc::of(f)?, f) {
             (Bc::Bc4 { signed: true }, _) => F::R8_SNORM,
             (Bc::Bc4 { signed: false }, _) => F::R8_UNORM,
@@ -105,11 +120,18 @@ impl Bc {
     /// Bytes a texel of the decoded image has (`decoded_format`): the channels the block format carries.
     pub fn texel_bytes(self) -> usize {
         match self {
-            Bc::Bc4 { .. } => 1,
-            Bc::Bc5 { .. } => 2,
+            Bc::Bc4 { .. } if packed() => 1,
+            Bc::Bc5 { .. } if packed() => 2,
             _ => 4,
         }
     }
+}
+
+/// Whether BC4 and BC5 are decoded into `R8` and `R8G8` (the default) or, with `NXGFX_BC_PACK=0`, into RGBA8 as
+/// every other format is (to tell the two apart on a device).
+fn packed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_BC_PACK").as_deref() != Ok("0"))
 }
 
 /// Decodes one level: `blocks` holds block rows of `row_bytes` each (a row of 4x4 blocks, left to right), for a

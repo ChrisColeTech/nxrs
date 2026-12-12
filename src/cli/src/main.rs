@@ -724,6 +724,10 @@ fn run_v2(args: Vec<String>) -> i32 {
             shaders_from,
             sign,
         } => {
+            // an identity signs an iOS device build and nothing else: refused, not ignored
+            if let Err(e) = ios::sign_goes_with(sign.as_deref(), target.as_deref()) {
+                return usage_error(&e);
+            }
             if let Some(n) = pkg.program {
                 std::env::set_var("NXRS_PROGRAM_INDEX", n.to_string());
             }

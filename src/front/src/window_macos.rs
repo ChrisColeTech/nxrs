@@ -48,6 +48,14 @@ mod shim {
         );
         #[cfg(target_os = "ios")]
         pub fn nxrs_ios_pad_state(buttons: *mut u64, axes: *mut i32) -> i32;
+        /// iOS (adapter/ios_app.m): the audio session set up, and the app's moves to the background and back,
+        /// the thermal state and the audio interruptions reported from then on; 1 when the session is active.
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_app_install(
+            background: extern "C" fn(i32),
+            thermal: extern "C" fn(i32),
+            audio: extern "C" fn(i32),
+        ) -> i32;
     }
 }
 
@@ -622,6 +630,19 @@ impl App {
                             );
                             shim::nxrs_ios_pad_state(&mut b, a.as_mut_ptr())
                         };
+                        // the audio session before the game's sound opens its output; the background, the
+                        // thermal state and audio interruptions from here on
+                        // SAFETY: plain functions that live as long as the process, on the main thread
+                        let session = unsafe {
+                            shim::nxrs_ios_app_install(
+                                ios_app::background,
+                                ios_app::thermal,
+                                ios_app::audio,
+                            )
+                        };
+                        if session == 0 {
+                            crate::flog!("[RED] audio session: not set up; the sound uses the system's default session");
+                        }
                         crate::flog!(
                             "controls: the on-screen pad is {}; {pads} controller(s) connected",
                             if pads > 0 { "hidden (a controller is connected)" } else { "shown" }
@@ -666,13 +687,99 @@ extern "C" fn ios_menu_quit() {
     std::thread::spawn(|| crate::quit("Quit in the on-screen pad's menu"));
 }
 
+/// What the log says of a thermal state (`NSProcessInfo.thermalState`: 0 nominal, 1 fair, 2 serious, 3 critical).
+#[cfg(any(target_os = "ios", test))]
+fn thermal_line(state: i32) -> String {
+    match state {
+        0 => "thermal state: nominal".into(),
+        1 => "thermal state: fair".into(),
+        2 => "thermal state: serious (the system is lowering the device's speed; frame rates below this point are the heat's)".into(),
+        3 => "[RED] thermal state: critical (the system may dim the screen and stop the app)".into(),
+        n => format!("thermal state: {n} (not a state this build knows)"),
+    }
+}
+
+/// Whether the game is held: while the app is not active (the app switcher, the control centre, a system alert)
+/// or in the background. Held, the game stops at its next present, its clock stands still and its sound is silent
+/// (`nxos::clock::set_hold`, the web build's pause): it goes on where it stopped, and nothing is drawn in the
+/// background, where iOS ends an app that uses the GPU.
+#[cfg(any(target_os = "ios", test))]
+fn hold_wanted(inactive: bool, background: bool) -> bool {
+    inactive || background
+}
+
+/// iOS: the app's state from `adapter/ios_app.m` and winit, and the hold that follows from it.
+#[cfg(target_os = "ios")]
+mod ios_app {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub static INACTIVE: AtomicBool = AtomicBool::new(false);
+    static BACKGROUND: AtomicBool = AtomicBool::new(false);
+    static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// The hold brought in line with the two states; `why` for the log.
+    pub fn apply(why: &str) {
+        let on = super::hold_wanted(
+            INACTIVE.load(Ordering::Acquire),
+            BACKGROUND.load(Ordering::Acquire),
+        );
+        if HELD.swap(on, Ordering::AcqRel) != on {
+            nxos::clock::set_hold(on);
+            nxgfx::nvn::window::set_held(on);
+            crate::flog!(
+                "app: {why}: the game {}",
+                if on {
+                    "is held (its clock stands, it stops at its next present, its sound is silent)"
+                } else {
+                    "runs again"
+                }
+            );
+        }
+    }
+
+    pub extern "C" fn background(on: i32) {
+        BACKGROUND.store(on != 0, Ordering::Release);
+        crate::flog!(
+            "app: {}",
+            if on != 0 {
+                "in the background (the system suspends it shortly)"
+            } else {
+                "coming to the foreground"
+            }
+        );
+        apply(if on != 0 {
+            "in the background"
+        } else {
+            "coming to the foreground"
+        });
+    }
+
+    pub extern "C" fn thermal(state: i32) {
+        crate::flog!("{}", super::thermal_line(state));
+    }
+
+    pub extern "C" fn audio(on: i32) {
+        if on == 0 {
+            crate::flog!("audio session: interrupted by the system (a call, an alarm)");
+        } else {
+            crate::flog!("audio session: active again; the output is opened again");
+            nxos::media::sink::reopen_output();
+        }
+    }
+}
+
 impl ApplicationHandler<Task> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         crate::flog!("window: resumed");
         self.make_window(el);
-        // iOS: the app is in front again (`suspended` took the focus away; UIKit sends no other word of it)
+        // iOS: the app is in front again (`suspended` took the focus away; UIKit sends no other word of it), and
+        // the game it held runs
         #[cfg(target_os = "ios")]
-        FOCUSED.store(true, Ordering::Release);
+        {
+            FOCUSED.store(true, Ordering::Release);
+            ios_app::INACTIVE.store(false, Ordering::Release);
+            ios_app::apply("active again");
+        }
         // the Frame Rate menu, for a Switch title (the application has finished launching: winit's own menu is in
         // place). A 3DS title has none of the rate machinery, and a menu that does nothing is not shown
         // (the menu bar is macOS's; iOS's settings surface is the pad's menu, docs/47 P5)
@@ -687,6 +794,11 @@ impl ApplicationHandler<Task> for App {
         crate::flog!("window: suspended");
         FOCUSED.store(false, Ordering::Release);
         keys::HELD.store(0, Ordering::Release);
+        #[cfg(target_os = "ios")]
+        {
+            ios_app::INACTIVE.store(true, Ordering::Release);
+            ios_app::apply("no longer active");
+        }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, task: Task) {
@@ -842,6 +954,27 @@ pub fn quit_with(code: i32) {
 
 #[cfg(test)]
 mod tests {
+    /// iOS: the game is held whenever the app is not the active one in front, and runs only when it is both.
+    #[test]
+    fn the_game_is_held_unless_the_app_is_active_and_in_front() {
+        assert!(!super::hold_wanted(false, false));
+        assert!(super::hold_wanted(true, false), "the app switcher, the control centre");
+        assert!(super::hold_wanted(false, true));
+        assert!(super::hold_wanted(true, true), "the home screen: both");
+    }
+
+    /// iOS: each thermal state has its own line; only the critical one is red.
+    #[test]
+    fn thermal_states_are_named_and_only_critical_is_red() {
+        let lines: Vec<String> = (0..4).map(super::thermal_line).collect();
+        for (l, name) in lines.iter().zip(["nominal", "fair", "serious", "critical"]) {
+            assert!(l.contains(name), "{l}");
+        }
+        assert_eq!(lines.iter().filter(|l| l.starts_with("[RED]")).count(), 1);
+        assert!(lines[3].starts_with("[RED]"));
+        assert!(super::thermal_line(9).contains('9'));
+    }
+
     #[test]
     fn keys_by_position_are_virtual_key_codes() {
         use winit::keyboard::KeyCode as K;
