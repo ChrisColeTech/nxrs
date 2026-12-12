@@ -138,7 +138,7 @@ Each needs the lock of `signing.env`; the owner's hands where said.
 2. **The UI tests have never passed.** `xcodebuild … CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO
    DEVELOPMENT_TEAM= test` twice ended with "The test runner hung before establishing connection" on the iPad
    (A16) simulator, before any test ran (with `CODE_SIGNING_ALLOWED=NO` the same). A third run on freshly
-   booted simulators was started last: `nxrs-mobile/build/ui.log`. So no test in `UITests/LibraryUITests.swift`
+   booted simulators hung the same way (`nxrs-mobile/build/ui.log`). So no test in `UITests/LibraryUITests.swift`
    has run: expect to correct identifiers once the runner connects (try from Xcode itself, or another
    simulator; the app alone launches and runs in both simulators).
 3. M4: UI tests that each Properties and Settings page applies and persists, and the remaining pictures read
