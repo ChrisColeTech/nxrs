@@ -94,3 +94,40 @@ int nxrs_ios_app_install(void (*background)(int), void (*thermal)(int), void (*a
     if (g_on_thermal) g_on_thermal(thermal_now());
     return ok;
 }
+
+// ---- the hosted start (docs/48 §3.3): what winit's event loop gave, without it.
+
+static void (*g_on_active)(int);
+
+// `active(1)` at "did become active", `active(0)` at "will resign active" (winit's `resumed` / `suspended`).
+// Once, on the main thread. Returns 1 when the app is active now.
+int nxrs_ios_app_active_install(void (*active)(int)) {
+    static int done;
+    if (!done) {
+        done = 1;
+        g_on_active = active;
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        NSOperationQueue *mq = NSOperationQueue.mainQueue;
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:mq usingBlock:^(NSNotification *n) {
+            (void)n;
+            if (g_on_active) g_on_active(1);
+        }];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:mq usingBlock:^(NSNotification *n) {
+            (void)n;
+            if (g_on_active) g_on_active(0);
+        }];
+    }
+    return UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+}
+
+// `f(context)` on the main queue (the engine's threads hand the main thread its work this way when no event
+// loop of the engine's own runs). Any thread.
+void nxrs_ios_main_async(void (*f)(void *), void *context) {
+    dispatch_async(dispatch_get_main_queue(), ^{ f(context); });
+}
+
+// The main thread's run loop, for good: after the host was told the game ended from the main thread itself, the
+// host's own application goes on until the host ends the process.
+void nxrs_ios_run_forever(void) {
+    for (;;) CFRunLoopRun();
+}

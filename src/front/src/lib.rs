@@ -13,6 +13,10 @@ pub mod capture;
 pub mod ctl;
 pub mod ds;
 pub mod help;
+// the engine started inside another program's process (the mobile launcher, docs/48 §4.3); its path rules are
+// plain functions, tested on every host
+#[cfg(any(target_os = "ios", test))]
+pub mod hosted;
 pub mod keys;
 pub mod lsfg;
 // the Frame Rate rows and their setter: the menu bar's on macOS, the on-screen pad's gear on iOS
@@ -207,6 +211,9 @@ pub fn quit(why: &str) -> ! {
     if !QUIT.swap(true, Ordering::AcqRel) {
         let t0 = std::time::Instant::now();
         flog!("exit: {why}");
+        // hosted (docs/48 §4.3): the reason `ended` gives the host
+        #[cfg(target_os = "ios")]
+        hosted::set_reason(why);
         // Before the watchdog can terminate us: detached pipeline compiles are not crashes on normal quit.
         // This only closes their disk journal; it never waits for a driver compile or a GPU fence.
         nxgfx::vk::pipe::begin_clean_shutdown();
@@ -249,7 +256,8 @@ pub fn quit(why: &str) -> ! {
                 nxos::log::report_gaps("exit");
                 // a 32-bit program: what its boot reached, its threads' stops, SVC and host-call counts
                 if !nxrt::a32::run::host_calls().is_empty() {
-                    let s = nxos::boot32::summary("32-bit program at exit", None, nxos::log::secs());
+                    let s =
+                        nxos::boot32::summary("32-bit program at exit", None, nxos::log::secs());
                     for l in s.lines() {
                         nxos::log::line(l);
                     }
@@ -318,6 +326,11 @@ pub fn install_exit_handlers() {
 fn end_process() -> ! {
     // the control socket, also when the watchdog ends a stuck exit before the graceful exit's own cleanup
     ctl::cleanup();
+    // hosted (docs/48 §4.3): the process is the host's; it is told the game ended and ends the process itself
+    #[cfg(target_os = "ios")]
+    if hosted::active() {
+        hosted::ended(0, "");
+    }
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
@@ -540,10 +553,13 @@ pub fn setup(args: &[String]) -> Vec<String> {
     hidden_keys_log();
     // iOS: an app's bundle is read-only (and signed), so what the front end writes "beside the game" (captures,
     // threads.txt, the 32-bit trace) goes to the app's Documents folder, where the Files app shows it (docs/47 P7)
+    // (the hosted start names the folder itself: `NXRS_FILES_DIR`, docs/48 §4.3)
     #[cfg(target_os = "ios")]
-    let exe_dir = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Documents"))
-        .unwrap_or(exe_dir);
+    let exe_dir = hosted::files_dir(
+        std::env::var("NXRS_FILES_DIR").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        &exe_dir,
+    );
     let _ = GAME.set(Game {
         exe_dir,
         name,
@@ -759,8 +775,13 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
 /// The 32-bit boot from the game's data folder (nxos::boot32), and the watcher that reports the main thread's end.
 fn boot32_game(space: nxrt::mem::Space) {
     let data = game().data.clone();
+    // the module table: in the data folder; a game folder's hosted start names the code's own folder (docs/48 §4.2)
+    #[cfg(target_os = "ios")]
+    let table = hosted::table_path(&data, std::env::var("NXRS_CODE_DIR").ok().as_deref());
+    #[cfg(not(target_os = "ios"))]
+    let table = data.join("a32.tsv");
     let layout = nxos::boot32::Layout {
-        table: data.join("a32.tsv"),
+        table,
         exefs: data.join("exefs"),
         // NXOS_SAVE, else <data>/save; on macOS the per-user save folder (nxos::savehome), as the 64-bit boot
         save: nxos::savehome::resolve(&data),
@@ -787,11 +808,7 @@ fn boot32_game(space: nxrt::mem::Space) {
                 }
             };
             flog!("[RED] the 32-bit main thread ended: {why}");
-            let s = nxos::boot32::summary(
-                "32-bit boot",
-                Some(&why),
-                t0.elapsed().as_secs_f64(),
-            );
+            let s = nxos::boot32::summary("32-bit boot", Some(&why), t0.elapsed().as_secs_f64());
             for l in s.lines() {
                 nxos::log::line(l);
             }

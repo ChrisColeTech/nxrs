@@ -173,6 +173,12 @@ fn run() {
     }
 }
 
+/// The probe under the hosted start (docs/48 §4.3): the same worker, in a view the host gave (`hosted.rs`).
+#[cfg(target_os = "ios")]
+pub fn run_hosted() {
+    run();
+}
+
 /// `int nxfront_probe_main(int argc, char **argv)`: the probe's entry, shaped as a game's (`nxfront_main`): the
 /// window's event loop on the main thread, the work on a worker that starts once the window exists.
 #[no_mangle]

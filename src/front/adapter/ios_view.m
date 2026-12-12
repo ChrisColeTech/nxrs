@@ -74,3 +74,63 @@ void nxrs_metal_layer_resize(void *ui_view, void *ca_layer) {
 void nxrs_ds_present(void *ui_view, const uint8_t *rgba, uint32_t w, uint32_t h) {
     (void)ui_view; (void)rgba; (void)w; (void)h;
 }
+
+// ---- the hosted start (docs/48 §3.3): the engine in a view another program's application owns.
+//
+// winit's view gave the window module its touches and its size; here a view of the engine's own does, filling
+// the host's view. The Metal view and the on-screen pad go inside it (the same functions as under winit, given
+// this view): the pad takes the touches on its controls, the rest land here and are the game's touch screen.
+
+static void (*g_host_touch)(int, double, double);
+static void (*g_host_layout)(double, double);
+
+@interface NxrsHostView : UIView
+@end
+
+@implementation NxrsHostView
+- (CGFloat)pixelScale {
+    CGFloat s = self.window.screen.nativeScale;
+    return s > 0 ? s : (self.contentScaleFactor > 0 ? self.contentScaleFactor : 1);
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat s = [self pixelScale];
+    if (g_host_layout) g_host_layout(self.bounds.size.width * s, self.bounds.size.height * s);
+}
+- (void)report:(NSSet<UITouch *> *)touches down:(int)down {
+    UITouch *t = touches.anyObject;
+    if (t == nil || g_host_touch == NULL) return;
+    CGPoint p = [t locationInView:self];
+    CGFloat s = [self pixelScale];
+    g_host_touch(down, p.x * s, p.y * s);
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; [self report:touches down:1]; }
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; [self report:touches down:1]; }
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; [self report:touches down:0]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { (void)event; [self report:touches down:0]; }
+@end
+
+// Puts the engine's view inside the host's (filling it, following its size) and returns it. `size`: the view's
+// width and height in pixels, then its screen's. Once; main thread. NULL without a host view.
+void *nxrs_ios_host_view(void *host_view, void (*touch)(int, double, double), void (*layout)(double, double), double size[4]) {
+    if (host_view == NULL) return NULL;
+    @autoreleasepool {
+        UIView *parent = (__bridge UIView *)host_view;
+        g_host_touch = touch;
+        g_host_layout = layout;
+        NxrsHostView *v = [[NxrsHostView alloc] initWithFrame:parent.bounds];
+        v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        v.backgroundColor = UIColor.blackColor;
+        v.multipleTouchEnabled = NO;
+        [parent addSubview:v];
+        UIScreen *screen = parent.window.screen ?: UIScreen.mainScreen;
+        CGFloat s = screen.nativeScale > 0 ? screen.nativeScale : 1;
+        size[0] = v.bounds.size.width * s;
+        size[1] = v.bounds.size.height * s;
+        size[2] = screen.nativeBounds.size.width;
+        size[3] = screen.nativeBounds.size.height;
+        // nativeBounds is the panel's portrait size: the game's screen is as the view lies
+        if ((size[0] > size[1]) != (size[2] > size[3])) { double t = size[2]; size[2] = size[3]; size[3] = t; }
+        return (__bridge void *)v;
+    }
+}

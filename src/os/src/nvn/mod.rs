@@ -341,8 +341,14 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
     // backups; docs/47 P7), started from what the build shipped (the keys and recipes an earlier native run learned)
     #[cfg(target_os = "ios")]
     let cache = {
-        let dir = std::env::var_os("HOME")
-            .map(|h| std::path::PathBuf::from(h).join("Library").join("Caches").join("nxrs"))
+        // (the hosted start names this title's cache folder itself: `NXRS_CACHE_DIR`, docs/48 §4.3)
+        let dir = std::env::var_os("NXRS_CACHE_DIR")
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join("Library").join("Caches").join("nxrs"))
+            })
             .unwrap_or_else(|| data.clone());
         let _ = std::fs::create_dir_all(&dir);
         for seed in ["shader-variants.tsv", "pipeline-keys.bin"] {
