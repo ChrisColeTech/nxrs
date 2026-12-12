@@ -26,6 +26,10 @@ pub enum Action {
     BuildIosSigned,
     /// the first iOS build's answer, remembered: an identity's SHA-1, or `none`; then the build
     IosSign(String),
+    /// Build > iOS's first question, remembered: `folder` (for nxrs mobile) or `app`; then on
+    IosForm(String),
+    /// Settings > iOS > Sign again: every game folder of the Games drive signed again
+    IosSignAgain,
     /// the web build served locally, opened in a Chromium browser
     PlayWeb,
     Properties(usize),

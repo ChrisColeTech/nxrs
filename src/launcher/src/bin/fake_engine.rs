@@ -99,7 +99,12 @@ fn build(args: &[String]) -> i32 {
         return web_build(root, &name);
     }
     if args.windows(2).any(|a| a[0] == "--target" && a[1] == "ios") {
-        return ios::build(root, &name, arg_after(args, "--sign"));
+        return ios::build(
+            root,
+            &name,
+            arg_after(args, "--sign"),
+            arg_after(args, "--ios-layout"),
+        );
     }
     // the same layout the launcher expects: the loader, code module, data folder and INI where its
     // model places them (macOS inside `<name>.app/Contents/MacOS`, elsewhere in the build folder)
@@ -183,6 +188,7 @@ fn main() {
         Some("contract") => running::sleep(),
         Some("doctor") => running::doctor(),
         Some("ios-identities") => ios::identities(),
+        Some("ios-resign") => ios::resign(args.get(1), arg_after(&args, "--sign")),
         Some("update-info") => update_info(&args),
         Some("dlc") if args.get(1).is_some_and(|a| a == "sync") => dlc_sync(&args),
         Some("build") => build(&args),

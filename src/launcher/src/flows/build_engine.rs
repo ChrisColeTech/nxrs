@@ -73,7 +73,8 @@ impl App {
             Target::Ios => {
                 // checked before (`ios_refusal`); never another identity, never a silent "none"
                 let sign = self.ios_use().sign_arg().unwrap_or_default();
-                let a = ios_build::args(next, keys, have_keys, jobs, &sign);
+                let form = self.lib.ios.form;
+                let a = ios_build::args(next, (keys, have_keys), jobs, &sign, form);
                 (ios_build::build_log(next), a)
             }
             Target::Native => (next.build_log(), args::build(next, keys, have_keys, jobs)),

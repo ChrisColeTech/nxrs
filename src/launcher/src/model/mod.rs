@@ -16,6 +16,7 @@ pub mod http_cache;
 pub mod http_range;
 pub mod ini_text;
 pub mod ios_build;
+pub mod ios_form;
 pub mod ios_identity;
 pub mod ios_signing;
 pub mod json_fields;

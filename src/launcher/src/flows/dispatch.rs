@@ -24,6 +24,8 @@ impl App {
             Action::BuildIos => self.ask_ios_build(),
             Action::BuildIosSigned => self.start_ios_build(),
             Action::IosSign(token) => self.sign_ios_with(&token),
+            Action::IosForm(token) => self.choose_ios_form(&token),
+            Action::IosSignAgain => self.sign_folders_again(),
             Action::PlayWeb => self.play_in_browser(),
             Action::Properties(tab) => self.show_properties(tab),
             Action::InstallDlc => self.show_dlc(),

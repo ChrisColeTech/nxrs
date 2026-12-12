@@ -78,6 +78,55 @@ pub const CHOOSE_ANOTHER: &str = " Choose another in File > Settings > iOS.";
 pub const NOT_CHOSEN_YET: &str = "No signing choice is saved for iOS builds: choose an identity, or Don't sign, in File > Settings > iOS.";
 pub const NO_IOS_ENGINE: &str = "This nxrs-build does not build for iOS.";
 
+/// Build > iOS: which form, asked once (Settings > iOS changes it).
+pub const FORM_HEADING: &str = "Build {} for iOS as a game folder or as an app?";
+pub const FORM_TEXT: &str = "A game folder is played by nxrs mobile, the launcher on the iPad: it is copied to your games drive and holds the game's data, its code and its engine. An app (.ipa) is installed by itself. Your answer is remembered; File > Settings > iOS changes it.";
+pub const FORM_FOLDER: &str = "Game folder (for nxrs mobile)";
+pub const FORM_APP: &str = "App (.ipa)";
+pub const FOLDER_NEEDS_SIGNING: &str = "A game folder cannot be unsigned: an iPad loads a game's code only when the team that signed nxrs mobile signed the code too. Choose a signing identity in File > Settings > iOS, or build the app (.ipa) instead.";
+/// The confirm box for a game folder: the folder; then the Games drive, or that none is set.
+pub const FOLDER_GOES_INTO: &str = "The game folder goes into {}";
+pub const THEN_COPIED: &str = "and is then copied to {}";
+pub const NOT_COPIED: &str =
+    "No games drive is set (File > Settings > iOS): the folder stays there.";
+
+/// Settings > iOS: the game folders.
+pub const FOLDER_GROUP: &str = "Game folders";
+pub const FOLDER_TIP: &str = "For nxrs mobile, the launcher on the iPad. Build > iOS can make a game folder instead of an app; the folder is copied to the games drive, which is the folder nxrs mobile is pointed at.";
+pub const FORM_ROW: &str = "Build as";
+pub const FORM_TIP: &str = "What Build > iOS makes. Not chosen: the next iOS build asks.";
+pub const GAMES_ROW: &str = "Games drive";
+pub const GAMES_TIP: &str = "The folder game folders are copied to after a build: a folder on the drive you plug into the iPad (for example its nxrs folder). Empty: a game folder stays in the game's iOS folder.";
+pub const SIGN_AGAIN: &str = "Sign again";
+pub const SIGN_AGAIN_TIP: &str = "Signs the code of every game folder on the games drive again with the identity chosen above, without rebuilding: after a certificate was renewed, or when nxrs mobile says a game was refused.";
+pub const DRIVE_UNSET: &str = "No games drive is set: game folders are not copied anywhere.";
+/// The folder.
+pub const DRIVE_MISSING: &str = "{} cannot be reached (is the drive connected?).";
+/// The folder; how many.
+pub const DRIVE_COUNT: &str = "{}: {} game folder(s).";
+pub const DRIVE_EMPTY: &str = "There are no game folders in {}.";
+pub const SIGN_AGAIN_NEEDS: &str =
+    "Sign again needs a signing identity that can sign now and a games drive.";
+
+/// A game folder's copy to the games drive, in the build's console.
+pub const COPYING: &str = "Copying {} to {} ...";
+pub const COPY_PHASE: &str = "Copying to the games drive";
+pub const COPIED: &str = "Copied to {}";
+pub const COPY_FAILED: &str = "The game folder was built, but not copied: {}";
+pub const CANNOT_WRITE: &str = "{} cannot be written";
+pub const FOLDER_DONE: &str = "iOS game folder complete: {}";
+pub const FOLDER_JOB_DONE: &str = "iOS game folder complete";
+pub const MISSING_FOLDER: &str =
+    "nxrs-build finished, but the game folder is incomplete (no game.json).";
+/// Sign again: each folder; the end (how many, the team); a refusal (the folder, what was said).
+pub const RESIGN_OUTPUT: &str = "Sign again";
+pub const RESIGNING: &str = "Signing {} again ...";
+pub const RESIGNED: &str = "{} game folder(s) signed again as {}.";
+pub const RESIGN_FAILED: &str = "{} was not signed: {}";
+pub const NO_ANSWER: &str = "nxrs-build did not answer";
+pub const RESIGN_JOB_DONE: &str = "Signed again";
+pub const RESIGN_JOB_STOPPED: &str = "Sign again stopped";
+
 /// The build's console and its end.
 pub const OUTPUT: &str = "iOS build output";
 pub const SIGNING_LINE: &str = "Signing: {}\n";

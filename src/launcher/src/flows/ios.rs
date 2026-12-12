@@ -11,6 +11,7 @@ use crate::constants::{words_contexts as ctx, words_ios as w, words_target as wt
 use crate::model::fill::fill;
 use crate::model::game::Game;
 use crate::model::ios_build::ipa;
+use crate::model::ios_form::Form;
 use crate::model::ios_signing::{self, Signing, Use};
 use crate::model::path_text::display;
 use crate::services::files;
@@ -40,7 +41,7 @@ impl App {
             return Some(w::NO_IOS_PSXRS.into());
         }
         match self.ios_use() {
-            Use::Unsigned | Use::Sign(_) => None,
+            Use::Unsigned | Use::Sign(_) => self.folder_refusal(),
             Use::Ask => Some(w::NOT_CHOSEN_YET.into()),
             stopped => Some(format!("{}{}", stopped.sentence().0, w::CHOOSE_ANOTHER)),
         }
@@ -99,11 +100,19 @@ impl App {
         if !self.ios_shown() || self.why_not_ios(&game.id).is_some() {
             return;
         }
+        // which form, asked once: a game folder for nxrs mobile, or the app
+        if self.lib.ios.form == Form::Unset {
+            self.surfaces.push(ios_ask::form_question(&game));
+            return;
+        }
         let chosen = self.ios_use();
-        let plan = match &chosen {
-            Use::Ask => Ok(ios_ask::question(&self.lib.ios, &self.tools.ios)),
-            Use::Unsigned | Use::Sign(_) => Ok(ios_ask::confirm(&game, &chosen)),
-            stopped => Err(format!("{}{}", stopped.sentence().0, w::CHOOSE_ANOTHER)),
+        let plan = match (&chosen, self.folder_refusal()) {
+            (Use::Ask, _) => Ok(ios_ask::question(&self.lib.ios, &self.tools.ios)),
+            (Use::Unsigned, Some(why)) => Err(why),
+            (Use::Unsigned | Use::Sign(_), _) => {
+                Ok(ios_ask::confirm(&game, &chosen, &self.lib.ios))
+            }
+            (stopped, _) => Err(format!("{}{}", stopped.sentence().0, w::CHOOSE_ANOTHER)),
         };
         match plan {
             Ok(surface) => self.surfaces.push(surface),
@@ -134,6 +143,9 @@ impl App {
 
     /// An iOS build's end: its `.ipa` checked; the native build and the library entry stay.
     pub(super) fn finish_ios_build(&mut self, run: BuildRun, code: Option<i32>) {
+        if self.lib.ios.form == Form::Folder {
+            return self.finish_folder_build(run, code);
+        }
         let app = ipa(&run.game);
         let done = code == Some(0) && files::is_file(&app);
         let complete = fill(w::DONE, &[&display(&app)]);

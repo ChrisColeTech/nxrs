@@ -7,6 +7,7 @@ use super::{app_with, read, settle, write};
 use nxrs_launcher::flows::surface::Surface;
 use nxrs_launcher::flows::{Action, App};
 use nxrs_launcher::model::game::Game;
+use nxrs_launcher::model::ios_form::Form;
 use nxrs_launcher::model::ios_identity::{IosEngine, parse};
 use nxrs_launcher::model::ios_signing::{IosSigning, Signing};
 use serde_json::{Value, json};
@@ -66,17 +67,28 @@ pub fn engine() -> IosEngine {
     parse(&document(true, &rows()))
 }
 
+/// The app form is chosen in both (the `.ipa`'s tests); `ios_folder`'s tests choose the folder.
 pub fn chosen(sha1: &str) -> IosSigning {
     IosSigning {
         signing: Signing::Identity(sha1.into()),
-        hidden: Vec::new(),
+        form: Form::App,
+        ..IosSigning::default()
+    }
+}
+
+/// No signing choice yet (the first iOS build asks), the app form chosen.
+pub fn unset() -> IosSigning {
+    IosSigning {
+        form: Form::App,
+        ..IosSigning::default()
     }
 }
 
 pub fn unsigned() -> IosSigning {
     IosSigning {
         signing: Signing::Unsigned,
-        hidden: Vec::new(),
+        form: Form::App,
+        ..IosSigning::default()
     }
 }
 

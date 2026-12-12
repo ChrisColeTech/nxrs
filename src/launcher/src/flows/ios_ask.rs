@@ -7,6 +7,7 @@ use crate::constants::{ios as c, words_contexts as ctx, words_ios as w};
 use crate::model::fill::fill;
 use crate::model::game::Game;
 use crate::model::ios_build::ios_dir;
+use crate::model::ios_form::Form;
 use crate::model::ios_identity::IosEngine;
 use crate::model::ios_signing::{self, IosSigning, Use};
 use crate::model::path_text::display;
@@ -19,9 +20,40 @@ fn option(label: &str, action: Action) -> Choice {
     }
 }
 
-/// "Signing as <team>" (or unsigned), where the .ipa goes, and the two ways on: Change signing…
-/// (Settings > iOS) and Build.
-pub(super) fn confirm(game: &Game, chosen: &Use) -> Surface {
+/// Nothing says yet which form Build > iOS makes: the game folder nxrs mobile plays, or the app.
+/// The answer is remembered (Settings > iOS changes it); the folder is the first button.
+pub(super) fn form_question(game: &Game) -> Surface {
+    Surface::Choices {
+        ask: Ask::new(
+            ctx::BUILD,
+            &fill(w::FORM_HEADING, &[&game.title]),
+            w::FORM_TEXT,
+            "",
+        ),
+        options: vec![
+            option(w::FORM_FOLDER, Action::IosForm(c::FORM_FOLDER.into())),
+            option(w::FORM_APP, Action::IosForm(c::FORM_APP.into())),
+        ],
+    }
+}
+
+/// Where the build's result goes: the .ipa's folder; or the game folder's, and the Games drive it
+/// is then copied to (or that none is set).
+fn place(game: &Game, ios: &IosSigning) -> String {
+    let dir = display(&ios_dir(game));
+    if ios.form != Form::Folder {
+        return fill(w::GOES_INTO, &[&dir]);
+    }
+    let then = match ios.games_dir.as_str() {
+        "" => w::NOT_COPIED.to_string(),
+        games => fill(w::THEN_COPIED, &[&display(games)]),
+    };
+    format!("{}\n{then}", fill(w::FOLDER_GOES_INTO, &[&dir]))
+}
+
+/// "Signing as <team>" (or unsigned), where the result goes, and the two ways on: Change signing…
+/// (Settings > iOS, where the form and the Games drive are too) and Build.
+pub(super) fn confirm(game: &Game, chosen: &Use, ios: &IosSigning) -> Surface {
     let signing = match chosen {
         Use::Sign(i) => format!(
             "{}\n{}",
@@ -30,7 +62,7 @@ pub(super) fn confirm(game: &Game, chosen: &Use) -> Surface {
         ),
         _ => w::CONFIRM_UNSIGNED.to_string(),
     };
-    let place = fill(w::GOES_INTO, &[&display(&ios_dir(game))]);
+    let place = place(game, ios);
     let heading = fill(w::CONFIRM_HEADING, &[&game.title]);
     Surface::Choices {
         ask: Ask::new(ctx::BUILD, &heading, &format!("{signing}\n\n{place}"), ""),

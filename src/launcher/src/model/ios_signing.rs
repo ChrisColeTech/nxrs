@@ -41,6 +41,10 @@ pub struct IosSigning {
     pub signing: Signing,
     /// fingerprints marked "Never use": not offered, not asked about (the keychain keeps them)
     pub hidden: Vec<String>,
+    /// the form Build > iOS makes: a game folder for nxrs mobile, or the app
+    pub form: super::ios_form::Form,
+    /// the Games drive: where a game folder is copied after its build; empty: nowhere
+    pub games_dir: String,
 }
 
 impl IosSigning {
@@ -58,6 +62,8 @@ impl IosSigning {
         IosSigning {
             signing: Signing::from_token(&token),
             hidden,
+            form: super::ios_form::Form::from_token(&super::json_fields::str_of(o, c::KEY_FORM)),
+            games_dir: super::json_fields::str_of(o, c::KEY_GAMES_DIR),
         }
     }
     /// None while nothing is chosen and nothing hidden (the library file is written as before).
@@ -68,6 +74,12 @@ impl IosSigning {
         }
         if !self.hidden.is_empty() {
             o.insert(c::KEY_HIDDEN.into(), json!(self.hidden));
+        }
+        if let Some(form) = self.form.token() {
+            o.insert(c::KEY_FORM.into(), json!(form));
+        }
+        if !self.games_dir.is_empty() {
+            o.insert(c::KEY_GAMES_DIR.into(), json!(self.games_dir));
         }
         (!o.is_empty()).then_some(Value::Object(o))
     }

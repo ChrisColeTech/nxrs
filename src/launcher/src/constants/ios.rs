@@ -19,6 +19,24 @@ pub const SIGN_NONE: &str = "none";
 pub const SETTINGS_KEY: &str = "iosSigning";
 pub const KEY_IDENTITY: &str = "identity";
 pub const KEY_HIDDEN: &str = "hidden";
+/// In the same object: `"form": "folder" | "app"` (which form Build > iOS makes; absent: asked) and
+/// `"gamesDir": "<folder>"` (the Games drive a game folder is copied to; absent: not copied).
+pub const KEY_FORM: &str = "form";
+pub const KEY_GAMES_DIR: &str = "gamesDir";
+pub const FORM_FOLDER: &str = "folder";
+pub const FORM_APP: &str = "app";
+/// `--ios-layout folder`, after `--target ios`: the game folder for the mobile launcher (launcher
+/// contract v2, "iOS game folders"); the app form passes nothing.
+pub const LAYOUT_ARGS: [&str; 2] = ["--ios-layout", "folder"];
+/// What a finished folder build has in its iOS folder: `<name>.nxrsgame/game.json`.
+pub const FOLDER_SUFFIX: &str = ".nxrsgame";
+pub const GAME_JSON: &str = "game.json";
+/// The library entry's background, copied into the folder on the Games drive under this name.
+pub const BACKGROUND: &str = "background.jpg";
+/// A copy to the Games drive is written under `<name>.nxrsgame.part` and renamed when complete.
+pub const PART_SUFFIX: &str = ".part";
+/// `nxrs-build ios-resign <folder> --sign <sha1>`: a folder's code signed again.
+pub const RESIGN_ARG: &str = "ios-resign";
 /// Settings' rail entry (the sixth, shown only when the engine builds for iOS).
 pub const SETTINGS_TAB: usize = 5;
 /// The first build's question has a button per identity up to this many; more are chosen in Settings.

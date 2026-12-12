@@ -10,12 +10,12 @@ use common::*;
 use nxrs_launcher::constants::words_ios as w;
 use nxrs_launcher::flows::{Action, App, Outcome};
 use nxrs_launcher::model::ios_identity::parse;
-use nxrs_launcher::model::ios_signing::{IosSigning, Signing};
+use nxrs_launcher::model::ios_signing::Signing;
 
 #[test]
 fn nothing_chosen_asks_remembers_and_never_takes_the_first() {
     let (_t, dir) = tmp();
-    let mut app = app(&dir, engine(), IosSigning::default());
+    let mut app = app(&dir, engine(), unset());
     // asked directly, the build refuses: nothing is taken from the list
     assert_eq!(built(&mut app, Action::BuildIosSigned), "");
     assert_eq!(app.outcomes, vec![Outcome::Smoke(false)]);
@@ -34,7 +34,7 @@ fn nothing_chosen_asks_remembers_and_never_takes_the_first() {
             (w::DONT_SIGN.to_string(), Action::IosSign("none".into())),
         ]
     );
-    assert!(app.outcomes.is_empty() && app.lib.ios == IosSigning::default());
+    assert!(app.outcomes.is_empty() && app.lib.ios == unset());
     // an answer that is not one of the offered identities is no answer
     for odd in [OLD, GONE, ""] {
         assert_eq!(built(&mut app, Action::IosSign(odd.into())), "", "{odd}");
@@ -61,14 +61,14 @@ fn the_question_offers_only_what_can_be_told_apart() {
     let (_t, dir) = tmp();
     let labels = |app: &App| -> Vec<String> { asked(app).2.into_iter().map(|o| o.0).collect() };
     // the company's identity marked Never use: it is not asked about
-    let mut hidden = IosSigning::default();
+    let mut hidden = unset();
     hidden.hide(COMPANY);
     let mut one = app(&dir, engine(), hidden.clone());
     one.dispatch(Action::BuildIos);
     assert_eq!(labels(&one), [PERSONAL_TEAM, w::DONT_SIGN]);
     assert!(!asked(&one).1.contains("Big Corp"));
     // no identity at all: unsigned is the only choice, and the text says how to make one
-    let mut zero = app(&dir, parse(&document(true, &[])), IosSigning::default());
+    let mut zero = app(&dir, parse(&document(true, &[])), unset());
     zero.dispatch(Action::BuildIos);
     assert_eq!(labels(&zero), [w::DONT_SIGN]);
     assert!(asked(&zero).1.contains(w::STATUS_NONE));
@@ -87,14 +87,14 @@ fn the_question_offers_only_what_can_be_told_apart() {
     let mut twins = rows();
     let team = ("PERSONAL01", "Jo Example");
     twins[0] = row(COMPANY, "Apple Distribution: Jo Example", team, false);
-    let mut two = app(&dir, parse(&document(true, &twins)), IosSigning::default());
+    let mut two = app(&dir, parse(&document(true, &twins)), unset());
     two.dispatch(Action::BuildIos);
     assert_eq!(labels(&two), [w::IN_SETTINGS, w::DONT_SIGN]);
     assert!(asked(&two).1.contains(w::ASK_MANY));
     // three that can sign: more buttons than fit, so Settings again
     let mut three = rows();
     three[2] = row(OLD, "Third", ("THIRDTEAM3", "Third Team"), false);
-    let mut many = app(&dir, parse(&document(true, &three)), IosSigning::default());
+    let mut many = app(&dir, parse(&document(true, &three)), unset());
     many.dispatch(Action::BuildIos);
     assert_eq!(labels(&many), [w::IN_SETTINGS, w::DONT_SIGN]);
 }

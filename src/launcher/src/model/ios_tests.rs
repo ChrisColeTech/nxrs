@@ -67,7 +67,7 @@ pub(super) fn answer() -> String {
 pub(super) fn chosen(sha1: &str) -> IosSigning {
     IosSigning {
         signing: Signing::Identity(sha1.into()),
-        hidden: Vec::new(),
+        ..IosSigning::default()
     }
 }
 

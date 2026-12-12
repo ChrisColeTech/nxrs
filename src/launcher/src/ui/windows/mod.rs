@@ -9,6 +9,7 @@ mod properties_tabs;
 mod rail_window;
 mod settings;
 mod settings_ios;
+mod settings_ios_folders;
 mod settings_tabs;
 mod updates;
 

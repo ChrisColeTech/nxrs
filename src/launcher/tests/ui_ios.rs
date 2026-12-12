@@ -112,7 +112,7 @@ fn nothing_chosen_lists_the_identities_by_team_and_offers_unsigned_first() {
     h.run_steps(4);
     let app = &h.state().app;
     assert!(app.surfaces.is_empty());
-    assert_eq!(app.lib.ios, chosen(PERSONAL));
+    assert_eq!(app.lib.ios.signing, chosen(PERSONAL).signing);
     assert_eq!(library(&app.lib.path)["iosSigning"]["identity"], PERSONAL);
 }
 

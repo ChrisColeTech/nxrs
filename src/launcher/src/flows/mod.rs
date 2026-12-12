@@ -11,6 +11,7 @@ mod dlc;
 mod dlc_sync;
 mod ios;
 mod ios_ask;
+mod ios_folder;
 mod migrate;
 mod open;
 mod pick;

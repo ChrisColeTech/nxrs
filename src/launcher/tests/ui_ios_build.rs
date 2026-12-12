@@ -14,7 +14,6 @@ use nxrs_launcher::constants::ios::SETTINGS_TAB;
 use nxrs_launcher::constants::words_ios as w;
 use nxrs_launcher::flows::surface::Surface;
 use nxrs_launcher::flows::{Action, App};
-use nxrs_launcher::model::ios_signing::IosSigning;
 use nxrs_launcher::services::jobs::noop;
 use nxrs_launcher::ui::shell::Shell;
 
@@ -87,7 +86,7 @@ fn an_expired_choice_is_told_not_built() {
 #[test]
 fn the_first_build_asks_with_a_button_per_team_and_builds_with_the_one_pressed() {
     let (_t, dir) = tmp();
-    let mut app = app(&dir, engine(), IosSigning::default());
+    let mut app = app(&dir, engine(), unset());
     app.dispatch(Action::BuildIos);
     let mut h = harness(app);
     assert!(sees(&h, w::ASK_HEADING));

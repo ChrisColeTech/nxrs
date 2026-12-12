@@ -3,6 +3,7 @@
 //! The invented keychain is `ios_tests`'.
 
 use super::game::Game;
+use super::ios_form::Form;
 use super::ios_identity::parse;
 use super::ios_signing::{IosSigning, Signing, status};
 use super::ios_tests::{COMPANY, OLD, PERSONAL, answer, chosen};
@@ -133,7 +134,7 @@ fn an_ios_build_goes_beside_the_native_one_and_names_its_signing_last() {
         ios_build::build_log(&g),
         "/games/nxrs-ios/Kart/Kart.build.log"
     );
-    let args = ios_build::args(&g, "", false, 4, PERSONAL);
+    let args = ios_build::args(&g, ("", false), 4, PERSONAL, Form::App);
     let n = args.len();
     assert_eq!(args[n - 4..], ["--target", "ios", "--sign", PERSONAL]);
     assert!(
@@ -142,11 +143,52 @@ fn an_ios_build_goes_beside_the_native_one_and_names_its_signing_last() {
         "{args:?}"
     );
     assert!(args.contains(&"--shaders-from".to_string()) && args[0] == "build");
-    let unsigned = ios_build::args(&g, "", false, 4, "none");
+    let unsigned = ios_build::args(&g, ("", false), 4, "none", Form::Unset);
     assert_eq!(unsigned[unsigned.len() - 2..], ["--sign", "none"]);
+    assert!(!unsigned.contains(&"--ios-layout".to_string()));
     assert_eq!(
         ios_build::ios_dir(&Game::default()),
         "",
         "no build folder: none"
     );
+    // the game folder: the same build with --ios-layout folder before the signing
+    let folder = ios_build::args(&g, ("", false), 4, PERSONAL, Form::Folder);
+    let n = folder.len();
+    let last = [
+        "--target",
+        "ios",
+        "--ios-layout",
+        "folder",
+        "--sign",
+        PERSONAL,
+    ];
+    assert_eq!(folder[n - 6..], last);
+    assert_eq!(folder[..n - 6], args[..args.len() - 4]);
+    assert_eq!(ios_build::folder(&g), "/games/nxrs-ios/Kart/Kart.nxrsgame");
+    let json = "/games/nxrs-ios/Kart/Kart.nxrsgame/game.json";
+    assert_eq!(ios_build::game_json(&g), json);
+    let on_drive = ios_build::on_drive(&ios_build::folder(&g), "/Volumes/DRIVE/nxrs");
+    assert_eq!(on_drive, "/Volumes/DRIVE/nxrs/Kart.nxrsgame");
+    let resign = ios_build::resign_args(&on_drive, PERSONAL);
+    assert_eq!(resign[0], "ios-resign");
+    assert_eq!(resign[2..], ["--sign", PERSONAL]);
+}
+
+#[test]
+fn the_form_and_the_games_drive_are_kept_with_the_signing_choice() {
+    let mut s = IosSigning::default();
+    assert_eq!(
+        s.to_json(),
+        None,
+        "nothing chosen: the library file as before"
+    );
+    (s.form, s.games_dir) = (Form::Folder, "/Volumes/DRIVE/nxrs".into());
+    let saved = s.to_json().unwrap_or_default();
+    assert_eq!(saved["form"], "folder");
+    assert_eq!(saved["gamesDir"], "/Volumes/DRIVE/nxrs");
+    assert_eq!(IosSigning::from_json(Some(&saved)), s);
+    // a file from before these keys: the form is asked, nothing is copied
+    let old = serde_json::json!({"identity": PERSONAL});
+    let read = IosSigning::from_json(Some(&old));
+    assert_eq!((read.form, read.games_dir.as_str()), (Form::Unset, ""));
 }

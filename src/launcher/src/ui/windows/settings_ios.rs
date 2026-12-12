@@ -42,9 +42,16 @@ pub fn show(ui: &mut Ui, app: &mut App, s: &mut SettingsDraft) {
             s.ios.hide(&i.sha1);
         }
     }
-    if s.ios.hidden.is_empty() {
-        return;
+    if !s.ios.hidden.is_empty() {
+        hidden_list(ui, s, &engine);
     }
+    // the game folders for nxrs mobile: the form, the Games drive, Sign again
+    rule(ui);
+    super::settings_ios_folders::show(ui, app, s);
+}
+
+/// The collapsed list of the identities marked "Never use", each with Use again.
+fn hidden_list(ui: &mut Ui, s: &mut SettingsDraft, engine: &IosEngine) {
     let title = fill(w::HIDDEN, &[&s.ios.hidden.len().to_string()]);
     egui::CollapsingHeader::new(title)
         .id_salt("ios-hidden")
