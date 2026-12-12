@@ -1,7 +1,8 @@
 //! Answers like nxrs-build (contract v2) for the process and CLI tests, as the Qt test binary did:
 //! `contract` (never answers), `doctor` (one check fails, running.rs), `update-info` (all but
 //! "other game" are 1.1.1), `dlc sync` (all but "refused" listed), `build`, `shader-xlate`,
-//! `relink` (relink.rs), `pad-bridge`, `smdh`, `icon` (card.rs); copied as `psxrs-build`: psxrs.rs.
+//! `relink` (relink.rs), `pad-bridge`, `smdh`, `icon` (card.rs), `ios-identities` and
+//! `--target ios` (ios.rs); copied as `psxrs-build`: psxrs.rs.
 //! `FAKE_LINES`, `FAKE_SLEEP_MS`, `FAKE_FAIL`, `FAKE_CHILD` shape a build (stream, cancel tests).
 
 use std::io::Write;
@@ -97,6 +98,9 @@ fn build(args: &[String]) -> i32 {
     if args.windows(2).any(|a| a[0] == "--target" && a[1] == "web") {
         return web_build(root, &name);
     }
+    if args.windows(2).any(|a| a[0] == "--target" && a[1] == "ios") {
+        return ios::build(root, &name, arg_after(args, "--sign"));
+    }
     // the same layout the launcher expects: the loader, code module, data folder and INI where its
     // model places them (macOS inside `<name>.app/Contents/MacOS`, elsewhere in the build folder)
     let game = nxrs_launcher::model::game::Game {
@@ -160,6 +164,8 @@ fn shader_xlate(args: &[String]) -> i32 {
 
 #[path = "fake_engine/card.rs"]
 mod card;
+#[path = "fake_engine/ios.rs"]
+mod ios;
 #[path = "fake_engine/psxrs.rs"]
 mod psxrs;
 #[path = "fake_engine/relink.rs"]
@@ -176,6 +182,7 @@ fn main() {
         // an engine whose contract answer never comes: the launcher must not ask (LAUNCH-ENGINES)
         Some("contract") => running::sleep(),
         Some("doctor") => running::doctor(),
+        Some("ios-identities") => ios::identities(),
         Some("update-info") => update_info(&args),
         Some("dlc") if args.get(1).is_some_and(|a| a == "sync") => dlc_sync(&args),
         Some("build") => build(&args),

@@ -9,6 +9,8 @@ mod build_finish;
 mod dispatch;
 mod dlc;
 mod dlc_sync;
+mod ios;
+mod ios_ask;
 mod migrate;
 mod open;
 mod pick;

@@ -2,27 +2,27 @@
 
 use super::App;
 use super::Outcome;
-use super::runs::BuildRun;
+use super::runs::{BuildRun, Target};
 use super::view_state::BuildProgress;
-use crate::constants::{engine as e, menus, words_build as w, words_web as ww};
+use crate::constants::{engine as e, menus, words_build as w};
 use crate::model::fill::fill;
 use crate::model::game::Game;
 use crate::model::names::output_name_for;
 use crate::model::output_lines;
 use crate::model::path_text::{display, ends_with_ci, file_name, parent};
 use crate::model::play::effective_button_layout;
-use crate::model::web_build::web_dir;
 use crate::services::jobs::{Job, Spec, open_build_log};
 use crate::services::source_card::needs_keys;
 use crate::services::{files, sources};
 
 impl App {
     pub fn start_build(&mut self) {
-        self.start_build_kind(false);
+        self.start_build_kind(Target::Native);
     }
 
-    /// A native build, or (`web`) a build for the browser into the game's web folder.
-    pub(super) fn start_build_kind(&mut self, web: bool) {
+    /// A native build, or one beside it: for the browser into the game's web folder, for iOS into
+    /// its iOS folder.
+    pub(super) fn start_build_kind(&mut self, to: Target) {
         let Some(id) = self.selected_id() else { return };
         if self.demo || self.is_running(&id) {
             return;
@@ -42,7 +42,7 @@ impl App {
         if keyed && !self.ask_for_keys() {
             return;
         }
-        if let Err(err) = self.start_build_job(build, web) {
+        if let Err(err) = self.start_build_job(build, to) {
             self.outcomes.push(Outcome::Smoke(false));
             self.message(
                 crate::constants::words_contexts::BUILD,
@@ -53,28 +53,26 @@ impl App {
             self.refresh_facts();
             return;
         }
-        // a web build leaves the native one as it is
-        if let Some(g) = self.lib.find_mut(&id).filter(|_| !web) {
+        // a web or iOS build leaves the native one as it is
+        let native = to == Target::Native;
+        if let Some(g) = self.lib.find_mut(&id).filter(|_| native) {
             g.build_incomplete = true;
         }
         self.save();
         self.console.clear();
-        let (output, heading) = if web {
-            (web_dir(&game), ww::OUTPUT)
-        } else {
-            (game.build_dir.clone(), w::OUTPUT)
-        };
+        let (output, heading, _) = Self::build_place(&game, to);
         self.console.push(format!(
-            "Source: {}\nOutput: {}\n",
+            "Source: {}\nOutput: {}\n{}",
             display(&game.source),
-            display(&output)
+            display(&output),
+            self.signing_line(to)
         ));
         self.console.title = format!("{heading} — {}", game.title);
         self.lib.console.visible = true;
         self.refresh_facts();
     }
 
-    fn check_build(&self, next: &Game, web: bool) -> Result<(), String> {
+    fn check_build(&self, next: &Game, to: Target) -> Result<(), String> {
         if self.build.is_some() {
             return Err(w::BUSY.into());
         }
@@ -82,8 +80,9 @@ impl App {
         if !problem.is_empty() {
             return Err(problem);
         }
-        if web && next.psxrs() {
-            return Err(crate::constants::words_target::NO_WEB_PSXRS.into());
+        // a version this entry has none of; an iOS build without a signing choice it may use
+        if let Some(why) = self.target_refusal(next, to) {
+            return Err(why);
         }
         let xci = ends_with_ci(&next.source, ".xci");
         if (xci || ends_with_ci(&next.source, ".nsp")) && !self.tools.keys_exist() {
@@ -102,18 +101,16 @@ impl App {
                 return Err(w::UPDATE_KEYS.into());
             }
         }
-        if web && !files::make_dir(&web_dir(next)) {
-            return Err(ww::NO_FOLDER.into());
-        }
-        if !web && !files::make_dir(&next.build_dir) {
-            return Err(w::NO_FOLDER.into());
+        let (folder, _, no_folder) = Self::build_place(next, to);
+        if !files::make_dir(&folder) {
+            return Err(no_folder.into());
         }
         Ok(())
     }
 
-    fn start_build_job(&mut self, next: Game, web: bool) -> Result<(), String> {
-        self.check_build(&next, web)?;
-        let command = self.build_command(&next, web);
+    fn start_build_job(&mut self, next: Game, to: Target) -> Result<(), String> {
+        self.check_build(&next, to)?;
+        let command = self.build_command(&next, to);
         let log = open_build_log(&command.log)?;
         let spec = Spec {
             program: &command.program,
@@ -129,7 +126,7 @@ impl App {
             game: next,
             play: self.lib.play(),
             holds_dlc: false,
-            web,
+            target: to,
             relink: false,
         });
         self.set_progress(e::STARTING, 0, 0);

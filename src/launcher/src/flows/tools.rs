@@ -10,7 +10,8 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 impl App {
-    /// Finds nxrs-build (never starting it) and psxrs-build (asking its doctor) on a worker thread.
+    /// Finds nxrs-build (asked only for its iOS answer, which gates nothing else) and psxrs-build
+    /// (asking its doctor) on a worker thread.
     pub fn refresh_tools(&mut self) {
         let (tx, rx) = channel();
         let (chosen, psxrs, keys, notify) = (
@@ -37,9 +38,11 @@ impl App {
     }
     fn find_tools(nxrs: &str, psxrs: &str, keys: &str) -> Toolchain {
         let limit = Duration::from_millis(timing::PSXRS_CHECK_MS);
+        let found = Toolchain::find(nxrs, keys);
         Toolchain {
             psxrs: crate::services::psxrs::check(psxrs, limit),
-            ..Toolchain::find(nxrs, keys)
+            ios: crate::services::ios_identities::ask(&found.nxrs_build),
+            ..found
         }
     }
 

@@ -12,6 +12,7 @@ pub mod files;
 pub mod font_files;
 pub mod gpu_log;
 pub mod ini_file;
+pub mod ios_identities;
 pub mod jobs;
 pub mod kept_saves;
 pub mod keys;

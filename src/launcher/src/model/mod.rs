@@ -15,6 +15,9 @@ pub mod game_update;
 pub mod http_cache;
 pub mod http_range;
 pub mod ini_text;
+pub mod ios_build;
+pub mod ios_identity;
+pub mod ios_signing;
 pub mod json_fields;
 pub mod library;
 pub mod library_json;
@@ -28,6 +31,10 @@ pub mod update_text;
 pub mod web_build;
 pub mod ws;
 
+#[cfg(test)]
+mod ios_settings_tests;
+#[cfg(test)]
+mod ios_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]

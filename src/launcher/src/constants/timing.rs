@@ -11,6 +11,9 @@ pub const PSXRS_CONTRACT_MS: u64 = 3_000;
 pub const PSXRS_INFO_MS: u64 = 20_000;
 /// `nxrs-build smdh` / `icon` (a 3DS dump's or Switch package's card at import) may take this long.
 pub const SMDH_MS: u64 = 20_000;
+/// `nxrs-build ios-identities` (two keychain listings: tens of milliseconds) may take this long;
+/// one that takes longer is read as an engine without iOS until the next look.
+pub const IOS_IDENTITIES_MS: u64 = 5_000;
 /// `nxrs-build doctor` may take this long.
 pub const DOCTOR_MS: u64 = 60_000;
 /// Linux: SIGKILL follows SIGTERM after this.

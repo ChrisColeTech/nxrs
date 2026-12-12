@@ -20,6 +20,12 @@ pub enum Action {
     BuildNative,
     /// a build for the browser: `--target web` into the game's web folder
     BuildWeb,
+    /// the chooser's iOS: shows what the build will be signed with (or asks, or says why not)
+    BuildIos,
+    /// that box's Build: `--target ios --sign <the saved choice>` into the game's iOS folder
+    BuildIosSigned,
+    /// the first iOS build's answer, remembered: an identity's SHA-1, or `none`; then the build
+    IosSign(String),
     /// the web build served locally, opened in a Chromium browser
     PlayWeb,
     Properties(usize),

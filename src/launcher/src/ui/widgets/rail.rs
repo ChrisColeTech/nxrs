@@ -21,6 +21,8 @@ pub enum Icon {
     Controller,
     Appearance,
     Play,
+    /// a phone: iOS builds
+    Phone,
     /// a card with its title lines: what the game is
     General,
     /// a speed dial: how the game runs
@@ -73,6 +75,11 @@ pub fn paint(ui: &Ui, center: Pos2, kind: Icon, ink: Color32) {
             p.circle_filled(at(-0.3, -0.3), 1.5, ink);
             p.circle_filled(at(0.3, -0.35), 1.5, ink);
             p.circle_filled(at(0.4, 0.25), 1.5, ink);
+        }
+        Icon::Phone => {
+            let body = Rect::from_center_size(center, vec2(ICON * 0.62, ICON));
+            p.rect_stroke(body, CornerRadius::same(3), s, StrokeKind::Middle);
+            p.line_segment([at(-0.2, 0.68), at(0.2, 0.68)], s);
         }
         Icon::General => {
             let card = Rect::from_center_size(center, vec2(ICON, ICON * 0.8));

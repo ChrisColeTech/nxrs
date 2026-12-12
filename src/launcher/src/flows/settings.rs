@@ -23,6 +23,8 @@ pub struct SettingsDraft {
     pub docked: bool,
     pub pause: bool,
     pub mute: bool,
+    /// Settings > iOS: the signing choice and the identities marked "Never use"
+    pub ios: crate::model::ios_signing::IosSigning,
     /// what Build defaults' Move said in this window (the move is done at once, not on Apply)
     pub moved: Vec<String>,
 }
@@ -31,7 +33,8 @@ impl App {
     pub fn show_settings(&mut self, tab: usize) {
         let l = &self.lib;
         let draft = SettingsDraft {
-            tab: tab.min(4),
+            // the sixth, iOS, is shown only while the engine builds for it (Play otherwise)
+            tab: tab.min(crate::constants::ios::SETTINGS_TAB),
             // the engine in use: the one chosen, else the one found (the bundled one)
             nxrs_build: native(if l.nxrs_build.is_empty() {
                 &self.tools.nxrs_build
@@ -52,6 +55,7 @@ impl App {
             docked: l.docked,
             pause: l.pause_on_focus_loss,
             mute: l.mute_on_focus_loss,
+            ios: l.ios.clone(),
             moved: Vec::new(),
         };
         self.surfaces.push(Surface::Settings(Box::new(draft)));
@@ -114,6 +118,7 @@ impl App {
             s.show_background,
         );
         (l.color_mode, l.accent_color) = (s.color_mode.clone(), s.accent.clone());
+        l.ios = s.ios.clone();
         if s.button_layout != self.lib.button_layout {
             self.lib.button_layout = s.button_layout.clone();
             let (failed, error) = ini_file::write_all(&self.lib.games, |g| {
