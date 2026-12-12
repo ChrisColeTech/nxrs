@@ -180,6 +180,11 @@ pub fn start(on: bool) {
         .ok()
         .and_then(|e| e.parent().map(|d| d.join("profile.txt")))
         .unwrap_or_else(|| "profile.txt".into());
+    // iOS: the executable is in the app's bundle, which cannot be written: the file goes to Documents
+    #[cfg(target_os = "ios")]
+    let out = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Documents/profile.txt"))
+        .unwrap_or(out);
     // a page cannot stop or read another thread's registers: no sampling profiler on the web
     #[cfg(target_os = "emscripten")]
     {

@@ -772,9 +772,35 @@ pub fn sign_library(lib: &Path) -> Result<()> {
     .map(|_| ())
 }
 
-/// A title's bundle id: `com.nxrs.t<title id, 16 hex digits, lower case>`.
+/// The prefix of every bundle id this tool makes unless `--bundle-prefix` (or `NXRS_IOS_BUNDLE_PREFIX`) names
+/// another: the one line to change when the owner settles the id (docs/waves/IOS-IPA.md §8d).
+pub const BUNDLE_PREFIX: &str = "com.nxrs";
+
+/// The bundle-id prefix to use: `given` (the option, else the environment's) when it is one, else `BUNDLE_PREFIX`.
+/// A prefix is labels of letters, digits and hyphens joined by dots, as a bundle id's are; anything else is
+/// refused by name instead of reaching a plist the device would refuse.
+pub fn bundle_prefix(given: Option<&str>) -> Result<String, String> {
+    let Some(p) = given.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(BUNDLE_PREFIX.into());
+    };
+    let label = |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if p.len() > 100 || !p.split('.').all(label) {
+        return Err(format!(
+            "--bundle-prefix {p}: a bundle id's prefix is labels of letters, digits and hyphens joined by dots \
+             (as {BUNDLE_PREFIX})"
+        ));
+    }
+    Ok(p.into())
+}
+
+/// A title's bundle id: `<prefix>.t<title id, 16 hex digits, lower case>`.
+pub fn title_bundle_id_under(prefix: &str, title_id: u64) -> String {
+    format!("{prefix}.t{title_id:016x}")
+}
+
+/// A title's bundle id under the default prefix: `com.nxrs.t<title id, 16 hex digits, lower case>`.
 pub fn title_bundle_id(title_id: u64) -> String {
-    format!("com.nxrs.t{title_id:016x}")
+    title_bundle_id_under(BUNDLE_PREFIX, title_id)
 }
 
 /// Where a title's code libraries are, relative to the data folder inside the app (what `a32.tsv` names, and the
@@ -1567,6 +1593,24 @@ mod tests {
             assert!(lint.contains("OK"), "{lint}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bundle id's prefix is one option: the default without it, the given one under every title's id, and a
+    /// prefix a bundle id cannot have refused by name.
+    #[test]
+    fn the_bundle_prefix_is_an_option_with_a_default() {
+        assert_eq!(bundle_prefix(None).unwrap(), "com.nxrs");
+        assert_eq!(bundle_prefix(Some("  ")).unwrap(), BUNDLE_PREFIX);
+        assert_eq!(bundle_prefix(Some("org.example.games-2")).unwrap(), "org.example.games-2");
+        assert_eq!(
+            title_bundle_id_under(&bundle_prefix(Some("org.example")).unwrap(), 0x0100_EA80_032E_A000),
+            "org.example.t0100ea80032ea000"
+        );
+        assert_eq!(title_bundle_id(7), title_bundle_id_under(BUNDLE_PREFIX, 7));
+        for bad in ["com..nxrs", ".com", "com.", "com.nx rs", "com.nxrs/x", "com.*", "com.ñ"] {
+            let e = bundle_prefix(Some(bad)).unwrap_err();
+            assert!(e.starts_with(&format!("--bundle-prefix {bad}: a bundle id's prefix is labels")), "{e}");
+        }
     }
 
     /// `--sign <fingerprint>` is refused by name unless the build is an iOS device build; `none` asks for nothing.

@@ -617,15 +617,134 @@ at 18 s, just past frame 600: `Lost VkDevice after MTLCommandBuffer … executio
   device; the contract has the `--sign` refusal; `env_switches.tsv` has the new switches by hand (the table's own
   `--check` fails with 81 problems at the base, not touched).
 
+## 8j. Frame rate and memory on the iPad, measured (2026-12-12, a third agent)
+
+**Order changed by the owner mid-wave:** he played `afefd19` on the iPad, levels load, "the frame rate makes it
+unplayable". Frame rate first, memory second. The lead's script signs with the owner's personal identity, installs
+and runs (`…/scratchpad/device-run.sh <label> <seconds> [env line]…`); a relaunch-only copy without signing or
+install is `…/scratchpad/t3/device-rerun.sh`. Runs are in `…/scratchpad/ipad-docs/perf1` … (`run.log`, `captures/`).
+
+**Tools added for a device, all in the log** (a device returns nothing else):
+
+| Line | Switch | What it says |
+|---|---|---|
+| `threads:` every 5 s | always on iOS; `NXRS_MEMORY_LINE=1` on macOS | each thread's CPU a second, its share on performance cores (`proc_pidinfo` per-thread counters, a private flavor: "unknown" where refused), its priority |
+| `memory …; footprint …` every 10 s | the same | the footprint and the kernel's parts of it: anonymous in memory, compressed, the rest (what the GPU's driver holds), file pages outside it |
+| `hostsample:` every 10 s | `NXRS_SAMPLE=1` or thread-name prefixes | where a thread's time goes by module and function, on a core and waiting (`runtime/src/hostsample.rs`). The CPU profiler (`profile=1`) cannot say this for a 32-bit title: its code is in module libraries and every sample reads as the last SVC |
+| | `NXRS_OPTIONS="key=value …"` | ini options for one run from the environment (`Documents/env.txt`) |
+| | `NXRS_KEYS=…` (existed) | timed input: the route a device run plays. `15:L+R,21:A*9/4,60:A*10/8,150:Right~2*30/8,153:A*30/8,155:Right+A~0.8*30/8,157:Right+A~0.8*30/8` is the harness's route (A only until the world map) |
+
+**The first account (perf1, before any change; route reached Acorn Plains-1 at about 255 s, pictures read).**
+Frames a second: title 58-60, file select 52-54, the opening 32-42, the flight 33-36, the course 25-35 (p95 38 ms).
+In the course: the guest's main thread 700-850 ms of CPU a second, 97% on performance cores, priority 31: about 24 ms
+a frame, where the same thread on this Mac (M5) needs 6.8 ms. The replay thread 280-340 ms/s; GPU 23 ms a frame in
+two submissions. **Not the cause:** core type or priority (every busy thread but the five translate lanes ran on
+performance cores), heat (nominal), tracing.
+
+**Cause 1: the 32-bit run loop** (`runtime/src/a32/run.rs`). Every entry into generated code asked three
+`HashMap`s and the code table with the standard keyed hash and read the clock for the stall watch. The sampler on the
+iPad (perf2): of the main thread's 91% on a core, `mach_absolute_time` 27%, hashing 18%, the loop itself 13%, the
+game's own code (`main.dylib`) 16%. On the Mac the same shape (clock 18 of 49). **Correction:** one table by
+address with a multiplicative hash (`a32::code::AddrMap`), asked once per entry; the stall watch reads the clock
+once in 64 entries (`STALL_EVERY`), SVCs and host calls only mark themselves. Behaviour is the same on every host;
+32-bit titles get faster on all of them. Mac, same course, same seconds: the main thread 395 → 246 ms/s, on a core
+49% → 27% (`build/play/…-samp2` and `…-fix1`, both on route). iPad: the title a steady 60.00 with p95 18.4 ms
+(perf3), the main thread in the opening 400-540 ms/s where it was 730-890 (perf4).
+
+**A freeze the owner saw (perf3), and what it is.** The blind route of perf1 pressed Right and A; with the menus
+now faster it chose a two-player mode, whose controller prompt iOS cannot show (`hid: controller applet: 2 players
+wanted … prompt: no dialog shown on this display`): the game waits for ever. Not the run loop. It is the P5 item
+"dialogs on iOS", not built, now with a known failure.
+
+**Memory is the second limit, and it ended perf4.** Room to the limit in perf1's course: 255-315 MB. perf4 (the
+A-only route) had 268 MB left at 110 s and was ended by the system at 158 s, at the load of the world map (no line,
+`alive: 0`: docs/47 C2.3's memory kill). The footprint's parts on the device at 150 s: 2586 MB = anonymous in memory
+230 + compressed 1285 + the rest 1070 (graphics tag 1143). So the guest's touched pages, compressed, are half of
+it.
+
+**Correction: the guest's memory in files (docs/47 A3, P11; `runtime/src/guestfile.rs`).** Built as nxnative's
+`DM_GUEST_FILE` (`dm/host/hle_svc.c`): the 4 GiB window of a 32-bit title as unlinked sparse files of 1 GiB mapped
+shared over the reservation; protection class C on iOS; a failure of any step leaves the window anonymous with a
+red line; what the game gives back is punched out (whole host pages) and reads 0 at its next commit (a punched page
+is checked there, since a page the GPU holds wired keeps its bytes); a thread watches the disk every second and
+stops the game (exit 87) under `NXRS_GUEST_FILE_MIN_FREE` (2G), counting the dirty pages still to be written and
+the space the system can purge; one line every 10 s. Switches: `NXRS_GUEST_FILE`, `_CHUNK`, `_DIR`, `_MIN_FREE`,
+`_PUNCH`. **Two departures from nxnative, both said here:** the rule is `guest + 1.5 GB of the engine's own >
+room` where theirs is `guest > room` (their host keeps little beside the guest; with their rule this title on this
+iPad would stay anonymous and die), and their `DM_GUEST_FILE_SCAN` diagnostic and alias-region sweep are not built
+(the first is a diagnostic, the second belongs to a region this lane does not have). 64-bit titles: not wired
+(their layout on a device does not exist yet).
+
+| Footprint by part | Before (anonymous) | After (in files) | How measured |
+|---|---|---|---|
+| **Mac**, file select, 81 s: total | 2643 MB | 1675 MB | `footprint -p`, the macOS test build with `NXGFX_BC=decode NXGFX_SMALL_MEM=1 NXGFX_PCACHE=0` (`…/t3/mac1`, `…/t3/gf1`) |
+| guest window (Untagged) | 1068 | 2 (1086 MB of file pages, outside) | same |
+| graphics (unmapped + IOAccelerator) | 1062 | 1132 | same |
+| engine heap (Malloc) | 476 | 505 | same |
+| **Mac**, in the course, 186 s: total | 3049 | about 1870 | same |
+| guest window | 1169 | 2 (1120 outside) | same |
+| graphics | 1155 | 1156 | same |
+| engine heap | 684 | 682 | same |
+| **iPad**, 150 s: footprint | 2586 (perf4) | 1560 (perf5) | the app's own `memory` line (`task_info`) |
+| anonymous in memory + compressed | 230 + 1285 | about 380 + 250 | same |
+| the rest (the GPU's) | 1070 | about 990 | same |
+| **iPad**, room to the limit | 268 at 110 s, ended at 158 s | 1240-1390 through 300 s | `os_proc_available_memory` |
+
+The price on the iPad over 300 s (perf5): 1.17 GB on disk, 1.3 GB of logical writes, about 110,000 page-ins. Not
+measured: the flush stalls nxnative describes (no frame-time line isolates them), a longer session, a full disk.
+**What is left to cut** (not done): the engine heap, of which 155 MB is 221 allocations of 737,280 bytes (owner
+not found: `heap --showSizes` names sizes only; `MallocStackLogging` would name it), and the allocator's slack
+(1039 MB in blocks for 600 MB allocated in perf4; §8i's next form).
+
+**Cause 2: the GPU, and the game waits for it.** With cause 1 gone the main thread needs about 8 ms a frame and
+then sits in `nvnSyncWait` on its own frame's fence (`the game waited 10-17 ms a frame (sync)`): the game's frame is
+its CPU time plus the GPU's, one after the other. GPU time a frame on the A14, the same route, two submissions:
+
+| Run | Picture | Upscale | GPU ms a frame | Frames a second after the title |
+|---|---|---|---|---|
+| perf5 | 1920x1080 | sharp | 22.6 (map), 14.8 (opening) | 25-35 |
+| perf6 | 1920x1080 | linear | 16.2 (map), 8.9 (opening) | 35-48 |
+| perf7 | 1280x720 (`docked=0`) | linear | 10.3 | 44-51 |
+| perf8, the last build at its defaults (files on, linear) | 1920x1080 | linear | 9.0-9.8 (opening), 10.6-16.4 (flight, map) | 33-58, mostly 35-48; room to the limit 1475-1735 MB; no red line |
+| perf9, the same in handheld (`NXRS_OPTIONS=docked=0`) | 1280x720 | linear | 9.4-9.5 (opening), 11.3 (flight, map) | 42-51; room 1750-2000 MB |
+| this Mac (M5) | 1920x1080 | none (small window) | 3-5 | 56-60 |
+
+**Correction (part):** on iOS the upscale is the linear one unless asked (`vk/upscale.rs` `sharp_choice`;
+`upscale=sharp` or `NXGFX_UPSCALE=sharp`): 6.4 ms of GPU time a frame and 72 MB. **Not corrected: 60 is not
+reached.** The measured floor on this iPad is 44-51 frames a second in handheld mode and 35-48 docked. What stands
+in the way, as far as measured: the frame is serial (about 8 ms of game, then about 10 ms of GPU at 720p), and the
+"GPU time" has a part that does not depend on the picture's size: in the opening it is 9.0-9.8 ms at 1080p (perf8)
+and 9.4-9.5 ms at 720p (perf9), always in exactly two submissions of about 4.5-5 ms each, where this Mac has 1.0 to
+1.6 submissions of 2.5-3 ms. The figure is the time from a submission to the notice of its completion, so it holds
+whatever Metal adds between the two on this device. **Reasoned, not proved, two candidates:** (a) a fixed latency
+per submission (Metal's scheduling and completion callback on the A14, or the second submission queued behind the
+first), which the game's wait on its own frame's fence then pays every frame; (b) the 43 render passes a frame for
+118 draws, which a tile-based GPU pays for at each pass's load and store (this would grow with the picture, and the
+map's 16.4 ms at 1080p against 11.3 at 720p says part of it does). Next steps, in order: why the device has two
+submissions a frame and what the second one is (`vk/queue.rs`, the present's copy); the time inside one
+submission by Metal's own `GPUStartTime` / `GPUEndTime` against the wall time (MoltenVK exposes neither: a
+`MTLCommandBuffer` handler through `VK_EXT_metal_objects`, or MoltenVK's performance statistics); how many of the
+43 passes are one target ended and begun again by the engine; the game code at `-O2` (the web build's choice) for
+the 8 ms. Whether handheld is the right default on an A14 is the owner's choice (one line:
+`NXRS_OPTIONS=docked=0`, or `docked=0` in the ini): it gives 42-51 where docked gives 35-48.
+
 ## 8f. Handover (2026-12-12): what is built, what is next, what the plan does not say
 
-**State (rewritten by the second agent at the end of §8i; §8g, §8h and §8i are the story since the first
-handover).** The NSMBU device output under `nxrs-ios/` is built from the last commit (ad-hoc signed; the lead
-signs, installs and runs; this agent never does). Device runs so far, all the lead's, on an iPad 10th generation
-(A14, 4 GB): r4 ran 70 s with the 3D models black (BC views, §8g); r5 ran with most models black because the app
-ran out of memory (§8h); r6 lost its device at 18 s (§8i). **No device run has yet shown the right picture**, and
-the correction for r6 is reasoned, not proved. The owner has confirmed that the on-screen pad's touches work (the
-first form; its size was his complaint, since corrected); nothing else of the controls is confirmed on a device.
+**State (rewritten by the third agent; §8j is the story since the second handover).** The NSMBU device output under
+`nxrs-ios/` is built from the last commit and was run on the iPad 10th generation (A14, 4 GB) as perf8 and perf9:
+right picture (r7, the lead's), levels load (the owner), 300 s without a red line, 1.5-1.7 GB of room to the memory
+limit with the guest's memory in files, 35-48 frames a second docked and 42-51 handheld. **60 is not reached**
+(§8j, cause 2: the next agent's first item). The third agent ran the device itself through the lead's script (the
+owner's authorisation, relayed by the lead; the identity is in the script, never in the repository). The owner has
+confirmed the on-screen pad's touches and that levels load; a two-player mode freezes at the controller prompt
+(dialogs on iOS are not built).
+
+**The third agent's brief and what of it was not done** (the owner's rule: said plainly). Done: the frame rate's
+first cause and the measurements (§8j), the guest's memory in files (docs/47 A3 / P11), `--bundle-prefix`, the
+account lines and switches for a device. **Not done, none of it started:** dialogs and the text prompt on iOS
+(`desk_ios`), controller motion, the backup exclusion of large folders, `relink` for iOS, the DROP rows of
+`docs/PORT_PLAN.md`, the probe's address-space lines for the 64-bit layout, an FPS counter row. Reason: the order
+was changed to frame rate first and the context went to the device loop. Each is still owed.
 
 **How to see a picture without the device.** A macOS build of this branch in a folder of its own
 (`<title>/nxrs-ios-mactest/<name>`, `nxrs-build build … --outdir`; never `nxrs/`; a full build again relinks in
@@ -636,18 +755,23 @@ what the A14's Metal refuses.
 
 **Next, in order.**
 
-1. The lead's run of the last build: does it pass 18 s; `room to the app's memory limit` over time; any
-   `OUT_OF_DEVICE_MEMORY` or `Invalid Resource`; pictures from `NXRS_SHOTS=20,40,70`. If the device is lost
-   again, §8i's table of four `env.txt` lines bisects it on the device.
-2. Then, on the device, what is built and unproven: the gear menu (does it open, do Frame Rate, size, opacity and
-   Quit work), the D-pad and the right stick, a controller (does it drive the game, hide the pad, rumble), the
-   hold on the way to the home screen and back, sound after an interruption.
-3. If memory is short again: the sharp upscale's three images, the pool mirrors (154 MB), mip chains decoded
-   whole (§8h's last paragraph).
-4. Not built, each with its reason in the table below: system alerts and the text prompt on iOS (`desk_ios`),
-   motion from GameController (the axes need a pad to check), the 64-bit device layout, a second program, the
-   backup exclusion, `relink` for iOS.
-5. The owner's decision on the bundle id (§8d's table), then the launcher's part of it.
+1. **Frame rate, cause 2** (§8j's last paragraph, its next steps in order): the two submissions a frame and the
+   4.5-5 ms each takes whatever the picture's size; then the 43 passes; then the game code at `-O2`. Measure with
+   the same route (`NXRS_KEYS` of §8j's table) and `NXRS_SAMPLE=1`; an env-only change needs no install
+   (`…/t3/device-rerun.sh`; the scratchpad may be gone: it is the lead's script from the `env.txt` line on).
+   The blind route never enters a course at this speed (perf5-9 end on the world map): a route that does is owed.
+2. **Dialogs on iOS** (`desk_ios`, UIKit alerts on the main thread): a two-player mode freezes without them.
+3. Memory, if more is wanted: the 155 MB of 737,280-byte allocations in the engine's heap (name them with
+   `MallocStackLogging` on the Mac build), the allocator's slack (§8i's next form), the pool mirrors, mip chains
+   decoded whole. And the guest files over a long session: the flush stalls, the disk.
+4. On the device, what is built and unproven: the gear menu, the D-pad and the right stick, a controller, the hold
+   on the way to the home screen and back, sound after an interruption.
+5. The rest of the third agent's brief, not started: controller motion, the backup exclusion, `relink` for iOS,
+   the DROP rows of `docs/PORT_PLAN.md`, the probe's address-space lines for the 64-bit layout, the FPS counter
+   row; then the 64-bit device layout and a second program.
+6. The owner's decision on the bundle id (§8d's table): the prefix is now one option (`nxrs-build build
+   --bundle-prefix <prefix>`, `NXRS_IOS_BUNDLE_PREFIX`, default `com.nxrs`, `ios::BUNDLE_PREFIX`); then the
+   launcher's part of it.
 6. For the lead: the macOS title builds link their own engine, so macOS gets controllers only when its titles are
    relinked from this branch; the `apple` CI job has never run on a hosted runner.
 
@@ -691,7 +815,7 @@ what the A14's Metal refuses.
 | P5 controllers | built | §8h: `gc_apple.rs` / `.m`, macOS and iOS, four slots, rumble through CoreHaptics; mapping tested. Not proven on any hardware (no controller on this Mac). Not built: motion (the axes need a pad to check), lights, adaptive triggers |
 | P5 settings (gear menu) | built | §8h: Frame Rate, pad show / size / opacity, Quit. Not proven: a tap on it (the simulator cannot be tapped from here). Not built: an FPS counter row (the engine has no FPS overlay to switch) |
 | P5 audio session | built | §8i: Playback, 5 ms asked, interruptions end in a reopened output. Proven: the session's line in the simulator. Not proven: an interruption |
-| P5 dialogs, text prompt | not built | `desk_ios.rs` answers "no dialog" by name; needs UIKit alerts on the main thread |
+| P5 dialogs, text prompt | not built | `desk_ios.rs` answers "no dialog" by name; needs UIKit alerts on the main thread. A known failure now: a two-player mode waits for ever at the controller prompt (§8j, perf3) |
 | P5 ExecuteProgram | not built | no process can be spawned on iOS; P11 |
 | P6 `--target ios`, `ios-sim` | built (32-bit titles) | NSMBU for both; inspected `.ipa`; the lead's installs |
 | P6 `--sign` | built | every refusal tested, the one for any target but `ios` included (§8i); the success path not run by an agent (the lead signs by hand) |
@@ -702,17 +826,18 @@ what the A14's Metal refuses.
 | P9 CI | built, not run | job `apple`, `workflow_dispatch` only (§8i); every command ran here, the job never on a hosted runner |
 | P10 docs | built | contract, DECISIONS §12, README, env switches, this document, a status table at the head of docs/47. Not done: the DROP rows of `docs/PORT_PLAN.md` |
 | C2.1 textures | superseded and built | BC decoded on the CPU (§8d, §8g, §8h: BC4 into R8, BC5 into R8G8). Proven: the Mac with decode forced. Not proven: the iPad's picture. Native ASTC pass-through not built (ASTC still decodes to RGBA8) |
-| Memory on a 4 GB device (not in the plan) | built | §8h, §8i: no driver pipeline cache, images with memory of their own, fewer spares. Proven: the Mac's allocator figures. Not proven: the iPad stays inside its limit and keeps its device |
+| Memory on a 4 GB device (not in the plan) | built | §8h, §8i: no driver pipeline cache, images with memory of their own, fewer spares; §8j: the guest's memory in files, the linear upscale. Proven on the iPad: 300 s with 1.5-1.7 GB of room (perf8), the device kept (r7, perf1-9). Without the files the same route was ended at 158 s (perf4) |
+| Frame rate on an A14 (not in the plan) | part | §8j: the 32-bit run loop's clock and hashing gone (the main thread 24 → 8 ms a frame), the sharp upscale off on iOS. Proven on the iPad: title 60, play 35-48 docked, 42-51 handheld. **60 not reached**: the game waits for the GPU's two submissions a frame |
 | C2.2 shaders | as measured | `--shaders-from` imported the two run-time shaders; a shader first met on iOS has no translator |
 | C2.3 diagnosing a device failure | built | fault report fixed and seen in the simulator; memory line every 10 s (seen in the iPad log); `.ips` route seen in the simulator |
 | C2.4 licences | built | `legal/` in every bundle, tested |
-| C2.5 memory lines | built | iPad log: `room to the app's memory limit 2845 MB` |
+| C2.5 memory lines | built | iPad log: `room to the app's memory limit 2845 MB`; since §8j with the footprint's parts, and a `threads:` line every 5 s |
 | C2.6 simulator limit | documented | |
 | §D1 signing | superseded | the lead signs; no identity in the documents |
 | P11 64-bit titles | not built | as P2 above; the translator-level alternative is weeks |
 | P11 second program (Sonic) | not built | needs record-exit-reopen or an in-process restart |
 | P11 RomFS outside the `.ipa` | not built | the 2.47 GB `.ipa` installed on the iPad as it is (I8's first measurement) |
-| P11 guest memory in files | not built | no memory kill seen yet |
+| P11 guest memory in files | built (32-bit titles) | §8j: `runtime/src/guestfile.rs`, on by rule on iOS. Proven: the Mac's footprint by part, the iPad's room (perf5, perf8, perf9). Not proven: a long session, the flush stalls, a nearly full disk on a device. Not built: nxnative's scan diagnostic; 64-bit titles |
 | P11 launcher Build > iOS | built by wave IOS-SIGN-UX | its tab shows with this engine (`build/ios/launcher-ios-settings.png`); the Build > iOS window itself not captured against the real engine |
 | P11 pre-game settings, layouts, motion, haptics, TV-out, cloud saves | not built | after correctness |
 

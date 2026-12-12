@@ -340,6 +340,9 @@ pub fn commit(addr: u64, n: u64) -> bool {
     let ok = set_prot(addr, n, VM_PROT_READ | VM_PROT_WRITE);
     if ok {
         ps_set(addr, n, PS_RW);
+        if guest {
+            crate::guestfile::committed(addr, n);
+        }
     }
     ok
 }
@@ -360,6 +363,10 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     let ok = set_prot(addr, n, VM_PROT_NONE);
     if ok {
         ps_set(addr, n, PS_RESERVED);
+        if guest {
+            // in files: what the game gives back leaves the files too (anonymous: it stays, as it always has)
+            crate::guestfile::decommitted(addr, n);
+        }
     }
     ok
 }
@@ -955,6 +962,240 @@ pub fn process_memory() -> (u64, u64) {
         } else {
             (0, 0)
         }
+    }
+}
+
+/// One thread of this process for the thread account: its CPU time so far and where it ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadUse {
+    /// The system's thread id.
+    pub tid: u64,
+    pub name: String,
+    /// User and system time so far, nanoseconds.
+    pub cpu_ns: u64,
+    /// Of it, on performance cores and on efficiency cores (`None`: the kernel did not say).
+    pub cores: Option<(u64, u64)>,
+    /// The scheduler's priority now and its base (47 user-interactive, 37 user-initiated, 31 default, 20
+    /// utility, 4 background).
+    pub priority: (i32, i32),
+}
+
+#[repr(C)]
+struct ThreadExtendedInfo {
+    user_time: u64,
+    system_time: u64,
+    cpu_usage: i32,
+    policy: i32,
+    run_state: i32,
+    flags: i32,
+    sleep_time: i32,
+    curpri: i32,
+    priority: i32,
+    maxpriority: i32,
+    name: [u8; 64],
+}
+
+const THREAD_IDENTIFIER_INFO: u32 = 4;
+const THREAD_EXTENDED_INFO: u32 = 5;
+/// `proc_pidinfo`'s per-thread counters by core type (XNU `proc_info_private.h`; not in the SDK's headers): an
+/// 8-byte head, then for each core type (performance first) instructions, cycles, user time, system time (Mach
+/// time units) and energy.
+const PROC_PIDTHREADCOUNTS: i32 = 34;
+
+extern "C" {
+    fn task_threads(task: mach_port_t, list: *mut *mut mach_port_t, count: *mut u32) -> kern_return_t;
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut libc::c_void, size: i32) -> i32;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> kern_return_t;
+}
+
+/// Every thread of this process with its CPU time so far, by core type where the kernel says (`thread_account`
+/// in the front end turns two of these into a line). Costs a few system calls a thread.
+pub fn threads() -> Vec<ThreadUse> {
+    let mut out = Vec::new();
+    // SAFETY: Mach queries of our own task; every port and the list are given back
+    unsafe {
+        let mut tb = [0u32; 2];
+        mach_timebase_info(&mut tb);
+        let (num, den) = (tb[0].max(1) as u64, tb[1].max(1) as u64);
+        let (mut list, mut n) = (core::ptr::null_mut::<mach_port_t>(), 0u32);
+        if task_threads(mach_task_self_, &mut list, &mut n) != KERN_SUCCESS {
+            return out;
+        }
+        let pid = libc::getpid();
+        for &port in core::slice::from_raw_parts(list, n as usize) {
+            let mut id = [0u64; 3];
+            let mut count = 6u32;
+            let mut ext: ThreadExtendedInfo = core::mem::zeroed();
+            let mut ecount = (core::mem::size_of::<ThreadExtendedInfo>() / 4) as u32;
+            if thread_info(port, THREAD_IDENTIFIER_INFO as _, id.as_mut_ptr() as *mut i32, &mut count) == KERN_SUCCESS
+                && thread_info(port, THREAD_EXTENDED_INFO as _, &mut ext as *mut _ as *mut i32, &mut ecount)
+                    == KERN_SUCCESS
+            {
+                let end = ext.name.iter().position(|b| *b == 0).unwrap_or(64);
+                let mut buf = [0u64; 11];
+                let got = proc_pidinfo(pid, PROC_PIDTHREADCOUNTS, id[0], buf.as_mut_ptr() as *mut _, 88);
+                let cores = (got >= 88).then(|| ((buf[3] + buf[4]) * num / den, (buf[8] + buf[9]) * num / den));
+                out.push(ThreadUse {
+                    tid: id[0],
+                    name: String::from_utf8_lossy(&ext.name[..end]).into_owned(),
+                    cpu_ns: ext.user_time + ext.system_time,
+                    cores,
+                    priority: (ext.curpri, ext.priority),
+                });
+            }
+            mach_port_deallocate(mach_task_self_, port);
+        }
+        mach_vm_deallocate(mach_task_self_, list as u64, n as u64 * 4);
+    }
+    out
+}
+
+/// One reading of where the threads whose names start with one of `prefixes` are (`hostsample`): for each its
+/// name, whether it is on a core now, its pc and its return address. A thread is not stopped: the kernel gives
+/// its registers as they are.
+pub fn sample_threads(prefixes: &[String]) -> Vec<(String, bool, u64, u64)> {
+    let mut out = Vec::new();
+    // SAFETY: Mach queries of our own task; every port and the list are given back
+    unsafe {
+        let (mut list, mut n) = (core::ptr::null_mut::<mach_port_t>(), 0u32);
+        if task_threads(mach_task_self_, &mut list, &mut n) != KERN_SUCCESS {
+            return out;
+        }
+        for &port in core::slice::from_raw_parts(list, n as usize) {
+            let mut ext: ThreadExtendedInfo = core::mem::zeroed();
+            let mut ecount = (core::mem::size_of::<ThreadExtendedInfo>() / 4) as u32;
+            if thread_info(port, THREAD_EXTENDED_INFO as _, &mut ext as *mut _ as *mut i32, &mut ecount)
+                == KERN_SUCCESS
+            {
+                let end = ext.name.iter().position(|b| *b == 0).unwrap_or(64);
+                let name = core::str::from_utf8(&ext.name[..end]).unwrap_or("");
+                if prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+                    if let Some(s) = state_of(port) {
+                        // TH_STATE_RUNNING = 1
+                        out.push((name.to_string(), ext.run_state == 1, s.pc, s.lr));
+                    }
+                }
+            }
+            mach_port_deallocate(mach_task_self_, port);
+        }
+        mach_vm_deallocate(mach_task_self_, list as u64, n as u64 * 4);
+    }
+    out
+}
+
+/// The module an address is in and the nearest symbol at or below it (`dladdr`): ("main.dylib", "sub_1234").
+/// The symbol is empty where the loader knows none.
+pub fn symbol_of(a: u64) -> Option<(String, String)> {
+    let mut di: libc::Dl_info = unsafe { core::mem::zeroed() };
+    // SAFETY: dladdr only reads the loader's tables
+    if unsafe { libc::dladdr(a as *const _, &mut di) } == 0 || di.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: C strings of the loader's
+    unsafe {
+        let name = std::ffi::CStr::from_ptr(di.dli_fname).to_string_lossy();
+        let name = name.rsplit('/').next().unwrap_or(&name).to_string();
+        let sym = if di.dli_sname.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(di.dli_sname).to_string_lossy().into_owned()
+        };
+        Some((name, sym))
+    }
+}
+
+/// `task_vm_info` through its fourth revision (`<mach/task_info.h>`, packed to 4 bytes there; every field here is
+/// 8 bytes wide but the two counts, which sit together, so the plain C layout is the same).
+#[repr(C)]
+#[derive(Default)]
+struct TaskVmInfo {
+    virtual_size: u64,
+    region_count: i32,
+    page_size: i32,
+    resident_size: u64,
+    resident_size_peak: u64,
+    device: u64,
+    device_peak: u64,
+    internal: u64,
+    internal_peak: u64,
+    external: u64,
+    external_peak: u64,
+    reusable: u64,
+    reusable_peak: u64,
+    purgeable_volatile_pmap: u64,
+    purgeable_volatile_resident: u64,
+    purgeable_volatile_virtual: u64,
+    compressed: u64,
+    compressed_peak: u64,
+    compressed_lifetime: u64,
+    phys_footprint: u64,
+    min_address: u64,
+    max_address: u64,
+    ledger_phys_footprint_peak: i64,
+    ledger_purgeable_nonvolatile: i64,
+    ledger_purgeable_nonvolatile_compressed: i64,
+    ledger_purgeable_volatile: i64,
+    ledger_purgeable_volatile_compressed: i64,
+    ledger_tag_network: [i64; 4],
+    ledger_tag_media: [i64; 4],
+    ledger_tag_graphics_footprint: i64,
+    ledger_tag_graphics_footprint_compressed: i64,
+    ledger_tag_graphics_nofootprint: i64,
+    ledger_tag_graphics_nofootprint_compressed: i64,
+    ledger_tag_neural: [i64; 4],
+    limit_bytes_remaining: u64,
+}
+
+const TASK_VM_INFO: i32 = 22;
+
+/// What the system charges this process for, in bytes: the figure iOS ends an app at and the parts the kernel
+/// gives of it.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Footprint {
+    /// `phys_footprint`: every anonymous page touched (in memory or compressed), memory the GPU holds for the
+    /// process, page tables. Pages of a file mapped shared are not in it.
+    pub footprint: u64,
+    /// Its highest value so far.
+    pub peak: u64,
+    /// Anonymous pages in memory.
+    pub internal: u64,
+    /// Anonymous pages in the compressor, at their uncompressed size.
+    pub compressed: u64,
+    /// Pages of mapped files in memory (not in the footprint).
+    pub external: u64,
+    /// Memory tagged as graphics that is in the footprint (textures and buffers the GPU's driver made for us).
+    pub graphics: u64,
+    /// Purgeable memory that is not volatile (in the footprint): where Metal's own allocations are counted.
+    pub purgeable: u64,
+    /// Pages freed with `MADV_FREE_REUSABLE` and not taken back by the kernel yet (not in the footprint).
+    pub reusable: u64,
+}
+
+/// This process's footprint and its parts (`task_info(TASK_VM_INFO)`); `None` when the kernel refuses.
+pub fn footprint() -> Option<Footprint> {
+    // SAFETY: `info` is task_vm_info's layout through revision 4 and `count` says how much of it there is; an
+    // older kernel fills less and leaves the rest zero
+    unsafe {
+        let mut info = TaskVmInfo::default();
+        let mut count = (core::mem::size_of::<TaskVmInfo>() / 4) as u32;
+        let r = task_info(
+            mach_task_self_,
+            TASK_VM_INFO,
+            &mut info as *mut _ as *mut i32,
+            &mut count,
+        );
+        (r == KERN_SUCCESS).then(|| Footprint {
+            footprint: info.phys_footprint,
+            peak: info.ledger_phys_footprint_peak.max(0) as u64,
+            internal: info.internal,
+            compressed: info.compressed,
+            external: info.external,
+            graphics: (info.ledger_tag_graphics_footprint + info.ledger_tag_graphics_footprint_compressed).max(0)
+                as u64,
+            purgeable: (info.ledger_purgeable_nonvolatile + info.ledger_purgeable_nonvolatile_compressed).max(0)
+                as u64,
+            reusable: info.reusable,
+        })
     }
 }
 

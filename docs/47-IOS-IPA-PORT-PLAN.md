@@ -37,9 +37,9 @@ document are right.
 | P8 harness | simulator mode built (`play.py --ios-sim`, `scripts/play_sim.py`); a device has no route but `NXRS_SHOTS` and `Documents/run.log` |
 | P9 CI | job `apple` in `ci.yml`, on request only; not yet run on a hosted runner |
 | P10 docs | done except the DROP rows of `docs/PORT_PLAN.md` |
-| P11 | not started (64-bit titles, a second program, RomFS outside the `.ipa`, guest memory in files) |
+| P11 | guest memory in files: built for 32-bit titles and proven on the iPad (wave doc §8j). Not started: 64-bit titles, a second program, RomFS outside the `.ipa` |
 | C2.1 textures | superseded: BC is decoded on the CPU where the device lacks it (§8d, §8g, §8h); ASTC pass-through not built |
-| Device floor | lower than stated here: an A14 with 4 GB runs the renderer; memory, not the GPU, is the limit there (§8h) |
+| Device floor | lower than stated here: an A14 with 4 GB runs the renderer and holds a session with the guest's memory in files; its frame rate is the open item (35-51 frames a second in play, wave doc §8j) |
 
 Words used: **device** = a real iPhone or iPad; **simulator** = Xcode's iOS Simulator on this Mac;
 **sideloading** = installing an app outside the App Store with a tool that signs it with the player's own

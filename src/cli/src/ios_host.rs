@@ -15,6 +15,12 @@ use std::process::Command;
 pub const SOURCE: &str = include_str!("../../front/adapter/ios_host.m");
 pub const HEADER: &str = include_str!("../../front/adapter/nxrs_mobile.h");
 pub const BUNDLE_ID: &str = "com.nxrs.host";
+
+/// The host's bundle id under a prefix: `<prefix>.host` (`NXRS_IOS_BUNDLE_PREFIX`, as a title's app: an explicit
+/// app id belongs to one team, so whoever signs names a prefix of their own).
+pub fn bundle_id_under(prefix: &str) -> String {
+    format!("{prefix}.host")
+}
 pub const APP: &str = "NxrsHost";
 const EXE: &str = "nxrshost";
 
@@ -57,9 +63,12 @@ pub fn host(t: Target, outdir: &Path, sign: Option<&str>) -> Result<Vec<PathBuf>
         .arg(&sdk)
         .args(compile_args(&source, &app.join(EXE)));
     ios::run(&mut cmd, "the reference host's compile")?;
+    let from_env = std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok();
+    let bundle_id =
+        bundle_id_under(&ios::bundle_prefix(from_env.as_deref()).map_err(|e| anyhow::anyhow!(e))?);
     let info = AppInfo {
         exe: EXE,
-        bundle_id: BUNDLE_ID,
+        bundle_id: &bundle_id,
         display: "nxrs host",
         version: env!("CARGO_PKG_VERSION"),
     };
@@ -67,7 +76,7 @@ pub fn host(t: Target, outdir: &Path, sign: Option<&str>) -> Result<Vec<PathBuf>
     let mut written = vec![app.clone()];
     if t == Target::Device {
         if let Some(sha1) = sign.filter(|s| !s.eq_ignore_ascii_case("none")) {
-            ios::sign_app(&app, sha1, BUNDLE_ID, &[], None)?;
+            ios::sign_app(&app, sha1, &bundle_id, &[], None)?;
         }
         let ipa = outdir.join("nxrs-host.ipa");
         ios::write_ipa(&app, &ipa)?;
@@ -85,6 +94,7 @@ mod tests {
     #[test]
     fn the_host_is_one_file_that_links_nothing_of_the_engine() {
         assert!(HEADER.contains("#define NXRS_MOBILE_INTERFACE 1"));
+        assert_eq!(bundle_id_under(ios::BUNDLE_PREFIX), BUNDLE_ID);
         assert!(SOURCE.contains("#define FOLDER_FORMAT 1"));
         assert_eq!(crate::ios_folder::FORMAT, 1);
         assert_eq!(crate::ios_folder::INTERFACE, 1);
