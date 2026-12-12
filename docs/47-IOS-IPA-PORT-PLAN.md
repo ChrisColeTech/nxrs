@@ -273,8 +273,13 @@ Mac: it has signing identities (§D1) but no device, and phase 1 signs nothing.
   recording) gets an iOS arm or an honest "not on iOS" answer. No behaviour is faked.
 - **Follows:** nxnative's split by file name (`*_mac` sources stay out of iOS, `gen_build.py:38`) and its
   CI compile check (`compile_check.py`).
-- **Verified here:** both targets build; `cargo test` on macOS still passes for every changed crate.
-  **Not here:** that the code runs on a device.
+- **Verified here:** both targets build; `cargo test` on macOS still passes for every changed crate
+  against the counts at the base commit. **Windows and Linux stay green:** before each commit that widens
+  cfgs, `cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu` and `--target
+  x86_64-pc-windows-msvc` on this Mac, the C build scripts given a compiler, archiver and pkg-config
+  files that build nothing (wave CI-GREEN's method, `docs/waves/CI-GREEN.md` §4; both targets are
+  installed, Appendix A, command 1); and the GitHub `CI` run on the branch at each milestone, pushed by
+  the lead. **Not here:** that the code runs on a device.
 
 ### P2 — Memory layout for iOS, and a device probe (2 days; device results need the owner)
 
@@ -347,6 +352,13 @@ Mac: it has signing identities (§D1) but no device, and phase 1 signs nothing.
 | Settings | The gear opens a menu: Frame Rate (Native / 30 / 60, 120 where the profile allows: the macOS menu's items, ledger A11), FPS counter, Quit; the `.ini` in `Documents` stays the full settings file | `GameMenu.swift:1-4`, `Launcher.swift:1-4` | no pre-game settings screen and no Swift: every control shown works, the rest stays in the `.ini` |
 | Orientation | Landscape on iPhone, all on iPad | `project.yml:38-45` | none |
 
+- **First task, inside M0: winit or an own shell (decided then, not later).** A spike answers risk I5
+  from winit 0.30.13's iOS source and a running stub: does it deliver background and foreground events;
+  does it expose safe-area insets; can its view's layer be a `CAMetalLayer` (or can a Metal-layer
+  subview be added and sized); does an overlay `UIView` for the pad receive touches beside winit's own
+  touch events. Four yes: winit. Any no that a small shim cannot cover: an own `UIApplicationMain` shell
+  shaped like `main.m:246-273`, and `window_ios.rs` is written against it. The answer and its evidence go
+  into `docs/waves/IOS-IPA.md` before anything is built on it.
 - **Verified here:** in the simulator: the app starts, shows frames (`xcrun simctl io <device> screenshot`
   writes a PNG without the Mac's screen, Appendix A, command 8), touches reach the pad (control-pipe
   `touch`), rotation and backgrounding do not kill it. **Not here:** real touches, real pads, audio
@@ -367,8 +379,25 @@ Mac: it has signing identities (§D1) but no device, and phase 1 signs nothing.
   `ios-sim/` beside nxrs-build), MoltenVK, a small `main` that sets the data folder to the bundle's and
   calls `nxrs_game_main`. No dylib and no loader stub. Frameworks: UIKit, Metal, QuartzCore, Foundation,
   CoreFoundation, CoreGraphics, IOSurface, AudioToolbox, AVFoundation (AVFAudio), VideoToolbox,
-  CoreVideo, CoreMedia, GameController, CoreHaptics; the exact list is what the link asks for. `relink`
-  works from the kept objects as on other targets.
+  CoreVideo, CoreMedia, GameController, CoreHaptics; the exact list is what the link asks for.
+- **`relink` (corrected at review):** not offered for iOS in the first version. On macOS `nxrs-build
+  relink` still refuses (ledger A6, "Still open": it does not find the data folder inside the `.app`),
+  so "as on other targets" was wrong. An iOS rebuild is a full `--target ios` run whose compile is
+  answered from the objects kept under their content keys, so only the link and the packaging repeat;
+  the data is written once into `nxrs-ios/<name>/` and not re-extracted when unchanged. A real `relink`
+  for iOS belongs with the macOS fix, in the lead's ledger.
+- **A 32-bit title's code (found at review).** A 32-bit title is not one code library: each guest module
+  is a library of its own in the data folder (`code32/main.dylib` 238 MB and `sdk.dylib` 100 MB for
+  NSMBU), listed in `a32.tsv` and opened with `dlopen` at run time (`src/cli/src/pipeline.rs:1202-1207,
+  1333-1336`, `src/runtime/src/a32/code.rs:160-178`). Every module exports the same names (`recomp_abi`,
+  `recomp_entries`, …, and its functions), so they cannot simply be linked into one executable. Plan:
+  the engine and the entry file are the static executable; the module libraries stay dynamic libraries
+  inside the bundle, built for the iOS triple, each signed (ad-hoc in the unsigned `.ipa`, re-signed by
+  whatever signs the app). `dlopen` of signed code inside the app's own bundle is allowed on a device
+  (nxnative names the same route for front ends, `docs/frontends.md:110`); the simulator has no such
+  rule. Fallback if a device or an install tool refuses them: compile each module with its exported
+  names prefixed and link them all statically (a recompile of the title, no engine change beyond the
+  lookup). Risk I11.
 - **Bundle (`package_ios`):** `Payload/<Name>.app/` with the executable, `Info.plist`, the icon,
   `<name>_data/` (exefs, RomFS, shaders) and the stub `.ini`. Info.plist keys follow `project.yml:31-64`:
   `CFBundleExecutable`, `CFBundleIdentifier` (`com.nxrs.<title id>`, overridable), display name and
@@ -432,6 +461,10 @@ Mac: it has signing identities (§D1) but no device, and phase 1 signs nothing.
 - A macOS job (the first one in `ci.yml`): `cargo check` for `aarch64-apple-darwin`, `aarch64-apple-ios`
   and `aarch64-apple-ios-sim` on `front` and `runtime`, and the CLI's packaging unit tests. Compile-only,
   no signing, no simulator. Follows `tests.yml:245-246` (their iPhone-SDK compile check).
+- **Cost:** hosted macOS runners are billed at a higher rate than Linux ones, so the job does not run on
+  every push: it runs on `workflow_dispatch` and on pushes that touch the iOS paths (`src/front/adapter/**`,
+  `src/front/src/window_ios.rs`, the iOS archives, `scripts/build/ios-deps.sh`, the CLI's iOS files).
+  Whether it runs on every push is the owner's decision later.
 - **Verified:** on the feature branch after the lead pushes. **Not here:** the hosted runner's Xcode
   version is not known from this machine.
 
@@ -452,6 +485,98 @@ layout), `docs/PORT_PLAN.md:549,644,646,672` (the DROP rows), `docs/env_switches
 | Guest memory in files when the pool exceeds the limit | Only measurable on a device | `hle_svc.c:63-70` |
 | Launcher: Build > iOS | The CLI must be stable first | — |
 | Pre-game settings screen, pad layouts, motion, haptics, TV-out, cloud saves | Product polish after correctness | `Launcher.swift`, `DmGamepad.m`, `CloudSaves.h` |
+
+## C2. Points added at the lead's review (2026-12-11)
+
+### C2.1 Textures: what the engine needs from the Vulkan device
+
+Read from `src/graphics/src/tex/format.rs` and `src/graphics/src/vk/image.rs`:
+
+- **The game's ASTC textures are never given to the device as ASTC.** Their Vulkan format is
+  `R8G8B8A8` (`format.rs:96-103`): a compute pass decodes the blocks on the GPU ("decoded on the GPU",
+  `format.rs:24`). A level of 256x256 or more is then encoded again to **BC7** when the device has BC7
+  (`image.rs:2638-2656`), because BC7 takes a quarter of RGBA8's memory; the encoded blocks are kept in
+  `<data>/astc_bc7.pack` so a texture is encoded once, ever (`src/graphics/src/tex/astc_cache.rs:1-11`).
+  That is why the pack exists on macOS: desktop GPUs and Apple silicon Macs have BC, and the engine was
+  built for GPUs without ASTC.
+- **Without BC7** the same code leaves the texture RGBA8 (`image.rs:2638-2656`: the switch to BC7 is
+  conditional on `format_features(BC7_UNORM_BLOCK)`). Nothing fails; the texture costs four times the
+  memory and the pack is not used. `NXGFX_ASTC=rgba8` forces this on any device (`image.rs:2596,2643`).
+- **The game's own BC textures (BC1-BC7) are passed through** in their format (`format.rs:174-189`). When
+  the device does not support a format, image creation logs `[RED] format … (NVN 0x…) is not supported by
+  the device` once and makes no image (`image.rs:2674-2680`): the draw samples nothing or a stand-in.
+  There is no software BC decoder in the native path (the web target's device reports BC as a feature
+  flag, `src/graphics/src/web/icd.rs:328,407`).
+- **On iOS:** a device of the supported floor (A17 Pro, M1) has both BC and ASTC, so the path is the
+  macOS one unchanged. The pack is then not harmful, only wasteful: ASTC is native there, so decoding to
+  RGBA8 and encoding to BC7 spends GPU time, and the pack spends disk, to reach a format no smaller than
+  the one the game shipped. Passing ASTC through natively is the right end state for iOS, a later
+  package (P11), not a correctness need. The pack must move out of the bundle in any case (P7:
+  `Library/Caches`).
+- **In the simulator** (GPU without BC, Appendix A, command 7): ASTC textures stay RGBA8 and draw; the
+  game's BC textures get the red line and no image. **What M1 does:** it first counts, from the first
+  simulator run's log, how many of NSMBU's textures are BC (the red lines name each NVN format once). If
+  the title screen draws correctly without them, nothing more. If not, M1 adds the missing piece where it
+  belongs, a CPU decode of BC1-BC7 to RGBA8 at upload for a device without the format (the general fix:
+  it also serves any device below the floor), not a simulator-only stand-in; if that does not fit the
+  milestone, the report gives the count, the formats and the shots as the exact reason.
+
+### C2.2 Shaders of the first title, measured
+
+- **Ahead of time:** NSMBU's native build has 4,797 SPIR-V modules in `<data>/shaders/spv` (counted in
+  the native data folder).
+- **At run time:** two. `build/play/20261211-165149-nsmbu/run.log` (main checkout) has `live shader
+  d79a1aad09d1bfb9 translated in 0.05 s` and `live shader 494d94d8f9efbd70 translated in 0.05 s`, both at
+  0.21 s; they were kept in `<data>/shaders/live/`, and the next run (`20261211-165526-nsmbu`) has no
+  such line. The live translator runs the build's translator in a child process
+  (`src/graphics/src/vk/live.rs:1-3`, `src/shaders/src/xlate.rs:23`), which iOS cannot do.
+- **So** the iOS build takes `--shaders-from <native data folder>`, which imports a native build's
+  run-time translations (`src/cli/src/main.rs:472-475`, `src/cli/src/shaderimport.rs`); those two are
+  then in the bundle. A shader met for the first time on iOS has no translator: the engine says so in
+  the log (`live shader …` red line) and the draw waits its 3 s and is skipped (`live.rs:5-8`). For
+  NSMBU the import depends on how far the native build was played.
+- **Where MoltenVK's work happens on iOS:** in the process, at run time. `vkCreateShaderModule` /
+  pipeline creation convert SPIR-V to Metal Shading Language with the SPIRV-Cross inside MoltenVK, and
+  Metal compiles that source on the device (general knowledge of MoltenVK, Appendix B; it is the macOS
+  path too, where the log shows `a pipeline made at its draw took 259 ms`). Compiling Metal source at
+  run time is ordinary API use on iOS, not run-time code generation by the app. nxnative avoids the cost
+  with libraries compiled on the Mac (§A4); nxrs's first version pays it at first sight of each pipeline.
+- **The pipeline cache:** the engine's `pipeline-cache.bin` and `pipeline-keys.bin` are in the data
+  folder today (seen in the native build). On iOS they go to `Library/Caches/` (P7): rebuildable, and
+  the bundle is read-only. Metal keeps its own compiled-shader cache per app in the system's caches.
+
+### C2.3 Diagnosing a failure on a device
+
+A sideloaded app has no console. What it leaves, and how it comes back:
+
+| Failure | What is left | How the owner gets it |
+|---|---|---|
+| A fault in the engine or translated code | The engine's fault report: signal, address, registers, a host backtrace, the guest thread (`src/runtime/src/fault.rs:331-394`, `macos.rs:627-705`), written to the log before the process ends. On iOS the log is `Documents/run.log`, the previous run kept as `run.prev.log` (P7) | Files app: On My iPhone › the app's folder; or Finder's file sharing with the device attached |
+| A fault the handler cannot report (a crash inside the handler, a stack overflow, an abort in a system library) | An `.ips` crash report made by iOS | Settings › Privacy & Security › Analytics & Improvements › Analytics Data, the entry named after the app, shared from there; or Xcode › Window › Devices and Simulators › View Device Logs with the device attached |
+| Jetsam (killed for memory) | **No line in the game's log** and no crash report of the app; iOS writes a `JetsamEvent-<date>.ips` in the same Analytics Data list, naming the process and its pages | As above. So the engine writes a memory line every 10 s: resident size and `os_proc_available_memory()`. The last such line before the log stops is the evidence |
+| The watchdog (the app took too long to start or to leave the foreground) | An `.ips` whose termination reason names the watchdog | As above. nxnative met it deleting 300,000 files at start (`main.m:66-67`): no long work on the main thread before the first frame |
+| A black or wrong picture | `run.log`'s red lines and the engine's own captures in `Documents/captures/` | Files app |
+
+General knowledge (Appendix B): the Settings path and the `JetsamEvent` reports. The probe build
+exercises the first row on purpose (`NXRS_IOS_PROBE=fault` in `Documents/env.txt`), so the route is known
+to work before a game depends on it.
+
+### C2.4 Licences in the app
+
+A release already carries the third parties' notices in `legal/` (`dist/nxrs/legal`; the Linux package
+fills its own `legal/` from `LICENSES/`, `scripts/build/linux-deps.sh:73,114-116`). An iOS app links
+into its executable: MoltenVK (Apache-2.0, with SPIRV-Cross and the other components it bundles), opus,
+libvpx, dav1d, and the Rust crates whose notices are already in `LICENSES/` (cpal, lewton, renhdrum and
+the rest). `package_ios` writes `<Name>.app/legal/` with the engine's `LICENSE` and every file of
+`LICENSES/` that applies to an iOS build, plus the new `LICENSES/MoltenVK.txt` (its licence and its own
+third-party notice file, from the release P3 downloads). M0's layout test asserts the folder and the
+four statically linked libraries' files.
+
+### C2.5 Memory lines
+
+On iOS the engine logs, every 10 s and at start, the resident size and `os_proc_available_memory()`
+(P2 owns the call; the line is the macOS memory watchdog's sample, `src/runtime/src/macos.rs:14-15`, with
+the second figure added). This is the figure I3's decision rule and C2.3's jetsam row read.
 
 ## D. Verification: what can be proven here, and what cannot
 
@@ -535,7 +660,8 @@ Xcode with the device attached (a one-file stub project with the same bundle id 
 |---|---|---|---|---|
 | I1 | 64-bit titles need a guest window at a build-time address; a device may not have a free 5 GB range at a fixed place | No 64-bit title on a device without the entitlement or a translator change | The probe (P2); 32-bit first; options 1-3 in §B2 | Open, unmeasurable here |
 | I2 | The 4 GiB backed map plus code, Metal and the system do not fit a device's address space | NSMBU does not start on a device | nxnative's 6 GB figure leaves 2 GB; the backed map could shrink to the regions the title uses | Open |
-| I3 | Jetsam kills a title whose pool exceeds the app limit | Crash without a log line | Increased-memory entitlement in the ad-hoc signature; log `os_proc_available_memory()` at start; guest-in-files later (P11) | Open |
+| I3 | Jetsam kills a title whose memory passes the app limit. NSMBU on macOS peaks at 2.8-2.9 GB resident, one run 3.8 GB (ledger A3, not investigated). nxnative gives no device limit table (§A9); its figures are address space (6 GB in one piece, 5 GB proven, `memory.md:22`), and its answer to the limit is the entitlement plus guest memory in files (`hle_svc.c:63-70`) | Killed with no line in the game's log | The probe reports `os_proc_available_memory()` at start, with and without the entitlement where the team can have it. Decision rule: under about 3 GB of room, NSMBU is not expected to hold a session and the A3 growth must be found first or the entitlement (a paid team, §D1) obtained; 4 GB or more, go ahead. The engine logs the figure every 10 s (§C2.5) so the last line before a kill says how close it was | Open |
+| I11 | A device or install tool refuses the 32-bit modules' dynamic libraries inside the bundle | NSMBU's code does not load | The static fallback of P6 | Open, unmeasurable here |
 | I4 | MoltenVK on iOS GPUs lacks something the renderer requires (`device.rs:425-430`) | No rendering | Same static fallbacks as macOS (docs/43 R1); measure on the simulator first, then the device | Open |
 | I5 | winit's iOS lifecycle is too thin (background, safe area, no scenes) | Kills in background, wrong geometry | Own shims for what is missing; fall back to an own `UIApplicationMain` shell shaped like `main.m` | Open |
 | I6 | Titles that translate shaders at run time cannot do so on iOS | Missing shaders | `--shaders-from` a native build, as web | Known limit |
@@ -587,18 +713,39 @@ Each was taken through protocol §6; what was checked is named.
 About three weeks of agent work to a first title in the simulator and as an unsigned `.ipa`; device
 bring-up after that depends on what the probe and the first install show.
 
-**Milestones, each provable on its own:**
+**Milestones, each with the checks that prove it** (`<sim>` = a booted simulator's id; paths are in the
+worktree unless said):
 
-- **M0 (2-4 days: P0, P1, the link half of P3, a stub of P5).** `libnxfront.a` for both iOS triples; a
-  UIKit app with no game that starts the front end, creates the MoltenVK device and swapchain and shows a
-  cleared frame in the simulator, saved by `simctl io screenshot`; the same objects linked for
-  `aarch64-apple-ios` and packed as an unsigned probe `.ipa` whose layout and entitlements a unit test
-  reads back. Proves: the toolchain, the cfg sweep, MoltenVK linked statically, the bundle and zip. Needs
-  no title and no owner input beyond Q3.
-- **M1.** The first title built with `--target ios-sim`, booted in the simulator through `play.py`, sheets
-  read.
-- **M2.** The same title as an unsigned `.ipa` from `--target ios`; the probe build to the owner.
-- **M3 (owner).** The probe's `run.log` from a device; then the title on the device.
+**M0 — the engine on iOS without a game** (P0, P1, P3's link, P4, the spike and a stub of P5, the
+packaging half of P6). Needs no title.
+
+| Acceptance | Proved by |
+|---|---|
+| The engine's static libraries exist for both triples | `cargo build --release -p front -p runtime --target aarch64-apple-ios` and `--target aarch64-apple-ios-sim`; `otool -l` on one object of each `libnxfront.a` shows platform 2 (iOS) and 7 (simulator) |
+| Other platforms unharmed | macOS `cargo test --release -p <each changed crate>` at the base's counts; the Linux and Windows `cargo check` of P1; `cargo build --release -p nxrs-cli -p front -p runtime` for the host |
+| A UIKit app shows a frame drawn through MoltenVK in the simulator | `nxrs-build ios-probe --target ios-sim` (the probe app: the front end, the Vulkan device and swapchain, a cleared and labelled frame, the P2 report); `xcrun simctl install <sim> <app>`, `xcrun simctl launch <sim> <bundle id>`, `xcrun simctl io <sim> screenshot m0.png`; the PNG read and named in the report; the app's `Documents/run.log` shows the MoltenVK device line and the probe's lines |
+| The same link for a device, as an unsigned probe `.ipa` | `nxrs-build ios-probe --target ios`; `unzip -l` shows `Payload/<Name>.app/` with the executable (mode 755), `Info.plist`, `legal/`; `otool -l` platform 2; `codesign -d --entitlements -` on the executable shows the increased-memory entitlement under an ad-hoc signature; `plutil -p` shows the keys of P6 |
+| A test reads the same back | `cargo test --release -p nxrs-cli ios` (layout, modes, plist, entitlements, with a stand-in executable) |
+| winit or own shell decided | the spike's table in `docs/waves/IOS-IPA.md` |
+
+**M1 — NSMBU in the simulator** (P2 for the simulator, P5, P6 for a title, P7, P8).
+
+| Acceptance | Proved by |
+|---|---|
+| NSMBU builds for the simulator, the native build untouched | `nxrs-build build <package folder> --target ios-sim --shaders-from <native data folder>` into `<title folder>/nxrs-ios/<name>/`; the native build's files' modification times unchanged |
+| It reaches its title screen in the simulator, **or** the report gives the exact reason it cannot | a `play.py` run of an `nsmbu` simulator scenario (or by hand: `simctl install`, `launch`, control-socket `shot`); the sheets read; the title-screen shot named. If the picture is wrong, the log line that says why (§C2.1: which formats the simulator's device lacks; §C2.2: shaders) and the frame count reached; if MoltenVK cannot draw in the simulator at all, M1 becomes "boots to its first present" and the report says so |
+| Nothing is written into the bundle | the bundle's files' modification times before and after the run; the save, `.ini`, log and caches under `simctl get_app_container <sim> <bundle id> data` |
+| The harness's own tests | `python3 -m unittest scripts.test_play` |
+
+**M2 — NSMBU and the probe as unsigned device `.ipa`s** (P6 for the device, P10).
+
+| Acceptance | Proved by |
+|---|---|
+| `<name>.ipa` from `--target ios` | the M0 checks on the title's `.ipa` (`unzip -l`, `otool -l` on the executable and on each `code32` library, `codesign -d --entitlements -`, `plutil -p`), its size, and `build.json` |
+| The probe `.ipa` beside it, and the steps for the owner | `docs/waves/IOS-IPA.md`: how to sign with the personal team (§D1), install, and return `Documents/run.log` |
+| CI | the lead pushes the branch; the `CI` run green on Windows and Linux; the macOS job run once by hand |
+
+**M3 (owner).** The probe's `run.log` from a device; then the title on the device.
 
 ## Appendix A — Commands run on this machine (2026-12-11)
 
