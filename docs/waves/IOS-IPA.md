@@ -285,6 +285,43 @@ side by side with the camera housing on the left.
 - **Not done:** tests of the title build path and the icon keys; a `play.py` simulator mode; a macOS CI job;
   docs/47's status column.
 
+## 8c. The first runs of the signed app (the lead's, 2026-12-12) and the host-stack correction
+
+The lead signed and ran the `nxrs-ios` Payload app with the owner's personal team; this agent signed, installed and
+launched nothing.
+
+- **On this Mac, as an iPad app.** macOS refuses the bare `.app` ("incorrect executable format"). It starts from
+  the wrapper layout: `X.app/Wrapper/<name>.app` (the signed app) and a symlink `X.app/WrappedBundle ->
+  Wrapper/<name>.app`. Seen by the lead: 60 fps, about 147 draws a frame, sound, for over a minute, and the owner
+  saw the window. So the renderer's device does come up through the linked MoltenVK in an iOS process on a GPU
+  with argument buffers of tier 2 (docs/47 C2.6's expectation, now seen on the Mac).
+- **On an iPad** (10th generation, iPad13,18, A14, 4 GB, iPadOS 18.6): installs and starts, the guest map backed at
+  `0x300000000`, `device 0 Apple A14 GPU`, `room to the app's memory limit 2845 MB`, the first present, then at
+  2.3 s `[nxrt] FATAL: kernel: host thread for guest thread 0x100b: Resource temporarily unavailable (os error
+  35)`. An A14 is under the floor nxnative states (A17 Pro, M1), and the renderer's device came up on it.
+- **Cause, by the numbers (not reproduced here: the simulator has the Mac's address space).** Each guest thread's
+  host stack was 256 MiB (`src/runtime/src/kernel.rs` `HOST_STACK`, used at the thread's creation; a second
+  constant in `fiber.rs`). Handles 0x1001-0x100a are ten threads, 2.5 GiB of stacks; with the 4 GiB guest map that
+  is 6.5 GiB before the eleventh, against the roughly 6 GiB an app without the extended-addressing entitlement has
+  (nxnative's figure, docs/47 §A3). The guest map at 12 GiB ending at 16 GiB fits the same picture. A free team
+  cannot have that entitlement, so the size is the engine's to fit.
+- **Correction, iOS only:** `HOST_STACK` is 32 MiB on iOS (8 MiB the host's own below the lifted code,
+  `a32::run_thread`; 24 MiB the lifted code's, with the limit it checks itself against); the fibers' constant
+  follows. The title makes about 19 guest threads on macOS (handles to 0x1013): 0.6 GiB. Windows, Linux, macOS and
+  the web keep their values. Other large reservations on iOS, read: the 4 GiB backed map (needed whole: the
+  title's regions span it); the front end's 16 MiB guest-main and probe workers; 4 MiB codec threads; nothing else
+  asks for a fixed large range in the 32-bit lane. **How deep the lifted code really goes was not measured**: if
+  24 MiB is too little the run stops at the lane's stack limit, and the size is one constant.
+- **Two smaller things from the same log, corrected:** the iPad window was 1640x2310, portrait, for a 16:9
+  picture: the plist allowed an iPad every orientation; it is now landscape only on both, with
+  `UIRequiresFullScreen` (an iPad app that can sit beside another must allow all four). The first log line said
+  "not reservable on macOS" on iOS: it now says iOS. Also seen, not changed: `[RED] control socket
+  /tmp/nxrs_ctl_533: Operation not permitted` (a device's sandbox has no `/tmp`: the harness route is the
+  simulator's only), and `[RED] sampler pool IDs up to 4096 pass the pool set's 640` (the A14's limits give a
+  smaller sampler set than the Mac's; not looked into).
+- **Rebuilt:** the device output under `nxrs-ios/` (19 s, every object reused): `Payload/<name>.app` and the
+  `.ipa` (2,473,680,419 bytes, `unzip -tq` clean), ad-hoc signed as before, ready for the lead to sign and install.
+
 ## 8a. Option 2, prepared and not started: the device build run on this Mac
 
 **State (2026-12-12).** The lead relayed the owner's authorisation to sign with the personal team and to let Xcode

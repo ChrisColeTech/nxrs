@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const FIBER_FLAG_FLOAT_SWITCH: u32 = 1;
-const HOST_STACK: usize = 256 << 20;
+// (iOS: the kernel's smaller host stack, for the same reason: `kernel::HOST_STACK`)
+const HOST_STACK: usize = if cfg!(target_os = "ios") { crate::kernel::HOST_STACK } else { 256 << 20 };
 
 pub const SYM_INITIALIZE: &str = "_ZN2nn2os15InitializeFiberEPNS0_9FiberTypeEPFS2_PvES3_S3_mi";
 pub const SYM_FINALIZE: &str = "_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE";

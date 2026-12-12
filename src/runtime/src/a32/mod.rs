@@ -118,7 +118,9 @@ pub fn space() -> Result<Space, String> {
         BACKING.store(off, std::sync::atomic::Ordering::Relaxed);
         eprintln!(
             "[a32] the guest map is backed at {off:#x} (a 32-bit guest address is guest + {off:#x}){}",
-            if cfg!(target_vendor = "apple") {
+            if cfg!(target_os = "ios") {
+                "; the low 4 GiB is not reservable on iOS (as on macOS, docs/43 R15/R19)"
+            } else if cfg!(target_vendor = "apple") {
                 "; the low 4 GiB is not reservable on macOS (docs/43 R15/R19)"
             } else {
                 "; NXRS_A32_BACKED=1 (docs/46 F1: the macOS map, off-identity)"

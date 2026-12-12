@@ -290,8 +290,9 @@ fn xml(s: &str) -> String {
 }
 
 /// `Info.plist` (docs/47 P6; the keys of nxnative's `dm/ios/project.yml`, less its own): both device families, no
-/// storyboard (`UILaunchScreen` empty), `Documents` shown in the Files app, landscape on a phone and every
-/// orientation on an iPad, no status bar, a game for Game Mode, physical controllers.
+/// storyboard (`UILaunchScreen` empty), `Documents` shown in the Files app, landscape only, on a phone and
+/// on an iPad (full screen there: an iPad app that may be put beside another must take every orientation, and the
+/// first iPad run came up portrait, 1640x2310, for a 16:9 picture), no status bar, a game for Game Mode, physical controllers.
 pub fn info_plist(t: Target, a: &AppInfo) -> String {
     info_plist_with(t, a, false)
 }
@@ -375,8 +376,8 @@ pub fn info_plist_with(t: Target, a: &AppInfo, icon: bool) -> String {
          <key>UIFileSharingEnabled</key><true/>\n\
          <key>LSSupportsOpeningDocumentsInPlace</key><true/>\n\
          <key>UISupportedInterfaceOrientations</key><array>{land}</array>\n\
-         <key>UISupportedInterfaceOrientations~ipad</key><array>\
-         <string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string>{land}</array>\n\
+         <key>UISupportedInterfaceOrientations~ipad</key><array>{land}</array>\n\
+         <key>UIRequiresFullScreen</key><true/>\n\
          <key>UIStatusBarHidden</key><true/>\n\
          <key>UIViewControllerBasedStatusBarAppearance</key><false/>\n\
          <key>LSApplicationCategoryType</key><string>public.app-category.games</string>\n\

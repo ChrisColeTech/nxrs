@@ -38,7 +38,22 @@ const MAX_SYNC: usize = 64;
 /// the engine's own stack), and every thread's comes out of the one 16 GiB memory beside the guest window: 4 MiB.
 /// Chrome on Windows commits all of it; Anime Girls' 24 guest threads used at most ~24 KiB each of the 32 MiB they
 /// had (768 MiB committed, under 1 MiB touched; WEB-WMEM).
-pub const HOST_STACK: usize = if cfg!(target_os = "emscripten") { 4 << 20 } else { 256 << 20 };
+///
+/// iOS: 32 MiB. A stack is address space, and an iOS app without the extended-virtual-addressing entitlement has
+/// about 6 GiB of it in all. With 256 MiB a thread, New Super Mario Bros. U Deluxe's eleventh guest thread could
+/// not be made on an iPad (A14, iPadOS 18.6: `host thread for guest thread 0x100b: Resource temporarily
+/// unavailable`): ten stacks are 2.5 GiB beside the 32-bit lane's 4 GiB guest map. The title has about 19 guest
+/// threads (0.6 GiB at this size). 8 MiB of a stack are the host's own (`a32::run_thread`), 24 MiB the lifted
+/// code's, whose depth is bounded by the guest's own stack (1 MiB for this title's main thread); the lifted
+/// code is given that limit to check itself against (`a32::abi::Context::stack_limit`; docs/waves/IOS-IPA.md §8c).
+/// How deep the title's lifted code really goes has not been measured.
+pub const HOST_STACK: usize = if cfg!(target_os = "emscripten") {
+    4 << 20
+} else if cfg!(target_os = "ios") {
+    32 << 20
+} else {
+    256 << 20
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Obj {
