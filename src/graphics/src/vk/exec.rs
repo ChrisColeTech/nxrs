@@ -10737,7 +10737,7 @@ pub fn run(g: &Gpu, sub: &mut Sub, qs: &mut QState, stream: &[u8]) -> Option<usi
 /// (docs/waves/IOS-IPA.md §8k). `NXGFX_KICK_AT=<percent>` (25): the share of the stream's draws before the cut. A
 /// quarter leaves the rest enough draws to be translated in segments on the lanes (`translate_min`); with a third,
 /// New Super Mario Bros. U Deluxe's rest fell under it and was translated on the replay thread alone, which cost
-/// more than the early start gave in handheld mode (45.0 frames a second against 48.1 without, 50.6 with 25).
+/// more than the early start gave in handheld mode (docs/waves/IOS-IPA.md §8k has the runs).
 pub fn kick_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("NXGFX_KICK").as_deref() {

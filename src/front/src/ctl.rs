@@ -431,7 +431,10 @@ mod tests {
         nxgfx::register_controls();
         let help = nxconfig::ctl::help();
         let shot: Vec<&str> = help.lines().filter(|l| l.starts_with("shot ")).collect();
-        assert_eq!(shot, ["shot [path]: the window as shown, now (PNG)"]);
+        assert_eq!(
+            shot,
+            ["shot [path]: the window as shown, now (PNG); a bare file name goes into the captures folder"]
+        );
         assert!(help.lines().any(|l| l.starts_with("fullres ")));
     }
 
