@@ -231,7 +231,7 @@ mod tests {
         "str x9, [x0, #264]",
         "b rt_dispatch",
     );
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     core::arch::global_asm!(
         ".section __TEXT,__text,regular,pure_instructions",
         ".globl _nxrt_test_owner_body",

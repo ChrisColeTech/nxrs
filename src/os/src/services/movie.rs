@@ -2015,7 +2015,7 @@ mod tests {
         check(T_VP9, "clip_vp9.ivf", ivf_frames(&clip("clip_vp9.ivf")));
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn movie_h264_clip_decodes_as_ffmpeg() {
         check(

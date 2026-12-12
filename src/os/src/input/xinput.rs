@@ -472,16 +472,16 @@ pub fn rumble(i: u32, low: u16, high: u16) -> u32 {
 
 // The web/macOS: the browser's gamepads reach the game through the page's input block (docs/35 W3), and the macOS
 // GameController backend is not written yet; no pad is connected here.
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 pub fn dll() -> Option<&'static str> {
     None
 }
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 pub fn state(_i: u32) -> Option<Gamepad> {
     None
 }
 /// ERROR_DEVICE_NOT_CONNECTED, as XInput answers for an empty slot.
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 pub fn rumble(_i: u32, _low: u16, _high: u16) -> u32 {
     1167
 }

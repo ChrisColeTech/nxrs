@@ -22,9 +22,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Right above the kernel region (`mem::KERNEL_BASE`, which says why macOS has both at another place).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub const HOSTFN_BASE: u64 = 0x0FFF_1000_0000;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub const HOSTFN_BASE: u64 = 0x7F_1000_0000;
 pub const HOSTFN_SIZE: u64 = 0x10_0000;
 pub const STRIDE: u64 = 16;

@@ -251,7 +251,7 @@ fn free_space(p: &Path) -> (u64, u64) {
         let _ = p;
         (0, 0)
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap_or_default();

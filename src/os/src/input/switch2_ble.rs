@@ -556,7 +556,7 @@ pub fn start() {
 
 /// The web/macOS: a page cannot scan Bluetooth LE on its own (Web Bluetooth needs a user prompt per device); the
 /// macOS CoreBluetooth backend is not written yet, so Switch 2 controllers are not looked for.
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 pub fn start() {
     ilog!("Switch 2 controllers over Bluetooth are not looked for on this host yet");
 }

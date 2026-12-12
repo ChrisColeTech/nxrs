@@ -604,7 +604,7 @@ core::arch::global_asm!(
     ".size nxrt_interp_entry, .-nxrt_interp_entry",
 );
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 core::arch::global_asm!(
     ".section __TEXT,__text,regular,pure_instructions",
     ".globl _nxrt_interp_owner",

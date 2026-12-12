@@ -33,6 +33,7 @@ mod shim {
         pub fn nxrs_ds_present(view: *mut c_void, rgba: *const u8, w: u32, h: u32);
         /// Marks the app's window-state restoration secure, so a crashed run's saved state does not
         /// bring up the modal restore prompt on the main thread (docs/43 R19).
+        #[cfg(target_os = "macos")]
         pub fn nxrs_secure_restorable_state();
     }
 }
@@ -552,9 +553,15 @@ impl App {
         }
         // the Metal surface: the CAMetalLayer on the winit view, handed to graphics as the window
         use raw_window_handle::HasWindowHandle;
-        match w.window_handle().ok().map(|h| h.as_raw()) {
-            Some(raw_window_handle::RawWindowHandle::AppKit(h)) => {
-                let view = h.ns_view.as_ptr();
+        // AppKit: winit's NSView. UIKit (iOS, docs/47 P5): winit's UIView, a plain view, so the shim puts a
+        // CAMetalLayer-backed view inside it (adapter/ios_view.m)
+        let view = match w.window_handle().ok().map(|h| h.as_raw()) {
+            Some(raw_window_handle::RawWindowHandle::AppKit(h)) => Ok(h.ns_view.as_ptr()),
+            Some(raw_window_handle::RawWindowHandle::UiKit(h)) => Ok(h.ui_view.as_ptr()),
+            other => Err(other),
+        };
+        match view {
+            Ok(view) => {
                 let layer = unsafe { shim::nxrs_metal_layer_for_view(view) };
                 if layer.is_null() {
                     crate::flog!("[RED] window: no CAMetalLayer");
@@ -564,7 +571,7 @@ impl App {
                     nxgfx::set_window(layer as isize, 0);
                 }
             }
-            other => {
+            Err(other) => {
                 crate::flog!("[RED] window: unexpected handle ({other:?})");
             }
         }
@@ -600,9 +607,18 @@ impl ApplicationHandler<Task> for App {
         self.make_window(el);
         // the Frame Rate menu, for a Switch title (the application has finished launching: winit's own menu is in
         // place). A 3DS title has none of the rate machinery, and a menu that does nothing is not shown
+        // (the menu bar is macOS's; iOS's settings surface is the pad's menu, docs/47 P5)
+        #[cfg(target_os = "macos")]
         if !crate::NO_SWITCH_GRAPHICS.load(Ordering::Acquire) {
             crate::menu_macos::install();
         }
+    }
+
+    /// iOS: the app left the foreground (winit: `applicationWillResignActive`); `resumed` is its return.
+    fn suspended(&mut self, _el: &ActiveEventLoop) {
+        crate::flog!("window: suspended");
+        FOCUSED.store(false, Ordering::Release);
+        keys::HELD.store(0, Ordering::Release);
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, task: Task) {
@@ -610,6 +626,14 @@ impl ApplicationHandler<Task> for App {
             Task::Title => apply_title(),
             Task::Cursor => apply_cursor(),
             Task::Fullscreen(on) => apply_fullscreen(on),
+            // UIKit's run loop never returns (winit's `run_app` is `UIApplicationMain`): the process ends here
+            #[cfg(target_os = "ios")]
+            Task::Quit => {
+                let _ = el;
+                crate::flog!("window: the guest ended; the app exits");
+                std::process::exit(GUEST_EXIT.load(Ordering::Acquire));
+            }
+            #[cfg(not(target_os = "ios"))]
             Task::Quit => el.exit(),
         }
     }
@@ -681,6 +705,14 @@ impl ApplicationHandler<Task> for App {
                 LBUTTON.store(down, Ordering::Relaxed);
                 touch(down);
             }
+            // a finger on the view (iOS): the game's touch screen, one point, as the mouse's left button is
+            WindowEvent::Touch(t) => {
+                *CURSOR.lock().unwrap() = (t.location.x, t.location.y);
+                touch(matches!(
+                    t.phase,
+                    winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved
+                ));
+            }
             _ => {}
         }
     }
@@ -715,7 +747,10 @@ pub fn run_main(title: String, ready: std::sync::mpsc::SyncSender<()>) -> i32 {
         }
     };
     // SAFETY: the shim only adds a delegate method (idempotent, the ObjC runtime's own locking)
-    unsafe { shim::nxrs_secure_restorable_state() };
+    #[cfg(target_os = "macos")]
+    unsafe {
+        shim::nxrs_secure_restorable_state()
+    };
     // the proxy workers post through; stored before the loop so `post`/`quit_with` never see an unset cell
     let _ = PROXY.set(el.create_proxy());
     let mut app = App {

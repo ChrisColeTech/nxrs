@@ -16,11 +16,11 @@ pub mod interp;
 pub mod kernel;
 #[cfg(target_os = "linux")]
 pub mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub use linux as sys;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use macos as sys;
 pub mod loader;
 pub mod mem;

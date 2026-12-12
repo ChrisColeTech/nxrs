@@ -85,7 +85,7 @@ pub fn offset() -> Option<u64> {
 /// The platform layer's address for a guest address below 4 GiB while the 32-bit space is backed (`a + BACKING`),
 /// None otherwise (the identity map, or a 64-bit host address). Linux's and Windows' `reserve/commit/decommit/
 /// protect/readable` go through it, as macOS's own `backed` does, so `NXRS_A32_BACKED=1` (docs/46 F1) works there.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) fn platform_addr(a: u64) -> Option<u64> {
     let off = BACKING.load(std::sync::atomic::Ordering::Relaxed);
     (off != 0 && a < 1 << 32).then(|| a + off)
@@ -96,7 +96,7 @@ pub(crate) fn platform_addr(a: u64) -> Option<u64> {
 /// the macOS map on a host that renders NSMBU with the identity map, to tell a backed-map cause from the rest).
 /// Default off: Windows and Linux keep the identity map.
 fn back_the_space() -> bool {
-    cfg!(target_os = "macos") || std::env::var("NXRS_A32_BACKED").as_deref() == Ok("1")
+    cfg!(target_vendor = "apple") || std::env::var("NXRS_A32_BACKED").as_deref() == Ok("1")
 }
 
 /// The a32 regions as the runtime's space (`Space::a32`).
@@ -118,7 +118,7 @@ pub fn space() -> Result<Space, String> {
         BACKING.store(off, std::sync::atomic::Ordering::Relaxed);
         eprintln!(
             "[a32] the guest map is backed at {off:#x} (a 32-bit guest address is guest + {off:#x}){}",
-            if cfg!(target_os = "macos") {
+            if cfg!(target_vendor = "apple") {
                 "; the low 4 GiB is not reservable on macOS (docs/43 R15/R19)"
             } else {
                 "; NXRS_A32_BACKED=1 (docs/46 F1: the macOS map, off-identity)"
@@ -331,7 +331,7 @@ mod tests {
 mod space_tests {
     /// The backed map: `space()` on macOS reserves a host window and the regions' reserves are no-ops over it.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn space_backs_the_map_on_macos() {
         let s = super::space().expect("space");
         let off = super::BACKING.load(std::sync::atomic::Ordering::Relaxed);

@@ -219,7 +219,7 @@ pub fn memory_cap(pool: u64) {
 pub fn memory_cap(_pool: u64) {}
 
 /// The same cap on Linux (`linux::memory_cap`: a cgroup with memory.max, else a watchdog on the resident size).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn memory_cap(pool: u64) {
     if MEMORY_CAP.get().is_some() {
         return;

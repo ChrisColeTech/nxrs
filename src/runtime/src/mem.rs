@@ -28,7 +28,7 @@ const WRITE_WATCH_FLAG_RESET: u32 = 1;
 
 pub const PAGE: u64 = 0x1000;
 pub const GIB: u64 = 1 << 30;
-pub const ADDRESS_LIMIT: u64 = if cfg!(target_os = "macos") {
+pub const ADDRESS_LIMIT: u64 = if cfg!(target_vendor = "apple") {
     // macOS reserves 63 GiB..448 GiB below the 39-bit line for the system; the guest's stack, heap and alias
     // block go above the module window instead (docs/43 P2-M2). Guest pointers are 64-bit, so this is safe.
     1 << 47
@@ -46,15 +46,15 @@ pub const ADDRESS_LIMIT: u64 = if cfg!(target_os = "macos") {
 /// start died with "the kernel region is taken" (SONIC-P1). Up here nothing of the system's is mapped (XNU keeps
 /// its own ranges at 0x61 TiB and above), and the order modules < kernel region < host functions < stack and heap
 /// stays as it was.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub const KERNEL_BASE: u64 = 0x0FFF_0000_0000;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub const KERNEL_BASE: u64 = 0x7F_0000_0000;
 pub const KERNEL_SIZE: u64 = 0x1000_0000;
 /// macOS: where the search for the stack, heap and alias block starts (16 TiB).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const MACOS_LOW_FROM: u64 = 0x1000_0000_0000;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 const LOW_SEARCH_FROM: u64 = 0x1_0000_0000;
 const LOW_SIZE: u64 = 12 * GIB;
 const STACK_OFF: u64 = 0x1000_0000;
@@ -318,27 +318,27 @@ pub fn written_pages(addr: u64, n: u64, reset: bool) -> Option<Vec<u64>> {
 }
 
 // The same layer on Linux and macOS (`linux.rs` / `macos.rs`: mmap or Mach VM, mprotect or Mach protection).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn reserve(addr: u64, n: u64, watch: bool) -> bool {
     crate::sys::reserve(addr, n, watch)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn reserve_anywhere(n: u64, watch: bool) -> Option<u64> {
     crate::sys::reserve_anywhere(n, watch)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn release(addr: u64) {
     crate::sys::release(addr)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn commit(addr: u64, n: u64) -> bool {
     crate::sys::commit(addr, n)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn decommit(addr: u64, n: u64) -> bool {
     crate::sys::decommit(addr, n)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn protect(addr: u64, n: u64, p: Prot) -> bool {
     crate::sys::protect(
         addr,
@@ -350,21 +350,21 @@ pub fn protect(addr: u64, n: u64, p: Prot) -> bool {
         },
     )
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn host_alloc(n: u64) -> Option<*mut u8> {
     crate::sys::host_alloc(n)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn host_protect_readonly(addr: u64, n: u64) {
     if !protect(addr, n, Prot::Read) {
         crate::rt::fatal("memory: sealing a host table failed");
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn readable(addr: u64, n: u64) -> bool {
     crate::sys::readable(addr, n)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn written_pages(addr: u64, n: u64, reset: bool) -> Option<Vec<u64>> {
     crate::sys::written_pages(addr, n, reset)
 }
@@ -621,7 +621,7 @@ pub fn describe_taken(addr: u64) -> String {
 
 /// What holds the address: this layer's own reservation, or else the first mapping the kernel has in the
 /// `KERNEL_SIZE` from it, which is someone else's (the system allocator's, a thread stack, a library).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn describe_taken(addr: u64) -> String {
     let access = |prot: u32| match prot & 3 {
         0 => "no access",
@@ -722,7 +722,7 @@ impl Space {
         // macOS reserves 63 GiB..448 GiB (below the module window) for the system, so the stack, heap and alias
         // block live above the kernel region instead (16 TiB, the kernel region and the host-function window right
         // under it: `KERNEL_BASE`); the guest's pointers are 64-bit. docs/43 P2-M2.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             let mut low = MACOS_LOW_FROM;
             let mut alias = 0;
@@ -762,7 +762,7 @@ impl Space {
                 LOW_SIZE,
             ));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         {
             let mut low = 0;
             let mut at = LOW_SEARCH_FROM;
@@ -1076,7 +1076,7 @@ impl Space {
     }
 
     /// Committed bytes of [a, a+n).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     fn committed_in(a: u64, n: u64) -> u64 {
         crate::sys::committed_in(a, n)
     }
@@ -1363,7 +1363,7 @@ mod tests {
     /// libmalloc's (a 24 GiB reservation at a random place there at every start, SONIC-P1: the kernel region at
     /// 508 GiB was under it in about one start in eight), 64 GiB..448 GiB the GPU carve-out; they sit together right
     /// under the stack, heap and alias block, above any module window.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn macos_fixed_regions_are_outside_the_system_allocators_window() {
         use crate::hostfn::{HOSTFN_BASE, HOSTFN_SIZE};
@@ -1379,7 +1379,7 @@ mod tests {
 
     /// macOS: both fixed regions can be reserved in this process whatever the system allocator chose at its start
     /// (at 508 GiB this failed in about one process in eight).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn macos_fixed_regions_are_free() {
         use crate::hostfn::{HOSTFN_BASE, HOSTFN_SIZE};
@@ -1399,7 +1399,7 @@ mod tests {
 
     /// macOS: a "taken" error names a mapping this layer did not make (the allocator's reservation, which the
     /// reservation table does not know and `vmmap` does not list), with its range and its access.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn a_foreign_mapping_is_named() {
         let n = 1usize << 20;
@@ -1495,7 +1495,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(MemoryInfo, perm), 0x18);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn write_watch_reports_exactly_the_written_pages() {
         let n = 64 * PAGE;
@@ -1523,7 +1523,7 @@ mod tests {
         release(a);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn write_watch_has_no_push_model_yet() {
         let n = 16 * PAGE;
@@ -1533,7 +1533,7 @@ mod tests {
         release(a);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn space_layout_heap_query_info() {
         let _space = crate::SPACE_TEST_LOCK
@@ -1541,14 +1541,14 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         // A module window and kernel region of the test's own, high in the 39-bit space.
         let mods = Range {
-            base: if cfg!(target_os = "macos") {
+            base: if cfg!(target_vendor = "apple") {
                 0x70_3000_0000
             } else {
                 0x7C_0000_0000
             },
             size: 0x30_0000,
         };
-        let kernel = if cfg!(target_os = "macos") {
+        let kernel = if cfg!(target_vendor = "apple") {
             0x70_A000_0000
         } else {
             0x7D_0000_0000

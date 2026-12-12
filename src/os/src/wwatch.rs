@@ -148,21 +148,21 @@ fn guard(_page: u64) -> bool {
 #[cfg(target_os = "emscripten")]
 fn unguard(_page: u64) {}
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn guard(page: u64) -> bool {
     // committed read-write pages only (a read-only page faults on writes by itself)
     matches!(nxrt::sys::query(page), Some((true, 2, _, _)))
         && nxrt::mem::protect(page, PAGE, nxrt::mem::Prot::Read)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn unguard(page: u64) {
     if matches!(nxrt::sys::query(page), Some((true, 1, _, _))) {
         nxrt::mem::protect(page, PAGE, nxrt::mem::Prot::ReadWrite);
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe fn hook(f: &mut nxrt::sys::Fault) -> bool {
     if f.sig == libc::SIGSEGV && (f.write || f.addr != 0) {
         let a = f.addr;
@@ -285,7 +285,7 @@ pub fn arm(lo: u64, hi: u64) -> String {
     HANDLER.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(veh));
     });
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     HANDLER.call_once(|| nxrt::sys::add_fault_hook(hook));
     let (from, to) = (lo, hi.max(lo + 1));
     let (lo, hi) = (lo & !(PAGE - 1), (hi + PAGE - 1) & !(PAGE - 1));
@@ -313,7 +313,7 @@ pub fn disarm() -> String {
     for (lo, hi) in ranges {
         let mut p = lo;
         while p < hi {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             unguard(p);
             #[cfg(windows)]
             unsafe {
@@ -337,7 +337,7 @@ pub fn disarm() -> String {
 #[cfg(test)]
 mod tests {
     /// A watched page reports a write, keeps working and stays watched for the next one.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn writes_are_seen_and_the_page_rearmed() {
         // a page of its own (a heap page would be shared with other tests' allocations)
@@ -355,7 +355,7 @@ mod tests {
                 ) as u64
             }
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         let base = {
             let a = nxrt::mem::reserve_anywhere(0x1000, false).unwrap();
             assert!(nxrt::mem::commit(a, 0x1000));

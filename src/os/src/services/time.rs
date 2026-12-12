@@ -52,7 +52,7 @@ fn steady_secs() -> i64 {
 }
 
 /// The host's offset from UTC now, in seconds (daylight saving included), and its zone abbreviation.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn local_offset() -> (i64, String) {
     // localtime_r: the zone the TZ variable or /etc/localtime names, daylight saving included
     let off = unsafe {

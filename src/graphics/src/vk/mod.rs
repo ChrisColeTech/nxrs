@@ -342,7 +342,7 @@ pub(crate) fn total_phys() -> u64 {
 pub(crate) fn total_phys() -> u64 {
     nxrt::sys::total_memory()
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn total_phys() -> u64 {
     nxrt::sys::total_memory()
 }

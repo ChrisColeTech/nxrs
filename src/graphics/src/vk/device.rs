@@ -215,7 +215,7 @@ fn robustness_policy(
 /// A program the game itself starts (oe::ExecuteProgram's successor) can end up with a dyld search
 /// that has neither — measured: the main game loaded the loader from /usr/local/lib while its spawned
 /// successor's search listed only /usr/lib. `NXGFX_VULKAN_LIB` names it outright.
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(not(any(target_os = "emscripten", target_os = "ios")))]
 fn vulkan_entry() -> Result<ash::Entry, String> {
     if let Ok(p) = std::env::var("NXGFX_VULKAN_LIB") {
         if !p.trim().is_empty() {
@@ -235,6 +235,25 @@ fn vulkan_entry() -> Result<ash::Entry, String> {
         }
     }
     unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))
+}
+
+/// iOS has no Vulkan loader and an app may load no library from outside its bundle: MoltenVK is linked into the
+/// executable (the static archives of `third_party/moltenvk`, graphics/build.rs) and its `vkGetInstanceProcAddr` is
+/// the entry (docs/47 P3).
+#[cfg(target_os = "ios")]
+fn vulkan_entry() -> Result<ash::Entry, String> {
+    extern "system" {
+        fn vkGetInstanceProcAddr(
+            instance: vk::Instance,
+            name: *const std::ffi::c_char,
+        ) -> vk::PFN_vkVoidFunction;
+    }
+    // SAFETY: MoltenVK's own entry point, linked statically and valid for the process's lifetime
+    Ok(unsafe {
+        ash::Entry::from_static_fn(ash::StaticFn {
+            get_instance_proc_addr: vkGetInstanceProcAddr,
+        })
+    })
 }
 
 impl Device {
@@ -288,7 +307,7 @@ impl Device {
             ash::khr::xcb_surface::NAME.as_ptr(),
             ash::khr::wayland_surface::NAME.as_ptr(),
         ]);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         exts.extend([
             ash::ext::metal_surface::NAME.as_ptr(),
             ash::khr::portability_enumeration::NAME.as_ptr(),
@@ -330,7 +349,7 @@ impl Device {
         let ports = inst_exts
             .iter()
             .any(|e| e == ash::khr::portability_enumeration::NAME.to_str().unwrap_or_default());
-        if ports && cfg!(target_os = "macos") {
+        if ports && cfg!(target_vendor = "apple") {
             ci = ci.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
         }
         let addr_report = has_debug && super::lost::addr_report_wanted();

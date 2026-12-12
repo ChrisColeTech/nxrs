@@ -245,7 +245,7 @@ fn committed_region(p: u64) -> (u64, u64, bool) {
         mbi.State == MEM_COMMIT,
     )
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn committed_region(p: u64) -> (u64, u64, bool) {
     let committed = match nxrt::sys::query(p) {
         Some((committed, _, _, _)) => committed,
@@ -334,7 +334,7 @@ fn protect_n(p: u64, n: u64, access: bool) {
         }
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn protect_n(p: u64, n: u64, access: bool) {
     let prot = if access {
         nxrt::mem::Prot::ReadWrite
@@ -365,7 +365,7 @@ fn protect(p: u64, access: bool) -> bool {
         ) != 0
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn protect(p: u64, access: bool) -> bool {
     nxrt::mem::protect(
         p,
@@ -605,7 +605,7 @@ fn accessible(p: u64) -> bool {
     };
     n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & PAGE_NOACCESS == 0
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn accessible(p: u64) -> bool {
     match nxrt::sys::query(p) {
         Some((committed, prot, _, _)) => committed && prot != 0,
@@ -722,7 +722,7 @@ fn install() {
         unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn install() {
     if !HANDLER.swap(true, Ordering::SeqCst) {
         // newest hook first: the runtime's crash reporter must not see a lazy page's fault
@@ -730,7 +730,7 @@ fn install() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe fn lazy_fault(f: &mut nxrt::sys::Fault) -> bool {
     f.sig == libc::SIGSEGV && bring_back(f.addr)
 }

@@ -316,7 +316,7 @@ pub fn now_ns() -> u64 {
 }
 
 /// Host nanoseconds since an arbitrary start (CLOCK_MONOTONIC).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn now_ns() -> u64 {
     crate::sys::now_ns()
 }
@@ -328,7 +328,7 @@ pub fn now_ns() -> u64 {
 }
 
 /// The monotonic clock as (count, rate): QueryPerformanceCounter's shape, in ns.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn qpc() -> (u64, u64) {
     (crate::sys::now_ns(), 1_000_000_000)
 }

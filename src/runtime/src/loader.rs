@@ -652,14 +652,14 @@ pub(crate) mod tests {
     /// The test's module-window base: the production 0x7B… collides with macOS's malloc zones/ASLR on this
     /// machine, so the macOS tests use a lower free window (the real layout question is tracked in docs/43).
     fn test_base(off: u64) -> u64 {
-        if cfg!(target_os = "macos") {
+        if cfg!(target_vendor = "apple") {
             0x70_0000_0000 + off
         } else {
             0x7B_0000_0000 + off
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn parse_load_relocate_bind() {
         let _space = crate::SPACE_TEST_LOCK
@@ -747,7 +747,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn relocated_initializers_are_in_elf_order() {
         let _space = crate::SPACE_TEST_LOCK
@@ -800,7 +800,7 @@ pub(crate) mod tests {
     /// Yoshi and the Mysterious Book's subsdk0 has one TLSDESC (1031) at 0x1197b0 and imports
     /// `__nnmusl_init_dso`, which its DT_INIT calls: the slot stays as the image has it (as Horizon's rtld leaves it)
     /// for the SDK to write. Without the import nobody would resolve it, and the load fails by name.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn tls_relocations_are_left_to_the_sdk_that_resolves_them() {
         let _space = crate::SPACE_TEST_LOCK

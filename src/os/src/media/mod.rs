@@ -20,9 +20,9 @@ pub mod mf;
 pub mod webcodec;
 #[cfg(target_os = "emscripten")]
 pub use webcodec as mf;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use macos as mf;
 pub mod mic;
 pub mod opus;

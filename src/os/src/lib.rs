@@ -13,6 +13,9 @@ pub mod desk;
 #[cfg(target_os = "macos")]
 #[path = "desk_macos.rs"]
 pub mod desk;
+#[cfg(target_os = "ios")]
+#[path = "desk_ios.rs"]
+pub mod desk;
 pub mod fps;
 pub mod fpslock;
 pub mod fstep;

@@ -472,7 +472,7 @@ mod window {
 }
 
 /// The prompt on macOS: the desktop's dialog (osascript); the pads answer through the state machines as on Windows.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod window {
     use super::*;
 

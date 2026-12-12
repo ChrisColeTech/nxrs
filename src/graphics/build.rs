@@ -98,4 +98,33 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NXGFX_GLSLANG");
     compile_dir(Path::new("shaders"), &out.join("spv"), &tool);
     compile_dir(Path::new("tests/shaders"), &out.join("test_spv"), &tool);
+    moltenvk(&out);
+}
+
+/// iOS (docs/47 P3): MoltenVK is linked into the engine (there is no Vulkan loader on iOS and an app loads nothing
+/// from outside its bundle). The static archives of `third_party/moltenvk/{ios-arm64,ios-arm64-sim}` (Khronos's
+/// release, `src/os/third_party/IOS-ARCHIVES.md`; scripts/build/ios-deps.sh moltenvk fetches them) go `static=` under a name
+/// of their own, so rustc bundles them into the engine's staticlib as it does the codecs. MoltenVK is C++ and uses
+/// Metal, IOSurface and UIKit: the game's link names libc++ and those frameworks (cc.rs).
+fn moltenvk(out: &Path) {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("ios") {
+        return;
+    }
+    let sim = std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim");
+    let folder = if sim { "ios-arm64-sim" } else { "ios-arm64" };
+    let src = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("third_party")
+        .join("moltenvk")
+        .join(folder)
+        .join("libMoltenVK.a");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let dst = out.join("libnxmoltenvk.a");
+    std::fs::copy(&src, &dst).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e} (the MoltenVK archives are committed there; scripts/build/ios-deps.sh moltenvk fetches them)",
+            src.display()
+        )
+    });
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=nxmoltenvk");
 }

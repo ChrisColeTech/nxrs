@@ -26,7 +26,8 @@ pub mod window;
 #[cfg(target_os = "linux")]
 #[path = "window_linux.rs"]
 pub mod window;
-#[cfg(target_os = "macos")]
+// macOS (AppKit) and iOS (UIKit): the same winit window, the platform's own pieces inside it
+#[cfg(target_vendor = "apple")]
 #[path = "window_macos.rs"]
 pub mod window;
 
@@ -573,7 +574,7 @@ pub fn start_workers() {
 /// Opens the window and starts the controllers, the loop, the control pipe and the metrics; returns once the window
 /// is up. macOS has no `window::open`: its `run_main` owns the main thread, so `nxfront_main` uses `start_workers`
 /// on the guest worker instead (docs/43 §7).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn start() {
     nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
     window::open(&game().title);
@@ -581,7 +582,7 @@ pub fn start() {
 }
 
 /// `int nxfront_main(int argc, char **argv, const RtModule *mods, int count)`: the game's entry.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[no_mangle]
 pub unsafe extern "C" fn nxfront_main(
     argc: i32,
@@ -610,7 +611,7 @@ pub unsafe extern "C" fn nxfront_main(
 
 /// `int nxfront_main(...)` on macOS: the main thread owns the AppKit event loop; the guest's main runs on a worker
 /// with a 16 MiB stack and blocks until the window exists (docs/43 §7).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[no_mangle]
 pub unsafe extern "C" fn nxfront_main(
     argc: i32,
@@ -694,7 +695,7 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
     // macOS runs the boot on a worker beside the AppKit event loop, as the 64-bit `nxfront_main` does: `run_main`
     // owns the main thread and signals the worker once the window is up (docs/43 §7); the guest map is backed there
     // (`a32::space` above — the low 4 GiB itself is not reservable, docs/43 R19)
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -712,7 +713,7 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
         let _ = handle.join();
         0
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         start();
         boot32_game(space);

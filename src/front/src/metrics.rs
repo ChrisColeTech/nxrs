@@ -40,7 +40,7 @@ pub fn private_mb() -> f64 {
 }
 
 /// The process's resident memory in MB (macOS's nearest to Windows' private bytes; `task_info` gives it directly).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn private_mb() -> f64 {
     unsafe {
         let mut info: libc::mach_task_basic_info_data_t = std::mem::zeroed();

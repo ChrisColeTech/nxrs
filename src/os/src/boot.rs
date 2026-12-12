@@ -141,14 +141,14 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
             let mask = (1usize << n) - 1;
             unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) != 0 }
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         let ok = nxrt::sys::limit_cpus(n);
         // a page cannot pin its workers to CPUs
         #[cfg(target_os = "emscripten")]
         let ok = false;
         if ok {
             crate::log!("host CPUs limited to {n} (NXOS_HOST_CPUS)");
-        } else if cfg!(target_os = "macos") {
+        } else if cfg!(target_vendor = "apple") {
             // Darwin has no CPU affinity (docs/46 F18): said as it is, not as a limit
             crate::log!("host CPUs not pinned (NXOS_HOST_CPUS={n}): unsupported on macOS, the run continues unpinned");
         } else {

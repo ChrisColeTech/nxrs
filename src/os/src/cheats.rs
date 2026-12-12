@@ -746,7 +746,7 @@ impl Mem for GuestMem {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn writable(a: u64, n: u64) -> bool {
     nxrt::sys::writable(a, n)
 }

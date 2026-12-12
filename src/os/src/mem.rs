@@ -118,12 +118,12 @@ pub fn install_fault_handler() {
 pub fn install_fault_handler() {}
 
 /// The same on Linux and macOS: a fault hook in the runtime's SIGSEGV handler, newest first.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn install_fault_handler() {
     nxrt::sys::add_fault_hook(lazy_hook);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe fn lazy_hook(f: &mut nxrt::sys::Fault) -> bool {
     (f.sig == libc::SIGSEGV || f.sig == libc::SIGBUS) && first_touch(f.addr)
 }
@@ -136,7 +136,7 @@ pub fn try_get() -> Option<&'static Memory> {
     MEM.get()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn commit_rw(a: u64, n: u64) -> bool {
     if n == 0 {
         return true;
@@ -772,14 +772,14 @@ pub(crate) mod tests {
         static M: OnceLock<&'static Memory> = OnceLock::new();
         M.get_or_init(|| {
             let mods = Range {
-                base: if cfg!(target_os = "macos") {
+                base: if cfg!(target_vendor = "apple") {
                     0x1000_0000_0000
                 } else {
                     0x6C_0000_0000
                 },
                 size: 0x10_0000,
             };
-            let kernel = if cfg!(target_os = "macos") {
+            let kernel = if cfg!(target_vendor = "apple") {
                 0x1000_8000_0000
             } else {
                 0x6D_0000_0000

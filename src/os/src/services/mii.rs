@@ -375,7 +375,7 @@ pub fn register(r: &mut Registry) {
 mod tests {
     use super::*;
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn defaults_and_standin() {
         let a = default_mii(0, 2);

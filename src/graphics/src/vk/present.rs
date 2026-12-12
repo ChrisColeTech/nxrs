@@ -127,7 +127,7 @@ pub(crate) fn web_canvas(p: &mut Presenter) {
 
 /// The Vulkan surface of the host window (macOS: `VK_EXT_metal_surface` over the `CAMetalLayer` the front hands
 /// over in `hwnd`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn create_surface(g: &Gpu, p: &Presenter) -> Result<vk::SurfaceKHR, String> {
     let ci = vk::MetalSurfaceCreateInfoEXT::default().layer(p.hwnd as *const _);
     unsafe {

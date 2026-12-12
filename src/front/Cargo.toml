@@ -50,8 +50,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_StructuredStorage",
 ] }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 libc = "0.2"
-# the game window on Linux (X11 / Wayland) and macOS (AppKit), as graphics' own host window uses
+# the game window on Linux (X11 / Wayland), macOS (AppKit) and iOS (UIKit), as graphics' own host window uses
 winit = "0.30"
 raw-window-handle = "0.6"

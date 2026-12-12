@@ -331,7 +331,7 @@ fn register() {
                 0,
             )
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         crate::window::set_fullscreen(on);
         format!("fullscreen {}", on as u8)
     });

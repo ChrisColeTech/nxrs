@@ -782,7 +782,7 @@ fn private_mb() -> u64 {
     let (rss, swap) = nxrt::sys::process_memory();
     (rss + swap) >> 20
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn private_mb() -> u64 {
     let (rss, swap) = nxrt::sys::process_memory();
     (rss + swap) >> 20

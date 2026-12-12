@@ -194,7 +194,7 @@ pub fn stamp() -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn stamp() -> String {
     unsafe {
         let t = libc::time(std::ptr::null_mut());
@@ -233,7 +233,7 @@ pub fn captures_dir() -> std::path::PathBuf {
 /// The window to `path` (PNG): Linux / macOS read the presented picture back at the next present and wait for it
 /// (2 s). macOS cannot ask the system for another window's pixels (and `CGWindowListCreateImage` is obsolete), so the
 /// presented picture read back is the capture, exactly as on Linux (docs/43 §5).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn screenshot_to(path: &std::path::Path) -> bool {
     // the 3DS lane's own capture (its present loop writes the composited canvas)
     if the_3ds_shot(path) {

@@ -1000,7 +1000,7 @@ pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     }
     std::borrow::Cow::Owned(v)
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     // mach_vm_read_overwrite on this process: a read that fails on pages with no storage or no access (guards, sparse
     // ranges not yet mapped) instead of faulting, as the Linux read_nofault does. The texture checks hash guest pages:
@@ -1023,7 +1023,7 @@ pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     }
     std::borrow::Cow::Owned(v)
 }
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
 pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     let c = committed(a, n);
     if c.len() == 1 && c[0] == (a, n) {
@@ -1088,7 +1088,7 @@ pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
 }
 /// The committed parts of [a, a + n), as (guest address, bytes) — the caller's domain (its offsets and slice math
 /// stay guest-side; the slices they read go through `hp`, docs/43 R19).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
     // the backed 32-bit map's reservations and page states live at the backing (docs/43 R19): ask there
     let off = nxrt::a32::offset();
@@ -1103,7 +1103,7 @@ pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
         .map(|(b, m)| (b - off, m))
         .collect()
 }
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
 pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
     vec![(a, n)]
 }
@@ -1474,7 +1474,7 @@ pub fn host_writable(a: u64, n: u64) -> bool {
 }
 
 /// macOS: the guest page states say committed read-write.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn host_writable(a: u64, n: u64) -> bool {
     nxrt::mem::readable(a, n)
         && matches!(nxrt::macos::query(a), Some((true, prot, _, _)) if prot & 2 != 0)

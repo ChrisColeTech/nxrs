@@ -71,7 +71,7 @@ libc = "0.2"
 # Switch 2 controllers over Bluetooth LE: BlueZ's D-Bus API (input/switch2_ble.rs)
 zbus = "5"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
 libc = "0.2"
 
 # Linux: the FFmpeg shim (src/media/ffdec.c) is compiled with cc against the system's libavcodec, found with

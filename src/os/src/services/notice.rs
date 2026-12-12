@@ -62,7 +62,7 @@ pub fn error(e: Shown) {
         return;
     }
     crate::log!("[RED] error applet: {first} (shown in a message box)");
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     if !crate::desk::message(&title, &text, true) {
         crate::log!("error applet: no message box on this desktop (no display, or neither zenity nor kdialog)");
     }
@@ -124,7 +124,7 @@ pub fn offline_page(doc: &str) {
         "web: offline page {} opened in the PC's browser",
         file.display()
     );
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     if !crate::desk::open(&file) {
         crate::log!("[RED] web: xdg-open could not be started");
     }

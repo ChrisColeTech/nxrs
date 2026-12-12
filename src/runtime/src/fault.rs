@@ -294,7 +294,7 @@ pub fn install() {
 
 /// The guest function a host address belongs to: the nearest lifted function below it (the image's symbols are
 /// hidden, and generated code keeps no frame pointers, so the dispatch table is the map).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn describe_host(rip: u64) -> String {
     let Some(t) = crate::dispatch::table() else {
         return format!("{rip:#x}");
@@ -316,7 +316,7 @@ pub fn describe_host(rip: u64) -> String {
 
 /// A fault in the image the runtime is linked into (the game's code library, or a test executable), or at no module
 /// at all (a wild jump).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn ours(rip: u64) -> bool {
     match crate::sys::module_of(rip) {
         None => true,
@@ -326,12 +326,12 @@ fn ours(rip: u64) -> bool {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe fn hook(f: &mut crate::sys::Fault) -> bool {
     crate::boundary::guard("the crash reporter", || report(f))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe fn report(f: &mut crate::sys::Fault) -> bool {
     if f.sig == libc::SIGTRAP {
         return false;
@@ -411,7 +411,7 @@ unsafe fn report(f: &mut crate::sys::Fault) -> bool {
     std::process::exit(70);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn install() {
     crate::sys::add_fault_hook(hook);
 }

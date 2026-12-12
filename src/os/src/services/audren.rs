@@ -1428,7 +1428,7 @@ mod tests {
 
     /// A 32-bit SDK 4 (New Super Mario Bros. U Deluxe, A32-W9): the header with a 4-byte mix pointer (commands from
     /// +0x18), SDK 6 command headers, DeviceSink ID 0xf of 0x128 bytes, input count +0x11c, s8 inputs +0x120.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn sdk4_device_sink_32bit() {
         let _g = fresh_layout();

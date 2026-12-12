@@ -378,7 +378,7 @@ pub fn resolve(data: &Path) -> PathBuf {
         std::env::var("NXRS_DATA_DIR").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
     );
-    match place(given, cfg!(target_os = "macos"), root, data) {
+    match place(given, cfg!(target_vendor = "apple"), root, data) {
         Place::Given(save) => save,
         Place::InBuild { save, why } => {
             if let Some(why) = why {

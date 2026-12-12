@@ -136,7 +136,7 @@ pub fn poll(j: &Joy) -> Option<(u64, [i32; 4])> {
 
 /// The web/macOS: no system joysticks (browser gamepads come through the page's input block; the macOS
 /// GameController backend is not written yet).
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 #[derive(Clone, Default)]
 pub struct Joy {
     pub id: u32,
@@ -145,11 +145,11 @@ pub struct Joy {
     pub axes: u32,
     pub buttons: u32,
 }
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 pub fn open(_from: u32) -> Option<Joy> {
     None
 }
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 pub fn poll(_j: &Joy) -> Option<(u64, [i32; 4])> {
     None
 }
