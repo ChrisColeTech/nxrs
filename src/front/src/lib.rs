@@ -371,6 +371,26 @@ fn front_loop() {
         if tick % 600 == 0 {
             probe::memory_line("while the game runs");
         }
+        // iOS: `NXRS_SHOTS=10,30,60` (Documents/env.txt): the presented picture into Documents/captures at those
+        // seconds (`shot-<seconds>.png`). Nothing outside a device's app can ask it for a picture, and whoever runs
+        // it may not see its screen: the files come back through the Files app or the container's download
+        #[cfg(target_os = "ios")]
+        if tick % 60 == 0 {
+            static TAKEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let now = t0.elapsed().as_secs();
+            let due: Vec<u64> = std::env::var("NXRS_SHOTS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .filter(|s| *s <= now && !TAKEN.lock().unwrap().contains(s))
+                .collect();
+            for s in due {
+                TAKEN.lock().unwrap().push(s);
+                let dir = capture::captures_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                capture::screenshot_to(&dir.join(format!("shot-{s:04}.png")));
+            }
+        }
         if tick % 60 == 0 {
             let now_presents = nxos::nvn::presents();
             let elapsed = fps_at.elapsed().as_secs_f64();

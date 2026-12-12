@@ -27,6 +27,14 @@ pub fn socket_path(name: &str) -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .filter(|d| d.is_dir())
         .unwrap_or_else(|| "/tmp".into());
+    // an iOS device's sandbox has no /tmp (`Operation not permitted`, the first iPad run): the app's own
+    // temporary folder. The simulator keeps /tmp: its container path is longer than a socket address holds, and
+    // /tmp there is the Mac's, where the harness looks.
+    #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+    let dir = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|d| d.is_dir())
+        .unwrap_or(dir);
     dir.join(name)
 }
 

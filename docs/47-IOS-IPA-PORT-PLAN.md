@@ -644,21 +644,24 @@ the choice of first title; a paid membership only if §D1's table says the title
 
 ### D1. Signing on this Mac (coordinator's update, 2026-12-11; checked read-only, nothing was signed)
 
-`security find-identity -v -p codesigning` now lists two identities (Appendix A, command 5). Their
-certificate subjects, read with `openssl x509 -noout -subject`:
+**Superseded (owner, 2026-12-12).** This section first named one of the two identities then in the keychain as
+"the owner's personal team" and the only one to use. The owner has since said that team belongs to his work
+e-mail's Apple account and **must not be used again**; the first signed runs (docs/waves/IOS-IPA.md §8a-8c)
+were made under it and are superseded. Device runs are signed under **the owner's personal-account team, chosen
+by the lead**: a paid team with a wildcard development profile. No team id or fingerprint is written here, in
+source or in tests any more; which identity signs is the launcher's setting and `--sign <sha1>` on the command
+line (docs/LAUNCHER_CONTRACT.md, iOS builds).
 
-| Identity (common name) | SHA-1 | Team (OU), organisation (O) | Use |
-|---|---|---|---|
-| `Apple Development: chris.cole@signetjewelers.com (CRGA2VS9GJ)` | `516AE0C294B2C3D7DB03E23D917E956316AABF41` | `38TMCKFV3V`, Chris Cole: the owner's personal team | **The only one this port may use** (owner's decision) |
-| `Apple Development: Chris Cole (V75B5T9CZV)` | begins `3545D1E1`, ends `0D57B9C5` | `56Y8E48KTM`, Sterling Jewelers, Inc.: a company's | **Never** |
+What stays true of that first look: a certificate's common name can mislead about whose team it is (one carried
+another account's e-mail address, the other a person's name over a company's team), so an identity is only ever
+named by its SHA-1 and judged by its certificate's team (OU, O), never by `Apple Development` or a name prefix;
+and no provisioning profile already on a disk is taken for granted (the 40 on this one belonged to other teams,
+Appendix A, command 13). The idea of a test that refuses every team but one hard-coded id is dropped: the
+refusal of a wrong team is the owner's setting, not source.
 
-The names mislead: the personal team's identity carries a company e-mail address and the company's
-carries the owner's name. So every signing command names the identity by its SHA-1
-(`codesign --sign 516AE0C2…`), never by `Apple Development` or by a name prefix, and passes the team
-`38TMCKFV3V` explicitly wherever a tool could choose one (`DEVELOPMENT_TEAM=38TMCKFV3V`). The 40
-provisioning profiles on this disk all belong to the company teams `56Y8E48KTM` and `2ALXA5F289`
-(Appendix A, command 13); none is for the personal team, and none of them is to be used. Phase 2 adds a
-test that the signing helper refuses any identity whose certificate's OU is not `38TMCKFV3V`.
+The table below was written for a free team. The team now used is a paid one, which can be granted the
+increased-memory and extended-addressing capabilities; whether its wildcard profile carries them has not been
+looked at, and nothing built so far needs them (the first title ran on an iPad without either).
 
 **Entitlements the port needs, and a free personal team.** The team is taken to be a free one. The
 "free team" column is general knowledge, not something this Mac can show without a device (Appendix B);
@@ -685,12 +688,10 @@ same bundle id and team keeps `Documents` (the save); a different signature may 
 
 **The signing step in the plan (phase 2, only when the lead says so).** `nxrs-build --target ios` keeps
 producing the unsigned `.ipa` with the ad-hoc entitlement carrier (P6). A separate, explicit step signs
-for the owner's device: `scripts/ios/sign.sh <app> <profile>` embeds the personal team's profile as
-`embedded.mobileprovision`, signs with the SHA-1 above and the profile's own entitlements, and verifies
-with `codesign --verify` and by reading the team back. The profile for a free team can only be made by
-Xcode with the device attached (a one-file stub project with the same bundle id and
-`DEVELOPMENT_TEAM=38TMCKFV3V`, automatic signing); it is then reused until it expires. Install is
-`xcrun devicectl device install app`. None of this can be exercised until a device is attached.
+for the owner's device. (As built: `nxrs-build build --target ios --sign <sha1>`, `src/cli/src/ios.rs`
+`sign_app`: the chosen team's profile, a wildcard one included, embedded as `embedded.mobileprovision`, the
+libraries then the app signed with that identity and the profile's entitlements, verified with `codesign
+--verify` and by reading the team back. Signing, installing and launching on a device are the lead's.)
 
 ## E. Risks and questions
 
@@ -720,11 +721,9 @@ Each was taken through protocol §6; what was checked is named.
   nxnative proved on a phone, and it is a single program. Sonic needs the 64-bit layout answer (I1), the
   second-program handoff (I7) and the most memory. Its open macOS items (ledger A2 hang, A3 memory
   growth) would come along and are not iOS work.
-- **Q2. Signing route: answered by the owner (2026-12-11), see §D1.** The personal team `38TMCKFV3V`
-  only, by SHA-1; never team `56Y8E48KTM`. It is taken to be a free team, so the plan assumes 7-day
-  profiles and neither memory nor addressing entitlement. What remains for the owner: attach the device
-  once so Xcode can register it and make the profile; and, only if §D1's two conditions arise, decide on
-  a paid membership. **Recommendation:** no membership now; decide after the probe's `run.log`.
+- **Q2. Signing route: answered by the owner, see §D1 (superseded 2026-12-12).** The owner's
+  personal-account team, chosen by the lead, by SHA-1: a paid team with a wildcard profile. The first answer
+  named another team, which is not to be used again.
 - **Q3. May phase 2 run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim` and download
   MoltenVK's iOS release (or its sources) into the worktree's `build/`?** Checked: the brief forbids
   Homebrew installs and Apple accounts, and is silent on rustup targets and source downloads; both are

@@ -12327,6 +12327,46 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                 );
                 return true;
             }
+            // a BC texture on a device without BC (its image is RGBA8, `tex::bcdec`): the buffer's blocks are
+            // decoded on the CPU from the game's memory and the texels copied in; the other way is not converted
+            if let Some(bc) = tf.bcdec {
+                if opc != op::COPY_B2T {
+                    crate::log::red_once(
+                        "texture -> buffer copy of a BC texture decoded on the CPU is not converted",
+                    );
+                    return true;
+                }
+                let (bpb, bw, _) = crate::tex::layout::fmt_bpb(t.d.format);
+                let (sl, off, ext) = region_copy(&t, view.as_ref(), &c.r, &tf);
+                let row_bytes = if row > 0 {
+                    (row / bw.max(1)) as usize * bpb as usize
+                } else {
+                    ext.width.div_ceil(bw.max(1)) as usize * bpb as usize
+                };
+                let slices = c.r.depth.max(1) as usize;
+                let slice_bytes = (bytes as usize) / slices;
+                // SAFETY: the copy's source range in the game's memory, as the buffer copy below would read it
+                let src = unsafe { core::slice::from_raw_parts(c.src as usize as *const u8, bytes as usize) };
+                let texels: Vec<u8> = src
+                    .chunks(slice_bytes.max(1))
+                    .take(slices)
+                    .flat_map(|s| crate::tex::bcdec::decode(bc, s, row_bytes, ext.width, ext.height))
+                    .collect();
+                let (b, o) = sub.stage_bytes(g, &texels);
+                let r = vk::BufferImageCopy {
+                    buffer_offset: o,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: sl,
+                    image_offset: off,
+                    image_extent: ext,
+                };
+                unsafe {
+                    dev.cmd_copy_buffer_to_image(sub.main, b, image, vk::ImageLayout::GENERAL, &[r])
+                };
+                barrier(g, sub);
+                return true;
+            }
             if opc == op::COPY_B2T {
                 super::mem::sync_range(g, sub, c.src, bytes);
             }

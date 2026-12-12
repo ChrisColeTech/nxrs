@@ -265,7 +265,7 @@ pub fn run(layer: usize, log: &dyn Fn(&str)) -> Result<(), String> {
                     .layer_count(1)
                     .color_attachments(&atts),
             );
-            let mut fill = |x: u32, y: u32, rw: u32, rh: u32, c: [f32; 3]| {
+            let fill = |x: u32, y: u32, rw: u32, rh: u32, c: [f32; 3]| {
                 let rw = rw.min(w.saturating_sub(x));
                 let rh = rh.min(h.saturating_sub(y));
                 if rw == 0 || rh == 0 {

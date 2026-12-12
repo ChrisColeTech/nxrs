@@ -322,35 +322,80 @@ launched nothing.
 - **Rebuilt:** the device output under `nxrs-ios/` (19 s, every object reused): `Payload/<name>.app` and the
   `.ipa` (2,473,680,419 bytes, `unzip -tq` clean), ad-hoc signed as before, ready for the lead to sign and install.
 
-## 8a. Option 2, prepared and not started: the device build run on this Mac
+## 8d. After the first iPad picture (2026-12-12): BC textures, the pictures a device leaves, signing facts
 
-**State (2026-12-12).** The lead relayed the owner's authorisation to sign with the personal team and to let Xcode
-register this Mac and make a profile. This agent did not act on it: its standing instructions do not let a message
-from another agent stand for the owner's own consent, and these two steps use the owner's private key and change
-the owner's Apple account. Everything up to them is done and tested; the steps below are what remains, for the
-owner to run or to approve directly.
+**The iPad run of `a0e0e9c`** (the lead's; log `…/scratchpad/ipad-docs/run3.log`): the stack correction held:
+over a minute, landscape, sound, about 38 frames a second. The owner sees only the background; everything else
+is black. The log names why: `format BC1_RGBA / BC3 / BC4 / BC5 / BC7 … is not supported by the device` (an A14
+has ASTC and ETC only) and 230 zero stand-ins for the textures that then had no image.
 
-Needs the owner's word (it signs with the personal team). Nothing below was run except the read-only first line.
-From general knowledge of Xcode's tools, unverified here.
+- **BC textures decoded on the CPU** (`src/graphics/src/tex/bcdec.rs`; docs/47 C2.1 said this decoder did not
+  exist). Where the device lacks a BC format the image is made RGBA8 (sRGB or signed as the format is) and its
+  blocks are decoded when they are uploaded: in the upload from the texture's storage (`vk/image.rs`
+  `decode_parts_of`, beside the 3-component expansion) and in a buffer-to-texture copy (`vk/exec.rs`
+  `COPY_B2T`, from the game's memory). BC4 comes out (r, 0, 0, 1) and BC5 (r, g, 0, 1), what sampling the block
+  format gives, so no shader changes. Not converted: a texture-to-buffer copy of such a texture (a red line),
+  and BC6H (no decoder; not among this title's formats).
+  - *Why this and not a transcode to ASTC:* the engine has no ASTC encoder (it only decodes ASTC, on the GPU),
+    and an encoder is a project of its own; RGBA8 is what every device has and what the ASTC path already ends
+    in. *Cost:* 4 to 8 times the memory of the blocks. The iPad had 2.8 GB of room at start; what this title's
+    BC textures come to decoded is not known until the run's memory lines say.
+  - *Proved here:* `cargo test --release -p graphics --features gpu-tests --test bcdec` on this Mac's GPU: random
+    blocks of BC1, BC2, BC3 (within 3 of 255, the rounding the formats leave open), BC4, BC5 (within 2) and of
+    each of BC7's eight modes (exact) against the GPU's own decoders; BC7's three-subset partition table was
+    read off the GPU's decoder by the test that now holds it. *Not proved:* the two integration points in a
+    running game. `NXGFX_BC=decode` turns the path on where BC exists, so the lead's "iPad app on Mac" run can
+    show the decoded picture on the Mac before the iPad.
+- **The sampler line** (`sampler pool IDs up to 4096 pass the pool set's 640`): the A14 allows 1024 samplers a
+  stage; the layout's own take 384, 640 are left for the game's pool. A sampler the game registers at an ID of 640
+  or more is refused with `sampler ID <n> past the pool set` and not written (`vk/tables.rs` `reg_samp`). The
+  iPad log has no such line: this title's pool is 4096 wide and it registered no ID that high in that minute.
+  Nothing changed; if the line ever appears, textures drawn with that sampler are the casualty.
+- **Speed, from the same log, not pursued:** the slow-frame lines say `GPU 6.9-7.7 ms (2 submissions)`, `the
+  replay thread busy 2.8 ms, idle 55.3 ms (idle: the frame waited for the game, not for the replay)`. So at
+  those frames the renderer and the GPU were waiting for the game's own threads: the lifted code on the A14's
+  cores, not the GPU, is what holds it under 60. Two submissions a frame against the Mac's one was not traced.
+- **Pictures from a device:** `NXRS_SHOTS=10,30,60` in `Documents/env.txt` writes the presented picture to
+  `Documents/captures/shot-0010.png` (and so on) at those seconds (`src/front/src/lib.rs`, iOS). The control
+  socket is in the app's own temporary folder on a device (`$TMPDIR`; the simulator keeps `/tmp`, whose path fits
+  a socket address and is the Mac's), so the red line goes; nothing outside the app can reach it there.
+- **Signing facts (the lead, 2026-12-12).** The team the first runs were signed under is the owner's work
+  account's and is not to be used again; runs are now under the owner's personal-account team, chosen by the
+  lead, a paid team with a wildcard profile (docs/47 §D1 rewritten; no team id or fingerprint is written in these
+  documents, in source or in tests). `--sign` already took a wildcard profile of the chosen team (the exact app id
+  first); the app's own `application-identifier` entitlement is now written as the concrete `<team>.<bundle id>`
+  instead of the profile's `<team>.*`. Still not run with a real identity by this agent.
+- **The bundle id collides across teams: a proposal, nothing changed.** An explicit bundle id can be registered
+  by one Apple team only, among all teams. `com.nxrs.t<title id>` is the same for everyone, so with free teams
+  (no wildcard profile) the second person to build a title would be refused its app id.
+
+| Option | Bundle id | Consequence |
+|---|---|---|
+| A (recommended) | `<prefix>.t<title id>`, the prefix a launcher setting (Settings > iOS) passed as `--bundle-prefix`, default `com.nxrs.<team id in lower case>` when signing with an identity and `com.nxrs` when unsigned | Unique per team with no typing; a sideloading tool that rewrites the id of an unsigned `.ipa` keeps working. The app's data (save, settings, in `Documents`) belongs to the bundle id on the device: an install under a new id is a new, empty app beside the old one, and the save has to be copied across in the Files app. So the id must not change between builds of one user: it follows the team, not the build |
+| B | `com.nxrs.<random per-user element>.t<title id>`, generated once and kept in `library.json` | Unique without naming the team; but a second Mac of the same person gets another id unless the library moves with it, and then the same save problem |
+| C | Keep `com.nxrs.t<title id>` and require a wildcard profile | Works only for paid teams |
+
+  Reinstalling under the same id and team keeps `Documents`; the save's place inside it
+  (`Documents/games/<title id>/save`) does not depend on the bundle id, so a copied `Documents` works under any id.
+
+## 8a. Option 2, as first prepared (superseded: see §8c and §8d)
+
+**State.** Written before any signed run. The lead then signed and ran the app himself (§8c); the commands are
+kept for the order of the steps only. The team and identity they first named are not to be used (docs/47 §D1):
+the identity is the lead's choice, by its SHA-1, and none is written here.
 
 ```sh
-# 1. this Mac's provisioning id (read-only; it begins 00008142-)
+# 1. this Mac's provisioning id (read-only)
 system_profiler SPHardwareDataType | grep 'Provisioning UDID'
-# 2. a development profile for the bundle id that names this Mac: a free team gets one only from Xcode. A stub
-#    iOS app project with PRODUCT_BUNDLE_IDENTIFIER=com.nxrs.t0100ea80032ea000, built once for the Mac:
-xcodebuild -project Stub.xcodeproj -scheme Stub -destination 'platform=macOS,variant=Designed for iPad' \
-    -allowProvisioningUpdates DEVELOPMENT_TEAM=38TMCKFV3V CODE_SIGN_STYLE=Automatic build
-#    the profile is then in ~/Library/Developer/Xcode/UserData/Provisioning Profiles; pick it by team and app id:
+# 2. a development profile for the bundle id (or a wildcard one) of the chosen team that names this Mac
 security cms -D -i <profile> | plutil -extract Entitlements xml1 -o ent.plist -
-# 3. sign in §8's order with the personal team's identity BY ITS SHA-1 (docs/47 §D1), never by name
-ID=516AE0C294B2C3D7DB03E23D917E956316AABF41
-codesign --force --sign $ID "$APP/${N}_data/code32/main.dylib"
-codesign --force --sign $ID "$APP/${N}_data/code32/sdk.dylib"
+# 3. sign in order with the chosen identity BY ITS SHA-1, never by name (or: nxrs-build build … --sign <SHA-1>)
+codesign --force --sign <SHA-1> "$APP/Frameworks/main.dylib"
+codesign --force --sign <SHA-1> "$APP/Frameworks/sdk.dylib"
 cp <profile> "$APP/embedded.mobileprovision"
-codesign --force --sign $ID --entitlements ent.plist "$APP"
-codesign --verify --deep --strict "$APP" && codesign -dv "$APP" 2>&1 | grep TeamIdentifier   # must say 38TMCKFV3V
-# 4. launch: an iOS app on an Apple-silicon Mac
-open "$APP"
+codesign --force --sign <SHA-1> --entitlements ent.plist "$APP"
+codesign --verify --deep --strict "$APP" && codesign -dv "$APP" 2>&1 | grep TeamIdentifier   # the chosen team's
+# 4. launch on an Apple-silicon Mac: from the wrapper layout of §8c
 ```
 
 What it would show that nothing so far does: the engine's device coming up through MoltenVK in an iOS process on a

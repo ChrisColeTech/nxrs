@@ -875,6 +875,12 @@ pub fn pick_profile<'a>(
         .ok_or_else(|| anyhow!("the provisioning profile for {bundle_id} does not name the certificate {}: nothing was signed", identity.sha1))
 }
 
+/// The `application-identifier` entitlement of a signed app: always the concrete `<team>.<bundle id>`, also under
+/// a wildcard profile.
+pub fn app_identifier(team_id: &str, bundle_id: &str) -> String {
+    format!("{team_id}.{bundle_id}")
+}
+
 /// Reads one `.mobileprovision` (`security cms -D`, then `plutil` for the fields; each certificate's SHA-1 by
 /// `shasum`). None when it is not a profile these tools read.
 fn read_profile(path: &Path, work: &Path) -> Option<Profile> {
@@ -999,6 +1005,16 @@ pub fn sign_app(
                 .arg(&entitlements)
                 .arg(&decoded),
             "plutil (the profile's entitlements)",
+        )?;
+        // a wildcard profile says `<team>.*`: the app's own entitlement names this app (an explicit bundle id can
+        // be registered by one team only, across all of Apple's, so a wildcard profile is the usual case for a
+        // title someone else built first; docs/waves/IOS-IPA.md §8d)
+        run(
+            Command::new("plutil")
+                .args(["-replace", "application-identifier", "-string"])
+                .arg(app_identifier(&identity.team_id, bundle_id))
+                .arg(&entitlements),
+            "plutil (the app's identifier)",
         )?;
         run(
             Command::new("codesign")
@@ -1202,6 +1218,11 @@ mod sign_tests {
                 .unwrap()
                 .app_id,
             "TEAMAAAAAA.*"
+        );
+        // under a wildcard profile the app's own entitlement still names the app
+        assert_eq!(
+            app_identifier(&id.team_id, "com.x.game"),
+            "TEAMAAAAAA.com.x.game"
         );
     }
 
