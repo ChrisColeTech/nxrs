@@ -236,6 +236,25 @@ pub struct Meta<'a> {
     pub dlc: Vec<String>,
 }
 
+/// The add-on content installed in a data folder, as `game.json` names it: `<title id> <version>` for every
+/// line `<id16> <version> …` of its `dlc.manifest` (none when there is no manifest).
+pub fn dlc_of(data: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(data.join("dlc.manifest")) else {
+        return vec![];
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let (id, version) = (words.next()?, words.next()?);
+            let ok = id.len() == 16
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && !version.is_empty()
+                && version.bytes().all(|b| b.is_ascii_digit());
+            ok.then(|| format!("{} {version}", id.to_ascii_lowercase()))
+        })
+        .collect()
+}
+
 /// The `code` entries of a folder: every file of `code/`, with its size and SHA-256 as it is now.
 fn code_entries(folder: &Path) -> Result<Vec<serde_json::Value>> {
     files_under(&folder.join("code"), folder)
@@ -281,7 +300,7 @@ pub fn game_json(t: Target, folder: &Path, m: &Meta, signer: &Signer) -> Result<
         "data": {"path": "data", "bytes": data_bytes, "files": data.len()},
         "signing": signing_json(signer),
         "update": m.update,
-        "dlc": m.dlc,
+        "dlc": if m.dlc.is_empty() { dlc_of(&folder.join("data")) } else { m.dlc.clone() },
         "artwork": {
             "cover": has("cover.jpg").then_some("cover.jpg"),
             "background": has("background.jpg").then_some("background.jpg"),
@@ -333,7 +352,55 @@ pub fn finish(
     }
     let json = folder.join("game.json");
     std::fs::write(&json, game_json(t, folder, m, signer)?)?;
+    let n = write_checksums(folder)?;
+    say(&format!("  {CHECKSUMS}: {n} files"));
     Ok(json)
+}
+
+/// The optional list of every file's SHA-256 (docs/48 §4.2): what a copy of the folder is verified against, on
+/// the Mac (`shasum -a 256 -c checksums.sha256` in the folder) and by the launcher (Verify game files).
+pub const CHECKSUMS: &str = "checksums.sha256";
+
+fn checksum_line(sha: &str, rel: &str) -> String {
+    format!("{sha}  ./{rel}\n")
+}
+
+/// Writes `checksums.sha256`: one `shasum` line per file of the folder but itself, sorted by path, taken after
+/// signing and after `game.json` is written. Returns how many files it lists.
+pub fn write_checksums(folder: &Path) -> Result<usize> {
+    let mut text = String::new();
+    let mut n = 0;
+    for (rel, path) in files_under(folder, folder) {
+        if rel == CHECKSUMS {
+            continue;
+        }
+        text.push_str(&checksum_line(&digest(&path)?.1, &rel));
+        n += 1;
+    }
+    std::fs::write(folder.join(CHECKSUMS), text)?;
+    Ok(n)
+}
+
+/// After some files changed (signing again): their lines of an existing `checksums.sha256` replaced, every
+/// other line kept; a folder without the list gets none (its data would have to be read whole).
+pub fn refresh_checksums(folder: &Path, changed: &[String]) -> Result<bool> {
+    let list = folder.join(CHECKSUMS);
+    let Ok(text) = std::fs::read_to_string(&list) else {
+        return Ok(false);
+    };
+    let mut out = String::new();
+    for line in text.lines() {
+        let rel = line.get(66..).map(|p| p.trim_start_matches("./"));
+        match rel.filter(|r| changed.iter().any(|c| c == r)) {
+            Some(rel) => out.push_str(&checksum_line(&digest(&folder.join(rel))?.1, rel)),
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    std::fs::write(&list, out)?;
+    Ok(true)
 }
 
 /// `build.json` beside a game folder.
@@ -392,6 +459,9 @@ pub fn resign(folder: &Path, sha1: &str) -> Result<Vec<String>> {
     v["code"] = serde_json::Value::Array(code_entries(folder)?);
     v["signing"] = signing_json(&signer);
     std::fs::write(&json, serde_json::to_string_pretty(&v)? + "\n")?;
+    let mut changed = signed.clone();
+    changed.push("game.json".into());
+    refresh_checksums(folder, &changed)?;
     Ok(signed)
 }
 
@@ -495,8 +565,64 @@ mod tests {
         assert_eq!(v["data"]["files"], 2);
         assert_eq!(v["artwork"]["cover"], "cover.jpg");
         assert!(v["artwork"]["background"].is_null());
+        assert_eq!(v["dlc"].as_array().unwrap().len(), 0);
+        // installed add-on content is named from the data folder's manifest
+        std::fs::write(
+            folder.join("data/dlc.manifest"),
+            "# comment\n0100EA80032EB001 65536 data pack.nsp\n0100ea80032eb002 0 stub\nnot a line\n",
+        )
+        .unwrap();
+        let text = game_json(Target::Sim, &folder, &META, &Signer::AdHoc).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["dlc"],
+            serde_json::json!(["0100ea80032eb001 65536", "0100ea80032eb002 0"])
+        );
+        std::fs::remove_file(folder.join("data/dlc.manifest")).unwrap();
         assert_eq!(remove_dot_files(&folder), 2);
         assert!(!folder.join("code/._main.dylib").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// checksums.sha256 lists every file but itself and the dot files, in `shasum` lines sorted by path; after a
+    /// file changes, refreshing rewrites that file's line alone; a folder without the list gets none.
+    #[test]
+    fn the_checksum_list_names_every_file_and_is_refreshed_line_by_line() {
+        let dir = temp("sums");
+        let folder = stand_in(&dir);
+        std::fs::write(folder.join("game.json"), "{}").unwrap();
+        assert!(!refresh_checksums(&folder, &["game.json".into()]).unwrap());
+        assert_eq!(write_checksums(&folder).unwrap(), 7);
+        let text = std::fs::read_to_string(folder.join(CHECKSUMS)).unwrap();
+        let paths: Vec<&str> = text.lines().map(|l| &l[64..]).collect();
+        assert_eq!(
+            paths,
+            [
+                "  ./code/a32.tsv",
+                "  ./code/engine.dylib",
+                "  ./code/main.dylib",
+                "  ./cover.jpg",
+                "  ./data/control.nacp",
+                "  ./data/romfs/sub/a.bin",
+                "  ./game.json"
+            ]
+        );
+        let engine = format!("{:x}  ./code/engine.dylib", Sha256::digest(b"engine"));
+        assert!(text.lines().any(|l| l == engine), "{text}");
+        // writing it again does not list itself
+        assert_eq!(write_checksums(&folder).unwrap(), 7);
+        std::fs::write(folder.join("code/engine.dylib"), b"signed again").unwrap();
+        assert!(refresh_checksums(&folder, &["code/engine.dylib".into()]).unwrap());
+        let after = std::fs::read_to_string(folder.join(CHECKSUMS)).unwrap();
+        let again = format!("{:x}  ./code/engine.dylib", Sha256::digest(b"signed again"));
+        assert!(after.lines().any(|l| l == again), "{after}");
+        let same = |t: &str| {
+            t.lines()
+                .filter(|l| !l.ends_with("engine.dylib"))
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(same(&text), same(&after));
         let _ = std::fs::remove_dir_all(dir);
     }
 
