@@ -38,6 +38,7 @@ document are right.
 | P9 CI | job `apple` in `ci.yml`, on request only; not yet run on a hosted runner |
 | P10 docs | done except the DROP rows of `docs/PORT_PLAN.md` |
 | P11 | guest memory in files: built for 32-bit titles and proven on the iPad (wave doc §8j). Not started: 64-bit titles, a second program, RomFS outside the `.ipa` |
+| The mobile launcher (docs/48, wave IOS-LAUNCHER) | built and run in the simulator, nothing yet on a device: the game folder form (`--ios-layout folder`, `ios-resign`, `checksums.sha256`), the hosted start (the engine inside a host's view, no winit), the reference host (`ios-host`), the desktop launcher's Build > iOS form and Games drive, `play.py --ios-sim --host --folder`; the app itself is the separate repository `nxrs-mobile`. State and the device steps owed: `docs/waves/IOS-LAUNCHER.md` |
 | C2.1 textures | superseded: BC is decoded on the CPU where the device lacks it (§8d, §8g, §8h); ASTC pass-through not built |
 | Device floor | lower than stated here: an A14 with 4 GB runs the renderer and holds a session with the guest's memory in files; its frame rate is the open item (35-51 frames a second in play, wave doc §8j) |
 

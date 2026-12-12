@@ -524,12 +524,15 @@ other byte kept; the engine completes a missing file). Everything else a game ca
 switches. The save folder is copied whole, never looked into.
 
 **The desktop launcher** (Build > iOS, Settings > iOS; N4). Build > iOS asks which form, **Game folder (for nxrs
-mobile)** or **App (.ipa)**, and remembers the answer (`library.json` `"iosForm": "folder" | "app"`; absent: asked).
-The folder form needs an identity: with **Unsigned** chosen it is refused with the reason before anything runs.
-After a folder build the launcher copies `<outputName>.nxrsgame` to the **Games drive** folder of Settings > iOS
-(`"iosGamesDir"`; unset: nothing is copied, and the folder stays in `<iosDir>`), under a `.part` name renamed when
-complete, with the entry's background as `background.jpg`, leaving no dot files. **Sign again** (Settings > iOS)
-runs `ios-resign` with the chosen identity on every `*.nxrsgame` of the Games drive folder.
+mobile)** or **App (.ipa)**, and remembers the answer (`library.json`, in the `"iosSigning"` object: `"form":
+"folder" | "app"`; absent: asked; Settings > iOS > Build as changes it). The folder form needs an identity: with
+**Don't sign** chosen it is refused with the reason before anything runs. After a folder build the launcher copies
+`<outputName>.nxrsgame` to the **Games drive** folder of Settings > iOS (`"gamesDir"` in the same object; unset:
+nothing is copied, and the folder stays in `<iosDir>`), under a `.part` name renamed when complete, with the
+entry's background as `background.jpg`, leaving no dot files; a drive that cannot be reached leaves the built
+folder where it is and says so. **Sign again** (Settings > iOS) runs `ios-resign` with the chosen identity on
+every `*.nxrsgame` of the Games drive folder, and stops at the first one the engine refuses, with what it said.
+A headless `--build-ios` with no form chosen builds the app, as before.
 
 ### Release layout (`scripts/package-release.py --nxrs-engine <engine checkout>`)
 
