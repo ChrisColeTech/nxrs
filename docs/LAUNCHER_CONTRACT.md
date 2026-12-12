@@ -447,6 +447,90 @@ looked for where Xcode keeps them (`~/Library/Developer/Xcode/UserData/Provision
 a wildcard), not expired, naming the certificate. `nxrs-build ios-probe --target ios|ios-sim [--outdir]` builds the
 probe app (`com.nxrs.probe`) the same way, without a title.
 
+### iOS game folders (`--target ios --ios-layout folder`, docs/48; IOS-LAUNCHER, 2026-12-12)
+
+The second form of an iOS build, for the mobile launcher (a separate app, `nxrs-mobile`, which holds no engine): a
+folder that carries the game's data, its code as libraries, and **its own engine** as `code/engine.dylib`. The
+original of the folder's layout, of `game.json` and of the entry is `docs/48-IOS-LAUNCHER-PLAN.md` §4; this section
+is what the desktop launcher and any other host rely on. Two numbers version it, both now **1**: `format` (the
+folder's layout and `game.json`'s meaning) and `interface` (the entry). A reader runs a folder only when it knows
+both; additions an old reader can ignore (new optional keys, new trailing fields of the host structure, which
+carries its own size) do not raise them.
+
+**The invocation.** `build <source> … --target ios|ios-sim --ios-layout folder --sign <sha1> [--outdir <iosDir>]
+[--shaders-from <native data>]`. `--ios-layout app` (the default) is the `.ipa` form above, unchanged.
+
+- `--target ios` needs `--sign <sha1>`: a device loads a folder's code only when it is signed by the same team as
+  the app that loads it; unsigned and ad-hoc libraries are refused there. `--sign none`, or no `--sign`, is refused
+  before anything is built (exit code 2, one line naming the option). No provisioning profile is involved: each
+  library is signed by itself and the team is read back.
+- `--target ios-sim` signs ad-hoc; `game.json` then has `"signing": null`.
+- Success: exit 0 **and** `<iosDir>/<outputName>.nxrsgame/game.json` exists. `<iosDir>/build.json` then has
+  `"layout": "folder"`, `"folder"` and `"game_json"` (and no `app`, `ipa` keys). Both forms share
+  `<iosDir>/<outputName>_build/`.
+
+```
+<iosDir>/<outputName>.nxrsgame/
+  game.json           format, interface, title, titleId, version, name, platform (ios | ios-sim), arch (a32),
+                      minimumOS, built, builder, entry, code[{path, bytes, sha256}] (after signing), data{path,
+                      bytes, files}, signing{teamId, teamName, notAfter} | null, update, dlc["<title id> <version>"],
+                      artwork{cover, background}
+  cover.jpg           the title's own icon, when it has one
+  background.jpg      optional; a launcher may add it (it is not in checksums.sha256 unless written before it)
+  code/               engine.dylib (exports nxrs_mobile_interface, nxrs_mobile_start, nxrs_mobile_stop and nothing
+                      else), a 32-bit title's module libraries, and their table a32.tsv
+  data/               what <outputName>_data holds in every other build
+  legal/              the notices an iOS build carries
+  checksums.sha256    optional: one `shasum -a 256` line per file of the folder but itself (`<64 hex>  ./<path>`),
+                      sorted by path, taken last. `shasum -a 256 -c checksums.sha256` in the folder verifies a
+                      copy; the mobile launcher's "Verify game files" reads it. A reader that does not know it
+                      ignores it
+```
+
+Files whose names begin with `.` are no part of a folder (a Mac writes `._*` and `.DS_Store` on exFAT); the builder
+removes them and no reader counts them. Nothing in a folder is ever written by the app that plays it.
+
+**`nxrs-build ios-resign <folder> --sign <sha1>`**: signs a device folder's code libraries again (a renewed
+certificate) without rebuilding. `game.json`'s `code` hashes and `signing` are rewritten, the lines of
+`checksums.sha256` for the files that changed are rewritten when the folder has that list, and everything else is
+kept. Prints `signed <path>` per library, then the `game.json` path; exit 0. Refused with exit 1 and one sentence:
+a simulator folder, a folder of another format, an identity the keychain does not have or that is not valid.
+
+**`nxrs-build ios-probe --target ios|ios-sim --ios-layout folder [--sign <sha1>]`** writes
+`<outdir>/nxrs-probe.nxrsgame`: an engine library with no game in it (its test picture) and an empty `data/`.
+
+**`nxrs-build ios-host --target ios|ios-sim [--outdir] [--sign <sha1>]`** writes the reference host
+(`com.nxrs.host`; `NxrsHost.app`, and for a device `nxrs-host.ipa`, unsigned without `--sign`): one Objective-C
+file (`src/front/adapter/ios_host.m`) that links nothing of the engine. It runs the folder named by `-folder <path>`
+on its command line, else by the first line of `Documents/host.txt` (further lines, and `-env "A=1;B=2"`, are
+switches); reads the folder's code into `tmp/code/<title id>/` (or `Documents/Games/` with `-code documents`),
+checking each file's size and SHA-256; loads `engine.dylib`; calls the entry; and writes each step to
+`Documents/host.log`. It is the proof of this section that does not depend on the mobile launcher.
+
+**The entry** (`src/front/adapter/nxrs_mobile.h`, the original; a host keeps a copy). A host loads
+`code/engine.dylib` from its own storage, checks that `nxrs_mobile_interface()` is the folder's `interface`, fills
+`nxrs_mobile_host` (its own size, the interface it compiled, a `UIView` in a window, the folder's `data/`, where the
+code was brought to, the per-user root under which the save is `games/<program id>/save`, the settings file, the
+log file, a cache folder, a folder for what a desktop build writes beside the game, `KEY=VALUE` switches, and
+`ended`) and calls `nxrs_mobile_start` once, on the main thread. The engine puts its own views in the view, runs
+on its own threads, and calls `ended` once when the game is over; after that the host ends the process: an engine
+is started once in a process's life and is never unloaded. A refusal is a non-zero return with the reason in the
+log file: 1 the structure is shorter than interface 1's, 2 another interface, 3 started twice, 4 a field missing,
+5 not the main thread, 6 the engine could not start.
+
+**What a host may write for a game**: two keys of its settings file before a start, `[Display] docked` and
+`[Controls] button_layout` (replace the key's line, else insert after its section, else append the section; every
+other byte kept; the engine completes a missing file). Everything else a game can be told goes through the
+switches. The save folder is copied whole, never looked into.
+
+**The desktop launcher** (Build > iOS, Settings > iOS; N4). Build > iOS asks which form, **Game folder (for nxrs
+mobile)** or **App (.ipa)**, and remembers the answer (`library.json` `"iosForm": "folder" | "app"`; absent: asked).
+The folder form needs an identity: with **Unsigned** chosen it is refused with the reason before anything runs.
+After a folder build the launcher copies `<outputName>.nxrsgame` to the **Games drive** folder of Settings > iOS
+(`"iosGamesDir"`; unset: nothing is copied, and the folder stays in `<iosDir>`), under a `.part` name renamed when
+complete, with the entry's background as `background.jpg`, leaving no dot files. **Sign again** (Settings > iOS)
+runs `ios-resign` with the chosen identity on every `*.nxrsgame` of the Games drive folder.
+
 ### Release layout (`scripts/package-release.py --nxrs-engine <engine checkout>`)
 
 ```

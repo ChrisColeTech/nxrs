@@ -38,6 +38,8 @@ mod fpsfind;
 mod ios;
 // the game folder form of an iOS build, for the mobile launcher (docs/48 §4.2)
 mod ios_folder;
+// the reference host of a game folder (docs/48 §6.1 N2)
+mod ios_host;
 mod mods;
 mod out;
 mod pipeline;
@@ -318,6 +320,18 @@ fn ios_probe(target: &str, outdir: &Path, layout: ios_folder::Layout, sign: Opti
 #[cfg(not(target_os = "macos"))]
 fn ios_probe(_target: &str, _outdir: &Path, _layout: ios_folder::Layout, _sign: Option<&str>) -> Result<Vec<PathBuf>> {
     Err(anyhow!("ios-probe: an iOS app is built on a Mac with Xcode's iOS platform"))
+}
+
+/// `ios-host`: the reference host app of a game folder; the paths written.
+#[cfg(target_os = "macos")]
+fn ios_host_app(target: &str, outdir: &Path, sign: Option<&str>) -> Result<Vec<PathBuf>> {
+    let t = ios::Target::parse(target).ok_or_else(|| anyhow!("--target {target}: ios or ios-sim"))?;
+    ios_host::host(t, outdir, sign)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ios_host_app(_target: &str, _outdir: &Path, _sign: Option<&str>) -> Result<Vec<PathBuf>> {
+    Err(anyhow!("ios-host: an iOS app is built on a Mac with Xcode's iOS platform"))
 }
 
 /// The other programs of a multi-program application, built beside program 0 so oe::ExecuteProgram finds them:
@@ -602,6 +616,21 @@ enum Cmd {
         #[arg(long)]
         sign: Option<String>,
     },
+    /// Build the reference host of an iOS game folder: a minimal app that brings one game folder's code into its
+    /// storage and calls the engine's entry (docs/LAUNCHER_CONTRACT.md, "iOS game folders"). It runs the folder
+    /// named by `-folder <path>` on its command line, else by the first line of its Documents/host.txt.
+    IosHost {
+        /// `ios`: <outdir>/Payload/NxrsHost.app and <outdir>/nxrs-host.ipa; `ios-sim`: <outdir>/NxrsHost.app
+        #[arg(long, value_parser = ["ios", "ios-sim"])]
+        target: String,
+        /// where the app goes (default: nxrs-ios/host-<target> in the current folder)
+        #[arg(long)]
+        outdir: Option<PathBuf>,
+        /// with --target ios: the identity (SHA-1) that signs the app, with a profile that covers com.nxrs.host;
+        /// without it the .ipa is unsigned
+        #[arg(long)]
+        sign: Option<String>,
+    },
     /// Sign an iOS game folder's code libraries again with an identity (a renewed certificate), without
     /// rebuilding: game.json's hashes and signing entry are rewritten, everything else is kept.
     IosResign {
@@ -699,6 +728,7 @@ const SUBCOMMANDS: &[&str] = &[
     "shader-xlate",
     "pad-bridge",
     "ios-probe",
+    "ios-host",
     "ios-resign",
     "a32-info",
     "a32-build",
@@ -866,6 +896,18 @@ fn run_v2(args: Vec<String>) -> i32 {
             Err(e) => fail(&e),
         },
         Cmd::PadBridge => pad_bridge(),
+        Cmd::IosHost { target, outdir, sign } => {
+            let outdir = outdir.unwrap_or_else(|| PathBuf::from("nxrs-ios").join(format!("host-{target}")));
+            match ios_host_app(&target, &outdir, sign.as_deref()) {
+                Ok(written) => {
+                    for p in written {
+                        out::line(&p.display().to_string());
+                    }
+                    0
+                }
+                Err(e) => fail(&e),
+            }
+        }
         Cmd::IosResign { folder, sign } => match ios_folder::resign(&folder, &sign) {
             Ok(signed) => {
                 for s in signed {
