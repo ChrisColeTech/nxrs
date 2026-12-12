@@ -111,6 +111,9 @@ pub const SIGN_AGAIN_NEEDS: &str =
 /// A game folder's copy to the games drive, in the build's console.
 pub const COPYING: &str = "Copying {} to {} ...";
 pub const COPY_PHASE: &str = "Copying to the games drive";
+pub const READING_BACK: &str = "Reading the copy back ...";
+/// The file.
+pub const COPY_DIFFERS: &str = "{} on the drive is not the file that was copied (read back and compared). The folder that was on the drive is as it was; check the drive";
 pub const COPIED: &str = "Copied to {}";
 pub const COPY_FAILED: &str = "The game folder was built, but not copied: {}";
 pub const CANNOT_WRITE: &str = "{} cannot be written";

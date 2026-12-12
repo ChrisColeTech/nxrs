@@ -35,6 +35,8 @@ pub const GAME_JSON: &str = "game.json";
 pub const BACKGROUND: &str = "background.jpg";
 /// A copy to the Games drive is written under `<name>.nxrsgame.part` and renamed when complete.
 pub const PART_SUFFIX: &str = ".part";
+/// The folder that was there, moved aside while the read-back copy takes its place, then removed.
+pub const OLD_SUFFIX: &str = ".old";
 /// `nxrs-build ios-resign <folder> --sign <sha1>`: a folder's code signed again.
 pub const RESIGN_ARG: &str = "ios-resign";
 /// Settings' rail entry (the sixth, shown only when the engine builds for iOS).

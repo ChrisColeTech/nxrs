@@ -104,11 +104,57 @@ pub fn copy_to_drive(
     if files::is_file(background) {
         files::copy_file(background, &join(&part, c::BACKGROUND)).map_err(|_| cannot(&part))?;
     }
-    if files::exists(&target) && !files::remove_tree(&target) {
+    // Read back before anything that was there is touched: a drive can take a file without an
+    // error and hand back other bytes (seen on an exFAT stick, 2026-12-12).
+    say(Step::Line(w::READING_BACK.into()));
+    for (rel, _) in &list {
+        if !same_bytes(&join(folder, rel), &join(&part, rel)) {
+            return Err(fill(w::COPY_DIFFERS, &[rel]));
+        }
+    }
+    // the folder that was there is moved aside, not removed, until the new one is in its place
+    let old = format!("{target}{}", c::OLD_SUFFIX);
+    files::remove_tree(&old);
+    if files::exists(&target) && std::fs::rename(&target, &old).is_err() {
         return Err(cannot(&target));
     }
-    std::fs::rename(&part, &target).map_err(|e| format!("{}: {e}", cannot(&target)))?;
+    if let Err(e) = std::fs::rename(&part, &target) {
+        let _ = std::fs::rename(&old, &target);
+        return Err(format!("{}: {e}", cannot(&target)));
+    }
+    files::remove_tree(&old);
     Ok(target)
+}
+
+/// Two files hold the same bytes (read in blocks; a file that cannot be read is not the same).
+pub fn same_bytes(a: &str, b: &str) -> bool {
+    let (Ok(mut a), Ok(mut b)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let (Ok(n), Ok(m)) = (read_full(&mut a, &mut x), read_full(&mut b, &mut y)) else {
+            return false;
+        };
+        if n != m || x[..n] != y[..m] {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+    }
+}
+
+/// Reads until the block is full or the file ends: how many bytes.
+fn read_full(file: &mut std::fs::File, block: &mut [u8]) -> std::io::Result<usize> {
+    let mut have = 0;
+    while have < block.len() {
+        match file.read(&mut block[have..])? {
+            0 => break,
+            n => have += n,
+        }
+    }
+    Ok(have)
 }
 
 /// `ios-resign` on every game folder of the Games drive with the identity `sha1`. Returns how
