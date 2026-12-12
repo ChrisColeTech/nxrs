@@ -54,9 +54,13 @@ fn smoke_build_saves_a_ready_entry() {
     let game = &saved["games"][0];
     assert_eq!(game["buildIncomplete"], false);
     assert_eq!(game["builtSource"], game["source"]);
-    let base = format!("{output}/{}", game["outputName"].as_str().unwrap());
-    assert!(std::path::Path::new(&format!("{base}{}", std::env::consts::EXE_SUFFIX)).is_file());
-    assert!(read(&format!("{base}.ini")).contains("renderer=vulkan"));
+    let built = nxrs_launcher::model::game::Game {
+        build_dir: output.clone(),
+        output_name: game["outputName"].as_str().unwrap().to_string(),
+        ..Default::default()
+    };
+    assert!(std::path::Path::new(&built.executable()).is_file());
+    assert!(read(&built.ini_path()).contains("renderer=vulkan"));
     // a source that is not one
     let bad = format!("{dir}/notes.txt");
     write(&bad, b"hello");
@@ -82,24 +86,20 @@ fn smoke_build_saves_a_ready_entry() {
 #[test]
 fn import_existing_build_without_compiling_and_screenshot() {
     let (_t, dir) = tmp();
-    let exe = format!("{dir}/Mario Kart World 180{}", std::env::consts::EXE_SUFFIX);
-    write(&exe, b"fixture, never execute");
-    let module = if cfg!(windows) {
-        "_code.dll"
-    } else {
-        "_code.so"
+    let built = nxrs_launcher::model::game::Game {
+        build_dir: dir.clone(),
+        output_name: "Mario Kart World 180".into(),
+        ..Default::default()
     };
-    write(&format!("{dir}/Mario Kart World 180{module}"), b"fixture");
+    write(&built.executable(), b"fixture, never execute");
+    write(&built.code_module(), b"fixture");
     let source = format!("{dir}/Source game 1.8.0.nsp");
     write(&source, b"PFS0");
     write(
-        &format!("{dir}/Mario Kart World 180_data/romfs.nsp"),
+        &format!("{}/romfs.nsp", built.data_dir()),
         format!("SWRNSP1\n{source}\n100\n200\n").as_bytes(),
     );
-    write(
-        &format!("{dir}/Mario Kart World 180.ini"),
-        b"[Graphics]\nrenderer=vulkan\n",
-    );
+    write(&built.ini_path(), b"[Graphics]\nrenderer=vulkan\n");
     let lib = format!("{dir}/library.json");
     let original = json!({"schema": 1, "jobs": 3, "colorMode": "light", "games": [{"id": "existing", "title": "Keep my game", "source": format!("{dir}/Other.nup"), "cover": "custom.png"}]});
     write(&lib, original.to_string().as_bytes());
@@ -110,7 +110,7 @@ fn import_existing_build_without_compiling_and_screenshot() {
                 "--library",
                 &lib,
                 "--import-build",
-                &exe,
+                &built.executable(),
                 "--screenshot",
                 &format!("{dir}/preview.png"),
                 "--screenshot-delay",
@@ -134,7 +134,7 @@ fn import_existing_build_without_compiling_and_screenshot() {
             (json!("vulkan"), json!(source))
         );
         assert_eq!(imported["buildIncomplete"], false);
-        assert_eq!(read(&exe), "fixture, never execute");
+        assert_eq!(read(&built.executable()), "fixture, never execute");
     }
     let shot = image::open(format!("{dir}/preview.png")).unwrap();
     assert!(shot.width() <= 1600 && shot.width() > 600);

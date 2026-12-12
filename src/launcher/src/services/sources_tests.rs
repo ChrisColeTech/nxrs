@@ -12,6 +12,7 @@ use crate::model::args;
 use crate::model::build_layout::nxrs_folder_for;
 use crate::model::card_state::card_state;
 use crate::model::filter::LibraryFilter;
+use crate::model::game::Game;
 use crate::model::game_json;
 use crate::model::library::Library;
 use crate::model::path_text::{native, same_path};
@@ -64,13 +65,17 @@ fn imported_build_brings_its_update() {
 #[test]
 fn import_checks_all_artifacts() {
     let (_t, dir) = tmp();
-    let exe = format!("{dir}/My Game{}", e::EXECUTABLE_SUFFIX);
-    write(&exe, b"test");
-    assert!(game_from_executable(&exe).is_err());
-    write(&format!("{dir}/My Game{}", e::MODULE_SUFFIX), b"test");
-    std::fs::create_dir_all(format!("{dir}/My Game_data")).unwrap();
+    let built = Game {
+        build_dir: dir.clone(),
+        output_name: "My Game".into(),
+        ..Game::default()
+    };
+    write(&built.executable(), b"test");
+    assert!(game_from_executable(&built.executable()).is_err());
+    write(&built.code_module(), b"test");
+    std::fs::create_dir_all(built.data_dir()).unwrap();
     write(&format!("{dir}/My Game_build/gen/nxrs.gen.key"), b"k");
-    let mut g = game_from_executable(&exe).unwrap();
+    let mut g = game_from_executable(&built.executable()).unwrap();
     assert!(has_build(&g) && g.nxrs());
     let ready = card_state(&facts(&g), false, false, true, false);
     assert!(ready.action == "Play" && ready.action_enabled && !ready.needs_attention);
@@ -84,7 +89,7 @@ fn import_checks_all_artifacts() {
     let carried = card_state(&facts(&g), false, false, false, true);
     assert!(carried.action_enabled && carried.status == "Ready to play");
     write(
-        &format!("{dir}/My Game_data/{}", e::ROMFS_NUP),
+        &format!("{}/{}", g.data_dir(), e::ROMFS_NUP),
         b"P:/x/Missing.nup\n",
     );
     let old = card_state(&facts(&g), false, false, false, true);
@@ -98,28 +103,28 @@ fn combined_nsp_build() {
     let (_t, dir) = tmp();
     let build = format!("{dir}/Builds/Kart 1G1U1D");
     let source = format!("{dir}/Kart [v262144] (1G+1U+1D).nsp");
-    for p in [
-        source.clone(),
-        format!("{build}/Kart 1G1U1D{}", e::EXECUTABLE_SUFFIX),
-        format!("{build}/Kart 1G1U1D{}", e::MODULE_SUFFIX),
-    ] {
+    let built = Game {
+        build_dir: build.clone(),
+        output_name: "Kart 1G1U1D".into(),
+        ..Game::default()
+    };
+    for p in [source.clone(), built.executable(), built.code_module()] {
         write(&p, b"PFS0fixture");
     }
     write(
-        &format!("{build}/Kart 1G1U1D_data/romfs.nsp"),
+        &format!("{}/romfs.nsp", built.data_dir()),
         format!(
             "SWRNSP2\n{}\nkeys K:/prod.keys\nromfs 800 4000\n",
             native(&source)
         )
         .as_bytes(),
     );
-    let game =
-        game_from_executable(&format!("{build}/Kart 1G1U1D{}", e::EXECUTABLE_SUFFIX)).unwrap();
+    let game = game_from_executable(&built.executable()).unwrap();
     assert!(same_path(&game.source, &source) && has_build(&game) && game.format() == "DIRECT NSP");
     assert_eq!(version(&game), "");
     let mut nacp = vec![0u8; 0x4000];
     nacp[0x3060..0x3065].copy_from_slice(b"1.2.3");
-    write(&format!("{build}/Kart 1G1U1D_data/control.nacp"), &nacp);
+    write(&format!("{}/control.nacp", built.data_dir()), &nacp);
     assert_eq!(version(&game), "1.2.3");
     let mut fresh = game_from_source(&source, "");
     assert!(

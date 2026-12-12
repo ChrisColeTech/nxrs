@@ -550,6 +550,41 @@ steps = ["wait 40", "shot title", "press R ; 5", "press R ; 3", "press Right ; 3
          "replay shadow_boost.txt ; 1.6", "replay shadow_rail.txt ; 12", "shot restart rail", "replay shadow_boost.txt ; 12",
          "shot end"]
 
+# `shadow` with the waits this Mac needs (SONIC-P1, a proposal: `shadow` itself is unchanged). On macOS (Apple M5,
+# MoltenVK) with a warm pipeline cache the autosave notice is still up at 75 s and the title's music starts at
+# ~91 s, not before 40 s: `shadow`'s presses land in the loading screens, the selection is still on Sonic
+# Generations when its later A presses arrive, and the game starts program 1 (Sonic Generations) instead
+# (build/play/20261211-100904-shadow). Shadow Generations itself runs in program 0. The stage's music starts ~71 s
+# after New Game is confirmed (the intro movie is not decoded on macOS: black until then). Same presses, same
+# replays, same shots (plus one of Shadow's Story menu), longer waits; the window is `shadow`'s (rail to end).
+[shadow-mac]
+title = "SONIC X SHADOW GENERATIONS"
+about = "shadow with macOS waits: Shadow Generations, New Game, intro skipped, boost through Space Colony ARK"
+seconds = 390
+window = [278, 350]
+fps = 30
+steps = ["wait 95", "shot title", "press R ; 12", "press R ; 3", "press Right ; 3", "shot shadow",
+         "press A ; 60", "shot story menu", "press Down ; 3", "press A ; 30", "press A ; 40", "shot new game",
+         "replay skip_hold.txt ; 32", "shot rail", "wait 8", "replay shadow_boost.txt ; 12", "shot run 1",
+         "replay shadow_boost.txt ; 12", "shot run 2", "replay shadow_boost.txt ; 4", "shot ledge",
+         "replay shadow_side.txt ; 2.6", "shot road", "replay shadow_rail.txt ; 7", "shot edge",
+         "replay shadow_boost.txt ; 1.6", "replay shadow_rail.txt ; 12", "shot restart rail", "replay shadow_boost.txt ; 12",
+         "shot end"]
+
+# MAC-MOVIES: `shadow-mac` up to New Game, then the intro movie is left to play instead of being skipped (VP9
+# through movie::Decoder: its decoder is made ~22 s after New Game is confirmed), with shots through it and one
+# after it. The window is the movie's first 30 s, for the frame rate while it decodes.
+[shadow-movie-mac]
+title = "SONIC X SHADOW GENERATIONS"
+about = "shadow-mac to New Game, then Shadow Generations' intro movie left to play: shots through it"
+seconds = 400
+window = [232, 262]
+fps = 30
+steps = ["wait 95", "shot title", "press R ; 12", "press R ; 3", "press Right ; 3", "shot shadow",
+         "press A ; 60", "shot story menu", "press Down ; 3", "press A ; 30", "press A ; 26", "shot movie 1",
+         "wait 4", "shot movie 2", "wait 5", "shot movie 3", "wait 8", "shot movie 4", "wait 12", "shot movie 5",
+         "wait 20", "shot movie 6", "wait 30", "shot movie 7", "wait 30", "shot movie 8", "wait 30", "shot end"]
+
 [sonic]
 title = "SONIC X SHADOW GENERATIONS"
 about = "Sonic Generations (successor process), intro skipped, run, jump and spin dash through Green Hill"
@@ -593,6 +628,28 @@ steps = ["wait 40", "shot boot", "press A ; 8 * 7", "wait 3", "shot character se
          "replay smash_fight.txt ; 30", "shot fight", "wait 30", "shot fight later", "wait 30", "shot fight end",
          "wait 100", "shot results", "wait 60", "shot second fight", "wait 60", "shot second fight later",
          "wait 60", "shot second fight end"]
+
+# MAC-MOVIES: Sonic Generations with this Mac's waits (a proposal: `sonic` itself is unchanged; its presses at
+# 40 s land in the loading screens here, build/play/20261211-132303-sonic-try1). The title, A to the game select
+# (Sonic Generations is the first choice), A: program 1 starts ~10 s later and shows its own title ~50 s after
+# that. Left alone for ~25 s the title plays its movie (VP9 through movie::Decoder, 1123 packets, ~38 s), returns
+# and plays it again: shots through the first play, one of the title between, one in the second play, then A
+# (leaves the movie), A (the menu) and `sonic`'s own way on: hold_a through the menus, classic_run_jump.
+# The window is in program 1's own seconds, as `sonic`'s (each program's metrics start at 0; program 0 ends at
+# ~106 s): Green Hill, after hold_a. The movie plays at ~64-102 s of program 1, which program 0's seconds overlap,
+# so its frame rate is read from program 1's metrics-*.csv (the second one), not from a window.
+[sonic-mac]
+title = "SONIC X SHADOW GENERATIONS"
+about = "Sonic Generations (program 1) with macOS waits: its title's movie left to play, then A and on as sonic"
+seconds = 420
+window = [226, 270]
+fps = 30
+steps = ["wait 95", "shot title", "press A ; 8", "shot select", "press A ; 60", "shot program 1",
+         "wait 22", "shot movie 1", "wait 6", "shot movie 2", "wait 7", "shot movie 3", "wait 7", "shot movie 4",
+         "wait 8", "shot movie 5", "wait 14", "shot title again", "wait 25", "shot movie again",
+         "press A ; 6", "shot after A", "press A ; 6", "shot menu", "replay hold_a.txt ; 8 * 8", "shot after hold",
+         "replay classic_run_jump.txt ; 12", "shot run 1", "replay classic_run_jump.txt ; 12", "shot run 2",
+         "replay classic_run_jump.txt ; 12", "shot run 3", "replay classic_run_jump.txt ; 12", "shot end"]
 
 [sonic3ds]
 title = "Sonic Generations"
@@ -710,6 +767,61 @@ after_start = "the file select: Play New Super Luigi U, Story Mode with three NE
 map = "the Acorn Plains world map: 'Acorn Plains' start label, x05 lives, Mario at the start beside the acorn house, the red and yellow pipes, the tower top right, Map View and Items buttons"
 course = "Acorn Plains-1: Mario at the start on the grass, the big striped tree, ? blocks and bricks, the slanted rock pillars, HUD x05, coins 00, time ~396"
 hop_1 = "Acorn Plains-1 further right: Mario past the big tree, the four coins in the air, the first rock cliff with a Waddlewing on it and the green pipe"
+
+[nsmbu-fps]
+title = "New Super Mario Bros U Deluxe"
+about = "nsmbu's route with the frame rate switched on the way (FPS-MENU): control `fps` 30 / native / 60 / native"
+# The nsmbu steps and timing unchanged (so the shots compare with nsmbu's, `route`), with the control command `fps`
+# (the Frame Rate menu's setter) and `status` around each stretch: no toggle to the opening's end (~100 s, status at
+# 79 and 100); `fps 30` on the world map (~165 s) through the course's start to hop 2 (~186 s); `fps 0` (Native) to
+# hop 4 (~194 s); `fps 60` to hop 6 (~203 s); `fps 0` to the end. `status` gives `frame` (the game's presents),
+# `shown` (images handed to the display), `fps_target` and `fps_cap`: shown / s and presents / s over a stretch are
+# the differences between two replies. The game has no rate mechanism: 30 is a display cap (30 shown, the game still
+# 60 presents a second, the course's timer and Mario's place as in nsmbu's shots); 60 and Native show 60.
+# After the last shot: `fps 30`, then the ini's fps_limit changed for the run (`run fps_limit 0`, what F4 does to
+# the file) must put the target back at Native (`fps_target 0`, `fps_cap 0`), and `run fps_limit 1` gives 60 again.
+route = "nsmbu"
+seconds = 250
+window = [172, 185]
+fps = 60
+steps = ["wait 15", "shot title", "status", "press L+R ; 6", "shot after start", "press A ; 4 * 3", "shot menu 1",
+         "press A ; 4 * 3", "shot menu 2", "press A ; 4 * 3", "shot menu 3", "wait 20", "shot later", "status",
+         "wait 20", "shot end", "status", "press A ; 8 * 4", "shot flight", "press A ; 8 * 4", "shot map",
+         "status", "fps 30", "status",
+         "press Right~2 ; 1", "shot at 1 1", "press A ; 8", "shot course", "press Right~0.5 ; 0.1", "shot walk",
+         "press A~0.3 ; 0.1", "shot jump", "press Right+A~0.8 ; 0.2 * 4", "shot hop 1", "press Right+A~0.8 ; 0.2 * 4",
+         "shot hop 2", "status", "fps 0", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 3", "press Right+A~0.8 ; 0.2 * 4", "shot hop 4",
+         "status", "fps 60", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 5", "press Right+A~0.8 ; 0.2 * 4", "shot hop 6",
+         "status", "fps 0", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
+         "press Right+A~0.8 ; 0.2 * 4", "shot course end", "status",
+         "fps 30 ; 3", "status", "run fps_limit 0 ; 2", "status", "run fps_limit 1 ; 3", "status", "fps"]
+
+[nsmbu-fps-menu]
+title = "New Super Mario Bros U Deluxe"
+about = "macOS: nsmbu-fps with every switch made through the menu bar's Frame Rate rows (control `menu click`)"
+# As nsmbu-fps, but each switch is the Frame Rate menu's own row chosen through AppKit (`menu click <n>`: the row's
+# action sent to its target, as a click sends it), and `menu` before and after shows the menu bar's titles and the
+# rows with the check as an open of the menu would show them.
+route = "nsmbu"
+seconds = 250
+window = [172, 185]
+fps = 60
+steps = ["wait 15", "shot title", "menu", "status", "press L+R ; 6", "shot after start", "press A ; 4 * 3",
+         "shot menu 1", "press A ; 4 * 3", "shot menu 2", "press A ; 4 * 3", "shot menu 3", "wait 20", "shot later",
+         "status", "wait 20", "shot end", "status", "press A ; 8 * 4", "shot flight", "press A ; 8 * 4", "shot map",
+         "status", "menu click 30", "status",
+         "press Right~2 ; 1", "shot at 1 1", "press A ; 8", "shot course", "press Right~0.5 ; 0.1", "shot walk",
+         "press A~0.3 ; 0.1", "shot jump", "press Right+A~0.8 ; 0.2 * 4", "shot hop 1", "press Right+A~0.8 ; 0.2 * 4",
+         "shot hop 2", "status", "menu click native", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 3", "press Right+A~0.8 ; 0.2 * 4", "shot hop 4",
+         "status", "menu click 60", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 5", "press Right+A~0.8 ; 0.2 * 4", "shot hop 6",
+         "status", "menu click native", "status",
+         "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
+         "press Right+A~0.8 ; 0.2 * 4", "shot course end", "status", "menu"]
 
 [smoke]
 title = "Super Mario Bros Wonders"

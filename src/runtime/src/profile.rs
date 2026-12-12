@@ -46,7 +46,9 @@ pub const W_CONDVAR: u32 = 4;
 pub const W_ADDRESS: u32 = 5;
 /// Waiting for a virtual core (the os scheduler).
 pub const W_CORE: u32 = 6;
-const WAIT_NAMES: [&str; 7] = ["run", "sleep", "sync", "mutex", "condvar", "address", "core"];
+const WAIT_NAMES: [&str; 7] = [
+    "run", "sleep", "sync", "mutex", "condvar", "address", "core",
+];
 
 thread_local! {
     static MARK: Cell<Option<&'static Slot>> = const { Cell::new(None) };
@@ -58,7 +60,10 @@ pub fn mark(s: u32) -> u32 {
     if !on() {
         return RUN;
     }
-    MARK.with(|m| m.get().map_or(RUN, |sl| sl.state.swap(s, Ordering::Relaxed)))
+    MARK.with(|m| {
+        m.get()
+            .map_or(RUN, |sl| sl.state.swap(s, Ordering::Relaxed))
+    })
 }
 
 fn new_slot(cpu: usize) -> &'static Slot {
@@ -72,8 +77,8 @@ fn new_slot(cpu: usize) -> &'static Slot {
 
 #[cfg(windows)]
 struct Threads(Vec<(u32, usize, &'static Slot)>);
-#[cfg(target_os = "linux")]
-struct Threads(Vec<(u32, crate::linux::HostThread, &'static Slot)>);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Threads(Vec<(u32, crate::sys::HostThread, &'static Slot)>);
 #[cfg(target_os = "emscripten")]
 struct Threads(Vec<(u32, (), &'static Slot)>);
 // SAFETY: the handles are plain kernel handles, usable from any thread.
@@ -178,7 +183,10 @@ pub fn start(on: bool) {
     // a page cannot stop or read another thread's registers: no sampling profiler on the web
     #[cfg(target_os = "emscripten")]
     {
-        crate::rt::log(&format!("profile: not available in web builds ({} not written)", out.display()));
+        crate::rt::log(&format!(
+            "profile: not available in web builds ({} not written)",
+            out.display()
+        ));
         return;
     }
     #[cfg(not(target_os = "emscripten"))]
@@ -216,8 +224,8 @@ pub fn start(on: bool) {
                     }
                     #[cfg(windows)]
                     let rip = pc_of(th as HANDLE);
-                    #[cfg(target_os = "linux")]
-                    let rip = crate::linux::thread_pc(th);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let rip = crate::sys::thread_pc(th);
                     let Some(rip) = rip else { continue };
                     total += 1;
                     match table.and_then(|t| t.guest_of_host(rip)).filter(|&(_, d)| d < 0x10_0000) {
@@ -289,18 +297,18 @@ pub fn thread_cpu() -> Vec<(u32, f64)> {
     vec![]
 }
 
-/// The calling host thread runs guest thread `handle` (Linux: its pthread, sampled with SIGPROF).
-#[cfg(target_os = "linux")]
+/// The calling host thread runs guest thread `handle` (Linux/macOS: its pthread, sampled with SIGPROF).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn add_current(handle: u32, cpu: *mut crate::cpu::Cpu) {
     let slot = new_slot(cpu as usize);
-    threads()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .0
-        .push((handle, crate::linux::current_thread(), slot));
+    threads().lock().unwrap_or_else(|p| p.into_inner()).0.push((
+        handle,
+        crate::sys::current_thread(),
+        slot,
+    ));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn remove(handle: u32) {
     MARK.with(|m| m.set(None));
     let mut t = threads().lock().unwrap_or_else(|p| p.into_inner());
@@ -310,11 +318,11 @@ pub fn remove(handle: u32) {
 }
 
 /// Every live guest thread's CPU time so far (user + system, seconds), by its handle.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn thread_cpu() -> Vec<(u32, f64)> {
     let t = threads().lock().unwrap_or_else(|p| p.into_inner());
     t.0.iter()
-        .filter_map(|&(h, th, _)| crate::linux::thread_cpu_seconds(th).map(|s| (h, s)))
+        .filter_map(|&(h, th, _)| crate::sys::thread_cpu_seconds(th).map(|s| (h, s)))
         .collect()
 }
 
@@ -368,7 +376,8 @@ impl Ranges {
         // SAFETY: a lookup by address of our own code; the refcount is left alone
         let own = unsafe {
             GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 Ranges::get as *const () as *const u16,
                 &mut m,
             )
@@ -383,7 +392,7 @@ impl Ranges {
         Ranges { own, os }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn get() -> Ranges {
         Ranges::default()
     }
@@ -401,7 +410,8 @@ impl Ranges {
 
 /// A host function's name, else the guest place of an SVC.
 fn host_name(pc: u64) -> String {
-    crate::hostfn::name_of(pc).unwrap_or_else(|| format!("svc at {}", crate::dispatch::guest_name(pc)))
+    crate::hostfn::name_of(pc)
+        .unwrap_or_else(|| format!("svc at {}", crate::dispatch::guest_name(pc)))
 }
 
 /// One thread's samples in a report window.
@@ -486,7 +496,12 @@ impl Win {
             keys.sort_by(|a, b| b.1.cmp(a.1).then(a.0 .0.cmp(&b.0 .0)));
             s.push_str("; host:");
             for ((pc, c), n) in keys.into_iter().take(6) {
-                s.push_str(&format!(" {} [{}] {:.1}%,", name(*pc), CLASS_NAMES[*c as usize], pct(*n)));
+                s.push_str(&format!(
+                    " {} [{}] {:.1}%,",
+                    name(*pc),
+                    CLASS_NAMES[*c as usize],
+                    pct(*n)
+                ));
             }
             out.push(s.trim_end_matches(',').to_string());
         }
@@ -514,8 +529,16 @@ mod tests {
     /// thread's samples.
     #[test]
     fn thread_split_report() {
-        let mut w = Win { rounds: 4, ..Default::default() };
-        for x in [Where::Wait(W_ADDRESS), Where::Guest(0x7000_0000), Where::Host(0x10, Class::Os), Where::Host(0x10, Class::Os)] {
+        let mut w = Win {
+            rounds: 4,
+            ..Default::default()
+        };
+        for x in [
+            Where::Wait(W_ADDRESS),
+            Where::Guest(0x7000_0000),
+            Where::Host(0x10, Class::Os),
+            Where::Host(0x10, Class::Os),
+        ] {
             w.add(1, x);
         }
         w.add(2, Where::Wait(W_CORE));
@@ -524,9 +547,23 @@ mod tests {
         let now = HashMap::from([(1u32, 1.5f64)]);
         let r = w.report(&was, &now, 1.0, &|pc| format!("f{pc:x}"));
         assert_eq!(r.len(), 4, "{r:?}");
-        assert!(r[1].starts_with("profile: thread 0x1 cpu 50%: guest 25.0%, engine 0.0%, os-blocked 50.0%"), "{}", r[1]);
-        assert!(r[1].contains("waits address 25.0%") && r[1].contains("f10 [os-blocked] 50.0%"), "{}", r[1]);
-        assert!(r[2].contains("thread 0x2 cpu ?") && r[2].contains("core 50.0%"), "{}", r[2]);
+        assert!(
+            r[1].starts_with(
+                "profile: thread 0x1 cpu 50%: guest 25.0%, engine 0.0%, os-blocked 50.0%"
+            ),
+            "{}",
+            r[1]
+        );
+        assert!(
+            r[1].contains("waits address 25.0%") && r[1].contains("f10 [os-blocked] 50.0%"),
+            "{}",
+            r[1]
+        );
+        assert!(
+            r[2].contains("thread 0x2 cpu ?") && r[2].contains("core 50.0%"),
+            "{}",
+            r[2]
+        );
         assert!(r[3].contains("guest code 2 samples"), "{}", r[3]);
     }
 }

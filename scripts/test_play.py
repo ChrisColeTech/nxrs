@@ -84,6 +84,25 @@ class Events(unittest.TestCase):
         self.assertEqual((near['skip-no-target'], near['stand-in'], near['no-target']), (50, 1, 1))
         self.assertNotIn('red', near)
 
+    def test_object_resolution_counters_are_periodic(self):
+        # docs/46 F3: the engine's per-frame object-resolution line, its totals turned into per-period counts
+        log = ('[   1.00] [vk] object resolution up to frame 60, per frame: 1.0 draws with no render target, 0.5 '
+               'record misses, 2.0 TextureCompare misses, 0.0 other proc misses, 1.0 ambiguous descriptor matches '
+               '(60 / 30 / 120 / 0 / 60 in all)\n'
+               '[   2.00] [vk] object resolution up to frame 120, per frame: 1.0 draws with no render target, 0.0 '
+               'record misses, 2.0 TextureCompare misses, 0.0 other proc misses, 0.0 ambiguous descriptor matches '
+               '(120 / 30 / 240 / 0 / 60 in all)\n')
+        ev, _ = play_events.parse(log.splitlines())
+        got = {(e[0], e[1]): e[2] for e in ev}
+        self.assertEqual(got[(1.0, 'no-target-draws')], 60)
+        self.assertEqual(got[(2.0, 'no-target-draws')], 60)
+        self.assertEqual(got[(2.0, 'record-miss')], 0)
+        self.assertEqual(got[(2.0, 'compare-miss')], 120)
+        self.assertEqual(got[(2.0, 'desc-ambiguous')], 0)
+        s = play_events.summary(ev, None)
+        self.assertEqual(s['compare-miss']['total'], 240)
+        self.assertNotIn('proc-miss', s)  # never moved: quiet periods only
+
 
 LOG3DS = '''\
 [front    1.00] 3ds totals up to frame 60: gap answers 4, interpreted blocks 0, guest faults 0, draws missing a stage 10 (in all)
@@ -158,6 +177,39 @@ class Route(unittest.TestCase):
         self.assertIn('# t: completed - OFF-ROUTE', text)
         self.assertIn('**INVALID (off route)** FPS', text)
         self.assertEqual(json.loads((bad / 'report.json').read_text())['off_route'], ['01-house.png'])
+
+    def test_a_routed_scenario_is_held_to_its_routes_references(self):
+        # `route = "t"`: t-fps drives t's route with extra control steps; its checks and references are t's
+        scenarios = {'t': dict(steps=['wait 1'], checks={'house': 'in the house'}),
+                     't-fps': dict(steps=['wait 1', 'fps 30'], route='t')}
+        self.assertEqual(play.with_route(scenarios, 't-fps')['checks'], {'house': 'in the house'})
+        self.assertEqual(play.with_route(scenarios, 't'), scenarios['t'])
+        self.assertNotIn('checks', scenarios['t-fps'], 'the table itself is not changed')
+        for bad in (dict(steps=[], route='nowhere'), dict(steps=[], route='t-fps'),
+                    dict(steps=[], route='t', checks={'house': 'its own'})):
+            with self.assertRaises(SystemExit):
+                play.with_route(dict(scenarios, x=bad), 'x')
+        with self.assertRaises(SystemExit):  # its references are t's: a run of it is never the reference
+            (self.f / 'run.json').write_text(json.dumps(dict(scenario='t-fps')))
+            play.checkpoint(self.f, scenarios)
+        # the report of a t-fps run compares its shots with t's references
+        good, run = self.f / 'good', self.f / 'run'
+        for folder, colour in ((good, (40, 160, 40)), (run, (90, 60, 30))):
+            folder.mkdir()
+            png(folder / '01-house.png', 64, 36, colour)
+        play_route.record(good, 't', {'house': 'in the house'})
+        meta = dict(scenario='t-fps', route='t', exe='g.exe', window=[1, 3], fps=60, checks={'house': 'in the house'})
+        self.assertEqual(play_report.route_scenario(meta), 't')
+        self.assertEqual(play_report.route_scenario(dict(scenario='t')), 't')
+        (run / 'run.json').write_text(json.dumps(meta))
+        (run / 'metrics-1.csv').write_text('#seconds,frames,fps,cpu_percent,private_mb,xmon\n2.0,60,60,1,5,0\n')
+        (run / 'result.json').write_text(json.dumps(dict(outcome='completed', exit_code=0)))
+        saved = play_report.sheets
+        play_report.sheets = lambda folder, shots: []
+        self.addCleanup(setattr, play_report, 'sheets', saved)
+        self.assertIn('# t-fps: completed - OFF-ROUTE', play_report.write(run))
+        png(run / '01-house.png', 64, 36, (40, 160, 40))
+        self.assertNotIn('OFF-ROUTE', play_report.write(run).splitlines()[0])
 
     def test_region_check_follows_the_hud_not_the_scene(self):
         # a 100x50 frame; the HUD region is the box [0.1, 0.1, 0.3, 0.5] = pixels (10, 5)-(30, 25)
@@ -282,6 +334,80 @@ class Harness(unittest.TestCase):
                 break
             time.sleep(.1)
         self.assertIsNotNone(play.exit_code(int(pid)), 'the game outlived its harness')
+
+
+class Saves(unittest.TestCase):
+    """Which folder a run's save is a copy of (SAVE-HOME: on macOS the engine keeps the save per user)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.exe = self.d / 'build' / 'Game.app' / 'Contents' / 'MacOS' / 'Game'
+        self.data = self.exe.parent / 'Game_data'
+        (self.data / 'exefs').mkdir(parents=True)
+        # main.npdm: META, the ACI0 offset at 0x70, the program id at ACI0 + 0x10
+        npdm = bytearray(0x80)
+        npdm[:4] = b'META'
+        npdm[0x70:0x74] = struct.pack('<I', 0x80)
+        (self.data / 'exefs' / 'main.npdm').write_bytes(
+            bytes(npdm) + b'ACI0' + bytes(12) + struct.pack('<Q', 0x0100EA80032EA000))
+        self.env = {'NXRS_DATA_DIR': str(self.d / 'home'), 'HOME': str(self.d / 'user')}
+        self.home = self.d / 'home' / 'games' / '0100ea80032ea000' / 'save'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def save(self, folder, text):
+        (folder / 'user1').mkdir(parents=True)
+        (folder / 'user1' / 'progress').write_text(text)
+
+    def test_the_program_id_is_the_npdms(self):
+        self.assertEqual(play.program_id(self.data), '0100ea80032ea000')
+        self.assertIsNone(play.program_id(self.d / 'none_data'))
+        (self.data / 'exefs' / 'main.npdm').write_bytes(b'METAshort')
+        self.assertIsNone(play.program_id(self.data))
+
+    def test_windows_and_linux_copy_the_builds_save(self):
+        self.save(self.home, 'home')
+        self.assertEqual(play.real_save(self.exe, self.env, macos=False), self.data / 'save')
+
+    def test_macos_copies_the_per_user_save(self):
+        # nothing anywhere: the per-user place (a run then starts from an empty save)
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.home)
+        # a save only in the build (the engine has not moved it out yet): that one, as the engine would use it
+        self.save(self.data / 'save', 'build')
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.data / 'save')
+        # folders without a file in the per-user place do not count
+        (self.home / 'user1').mkdir(parents=True)
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.data / 'save')
+        # both: the per-user one, the one the engine plays on
+        (self.home / 'user1' / 'progress').write_text('home')
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.home)
+
+    def test_macos_default_home_and_no_id(self):
+        env = {'HOME': str(self.d / 'user')}
+        self.assertEqual(play.real_save(self.exe, env, macos=True),
+                         self.d / 'user' / 'Library' / 'Application Support' / 'nxrs' / 'games' / '0100ea80032ea000'
+                         / 'save')
+        self.assertEqual(play.real_save(self.exe, {}, macos=True), self.data / 'save')  # no home at all
+        (self.data / 'exefs' / 'main.npdm').unlink()
+        self.assertEqual(play.real_save(self.exe, self.env, macos=True), self.data / 'save')  # no program id
+
+    def test_a_run_gets_a_copy_and_the_real_save_is_not_written(self):
+        self.save(self.home, 'real progress')
+        run = self.d / 'run'
+        run.mkdir()
+        mine = play.copy_save(play.real_save(self.exe, self.env, macos=True), run)
+        self.assertEqual(mine, run / 'save')
+        self.assertEqual((mine / 'user1' / 'progress').read_text(), 'real progress')
+        (mine / 'user1' / 'progress').write_text('what the run did')
+        (mine / 'user1' / 'new').write_text('x')
+        self.assertEqual((self.home / 'user1' / 'progress').read_text(), 'real progress')
+        self.assertEqual([p.name for p in (self.home / 'user1').iterdir()], ['progress'])
+        # no real save at all: the run starts on an empty folder of its own
+        other = self.d / 'run2'
+        other.mkdir()
+        self.assertEqual(list(play.copy_save(self.d / 'nowhere', other).iterdir()), [])
 
 
 if __name__ == '__main__':

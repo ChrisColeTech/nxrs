@@ -122,8 +122,12 @@ nvn_fns! {
         let pa = pr(p);
         let r = &mut *super::cmd::rec_t::<p_dlss>(c, op::DLSS);
         let (ct, ot) = (pa.tex[DLSS_COLOR], pa.tex[DLSS_OUTPUT]);
-        if !ct.is_null() { r.color = *ct; r.has |= 1; }
-        if !ot.is_null() { r.out = *ot; r.has |= 2; }
+        if !ct.is_null() {
+            if let Some(v) = super::tex::tex_view_or_say(ct as *const NVNtexture, "EvaluateDlss color") { r.color = v; r.has |= 1; }
+        }
+        if !ot.is_null() {
+            if let Some(v) = super::tex::tex_view_or_say(ot as *const NVNtexture, "EvaluateDlss output") { r.out = v; r.has |= 2; }
+        }
         r.iw = pa.iw;
         r.ih = pa.ih;
         r.ow = net.b.w;
@@ -131,7 +135,9 @@ nvn_fns! {
         r.cbase = pa.base[DLSS_COLOR];
         r.obase = pa.base[DLSS_OUTPUT];
         let mt = pa.tex[DLSS_MOTION];
-        if !mt.is_null() { r.motion = *mt; r.has |= 4; }
+        if !mt.is_null() {
+            if let Some(v) = super::tex::tex_view_or_say(mt as *const NVNtexture, "EvaluateDlss motion") { r.motion = v; r.has |= 4; }
+        }
         r.mbase = pa.base[DLSS_MOTION];
         r.mv = pa.mv;
         r.jitter = pa.jitter;

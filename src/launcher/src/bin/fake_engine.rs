@@ -97,32 +97,25 @@ fn build(args: &[String]) -> i32 {
     if args.windows(2).any(|a| a[0] == "--target" && a[1] == "web") {
         return web_build(root, &name);
     }
-    let exe = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.clone()
+    // the same layout the launcher expects: the loader, code module, data folder and INI where its
+    // model places them (macOS inside `<name>.app/Contents/MacOS`, elsewhere in the build folder)
+    let game = nxrs_launcher::model::game::Game {
+        build_dir: dir.clone(),
+        output_name: name.clone(),
+        ..Default::default()
     };
-    let module = if cfg!(windows) {
-        format!("{name}_code.dll")
-    } else {
-        format!("{name}_code.so")
-    };
-    let made = std::fs::create_dir_all(root.join(format!("{name}_data"))).is_ok()
+    let made = std::fs::create_dir_all(game.data_dir()).is_ok()
         && std::fs::create_dir_all(root.join(format!("{name}_build/gen"))).is_ok()
-        && std::fs::write(root.join(&exe), b"fake build").is_ok()
-        && std::fs::write(root.join(&module), b"fake module").is_ok()
+        && std::fs::write(game.executable(), b"fake build").is_ok()
+        && std::fs::write(game.code_module(), b"fake module").is_ok()
         && std::fs::write(root.join(format!("{name}_build/gen/nxrs.gen.key")), b"k").is_ok()
         && std::fs::write(
             root.join(format!("{name}_build")).join(relink::RECORD),
             b"{}",
         )
         .is_ok()
-        && std::fs::write(
-            root.join(format!("{name}.ini")),
-            b"[Graphics]\nrenderer=vulkan\n",
-        )
-        .is_ok();
-    println!("@result\tok\t{exe}");
+        && std::fs::write(game.ini_path(), b"[Graphics]\nrenderer=vulkan\n").is_ok();
+    println!("@result\tok\t{name}");
     if made { 0 } else { 1 }
 }
 

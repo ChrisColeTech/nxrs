@@ -38,7 +38,11 @@ struct Th {
     wseq: u64,
     /// A waiter took its core: it gives up the claim at its next checkpoint.
     displaced: bool,
+    /// The kernel's thread ID (unique in the run): what the kernel names the thread by. The handle is for logs only
+    /// (a closed handle names the next object made while its thread may still run).
+    id: u64,
     handle: u32,
+    /// Created or running; a dead entry's slot is reused by the next thread (`new_thread`).
     alive: bool,
     /// Host functions it is inside (`host_enter` depth): a holder there runs no guest code, so taking its core
     /// lets no two threads run guest code on one core.
@@ -138,7 +142,10 @@ pub fn init(core_mask: u64) {
     );
 }
 
-fn new_thread(st: &mut State, prio: i32, ideal: i32, mask: u64, handle: u32) -> usize {
+/// A thread's entry: a dead one's slot when there is one (the table grew by one entry per thread ever created), else a
+/// new one. A dead entry is referred to by nothing: its thread gave its core back and took its index out of `ME`
+/// before `finish` marked it, and a thread that never started never held either.
+fn new_thread(st: &mut State, prio: i32, ideal: i32, mask: u64, id: u64, handle: u32) -> usize {
     let all = (1u64 << st.ncores) - 1;
     let ideal = if ideal < 0 || ideal as usize >= st.ncores {
         0
@@ -150,7 +157,7 @@ fn new_thread(st: &mut State, prio: i32, ideal: i32, mask: u64, handle: u32) -> 
     } else {
         mask & all
     };
-    st.threads.push(Th {
+    let t = Th {
         prio,
         ideal,
         mask,
@@ -158,12 +165,22 @@ fn new_thread(st: &mut State, prio: i32, ideal: i32, mask: u64, handle: u32) -> 
         waiting: false,
         wseq: 0,
         displaced: false,
+        id,
         handle,
         alive: true,
         host: Default::default(),
         disp: Default::default(),
-    });
-    st.threads.len() - 1
+    };
+    match st.threads.iter().position(|t| !t.alive) {
+        Some(i) => {
+            st.threads[i] = t;
+            i
+        }
+        None => {
+            st.threads.push(t);
+            st.threads.len() - 1
+        }
+    }
 }
 
 /// Whether thread `i` is the best waiter for core `c`.
@@ -398,12 +415,9 @@ pub fn current_core() -> Option<usize> {
     ST.lock().unwrap().threads[i].core
 }
 
-fn by_handle(h: u32) -> Option<usize> {
-    let st = ST.lock().unwrap();
-    if h == 0xFFFF_8000 {
-        return ME.get();
-    }
-    st.threads.iter().position(|t| t.handle == h && t.alive)
+/// The live entry of the thread with kernel thread ID `id`.
+fn by_id(st: &State, id: u64) -> Option<usize> {
+    st.threads.iter().position(|t| t.id == id && t.alive)
 }
 
 /// The main thread's priority and ideal core (main.npdm), for its start.
@@ -418,26 +432,23 @@ pub fn active() -> bool {
     !off() && STARTED.load(Ordering::Relaxed) && ME.get().is_some()
 }
 
-/// CreateThread made thread `handle` (not started yet): the scheduler's copy of its priority and ideal core.
-pub fn created(handle: u32, prio: i32, core: i32) {
+/// CreateThread made thread `id` (handle `handle`, not started yet): the scheduler's copy of its priority and ideal
+/// core.
+pub fn created(handle: u32, id: u64, prio: i32, core: i32) {
     let mut st = ST.lock().unwrap();
-    new_thread(&mut st, prio, core, 0, handle);
+    new_thread(&mut st, prio, core, 0, id, handle);
 }
 
 /// A guest thread starts on this host thread: it takes a core before its entry runs. A thread os did not see
 /// created is the main thread (main.npdm's priority and core).
-fn start(handle: u32) {
+fn start(handle: u32, id: u64) {
     let i = {
         let mut st = ST.lock().unwrap();
-        match st
-            .threads
-            .iter()
-            .position(|t| t.handle == handle && t.alive)
-        {
+        match by_id(&st, id) {
             Some(i) => i,
             None => {
                 let (prio, core) = MAIN.get().copied().unwrap_or((44, 0));
-                new_thread(&mut st, prio, core, 0, handle)
+                new_thread(&mut st, prio, core, 0, id, handle)
             }
         }
     };
@@ -463,12 +474,19 @@ fn finish(i: usize) {
 struct Cores;
 
 impl nxrt::kernel::Scheduler for Cores {
-    fn thread_start(&self, handle: u32, _core: i32) {
-        start(handle);
+    fn thread_start(&self, handle: u32, id: u64, _core: i32) {
+        start(handle, id);
     }
-    fn thread_exit(&self, _handle: u32) {
+    fn thread_exit(&self, id: u64) {
         if let Some(i) = ME.take() {
+            ME_HOST.with(|m| *m.borrow_mut() = None);
             finish(i);
+        } else {
+            // a thread that never started (its handle closed first): its entry from CreateThread goes
+            let mut st = ST.lock().unwrap();
+            if let Some(i) = by_id(&st, id) {
+                st.threads[i].alive = false;
+            }
         }
     }
     fn block_enter(&self) {
@@ -481,11 +499,11 @@ impl nxrt::kernel::Scheduler for Cores {
             acquire(ME.get().unwrap());
         }
     }
-    fn priority_changed(&self, handle: u32, prio: i32) {
-        note_priority(handle, prio);
+    fn priority_changed(&self, id: u64, prio: i32) {
+        note_priority(id, prio);
     }
-    fn affinity_changed(&self, handle: u32, core: i32, mask: u64) {
-        note_core_mask(handle, core, mask);
+    fn affinity_changed(&self, id: u64, core: i32, mask: u64) {
+        note_core_mask(id, core, mask);
     }
     fn current_processor(&self) -> Option<u32> {
         current_core().map(|c| c as u32)
@@ -527,16 +545,18 @@ impl nxrt::kernel::Scheduler for Cores {
 }
 
 /// SetThreadPriority / SetThreadCoreMask applied by the kernel: the scheduler's copy follows the kernel's.
-pub fn note_priority(h: u32, prio: i32) {
-    if let Some(i) = by_handle(h) {
-        ST.lock().unwrap().threads[i].prio = prio;
+pub fn note_priority(id: u64, prio: i32) {
+    let mut st = ST.lock().unwrap();
+    if let Some(i) = by_id(&st, id) {
+        st.threads[i].prio = prio;
+        drop(st);
         CV.notify_all();
     }
 }
 
-pub fn note_core_mask(h: u32, ideal: i32, mask: u64) {
-    let Some(i) = by_handle(h) else { return };
+pub fn note_core_mask(id: u64, ideal: i32, mask: u64) {
     let mut st = ST.lock().unwrap();
+    let Some(i) = by_id(&st, id) else { return };
     let all = (1u64 << st.ncores) - 1;
     let t = &mut st.threads[i];
     if ideal == -2 {
@@ -586,9 +606,9 @@ mod tests {
             ncores: 3,
             seq: 0,
         };
-        let a = new_thread(&mut st, 44, 0, 0, 1);
-        let b = new_thread(&mut st, 30, 0, 0, 2);
-        let m = new_thread(&mut st, 40, 1, 0b111, 3);
+        let a = new_thread(&mut st, 44, 0, 0, 0x51, 1);
+        let b = new_thread(&mut st, 30, 0, 0, 0x52, 2);
+        let m = new_thread(&mut st, 40, 1, 0b111, 0x53, 3);
         for (k, s) in [(a, 1), (b, 2), (m, 3)] {
             st.threads[k].waiting = true;
             st.threads[k].wseq = s;
@@ -603,5 +623,42 @@ mod tests {
             !try_take(&mut st, a),
             "core 0 is held and a may run nowhere else"
         );
+    }
+
+    fn empty() -> State {
+        State {
+            threads: vec![],
+            owner: [None; MAX_CORES],
+            ncores: 3,
+            seq: 0,
+        }
+    }
+
+    /// A finished thread's slot goes to the next thread created: the table no longer grows by one entry per thread
+    /// ever created.
+    #[test]
+    fn a_dead_slot_is_reused() {
+        let mut st = empty();
+        let a = new_thread(&mut st, 44, 0, 0, 0x51, 0xd000);
+        let b = new_thread(&mut st, 44, 0, 0, 0x52, 0xd001);
+        st.threads[a].alive = false;
+        let c = new_thread(&mut st, 30, 1, 0, 0x53, 0xd002);
+        assert_eq!(c, a, "the dead slot");
+        assert_eq!(st.threads.len(), 2);
+        assert_eq!((st.threads[c].id, st.threads[c].prio, st.threads[c].ideal), (0x53, 30, 1));
+        assert_eq!(by_id(&st, 0x52), Some(b));
+        assert_eq!(by_id(&st, 0x51), None, "the dead thread is not found");
+    }
+
+    /// A handle the guest closed while its thread runs is given to the next thread: that thread's start finds its own
+    /// entry (by thread ID), not the running one's, which the lookup by handle found first.
+    #[test]
+    fn a_reused_handle_finds_the_new_thread() {
+        let mut st = empty();
+        let old = new_thread(&mut st, 44, 0, 0, 0x51, 0xd000);
+        let new = new_thread(&mut st, 30, 0, 0, 0x60, 0xd000);
+        assert_ne!(old, new);
+        assert_eq!(by_id(&st, 0x60), Some(new));
+        assert_eq!(by_id(&st, 0x51), Some(old));
     }
 }

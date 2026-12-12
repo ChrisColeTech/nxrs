@@ -1247,7 +1247,11 @@ fn build_a32(
     std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
     let base = outdir.join(&name);
     let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
-    let (exe, dll, data) = (with(".exe"), with(&format!("_code.{}", dll_ext())), with("_data"));
+    let (exe, dll, data) = (
+        with(exe_ext()),
+        with(&format!("_code.{}", dll_ext())),
+        with("_data"),
+    );
     if !a.no_build {
         check_writable(&[&exe, &dll])?;
     }
@@ -1328,7 +1332,7 @@ fn build_a32(
     game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
     let table: String = layout
         .iter()
-        .map(|m| format!("{}\t{:#x}\tcode32\\{}.{}\n", m.name, m.base, m.name, dll_ext()))
+        .map(|m| format!("{}\t{:#x}\tcode32/{}.{}\n", m.name, m.base, m.name, dll_ext()))
         .collect();
     crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
     let ini = with(".ini");
@@ -1432,6 +1436,14 @@ fn build_a32(
     timings.push(("shaders", shader_secs));
     timings.push(("total", t_all.elapsed().as_secs_f64()));
     out.say(&format!("Built {}", exe.display()));
+    // macOS: the same `.app` bundle as a 64-bit build (the launcher and the player resolve it there)
+    #[cfg(target_os = "macos")]
+    {
+        let ini = with(".ini");
+        let (exe, data) = package_macos(&name, &outdir, &exe, &dll, &data, &ini, out)?;
+        return Ok(Built { exe, data, timings });
+    }
+    #[allow(unreachable_code)]
     Ok(Built { exe, data, timings })
 }
 
@@ -1622,7 +1634,9 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
     // same loader `<name>.exe` the Switch games have
     let clang = cc::find_clang(a.cc.as_deref())?;
     let engine = cc::find_engine3ds(clang.gnu)?;
-    let (exe, dll) = (with(".exe"), with(&format!("_code.{}", dll_ext())));
+    // the loader's name: the same `<name>` the Switch builds emit (macOS's is inside the .app-less flat folder;
+    // Windows keeps `.exe`)
+    let (exe, dll) = (with(exe_ext()), with(&format!("_code.{}", dll_ext())));
     let t = Instant::now();
     // the link record (`relink`) describes a finished build: gone until this one's link succeeds
     crate::relink::forget(&with("_build"));
@@ -1673,8 +1687,21 @@ fn build_3ds(a: &BuildArgs, out: &Out) -> Result<Built> {
 fn dll_ext() -> &'static str {
     if cfg!(target_os = "linux") {
         "so"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
     } else {
         "dll"
+    }
+}
+
+/// the loader's extension on this host (empty on macOS: the loader is `<name>` inside the `.app` bundle)
+fn exe_ext() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ""
+    } else if cfg!(target_os = "linux") {
+        ""
+    } else {
+        ".exe"
     }
 }
 
@@ -1875,17 +1902,20 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
     let base = outdir.join(&name);
     let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
-    // Linux: `<name>` and `<name>_code.so`; web: `game.js` and `game.wasm` (the folder is the game's)
+    // Linux: `<name>` and `<name>_code.so`; macOS: `<name>` and `<name>_code.dylib` (inside the `.app` after the
+    // build); web: `game.js` and `game.wasm` (the folder is the game's)
     let (exe, dll, data) = if a.web {
         (
             outdir.join("game.js"),
             outdir.join("game.wasm"),
             with("_data"),
         )
-    } else if cfg!(target_os = "linux") {
-        (with(""), with("_code.so"), with("_data"))
     } else {
-        (with(".exe"), with("_code.dll"), with("_data"))
+        (
+            with(exe_ext()),
+            with(&format!("_code.{}", dll_ext())),
+            with("_data"),
+        )
     };
     // the player's mods: their code patches join the profile's table, their data bytes and RomFS go to the run
     let patch_text = crate::mods::prepare(&outdir, &game.exefs.files, &data, patch_text, out)?;
@@ -2364,7 +2394,96 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
             return build(a, out);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // assemble the `.app`: the launcher runs the loader from `<name>.app/Contents/MacOS`, with the code dylib,
+        // data folder and ini beside it. The `_build*` folder and build log stay flat in the build folder.
+        let (exe, data) = package_macos(&name, &outdir, &exe, &dll, &data, &ini, out)?;
+        return Ok(Built { exe, data, timings });
+    }
+    #[allow(unreachable_code)]
     Ok(Built { exe, data, timings })
+}
+
+/// macOS: assemble `<name>.app` from the flat build output, write its `Info.plist`, and ad-hoc sign it
+/// (`codesign -s -`), so the loader runs on arm64 (docs/43 C12, R13). The loader, code dylib, data folder and ini move
+/// into `Contents/MacOS`; the launcher resolves them there. Returns the bundle's loader and data paths.
+#[cfg(target_os = "macos")]
+fn package_macos(
+    name: &str,
+    outdir: &Path,
+    exe: &Path,
+    dll: &Path,
+    data: &Path,
+    ini: &Path,
+    out: &Out,
+) -> Result<(PathBuf, PathBuf)> {
+    let bundle = outdir.join(format!("{name}.app"));
+    // assembled as `<name>.app.tmp` and swapped in whole: a rebuild's rename cannot replace the
+    // previous bundle's non-empty folders (os error 66), and a half-moved bundle would mix builds
+    let staging = outdir.join(format!("{name}.app.tmp"));
+    let _ = std::fs::remove_dir_all(&staging);
+    let macos_dir = staging.join("Contents").join("MacOS");
+    std::fs::create_dir_all(&macos_dir)
+        .with_context(|| format!("creating {}", macos_dir.display()))?;
+    let (bundle_exe, bundle_dll, bundle_data, bundle_ini) = (
+        macos_dir.join(name),
+        macos_dir.join(format!("{name}_code.dylib")),
+        macos_dir.join(format!("{name}_data")),
+        macos_dir.join(format!("{name}.ini")),
+    );
+    let mv = |from: &Path, to: &Path| -> Result<()> {
+        std::fs::rename(from, to)
+            .with_context(|| format!("{} -> {}", from.display(), to.display()))
+    };
+    mv(exe, &bundle_exe)?;
+    mv(dll, &bundle_dll)?;
+    mv(data, &bundle_data)?;
+    if ini.exists() {
+        mv(ini, &bundle_ini)?;
+    }
+    std::fs::write(
+        staging.join("Contents").join("Info.plist"),
+        // NSHighResolutionCapable and the minimum system version (docs/43 D-M5): a built game runs on macOS 14.4+.
+        // NSDisablePersistence: a game's window state is the engine's business — and without it, a run that
+        // crashed fullscreen leaves its saved state behind and the NEXT launch stops in AppKit's modal
+        // "ignore persistent state?" prompt before the event loop ever resumes (NSMBU on the backed 32-bit
+        // map, docs/43 R19).
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\
+         <key>CFBundleExecutable</key><string>NAME</string>\n\
+         <key>CFBundleIdentifier</key><string>com.nxrs.NAME</string>\n\
+         <key>CFBundleName</key><string>NAME</string>\n\
+         <key>CFBundlePackageType</key><string>APPL</string>\n\
+         <key>LSMinimumSystemVersion</key><string>14.4</string>\n\
+         <key>NSDisablePersistence</key><true/>\n\
+         <key>NSHighResolutionCapable</key><true/>\n\
+         <key>NSPrincipalClass</key><string>NSApplication</string>\n\
+         </dict>\n</plist>\n"
+            .replace("NAME", name),
+    )?;
+    // ad-hoc signature (the linker already ad-hoc signed the loader and dylib; the bundle is signed again as a unit)
+    let status = std::process::Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&staging)
+        .status()
+        .with_context(|| "running codesign")?;
+    if !status.success() {
+        bail!("codesign failed: {status}");
+    }
+    // the swap: the previous bundle goes only after the new one is whole and signed, and after the player's files
+    // in it (the settings, a save not yet moved out, the SD card folder, the cheats) are in the new one (carry.rs;
+    // until SAVE-HOME they were deleted with it, ledger A6)
+    let previous = outdir.join(format!("{name}.app.old"));
+    let carried = crate::carry::swap_in(&staging, &bundle, &previous, name)?;
+    if !carried.is_empty() {
+        out.say(&format!(
+            "Kept from the previous build: {}",
+            carried.join(", ")
+        ));
+    }
+    let macos = bundle.join("Contents").join("MacOS");
+    Ok((macos.join(name), macos.join(format!("{name}_data"))))
 }
 
 #[cfg(test)]

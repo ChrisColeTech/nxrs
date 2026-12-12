@@ -746,9 +746,9 @@ impl Mem for GuestMem {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn writable(a: u64, n: u64) -> bool {
-    nxrt::linux::writable(a, n)
+    nxrt::sys::writable(a, n)
 }
 
 /// The web: committed linear memory is writable (no page protection).

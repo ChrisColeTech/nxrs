@@ -26,6 +26,8 @@
 
 mod card3ds;
 mod cardnx;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod carry;
 mod cc;
 mod cheats;
 mod fpsfind;
@@ -879,7 +881,9 @@ fn doctor() -> i32 {
     let gnu = cc::use_gnu();
     out::line(&format!(
         "     toolchain: {} (NXRS_TOOLCHAIN=msvc|gnu decides)",
-        if cfg!(target_os = "linux") {
+        if cfg!(target_os = "macos") {
+            "clang + ld for aarch64-apple-darwin, the engine's libnxfront.a / libnxrt.a"
+        } else if cfg!(target_os = "linux") {
             if cfg!(target_arch = "aarch64") {
                 "clang + ld.lld for aarch64-unknown-linux-gnu, the engine's libnxfront.a / libnxrt.a"
             } else {
@@ -911,7 +915,7 @@ fn doctor() -> i32 {
             },
             Err(_) => check(false, "linker: no clang to drive ld.lld".into()),
         }
-    } else if !gnu {
+    } else if !gnu && !cfg!(target_os = "macos") {
         check(
             cc::have_visual_studio(),
             "Visual Studio C++ build tools (the MSVC libraries)".into(),
@@ -929,8 +933,24 @@ fn doctor() -> i32 {
         Ok(e) => check(true, format!("3DS engine library: {}", e.lib.display())),
         Err(e) => check(false, format!("3DS engine library: {e}")),
     }
+    // The Vulkan loader, resolved once for the loader check and the device list: on macOS the engine's own search
+    // (macos_vulkan_entry), elsewhere the dyld search. The drivers (MoltenVK, KosmicKrisp) are ICDs the loader
+    // finds itself.
+    let vulkan = if cfg!(target_os = "macos") {
+        macos_vulkan_entry()
+    } else {
+        // SAFETY: the loader lives for the doctor's run; every handle it makes is destroyed before return
+        unsafe { ash::Entry::load() }
+            .map(|e| (e, String::from("libvulkan (the dyld search)")))
+            .map_err(|e| e.to_string())
+    };
     if cfg!(target_os = "linux") {
         linux_checks(&mut check);
+    } else if cfg!(target_os = "macos") {
+        match &vulkan {
+            Ok((_, at)) => check(true, format!("Vulkan loader: {at}")),
+            Err(e) => check(false, format!("Vulkan loader: {e}")),
+        }
     } else {
         let sys = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
@@ -940,7 +960,7 @@ fn doctor() -> i32 {
             "Vulkan loader (vulkan-1.dll)".into(),
         );
     }
-    match vulkan_devices() {
+    match vulkan_devices(vulkan.as_ref().ok().map(|(e, _)| e)) {
         Ok(devs) if devs.is_empty() => check(false, "Vulkan: no device".into()),
         Ok(devs) => {
             for (name, api, driver, discrete) in &devs {
@@ -1084,19 +1104,56 @@ fn linux_checks(check: &mut dyn FnMut(bool, String)) {
     ));
 }
 
+/// The Vulkan loader on macOS, the engine's own search (`src/graphics/src/vk/device.rs`'s `vulkan_entry`):
+/// `NXGFX_VULKAN_LIB` names it, then the dyld search, then the well-known paths. A shell may not search
+/// /usr/local/lib for a bare `libvulkan.dylib` (this machine's doctor refused while the game itself loaded the
+/// loader from there, 2026-12-10), and the Homebrew loader lives at /opt/homebrew/lib. Returns the entry and where
+/// it was found. Compiled on every host: the doctor calls it from a `cfg!(target_os = "macos")` branch.
+fn macos_vulkan_entry() -> Result<(ash::Entry, String), String> {
+    let named = std::env::var("NXGFX_VULKAN_LIB")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|p| !p.is_empty());
+    if let Some(p) = named {
+        // SAFETY: the loader stays loaded for the doctor's run; the handles it makes are destroyed before return
+        return unsafe { ash::Entry::load_from(std::path::Path::new(&p)) }
+            .map(|e| (e, format!("NXGFX_VULKAN_LIB={p}")))
+            .map_err(|e| format!("NXGFX_VULKAN_LIB={p}: {e}"));
+    }
+    // SAFETY: as above
+    if let Ok(e) = unsafe { ash::Entry::load() } {
+        return Ok((e, "libvulkan.dylib (the dyld search)".into()));
+    }
+    for p in ["/usr/local/lib/libvulkan.dylib", "/opt/homebrew/lib/libvulkan.dylib"] {
+        // SAFETY: as above
+        if let Ok(e) = unsafe { ash::Entry::load_from(std::path::Path::new(p)) } {
+            return Ok((e, p.to_string()));
+        }
+    }
+    Err("not found: the dyld search failed and neither /usr/local/lib/libvulkan.dylib nor /opt/homebrew/lib/libvulkan.dylib loads".into())
+}
+
 /// Every Vulkan device: (name, API version, driver version as its vendor writes it, discrete).
-fn vulkan_devices() -> Result<Vec<(String, u32, String, bool)>> {
+fn vulkan_devices(entry: Option<&ash::Entry>) -> Result<Vec<(String, u32, String, bool)>> {
     use ash::vk;
     // SAFETY: the loader is loaded and released here; every handle made is destroyed before return
     unsafe {
-        let entry =
-            ash::Entry::load().map_err(|e| anyhow!("the Vulkan loader does not load: {e}"))?;
+        let entry = entry
+            .ok_or_else(|| anyhow!("the Vulkan loader does not load (see the Vulkan loader check)"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        // MoltenVK and KosmicKrisp are portability drivers: without VK_KHR_portability_enumeration the
+        // loader hides them and create_instance fails with VK_ERROR_INCOMPATIBLE_DRIVER on macOS
+        #[cfg(target_os = "macos")]
+        let exts = [ash::khr::portability_enumeration::NAME.as_ptr()];
+        #[cfg(target_os = "macos")]
+        let ci = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&exts)
+            .flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        #[cfg(not(target_os = "macos"))]
+        let ci = vk::InstanceCreateInfo::default().application_info(&app);
         let inst = entry
-            .create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app),
-                None,
-            )
+            .create_instance(&ci, None)
             .map_err(|e| anyhow!("no Vulkan instance: {e}"))?;
         let mut out = vec![];
         for pd in inst.enumerate_physical_devices().unwrap_or_default() {

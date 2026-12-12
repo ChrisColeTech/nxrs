@@ -302,7 +302,8 @@ memory / IPC / info SVCs, the system counter, virtual cores, the process boot. S
 - Link **`nxos.lib`** (the `os` crate's staticlib; it contains the runtime) instead of `nxrt.lib`.
 - Entry: `int nxos_main(int argc, char **argv, const RtModule *mods, int count)`, same contract as `nxrt_main`;
   argv[1] (or `NXOS_DATA`) is the build's data folder (`exefs/`, the RomFS marker, `control.nacp`, optional
-  `profile.tsv`). Saves go to `<data>/save` (or `NXOS_SAVE`). `nxos_main_with(…, hook)` runs `hook` once the os layer
+  `profile.tsv`). Saves go to `<data>/save` (or `NXOS_SAVE`; on macOS to the per-user folder
+  `<home>/games/<program id>/save`, `savehome.rs`, the macOS table below). `nxos_main_with(…, hook)` runs `hook` once the os layer
   is set up, before the modules are bound: the place to register the graphics layer (below).
 - The process starts without rtld, in nn::init::Start's order (nxnative `main.c`), on the main guest thread.
 
@@ -1628,10 +1629,26 @@ F3 window screenshot (`captures\screenshot_<time>.png`), F4 fps_limit 60 / unlim
 (`recordings\recording_<time>.mp4`, H.264 through Media Foundation), F8 `nxgfx::vk::shot::request` (game resolution,
 `captures\fullres_<time>.png`), F11 / Alt+Enter fullscreen (kept in the ini), Esc quit.
 
+**The Frame Rate menu (macOS, FPS-MENU 2026-12-11).** A Switch title's window has a `Frame Rate` menu in the menu
+bar (`front/adapter/menu.m`, `front/src/menu_macos.rs`; appended to winit's main menu at `resumed`): `Native`,
+`30 fps`, `60 fps`, and `120 fps` only with the profile's `fps_max 120`; the check is on the target in effect, the
+rows are rebuilt at every open, and a click calls `nxos::fps::set_target` (the same setter as the control command
+`fps`). It applies at once, for this run only (nothing is written to the ini), and has no key equivalents; F4 is
+unchanged. What a row does (`os/src/fps.rs`, `docs/waves/FPS-MENU.md`): on a title with a rate mechanism (an engine
+limiter `fpslock` writes, or frame-step patches) the game itself runs at the target, and `Native` puts the limiters
+back to what the game had set; on a title with none, `30 fps` and `60 fps` are a display cap
+(`nxconfig::fps_cap_hz()`: at 30 at most 30 images a second are shown while the game keeps its own steps and speed)
+and `Native` hands the display back to the ini's `fps_limit`. When `fps_limit` changes after a pick (F4), the newest
+choice wins: the target goes back to Native on a title without a mechanism. The window title's FPS stays the game's
+own presents a second; while the toggle's cap is in force the title says `showing <n> fps`. Not shown for a 3DS
+title. Windows and Linux have the setter and the control command, no menu.
+
 **Options (`nxconfig`).** The front end opens `<exe dir>\<name>.ini` (every option, sections and comments,
 Spanish aliases, settings_version 3 migrations, unknown keys kept under `[Other]`), applies `--key=value`, reloads
 the file when it changes (once a second) and writes in-game changes. **Any crate reads values directly:**
 `nxconfig::string(key)`, `f32`, `int`, `flag`, `tristate` (auto = None), `fps_limit_hz()` (0 / 30 / 60..240),
+`fps_cap_hz()` (the display cap in force: the Frame Rate toggle's live cap of 30 / 60 when one is set,
+`set_fps_cap_live`, else `fps_limit_hz()`; graphics paces and shows by this one),
 `frame_skip()` (fps_target 30 → 1, 20 → 2), `lsfg()` (on, multiplier, target; fps_target=120 → x2 at 120);
 `generation()` changes on every change, `on_change(f)` calls back. Values are already in their valid ranges. Who applies
 what:
@@ -1645,6 +1662,13 @@ what:
 **Control pipe** `\\.\pipe\nxrs_ctl_<pid>`: one command per connection, reply text
 (`scripts/gamectl.py`). Any crate registers commands with `nxconfig::ctl::register(name, help, |args| reply)`.
 Front: status, shot, fullres, get, set, run, record, fullscreen, counters, quit; input: press, P2..P8, pads.
+`status` also answers `fps_target <n>` (the frame-rate target in effect: 0 = Native), `fps_cap <hz>` (the display
+cap in force, 0 = unlimited) and `shown <n>` (images handed to the display so far; `frame` counts the game's
+presents). `fps [0|native|30|60|120]` (os `fps.rs`, a Switch title's) sets the frame-rate target for the rest of the
+run, as the macOS Frame Rate menu does, and answers `fps_target`, `fps_live` (−1 = none set), `fps_cap`,
+`fps_mechanism` (1 / 0 / ? before the first present); alone it only answers. macOS: `menu` answers the menu bar's
+titles and the Frame Rate rows as AppKit holds them (`<target> <checked> <title>`), `menu click <n>` chooses a row
+through AppKit as a click does, `menu hold <seconds>` opens the menu on the main thread for that long.
 **Graphics: register `pause`, `resume`, `step`, `passdump`, `hide`... there.**
 
 **Metrics** (`metrics=1` / `NXRS_METRICS=1`): `metrics-<time>.csv` once a second (frames, FPS, CPU, private memory,
@@ -2460,7 +2484,10 @@ against nxrs's graphics in this lane.
   `controller_prompt` (1), `home_quit` (1), `keyboard_box` (1). Lane Q: the launcher toggles. `NXRS_KEEP_FOCUS=1`,
   `NXOS_CTRL_PROMPT=0`, `NXOS_HOME_QUIT=0`, `NXOS_SWKBD=auto` stay the harness overrides.
 - Engine frame lock: `os/src/fpslock.rs` (`fpslock::tick` at every present; `NXOS_FPS_TARGET` overrides the
-  profile's `fps_target`).
+  profile's `fps_target`). Since FPS-MENU (2026-12-11) the target is asked at every present (`fpslock::target()`: the
+  live target of `os/src/fps.rs` when one was set while the game runs, else the start-up target), the found places
+  are kept at target 0, and each place's value before the host's first write is kept and written back at target 0
+  (`Saved`, through the place's address as resolved then).
 - Jamboree: the two stand-ins on its hub path answer as Turbo / nxnative do: `nifm::IsNetworkAvailable` false (Turbo's
   IRequest state 1 "free" and GetResult 110-300: no network), `friends::TryPopFriendInvitationNotificationInfo`
   0 = none (nxnative's own stub; Turbo's friend service has no invitation either). Neither explains the fade.
@@ -3021,6 +3048,30 @@ translator fix.
   buffers as bound (address, size, room to the pool's end, written), once per shader and slot.
 
 **Left:** the one robustness2 run (with the 62 s glyph dump); the haze; pool sync (G5's design) for the FPS target.
+
+## macOS (docs/40–46, 2026-12-10/11; D-M11 bookkeeping added by A32-RESOLVE)
+
+The engine builds and runs on Apple Silicon macOS beside the Linux port: the platform layer is
+`src/runtime/src/macos.rs` (`nxrt::sys` there), the rest is `cfg(target_os = "macos")` branches. The plan and its
+state are `docs/43-MACOS-PORT-PLAN-PART-2.md` and `docs/46-CONSOLIDATED-FIX-PLAN.md`; the decisions
+`docs/DECISIONS.md` §11. Only the rows below are stated from the code; the rest of the port is in docs/43's file
+inventory.
+
+| Windows / Linux | macOS | Where |
+|---|---|---|
+| fixed reservations (VirtualAlloc / `mmap` MAP_FIXED_NOREPLACE), commit, decommit | `mach_vm_map` fixed with no access and a read-write maximum (fails on a collision); commit `mach_vm_protect` RW after `MADV_FREE_REUSE`, decommit `MADV_FREE_REUSABLE` + no access; 16 KiB host pages, the 4 KiB guest state in a page-state map | runtime `macos.rs` |
+| the 64-bit guest map below 2^39 | `mem::ADDRESS_LIMIT` 2^47: the stack, heap and alias block go above the module window (macOS reserves 63–448 GiB) | runtime `mem.rs` |
+| the 32-bit (AArch32) space reserved at the guest addresses (identity) | **backed**: one 4 GiB host window, a guest address is `guest + a32::BACKING` (0x7000000000 seen); the platform calls translate and the host boundaries go through `a32::host_of`. Forced: a native arm64 process cannot hold the low 4 GiB (DECISIONS §11). `NXRS_A32_BACKED=1` gives Linux and Windows the same map (docs/46 F1, default off) | runtime `a32/mod.rs`, `macos.rs`, `linux.rs`, `mem.rs` |
+| GetWriteWatch / userfaultfd write-protect | none yet (`written_pages` answers None: the snapshot path; docs/46 F17) | runtime `macos.rs` |
+| vectored handlers / one signal handler | one `sigaction` handler, pc/sp from `thread_get_state(ARM_THREAD_STATE64)` | runtime `macos.rs`, `fault.rs` |
+| profiler samples (SuspendThread / SIGPROF) | `pthread_kill(SIGPROF)` + the thread-state read | runtime `macos.rs`, `profile.rs` |
+| job-object / cgroup memory cap | a watchdog on `task_info(MACH_TASK_BASIC_INFO)` resident size | runtime `macos.rs` |
+| `SetProcessAffinityMask` / `sched_setaffinity` (`NXOS_HOST_CPUS`) | none: `limit_cpus` answers false and the boot log says the CPUs were not pinned (docs/46 F18) | runtime `macos.rs`, os `boot.rs` |
+| the control pipe `\\.\pipe\nxrs_ctl_<pid>` | the AF_UNIX socket `$XDG_RUNTIME_DIR`-or-`/tmp/nxrs_ctl_<pid>` (as Linux); `scripts/play.py` speaks it, runs the game in a process group of its own and ends it by PID, with an orphan watchdog for a killed harness (docs/46 F12) | front `ctl.rs`, `scripts/play.py` |
+| the game `<name>.exe` + `<name>_code.dll` | `<name>.app/Contents/MacOS/<name>` + `<name>_code.dylib`, ad-hoc signed | cli `pipeline.rs` |
+| the save root `<data>/save` (`NXOS_SAVE` overrides) | `<home>/games/<program id>/save`, outside the build (SAVE-HOME): `<home>` is `NXRS_DATA_DIR`, else `~/Library/Application Support/nxrs`; the id is `exefs/main.npdm`'s, 16 lower-case hex digits (a program of a multi-program title has its own); `NXOS_SAVE` overrides as elsewhere; a build without an id (and every 3DS title) keeps `<data>/save`. A save inside the build is moved out at the first start (copied, compared byte for byte, the build's renamed `save.moved-<UTC time>` with a `.txt` note; two saves that differ are both left and a `[RED] save:` line names them at every start). The log's `save:` line names the folder in use | os `savehome.rs`, `boot.rs`; front `lib.rs` (the 32-bit boot) |
+| a rebuild writes into the build folder and leaves the player's files | a rebuild replaces `<name>.app`; the previous bundle's `<name>.ini` and its data folder's `save`, `sdmc`, `cheats` (and `save.*` kept beside them) are renamed into the new bundle first (`Kept from the previous build: …`), the previous bundle steps aside as `<name>.app.old` until that is done, and an interrupted swap is finished by the next build | cli `carry.rs`, `pipeline.rs` (`package_macos`) |
+| the Vulkan loader on the system search | MoltenVK through the system search, then the Homebrew paths; `NXGFX_VULKAN_LIB` names the loader outright | graphics `vk/device.rs` |
 
 ## Linux (lane L, M10, 2026-11-20)
 

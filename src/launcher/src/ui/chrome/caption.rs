@@ -17,6 +17,12 @@ pub fn native_caption() -> bool {
     #[cfg(not(windows))]
     false
 }
+
+/// The operating system draws the window buttons itself (macOS traffic lights): the menu row stays,
+/// but no custom minimize / maximize / close is painted or hit-tested.
+pub fn os_draws_caption() -> bool {
+    cfg!(target_os = "macos")
+}
 pub fn maximized(ctx: &Context) -> bool {
     #[cfg(windows)]
     if native::installed() {
@@ -52,22 +58,27 @@ pub fn top_inset(ppp: f32) -> f32 {
 /// The three buttons at the right of `row`; their rectangles. True in `.1` when Close was pressed.
 pub fn buttons(ui: &mut Ui, p: &Palette, row: Rect) -> ([Rect; 3], bool) {
     let max = maximized(ui.ctx());
-    let names = [
-        "Minimize",
-        if max { "Restore" } else { "Maximize" },
-        "Close",
-    ];
     let mut rects = [Rect::NOTHING; 3];
-    let mut close = false;
-    for (i, name) in names.iter().enumerate() {
-        let r = Rect::from_min_size(
+    for (i, slot) in rects.iter_mut().enumerate() {
+        *slot = Rect::from_min_size(
             pos2(
                 row.right() - layout::CAPTION_BUTTON * (3 - i) as f32,
                 row.top(),
             ),
             vec2(layout::CAPTION_BUTTON, layout::BAR_HEIGHT),
         );
-        rects[i] = r;
+    }
+    if os_draws_caption() {
+        return (rects, false);
+    }
+    let names = [
+        "Minimize",
+        if max { "Restore" } else { "Maximize" },
+        "Close",
+    ];
+    let mut close = false;
+    for (i, name) in names.iter().enumerate() {
+        let r = rects[i];
         let resp = ui.interact(r, ui.scope_id().with(("caption", i)), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, *name));
         let (hot, down) = (resp.hovered(), resp.is_pointer_button_down_on());
@@ -135,7 +146,7 @@ fn paint(ui: &Ui, p: &Palette, r: Rect, i: usize, (hot, down): (bool, bool), max
 /// Linux (frameless): the outer 6 points resize the window through the window manager.
 pub fn edge_resize(ctx: &Context) {
     use egui::viewport::ResizeDirection as D;
-    if native_caption() || maximized(ctx) {
+    if native_caption() || os_draws_caption() || maximized(ctx) {
         return;
     }
     let Some(at) = ctx.input(|i| i.pointer.hover_pos()) else {

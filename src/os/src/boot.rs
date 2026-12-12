@@ -141,15 +141,19 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
             let mask = (1usize << n) - 1;
             unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) != 0 }
         };
-        #[cfg(target_os = "linux")]
-        let ok = nxrt::linux::limit_cpus(n);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let ok = nxrt::sys::limit_cpus(n);
         // a page cannot pin its workers to CPUs
         #[cfg(target_os = "emscripten")]
         let ok = false;
-        crate::log!(
-            "host CPUs limited to {n} (NXOS_HOST_CPUS){}",
-            if ok { "" } else { ": failed" }
-        );
+        if ok {
+            crate::log!("host CPUs limited to {n} (NXOS_HOST_CPUS)");
+        } else if cfg!(target_os = "macos") {
+            // Darwin has no CPU affinity (docs/46 F18): said as it is, not as a limit
+            crate::log!("host CPUs not pinned (NXOS_HOST_CPUS={n}): unsupported on macOS, the run continues unpinned");
+        } else {
+            crate::log!("host CPUs limited to {n} (NXOS_HOST_CPUS): failed");
+        }
     }
     if modules.is_empty() {
         return Err("no modules".into());
@@ -224,9 +228,8 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
             .collect::<Vec<_>>(),
     )?;
 
-    let save = std::env::var("NXOS_SAVE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| data.join("save"));
+    // NXOS_SAVE, else <data>/save; on macOS the per-user save folder, a save inside the build moved there (savehome)
+    let save = crate::savehome::resolve(data);
     let mods_info = files
         .iter()
         .map(|(name, base, size, raw)| {

@@ -63,6 +63,7 @@ pub fn fatal(msg: &str) -> ! {
     let _ = std::io::stdout().flush();
     log(&format!("FATAL: {msg}"));
     let _ = std::io::stderr().flush();
+    crate::process::run_exit_hook();
     std::process::exit(70);
 }
 
@@ -77,6 +78,7 @@ pub fn guest_fatal(c: *const Cpu, msg: &str) -> ! {
         log(&guest_report(unsafe { &*c }));
     }
     let _ = std::io::stderr().flush();
+    crate::process::run_exit_hook();
     std::process::exit(70);
 }
 
@@ -314,9 +316,9 @@ pub fn now_ns() -> u64 {
 }
 
 /// Host nanoseconds since an arbitrary start (CLOCK_MONOTONIC).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn now_ns() -> u64 {
-    crate::linux::now_ns()
+    crate::sys::now_ns()
 }
 
 /// Host nanoseconds since an arbitrary start (the page's monotonic clock).
@@ -326,9 +328,9 @@ pub fn now_ns() -> u64 {
 }
 
 /// The monotonic clock as (count, rate): QueryPerformanceCounter's shape, in ns.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn qpc() -> (u64, u64) {
-    (crate::linux::now_ns(), 1_000_000_000)
+    (crate::sys::now_ns(), 1_000_000_000)
 }
 
 /// The web: the page's monotonic clock (`performance.now()` under emscripten_get_now, in ms with sub-ms fraction;
@@ -339,7 +341,10 @@ fn qpc() -> (u64, u64) {
         fn emscripten_get_now() -> f64;
     }
     // SAFETY: a plain clock read
-    ((unsafe { emscripten_get_now() } * 1e6) as u64, 1_000_000_000)
+    (
+        (unsafe { emscripten_get_now() } * 1e6) as u64,
+        1_000_000_000,
+    )
 }
 
 static CLOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -434,7 +439,9 @@ fn fnprof_state(first: u64) -> Option<&'static FnProf> {
             });
             Some(FnProf {
                 base,
-                bits: (0..FNPROF_SPAN / 4 / 64).map(|_| Default::default()).collect(),
+                bits: (0..FNPROF_SPAN / 4 / 64)
+                    .map(|_| Default::default())
+                    .collect(),
                 outside: Default::default(),
             })
         })
@@ -453,7 +460,11 @@ fn fnprof_write_to(path: &str) {
             s.push_str(&format!("{:x}\n", p.base + (w as u64 * 64 + i) * 4));
         }
     }
-    s.push_str(&format!("# base {:#x} outside {}\n", p.base, p.outside.load(Ordering::Relaxed)));
+    s.push_str(&format!(
+        "# base {:#x} outside {}\n",
+        p.base,
+        p.outside.load(Ordering::Relaxed)
+    ));
     let tmp = format!("{path}.tmp");
     if std::fs::write(&tmp, s).is_ok() {
         let _ = std::fs::rename(&tmp, path);

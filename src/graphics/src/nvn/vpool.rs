@@ -67,11 +67,11 @@ fn unreserve(a: u64) {
     use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
     unsafe { VirtualFree(a as *mut _, 0, MEM_RELEASE) };
 }
-#[cfg(any(target_os = "linux", target_os = "emscripten"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "emscripten"))]
 fn reserve(len: u64) -> u64 {
     nxrt::mem::reserve_anywhere(len, false).unwrap_or(0)
 }
-#[cfg(any(target_os = "linux", target_os = "emscripten"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "emscripten"))]
 fn unreserve(a: u64) {
     nxrt::mem::release(a)
 }
@@ -132,7 +132,11 @@ static SPAN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
 /// Under the pools' write lock: `SPAN` of `g`.
 fn publish_bounds(g: &[VPool]) {
     let lo = g.iter().map(|v| v.base).min().unwrap_or(u64::MAX);
-    let hi = g.iter().map(|v| v.base + v.len.max(v.size)).max().unwrap_or(0);
+    let hi = g
+        .iter()
+        .map(|v| v.base + v.len.max(v.size))
+        .max()
+        .unwrap_or(0);
     SPAN[0].store(lo, Ordering::Release);
     SPAN[1].store(hi, Ordering::Release);
     // what the virtual ranges are changed: caches of `is_sparse` / `translate` answers key on `generation`
@@ -510,7 +514,10 @@ mod tests {
         assert_eq!(translate(base, 0x10), None);
         // the mapped run from an address: up to the first unmapped page, the pool's end or the cap
         assert_eq!(run_len(base + 0x1010, 1 << 20), 0x1ff0);
-        assert_eq!(translate(base + 0x1010, run_len(base + 0x1010, 1 << 20)), Some(phys_mem.as_ptr() as u64 + 0x3010));
+        assert_eq!(
+            translate(base + 0x1010, run_len(base + 0x1010, 1 << 20)),
+            Some(phys_mem.as_ptr() as u64 + 0x3010)
+        );
         assert_eq!(run_len(base + 0x1010, 0x100), 0x100);
         assert_eq!(run_len(base, 1 << 20), 0, "an unmapped page");
         assert_eq!(run_len(0x10, 1 << 20), 0, "no sparse pool");
@@ -568,7 +575,10 @@ mod tests {
         };
         assert!(unscaled_unmap(&unmap(2, 0x10000)));
         assert!(!unscaled_unmap(&unmap(0x20000, 0x10000)));
-        assert!(!unscaled_unmap(&MapReq { phys: &ph, ..unmap(2, 0x10000) }));
+        assert!(!unscaled_unmap(&MapReq {
+            phys: &ph,
+            ..unmap(2, 0x10000)
+        }));
         assert!(!map(&mut s, &[unmap(2, 0x10000), unmap(0, 0x10000)]));
         assert_eq!(gen_in(base + 0x20000, 0x10000), before);
         assert_eq!(translate(base, 0x30000), Some(phys_mem.as_ptr() as u64));

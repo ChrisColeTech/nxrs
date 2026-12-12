@@ -4,7 +4,7 @@
 use super::App;
 use crate::constants::{words_contexts as c, words_play as w};
 use crate::model::path_text::join;
-use crate::services::{files, shell_open};
+use crate::services::{files, save_home, shell_open};
 
 impl App {
     pub(super) fn open_folder(&mut self, saves: bool) {
@@ -12,7 +12,8 @@ impl App {
             return;
         };
         let path = if saves {
-            join(&g.data_dir(), "save")
+            // macOS: the engine keeps the save outside the build (save_home)
+            save_home::folder(g)
         } else {
             g.build_dir.clone()
         };

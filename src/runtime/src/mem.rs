@@ -8,6 +8,8 @@
 //!   kernel region     `KERNEL_BASE`, 256 MiB: TLS regions (TPIDRRO) and host objects the guest reads
 //!   host functions    `hostfn::HOSTFN_BASE`, 1 MiB, never accessible
 //! Placed at start-up: the stack+heap block (write-watched) and the alias region (write-watched).
+//! macOS keeps the module window but has the rest above the 39-bit line (`ADDRESS_LIMIT`, `KERNEL_BASE`): the
+//! kernel region and the host functions right under 16 TiB, the stack+heap block and the alias region from there.
 //!
 //! Physical memory in the alias region (MapPhysicalMemory) is counted against the application pool with the heap;
 //! with the map limit on, a map past the pool fails with ResultLimitReached as on Horizon. The heap can be committed
@@ -26,9 +28,33 @@ const WRITE_WATCH_FLAG_RESET: u32 = 1;
 
 pub const PAGE: u64 = 0x1000;
 pub const GIB: u64 = 1 << 30;
-pub const ADDRESS_LIMIT: u64 = 1 << 39;
+pub const ADDRESS_LIMIT: u64 = if cfg!(target_os = "macos") {
+    // macOS reserves 63 GiB..448 GiB below the 39-bit line for the system; the guest's stack, heap and alias
+    // block go above the module window instead (docs/43 P2-M2). Guest pointers are 64-bit, so this is safe.
+    1 << 47
+} else {
+    1 << 39
+};
+/// The kernel region's base. Windows and Linux: 508 GiB, the top of the 39-bit space.
+///
+/// macOS: 16 TiB - 4 GiB, right under the stack, heap and alias block (`MACOS_LOW_FROM`). 448 GiB..512 GiB is where
+/// the system allocator keeps its own address space on macOS: at every process start, before `main`, libmalloc
+/// reserves 24 GiB there at a random place (its pointer range with a 4 GiB guard on each side, no access, in 32 MiB
+/// steps; measured on macOS 27.2 over 400 starts: from 0x71_8200_0000 at the lowest to 0x7F_F000_0000 at the
+/// highest end) and starts its data segments at another random place in the same window. A kernel region at 508 GiB
+/// was under that reservation in about one start in eight, and `claim_fixed` cannot be early enough to win: the
+/// start died with "the kernel region is taken" (SONIC-P1). Up here nothing of the system's is mapped (XNU keeps
+/// its own ranges at 0x61 TiB and above), and the order modules < kernel region < host functions < stack and heap
+/// stays as it was.
+#[cfg(target_os = "macos")]
+pub const KERNEL_BASE: u64 = 0x0FFF_0000_0000;
+#[cfg(not(target_os = "macos"))]
 pub const KERNEL_BASE: u64 = 0x7F_0000_0000;
 pub const KERNEL_SIZE: u64 = 0x1000_0000;
+/// macOS: where the search for the stack, heap and alias block starts (16 TiB).
+#[cfg(target_os = "macos")]
+const MACOS_LOW_FROM: u64 = 0x1000_0000_0000;
+#[cfg(not(target_os = "macos"))]
 const LOW_SEARCH_FROM: u64 = 0x1_0000_0000;
 const LOW_SIZE: u64 = 12 * GIB;
 const STACK_OFF: u64 = 0x1000_0000;
@@ -134,6 +160,11 @@ pub const PERM_RX: u32 = 5;
 /// Reserves [addr, addr+n) exactly there (no access), optionally write-watched.
 #[cfg(windows)]
 pub fn reserve(addr: u64, n: u64, watch: bool) -> bool {
+    // The backed 32-bit space (`NXRS_A32_BACKED=1`, docs/46 F1) is reserved already: its regions' reserves are
+    // no-ops over the backing window, as on macOS; commit/decommit/protect/readable translate (`a32::platform_addr`).
+    if crate::a32::platform_addr(addr).is_some() {
+        return true;
+    }
     let flags = MEM_RESERVE | if watch { MEM_WRITE_WATCH } else { 0 };
     let p = unsafe { VirtualAlloc(addr as _, n as usize, flags, PAGE_NOACCESS) };
     if !p.is_null() && p as u64 != addr {
@@ -161,6 +192,7 @@ pub fn commit(addr: u64, n: u64) -> bool {
     if n != 0 {
         commit_hook(addr, n);
     }
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     n == 0 || !unsafe { VirtualAlloc(addr as _, n as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
 }
 
@@ -172,6 +204,20 @@ pub fn set_commit_hook(f: fn(u64, u64)) {
     let _ = COMMIT_HOOK.set(f);
 }
 
+/// Whether the os layer keeps guest [a, a+n) mapped beyond this table's regions (its MapPhysicalMemory runs in the
+/// alias region, shared memory views, the heap within its size). Set once by the os layer; it takes only the os
+/// layer's own memory lock.
+static OS_MAPPED: std::sync::OnceLock<fn(u64, u64) -> bool> = std::sync::OnceLock::new();
+
+pub fn set_os_mapped(f: fn(u64, u64) -> bool) {
+    let _ = OS_MAPPED.set(f);
+}
+
+/// `OS_MAPPED`'s answer (false with no os layer).
+pub fn os_mapped(a: u64, n: u64) -> bool {
+    OS_MAPPED.get().is_some_and(|f| f(a, n))
+}
+
 #[cfg(windows)]
 fn commit_hook(addr: u64, n: u64) {
     if let Some(f) = COMMIT_HOOK.get() {
@@ -181,6 +227,7 @@ fn commit_hook(addr: u64, n: u64) {
 
 #[cfg(windows)]
 pub fn decommit(addr: u64, n: u64) -> bool {
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     n == 0 || unsafe { VirtualFree(addr as _, n as usize, MEM_DECOMMIT) } != 0
 }
 
@@ -193,6 +240,7 @@ pub enum Prot {
 
 #[cfg(windows)]
 pub fn protect(addr: u64, n: u64, p: Prot) -> bool {
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     let p = match p {
         Prot::None => PAGE_NOACCESS,
         Prot::Read => PAGE_READONLY,
@@ -226,6 +274,7 @@ pub fn host_protect_readonly(addr: u64, n: u64) {
 /// Every byte of [addr, addr+n) is committed and readable.
 #[cfg(windows)]
 pub fn readable(addr: u64, n: u64) -> bool {
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     let mut a = addr;
     let end = addr.saturating_add(n.max(1));
     while a < end {
@@ -268,30 +317,30 @@ pub fn written_pages(addr: u64, n: u64, reset: bool) -> Option<Vec<u64>> {
     Some(pages)
 }
 
-// The same layer on Linux (`linux.rs`: mmap / mprotect, a userfaultfd write watch).
-#[cfg(target_os = "linux")]
+// The same layer on Linux and macOS (`linux.rs` / `macos.rs`: mmap or Mach VM, mprotect or Mach protection).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn reserve(addr: u64, n: u64, watch: bool) -> bool {
-    crate::linux::reserve(addr, n, watch)
+    crate::sys::reserve(addr, n, watch)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn reserve_anywhere(n: u64, watch: bool) -> Option<u64> {
-    crate::linux::reserve_anywhere(n, watch)
+    crate::sys::reserve_anywhere(n, watch)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn release(addr: u64) {
-    crate::linux::release(addr)
+    crate::sys::release(addr)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn commit(addr: u64, n: u64) -> bool {
-    crate::linux::commit(addr, n)
+    crate::sys::commit(addr, n)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn decommit(addr: u64, n: u64) -> bool {
-    crate::linux::decommit(addr, n)
+    crate::sys::decommit(addr, n)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn protect(addr: u64, n: u64, p: Prot) -> bool {
-    crate::linux::protect(
+    crate::sys::protect(
         addr,
         n,
         match p {
@@ -301,23 +350,23 @@ pub fn protect(addr: u64, n: u64, p: Prot) -> bool {
         },
     )
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn host_alloc(n: u64) -> Option<*mut u8> {
-    crate::linux::host_alloc(n)
+    crate::sys::host_alloc(n)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn host_protect_readonly(addr: u64, n: u64) {
     if !protect(addr, n, Prot::Read) {
         crate::rt::fatal("memory: sealing a host table failed");
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn readable(addr: u64, n: u64) -> bool {
-    crate::linux::readable(addr, n)
+    crate::sys::readable(addr, n)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn written_pages(addr: u64, n: u64, reset: bool) -> Option<Vec<u64>> {
-    crate::linux::written_pages(addr, n, reset)
+    crate::sys::written_pages(addr, n, reset)
 }
 
 // The same layer on the web (`web.rs`: the one linear memory, a page table for commit and protection, no write watch).
@@ -570,6 +619,34 @@ pub fn describe_taken(addr: u64) -> String {
     String::new()
 }
 
+/// What holds the address: this layer's own reservation, or else the first mapping the kernel has in the
+/// `KERNEL_SIZE` from it, which is someone else's (the system allocator's, a thread stack, a library).
+#[cfg(target_os = "macos")]
+pub fn describe_taken(addr: u64) -> String {
+    let access = |prot: u32| match prot & 3 {
+        0 => "no access",
+        1 => "read",
+        _ => "read-write",
+    };
+    if let Some((committed, prot, base, size)) = crate::sys::query(addr) {
+        return format!(
+            " (held by: {base:#x}..{:#x}, {size:#x} bytes, {}, {})",
+            base + size,
+            if committed { "committed" } else { "reserved" },
+            access(prot as u32)
+        );
+    }
+    match crate::sys::kernel_region(addr, KERNEL_SIZE) {
+        Some((base, size, prot, max)) => format!(
+            " (held by a mapping this runtime did not make: {base:#x}..{:#x}, {size:#x} bytes, {}, at most {})",
+            base + size,
+            access(prot),
+            access(max)
+        ),
+        None => String::new(),
+    }
+}
+
 impl Space {
     /// Claims the address map: the module window [mods.base, mods.end), the kernel region, the host-function window,
     /// then a stack+heap block searched from 4 GiB up below the modules, and the alias region above it.
@@ -642,49 +719,95 @@ impl Space {
                 low_size,
             ));
         }
-        let mut low = 0;
-        let mut at = LOW_SEARCH_FROM;
-        while at + LOW_SIZE <= mods.base && low == 0 {
-            if reserve(at, LOW_SIZE, true) {
-                low = at;
+        // macOS reserves 63 GiB..448 GiB (below the module window) for the system, so the stack, heap and alias
+        // block live above the kernel region instead (16 TiB, the kernel region and the host-function window right
+        // under it: `KERNEL_BASE`); the guest's pointers are 64-bit. docs/43 P2-M2.
+        #[cfg(target_os = "macos")]
+        {
+            let mut low = MACOS_LOW_FROM;
+            let mut alias = 0;
+            while low + LOW_SIZE + ALIAS_SIZE < ADDRESS_LIMIT {
+                if reserve(low, LOW_SIZE, true) {
+                    let a = align_up(low + LOW_SIZE, ALIAS_ALIGN);
+                    if reserve(a, ALIAS_SIZE, true) {
+                        alias = a;
+                        break;
+                    }
+                    release(low);
+                }
+                low += 0x10_0000_0000;
             }
-            at += GIB;
-        }
-        if low == 0 {
-            return Err("memory: no free 8 GiB stack and heap block below the modules".into());
-        }
-        let mut alias = 0;
-        let mut at = align_up(low + LOW_SIZE, ALIAS_ALIGN);
-        while at + ALIAS_SIZE <= mods.base && alias == 0 {
-            if reserve(at, ALIAS_SIZE, true) {
-                alias = at;
+            if alias == 0 {
+                return Err("memory: no free macOS stack, heap and alias block".into());
             }
-            at += ALIAS_ALIGN;
+            return Ok(Space::with(
+                mods,
+                Range {
+                    base: low,
+                    size: ADDRESS_LIMIT - low,
+                },
+                Range {
+                    base: low + STACK_OFF,
+                    size: STACK_SIZE,
+                },
+                Range {
+                    base: low + HEAP_OFF,
+                    size: HEAP_CAP,
+                },
+                Range {
+                    base: alias,
+                    size: ALIAS_SIZE,
+                },
+                kernel_base,
+                LOW_SIZE,
+            ));
         }
-        if alias == 0 {
-            return Err("memory: no free alias region below the modules".into());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut low = 0;
+            let mut at = LOW_SEARCH_FROM;
+            while at + LOW_SIZE <= mods.base && low == 0 {
+                if reserve(at, LOW_SIZE, true) {
+                    low = at;
+                }
+                at += GIB;
+            }
+            if low == 0 {
+                return Err("memory: no free 8 GiB stack and heap block below the modules".into());
+            }
+            let mut alias = 0;
+            let mut at = align_up(low + LOW_SIZE, ALIAS_ALIGN);
+            while at + ALIAS_SIZE <= mods.base && alias == 0 {
+                if reserve(at, ALIAS_SIZE, true) {
+                    alias = at;
+                }
+                at += ALIAS_ALIGN;
+            }
+            if alias == 0 {
+                return Err("memory: no free alias region below the modules".into());
+            }
+            Ok(Space::with(
+                mods,
+                Range {
+                    base: low,
+                    size: ADDRESS_LIMIT - low,
+                },
+                Range {
+                    base: low + STACK_OFF,
+                    size: STACK_SIZE,
+                },
+                Range {
+                    base: low + HEAP_OFF,
+                    size: HEAP_CAP,
+                },
+                Range {
+                    base: alias,
+                    size: ALIAS_SIZE,
+                },
+                kernel_base,
+                LOW_SIZE,
+            ))
         }
-        Ok(Space::with(
-            mods,
-            Range {
-                base: low,
-                size: ADDRESS_LIMIT - low,
-            },
-            Range {
-                base: low + STACK_OFF,
-                size: STACK_SIZE,
-            },
-            Range {
-                base: low + HEAP_OFF,
-                size: HEAP_CAP,
-            },
-            Range {
-                base: alias,
-                size: ALIAS_SIZE,
-            },
-            kernel_base,
-            LOW_SIZE,
-        ))
     }
 
     /// The space over regions already reserved.
@@ -733,7 +856,14 @@ impl Space {
     /// 64-bit process's stack and heap block is (A32-W9: graphics finds the CPU's writes to the memory pools it
     /// mirrors from the write watch; without it every mirrored pool in the heap was compared whole with a snapshot at
     /// every sync, 36 ms a frame on NSMBU's world map).
-    pub fn a32(code: Range, stack: Range, kernel: Range, hostfn: Range, heap: Range, limit: u64) -> Result<Space, String> {
+    pub fn a32(
+        code: Range,
+        stack: Range,
+        kernel: Range,
+        hostfn: Range,
+        heap: Range,
+        limit: u64,
+    ) -> Result<Space, String> {
         for (name, r, watch) in [
             ("code", code, false),
             ("stack", stack, true),
@@ -752,7 +882,10 @@ impl Space {
         }
         let mut s = Space::with(
             code,
-            Range { base: code.base, size: limit - code.base },
+            Range {
+                base: code.base,
+                size: limit - code.base,
+            },
             stack,
             heap,
             Range::default(),
@@ -862,8 +995,17 @@ impl Space {
     }
 
     /// The fault handler's question: `a` is an untouched page of a lazily committed heap; commits the 64 KiB
-    /// around it. True: the access can be retried.
+    /// around it. True: the access can be retried. The address is a host address (a fault report's); the backed
+    /// 32-bit space's heap lives in the backing, so it is turned back into the guest address first (docs/43 R19).
     pub fn lazy_fault(&self, a: u64) -> bool {
+        // a fault below the backing is a raw guest pointer: nothing the commit could do fixes it (a32::backable)
+        if !crate::a32::backable(a) {
+            return false;
+        }
+        let a = crate::a32::guest_of(a);
+        if std::env::var_os("NXRT_LAZY_DEBUG").is_some() {
+            eprintln!("[lazy] fault at guest {a:#x}, heap base {:#x} + {}, lazy {}", self.heap.base, self.heap_end.load(Ordering::Acquire), self.lazy.load(Ordering::Relaxed));
+        }
         if !self.lazy.load(Ordering::Relaxed) {
             return false;
         }
@@ -934,9 +1076,9 @@ impl Space {
     }
 
     /// Committed bytes of [a, a+n).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn committed_in(a: u64, n: u64) -> u64 {
-        crate::linux::committed_in(a, n)
+        crate::sys::committed_in(a, n)
     }
 
     /// Committed bytes of [a, a+n).
@@ -1082,8 +1224,10 @@ impl Space {
             .free_tls
             .pop()
         {
-            // SAFETY: a region this space handed out, committed.
-            unsafe { core::ptr::write_bytes(a as *mut u8, 0, 0x200) };
+            // SAFETY: a region this space handed out, committed. `a` is the guest's address: on the backed 32-bit map
+            // its bytes are in the backing (`a32::host_of`; written raw, the first thread created after another
+            // had exited faulted at the 32-bit address — NSMBU at ~181 s, entering its first course, A32-TARGETS).
+            unsafe { core::ptr::write_bytes(crate::a32::host_of(a) as *mut u8, 0, 0x200) };
             return a;
         }
         self.kernel_alloc(0x200, 0x200)
@@ -1215,6 +1359,78 @@ mod tests {
         );
     }
 
+    /// macOS: the kernel region and the host-function window are where the system keeps nothing. 448 GiB..512 GiB is
+    /// libmalloc's (a 24 GiB reservation at a random place there at every start, SONIC-P1: the kernel region at
+    /// 508 GiB was under it in about one start in eight), 64 GiB..448 GiB the GPU carve-out; they sit together right
+    /// under the stack, heap and alias block, above any module window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fixed_regions_are_outside_the_system_allocators_window() {
+        use crate::hostfn::{HOSTFN_BASE, HOSTFN_SIZE};
+        assert_eq!(HOSTFN_BASE, KERNEL_BASE + KERNEL_SIZE);
+        let (lo, hi) = (KERNEL_BASE, HOSTFN_BASE + HOSTFN_SIZE);
+        assert!(lo >= 512 * GIB, "{lo:#x}: below 512 GiB is the system's");
+        assert!(
+            hi <= MACOS_LOW_FROM,
+            "{hi:#x}: inside the stack and heap block"
+        );
+        assert!(hi <= ADDRESS_LIMIT);
+    }
+
+    /// macOS: both fixed regions can be reserved in this process whatever the system allocator chose at its start
+    /// (at 508 GiB this failed in about one process in eight).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fixed_regions_are_free() {
+        use crate::hostfn::{HOSTFN_BASE, HOSTFN_SIZE};
+        assert!(
+            reserve(KERNEL_BASE, KERNEL_SIZE, false),
+            "the kernel region{}",
+            describe_taken(KERNEL_BASE)
+        );
+        assert!(
+            reserve(HOSTFN_BASE, HOSTFN_SIZE, false),
+            "the host-function window{}",
+            describe_taken(HOSTFN_BASE)
+        );
+        release(HOSTFN_BASE);
+        release(KERNEL_BASE);
+    }
+
+    /// macOS: a "taken" error names a mapping this layer did not make (the allocator's reservation, which the
+    /// reservation table does not know and `vmmap` does not list), with its range and its access.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_foreign_mapping_is_named() {
+        let n = 1usize << 20;
+        // SAFETY: an anonymous mapping of the test's own, made past this layer
+        let p = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                n,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let a = p as u64;
+        assert!(!reserve(a, n as u64, false), "taken");
+        let d = describe_taken(a);
+        assert!(d.contains("a mapping this runtime did not make"), "{d}");
+        assert!(d.contains("no access"), "{d}");
+        // (the kernel may have joined it to a neighbour: the mapping it names holds the address)
+        let (base, size, prot, _) = crate::sys::kernel_region(a, n as u64).unwrap();
+        assert!(base <= a && a < base + size && prot == 0);
+        // SAFETY: the mapping made above
+        unsafe { libc::munmap(p, n) };
+        // this layer's own reservation is still described from its table
+        let own = reserve_anywhere(n as u64, false).unwrap();
+        assert!(describe_taken(own).contains("reserved, no access"));
+        release(own);
+    }
+
     /// A fixed region claimed early (`claim_fixed`) is the space's to take, once; anyone else finds it taken, and the
     /// error says what holds it.
     #[test]
@@ -1279,6 +1495,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(MemoryInfo, perm), 0x18);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn write_watch_reports_exactly_the_written_pages() {
         let n = 64 * PAGE;
@@ -1306,14 +1523,37 @@ mod tests {
         release(a);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn write_watch_has_no_push_model_yet() {
+        let n = 16 * PAGE;
+        let a = reserve_anywhere(n, true).unwrap();
+        assert!(commit(a, n));
+        assert_eq!(written_pages(a, n, true), None);
+        release(a);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn space_layout_heap_query_info() {
+        let _space = crate::SPACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // A module window and kernel region of the test's own, high in the 39-bit space.
         let mods = Range {
-            base: 0x7C_0000_0000,
+            base: if cfg!(target_os = "macos") {
+                0x70_3000_0000
+            } else {
+                0x7C_0000_0000
+            },
             size: 0x30_0000,
         };
-        let s = Space::new(mods, 0x7D_0000_0000, false).expect("reservation below 2^39");
+        let kernel = if cfg!(target_os = "macos") {
+            0x70_A000_0000
+        } else {
+            0x7D_0000_0000
+        };
+        let s = Space::new(mods, kernel, false).expect("reservation below 2^39");
         assert!(s.stack.end() <= s.heap.base && s.heap.end() <= s.aslr.base + LOW_SIZE);
         assert!(s.alias.base >= s.aslr.base + LOW_SIZE && s.alias.end() <= mods.base);
         assert!(s.alias.end() <= ADDRESS_LIMIT);

@@ -267,8 +267,18 @@ nvn_fns! {
         (*(b as *mut tex_builder_t)).gl_name = n;
     }
     fn nvnTextureBuilderGetGLTextureName(b: *const NVNtextureBuilder) -> u32 { (*(b as *const tex_builder_t)).gl_name }
-    fn nvnTextureGetSwizzle(t: *const NVNtexture, r: *mut i32, g: *mut i32, bl: *mut i32, a: *mut i32) { put_swz((*(t as *const tex_t)).swizzle(), r, g, bl, a); }
-    fn nvnTextureGetDepthStencilMode(t: *const NVNtexture) -> i32 { ((*(t as *const tex_t)).bits >> 1 & 1) as i32 }
+    fn nvnTextureGetSwizzle(t: *const NVNtexture, r: *mut i32, g: *mut i32, bl: *mut i32, a: *mut i32) {
+        match super::tex::tex_view_or_say(t, "TextureGetSwizzle") {
+            Some(v) => put_swz(v.swizzle(), r, g, bl, a),
+            None => put_swz(0, r, g, bl, a),
+        }
+    }
+    fn nvnTextureGetDepthStencilMode(t: *const NVNtexture) -> i32 {
+        match super::tex::tex_view_or_say(t, "TextureGetDepthStencilMode") {
+            Some(v) => ((v.bits >> 1) & 1) as i32,
+            None => 0,
+        }
+    }
     fn nvnTextureGetSparseTileLayout(t: *const NVNtexture, o: *mut NVNtextureSparseTileLayout) { sparse(&(*(t as *const tex_t)).d, o); }
     fn nvnTextureGetRawStorageClass(t: *const NVNtexture) -> i32 { raw_storage_class(&(*(t as *const tex_t)).d) }
     /// The channels (identity R G B A when SetSwizzle was not called) and whether the view sets them.

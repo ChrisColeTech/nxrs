@@ -146,6 +146,7 @@ impl ApplicationHandler for App {
 }
 
 /// Opens the host window (once) on its own thread: `title`, client size `w` x `h`. Returns at once.
+#[cfg(not(target_os = "macos"))]
 pub fn open(title: &str, w: u32, h: u32) {
     if crate::vk::present::has_window() || OPEN.swap(true, Ordering::SeqCst) {
         return;
@@ -171,4 +172,13 @@ pub fn open(title: &str, w: u32, h: u32) {
             }
         })
         .expect("host window thread");
+}
+
+/// macOS: the front end owns the one AppKit event loop on the process's main thread; this fallback window cannot
+/// create a second one. A caller that has no front end to hand it a window gets a named refusal.
+#[cfg(target_os = "macos")]
+pub fn open(title: &str, _w: u32, _h: u32) {
+    crate::log::red(&format!(
+        "host window: {title}: macOS needs the front end's main-thread window (graphics/src/host_window.rs)"
+    ));
 }

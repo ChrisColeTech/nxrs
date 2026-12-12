@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use nxrs_launcher::constants::words_relink as w;
+use nxrs_launcher::constants::{engine as suffix, words_relink as w};
 use nxrs_launcher::flows::{Action, Outcome};
 use nxrs_launcher::ui::chrome::menu_model::{Item, context};
 
@@ -41,7 +41,8 @@ fn relink_host_runs_as_a_build_job_once_the_build_has_its_link_record() {
     assert_eq!(app.outcomes, vec![Outcome::Smoke(true)]);
     assert_eq!(app.console.title, w::OUTPUT_COMPLETE);
     let shown = Vec::from(app.console.lines.clone()).join("\n");
-    assert!(shown.contains("Linking Kart_code.dll ...") && shown.contains(w::DONE));
+    let linked = format!("Linking Kart{} ...", suffix::MODULE_SUFFIX);
+    assert!(shown.contains(&linked) && shown.contains(w::DONE));
     assert_eq!(read(&built.code_module()), "relinked module");
     assert!(read(&built.build_log()).contains("@result\tok\tKart"));
     let g = &app.lib.games[0];

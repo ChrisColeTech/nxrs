@@ -251,7 +251,7 @@ fn free_space(p: &Path) -> (u64, u64) {
         let _ = p;
         (0, 0)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap_or_default();
@@ -582,8 +582,14 @@ mod tests {
                     .find_map(|k| {
                         let want = k << 32;
                         let p = unsafe {
-                            libc::mmap(want as *mut libc::c_void, SIZE, libc::PROT_READ | libc::PROT_WRITE,
-                                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0)
+                            libc::mmap(
+                                want as *mut libc::c_void,
+                                SIZE,
+                                libc::PROT_READ | libc::PROT_WRITE,
+                                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                                -1,
+                                0,
+                            )
                         };
                         (p != libc::MAP_FAILED).then_some(p as usize)
                     })
@@ -592,7 +598,10 @@ mod tests {
             let off = USED.fetch_add(n.next_multiple_of(16), Ordering::Relaxed);
             assert!(off + n <= SIZE, "test scratch exhausted");
             let s = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u8, n) };
-            assert!((s.as_ptr() as u64) < 1 << 42, "test buffer must fit an X descriptor's address");
+            assert!(
+                (s.as_ptr() as u64) < 1 << 42,
+                "test buffer must fit an X descriptor's address"
+            );
             s
         }
         #[cfg(not(target_os = "linux"))]

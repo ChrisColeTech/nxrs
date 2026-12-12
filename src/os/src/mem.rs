@@ -97,6 +97,8 @@ pub fn init(space: &'static Space, fig: Figures) -> &'static Memory {
         fig,
         st: Mutex::new(State::default()),
     });
+    // the kernel's sync SVCs accept a word in memory this layer maps (`nxrt::kernel` sync_word)
+    nxrt::mem::set_os_mapped(|a, n| try_get().is_some_and(|m| m.mapped(a, n)));
     if cfg!(test) {
         install_fault_handler();
     }
@@ -115,15 +117,15 @@ pub fn install_fault_handler() {
 #[cfg(target_os = "emscripten")]
 pub fn install_fault_handler() {}
 
-/// The same on Linux: a fault hook in the runtime's SIGSEGV handler, newest first.
-#[cfg(target_os = "linux")]
+/// The same on Linux and macOS: a fault hook in the runtime's SIGSEGV handler, newest first.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn install_fault_handler() {
-    nxrt::linux::add_fault_hook(lazy_hook);
+    nxrt::sys::add_fault_hook(lazy_hook);
 }
 
-#[cfg(target_os = "linux")]
-unsafe fn lazy_hook(f: &mut nxrt::linux::Fault) -> bool {
-    f.sig == libc::SIGSEGV && first_touch(f.addr)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe fn lazy_hook(f: &mut nxrt::sys::Fault) -> bool {
+    (f.sig == libc::SIGSEGV || f.sig == libc::SIGBUS) && first_touch(f.addr)
 }
 
 pub fn get() -> &'static Memory {
@@ -134,12 +136,12 @@ pub fn try_get() -> Option<&'static Memory> {
     MEM.get()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn commit_rw(a: u64, n: u64) -> bool {
     if n == 0 {
         return true;
     }
-    if nxrt::linux::query(a).is_some() {
+    if nxrt::sys::query(a).is_some() {
         return rmem::commit(a, n);
     }
     // Outside the runtime's reservations: reserve and commit there.
@@ -198,6 +200,13 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// A fault at `a`: a heap page inside the heap's size that is not committed yet is committed (its 64 KiB group).
 /// True when the access can be retried.
 fn first_touch(a: u64) -> bool {
+    // a fault report's address is a host one: the backed 32-bit map's heap lives in the backing, so it is turned
+    // back into the guest address the os layer's tables use (docs/43 R19). A fault below the backing is a raw guest
+    // pointer a boundary dereferenced untranslated — committing cannot fix it (`a32::backable`)
+    if !nxrt::a32::backable(a) {
+        return false;
+    }
+    let a = nxrt::a32::guest_of(a);
     let Some(m) = MEM.get() else { return false };
     let hb = m.space.heap.base;
     if a < hb || a >= hb + m.space.heap.size {
@@ -291,7 +300,9 @@ impl Memory {
     /// call on Smash's 1.2 GB heap, up to 100 ms) holding the address space's lock, which stalled every write-watch
     /// scan behind it (`guest::readable`, the movie decoder's event checks: the intro movie at 10 FPS).
     pub fn mapped(&self, a: u64, n: u64) -> bool {
-        let Some(end) = a.checked_add(n.max(1)) else { return false };
+        let Some(end) = a.checked_add(n.max(1)) else {
+            return false;
+        };
         let st = self.st.lock().unwrap();
         let n = end - a;
         self.in_heap(&st, a, n)
@@ -356,7 +367,14 @@ impl Memory {
             ));
         }
         prepare_locked(self, &st, src, size);
-        unsafe { core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, size as usize) };
+        // the copy runs at the guest addresses' backing bytes where the map is backed (docs/43 R19)
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                nxrt::a32::host_of(src) as *const u8,
+                nxrt::a32::host_of(dst) as *mut u8,
+                size as usize,
+            )
+        };
         st.maps.push(Mapping { dst, src, size });
         0
     }
@@ -372,7 +390,13 @@ impl Memory {
             return R_INVALID_STATE;
         };
         prepare_locked(self, &st, src, size);
-        unsafe { core::ptr::copy_nonoverlapping(dst as *const u8, src as *mut u8, size as usize) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                nxrt::a32::host_of(dst) as *const u8,
+                nxrt::a32::host_of(src) as *mut u8,
+                size as usize,
+            )
+        };
         rmem::decommit(dst, size);
         st.maps.remove(i);
         0
@@ -748,12 +772,20 @@ pub(crate) mod tests {
         static M: OnceLock<&'static Memory> = OnceLock::new();
         M.get_or_init(|| {
             let mods = Range {
-                base: 0x6C_0000_0000,
+                base: if cfg!(target_os = "macos") {
+                    0x1000_0000_0000
+                } else {
+                    0x6C_0000_0000
+                },
                 size: 0x10_0000,
             };
-            let space: &'static Space = Box::leak(Box::new(
-                Space::new(mods, 0x6D_0000_0000, false).expect("space"),
-            ));
+            let kernel = if cfg!(target_os = "macos") {
+                0x1000_8000_0000
+            } else {
+                0x6D_0000_0000
+            };
+            let space: &'static Space =
+                Box::leak(Box::new(Space::new(mods, kernel, false).expect("space")));
             init(
                 space,
                 Figures {
@@ -941,9 +973,16 @@ pub(crate) mod tests {
         let m = test_memory();
         let h = m.set_heap_size(0x400_0000).unwrap();
         let a = h + 0x30_0000;
-        assert!(!rmem::readable(a, 8), "not committed before the first touch");
+        assert!(
+            !rmem::readable(a, 8),
+            "not committed before the first touch"
+        );
         assert!(m.mapped(a, 8) && crate::guest::readable(a, 8));
-        assert_eq!(unsafe { *(a as *const u64) }, 0, "the host's read commits it");
+        assert_eq!(
+            unsafe { *(a as *const u64) },
+            0,
+            "the host's read commits it"
+        );
         assert!(m.mapped(h, 0x400_0000));
         assert!(!m.mapped(h + 0x3FF_F000, 0x2000), "past the heap's size");
         assert!(!m.mapped(u64::MAX - 4, 8));

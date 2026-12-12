@@ -115,7 +115,7 @@ pub fn present(q: &queue_t, w: &mut win_t, idx: i32) {
         return;
     }
     // SAFETY: the window's textures are the game's live texture objects.
-    let t = unsafe { *(w.tex[idx as usize] as *const tex_t) };
+    let Some(t) = super::tex::tex_view_or_say(w.tex[idx as usize], "QueuePresentTexture") else { return; };
     let crop = if w.crop[2] > 0 && w.crop[3] > 0 {
         Some(w.crop)
     } else {

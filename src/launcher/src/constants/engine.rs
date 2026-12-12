@@ -66,6 +66,10 @@ pub const SAVES_FOLDER: &str = "saves";
 pub const PLAYER_FOLDERS: [&str; 3] = ["save", "sdmc", "cheats"];
 pub const MODS_FOLDER: &str = "mods";
 pub const NPDM: &str = "exefs/main.npdm";
+/// macOS: the engine keeps a game's save in `<data folder>/games/<title id>/save`, outside the build
+/// (`save_home`; the engine's `savehome`).
+pub const GAMES_FOLDER: &str = "games";
+pub const SAVE_FOLDER: &str = "save";
 pub const NOT_A_BUILD: &str = "Not deleted: this folder is not a build of this game, or it holds the \
                                game's package: ";
 /// Before the migration's first write, the library file is copied here (once).
@@ -77,13 +81,25 @@ pub const ART_KINDS: [&str; 2] = ["cover", "background"];
 /// Before the start's first artwork repoint, the library file is copied here (once).
 pub const PRE_ARTWORK_BACKUP: &str = "library.pre-artwork.json";
 
+/// macOS: a built game is the bundle `<name>.app`; the loader runs from `Contents/MacOS` inside it,
+/// with its code module and data folder beside it. Other targets put the loader in the build folder.
+#[cfg(target_os = "macos")]
+pub const BUNDLE_SUFFIX: &str = ".app";
+#[cfg(target_os = "macos")]
+pub const BUNDLE_CONTENTS: &str = "Contents";
+#[cfg(target_os = "macos")]
+pub const BUNDLE_MACOS_DIR: &str = "MacOS";
+#[cfg(target_os = "macos")]
+pub const BUNDLE_EXECUTABLE_DIR: &str = "Contents/MacOS";
 #[cfg(windows)]
 pub const EXECUTABLE_SUFFIX: &str = ".exe";
 #[cfg(not(windows))]
 pub const EXECUTABLE_SUFFIX: &str = "";
 #[cfg(windows)]
 pub const MODULE_SUFFIX: &str = "_code.dll";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub const MODULE_SUFFIX: &str = "_code.dylib";
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub const MODULE_SUFFIX: &str = "_code.so";
 
 /// The `@progress` stages and what the launcher calls them.

@@ -5,6 +5,7 @@ pub mod artwork_store;
 pub mod browser;
 pub mod build_facts;
 pub mod build_move;
+pub mod build_paths;
 pub mod data_dir;
 pub mod dlc_files;
 pub mod files;
@@ -25,6 +26,7 @@ pub mod platform;
 pub mod psxrs;
 pub mod psxrs_source;
 pub mod run;
+pub mod save_home;
 pub mod shell_open;
 pub mod source_card;
 pub mod sources;
@@ -44,6 +46,8 @@ mod dlc_tests;
 mod ini_tests;
 #[cfg(test)]
 mod library_tests;
+#[cfg(test)]
+mod save_home_tests;
 #[cfg(test)]
 mod services_tests;
 #[cfg(test)]

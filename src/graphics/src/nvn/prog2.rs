@@ -48,6 +48,23 @@ pub unsafe fn note_program(serial: u64, sd: &[NVNshaderData]) {
     }
 }
 
+/// The device compute size noted for a program serial (0: none).
+pub fn device_compute_of(serial: u64) -> i32 {
+    DEVICE_COMPUTE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&serial).copied())
+        .unwrap_or(0)
+}
+
+/// The program serial ended (`prog::forget_keys`): its device compute size goes.
+pub fn forget_program(serial: u64) {
+    if let Some(m) = DEVICE_COMPUTE.lock().unwrap().as_mut() {
+        m.remove(&serial);
+    }
+}
+
 unsafe fn pb<'a>(b: *const NVNprogramBuilder) -> &'a mut prog_builder_t {
     &mut *(b as *mut prog_builder_t)
 }
@@ -151,8 +168,7 @@ nvn_fns! {
     /// The program's byte +0, which every SetShaders clears and nothing sets.
     fn nvnProgramGetSubtileSize(p: *const NVNprogram) -> u8 { let _ = p; 0 }
     fn nvnProgramGetDeviceComputeMemorySize(p: *const NVNprogram) -> i32 {
-        let s = (*(p as *const prog_t)).serial;
-        DEVICE_COMPUTE.lock().unwrap().as_ref().and_then(|m| m.get(&s).copied()).unwrap_or(0)
+        device_compute_of((*(p as *const prog_t)).serial)
     }
     /// Ray-tracing scratch per warp: 0 for a program with no ray-tracing pipeline (every program here).
     fn nvnProgramGetScratchBytesPerWarp(p: *const NVNprogram) -> i32 { let _ = p; 0 }

@@ -159,12 +159,49 @@ fn lib_symbol(lib: usize, name: &str) -> Option<*const u8> {
     unsafe { GetProcAddress(lib as _, c.as_ptr() as *const u8).map(|f| f as *const u8) }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn open(path: &Path) -> Result<usize, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: a NUL-terminated path; the library is never unloaded.
+    let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if h.is_null() {
+        let e = unsafe { libc::dlerror() };
+        let why = if e.is_null() {
+            std::io::Error::last_os_error().to_string()
+        } else {
+            // SAFETY: a NUL-terminated message from dlerror, read before any other dlopen
+            unsafe { std::ffi::CStr::from_ptr(e) }.to_string_lossy().into_owned()
+        };
+        return Err(format!("{}: dlopen failed ({why})", path.display()));
+    }
+    Ok(h as usize)
+}
+
+#[cfg(unix)]
+fn lib_symbol(lib: usize, name: &str) -> Option<*const u8> {
+    use std::ffi::CString;
+    let c = CString::new(name).ok()?;
+    // SAFETY: a library handle from dlopen and a NUL-terminated name; dlerror clears and reports
+    // the failure, because dlsym can legitimately return null.
+    unsafe {
+        libc::dlerror();
+        let p = libc::dlsym(lib as _, c.as_ptr()) as *const u8;
+        if libc::dlerror().is_null() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn open(path: &Path) -> Result<usize, String> {
     Err(format!("{}: 32-bit code libraries load on Windows only for now (A32-W5)", path.display()))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 fn lib_symbol(_lib: usize, _name: &str) -> Option<*const u8> {
     None
 }

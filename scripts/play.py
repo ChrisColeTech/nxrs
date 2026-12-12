@@ -7,6 +7,10 @@
     py scripts/play.py report <run folder>
     py scripts/play.py checkpoint <run folder>   # a known-good run's shots become the scenario's route references
 
+(`python3 scripts/play.py ...` on Linux and macOS: the control channel is the AF_UNIX socket
+$XDG_RUNTIME_DIR-or-/tmp/nxrs_ctl_<pid>, the game runs in a process group of its own that is killed by PID, and a
+macOS game is the loader inside its `<name>.app`.)
+
 Scenarios live in scripts/scenarios.toml; the game comes from the launcher library by the scenario's `title`
 (or --exe). A run folder build/play/<time>-<label>/ gets run.log (the engine's log), metrics-*.csv and
 frames-*.csv, NN-<name>.png screenshots, steps.jsonl (every step and control reply) and report.md/json.
@@ -21,9 +25,10 @@ Steps (one string each, run in order; `; S` waits S seconds after the step, `* N
     anything else          sent to the control pipe as is, the reply kept (press A, touch 640 360, threads, gfx...)
 
 The game is killed by PID at the time limit or when no frame is presented for --stall seconds (after the
-diagnostics `threads`, `gfx`, `counters`, `gaps` and a window shot). Saves: the title's save folder is copied
-into the run folder and given to the game through NXOS_SAVE (a scenario's `save = "build/saves/..."` copies that
-folder instead); --real-save uses the real one.
+diagnostics `threads`, `gfx`, `counters`, `gaps` and a window shot). Saves: the title's save folder (`real_save`:
+`<name>_data/save` in the build; on macOS the per-user folder the engine keeps it in) is copied into the run
+folder and given to the game through NXOS_SAVE (a scenario's `save = "build/saves/..."` copies that folder
+instead); --real-save uses the real one.
 """
 import argparse
 import ctypes
@@ -31,34 +36,65 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import tomllib
-from ctypes import wintypes
 from pathlib import Path
 
 import play_events
 import play_report
 import play_route
 
+WINDOWS = sys.platform == 'win32'
+MACOS = sys.platform == 'darwin'
 ROOT = Path(__file__).resolve().parents[1]
 INPUTS = ROOT / 'scripts' / 'inputs'
 SCENARIOS = ROOT / 'scripts' / 'scenarios.toml'
 RUNS = ROOT / 'build' / 'play'
-LIBRARY = Path(os.environ.get('LOCALAPPDATA', '')) / 'nxrs' / 'library.json'
+
+
+def library_path():
+    """The launcher's library.json: the platform's local data folder + nxrs (the launcher's `dirs::data_local_dir`)."""
+    if WINDOWS:
+        return Path(os.environ.get('LOCALAPPDATA', '')) / 'nxrs' / 'library.json'
+    if MACOS:
+        return Path.home() / 'Library' / 'Application Support' / 'nxrs' / 'library.json'
+    return Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share') / 'nxrs' / 'library.json'
+
+
+LIBRARY = library_path()
 SUCCESSOR = re.compile(r'exec: program \d+ -> program \d+ .*?: (.+?) started as process (\d+)')
 
-K32 = ctypes.WinDLL('kernel32', use_last_error=True)
-K32.OpenProcess.restype = wintypes.HANDLE
-K32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-K32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-K32.CloseHandle.argtypes = (wintypes.HANDLE,)
+if WINDOWS:
+    from ctypes import wintypes
+
+    K32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    K32.OpenProcess.restype = wintypes.HANDLE
+    K32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    K32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    K32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+# (POSIX) the processes this harness started: their exit codes come from waiting on them, any other PID (a successor
+# the game started) is only alive or gone
+CHILDREN = {}
 
 
 def exit_code(pid):
     """None while the process runs, else its exit code (an unknown PID counts as exited, code -1)."""
+    if not WINDOWS:
+        if pid in CHILDREN:
+            return CHILDREN[pid].poll()
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return -1
+        except PermissionError:
+            return None
+        return None
     h = K32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return -1
@@ -72,34 +108,91 @@ def exit_code(pid):
 
 
 def kill(pid):
-    subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
+    """Kill by PID with the processes it started: taskkill's tree on Windows; the process group on Linux and macOS
+    (the game starts in a session of its own, so its group is the game and what it started)."""
+    if WINDOWS:
+        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
+        return
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if pid in CHILDREN:
+        CHILDREN[pid].poll()  # reaped: no zombie left behind
 
 
-class _JobBasic(ctypes.Structure):
-    _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
-                ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
-                ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
-                ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
-                ('SchedulingClass', wintypes.DWORD)]
+# (POSIX) the orphan watchdog: argv harness PID, game PID. It is the harness's child, so the harness going (however:
+# SIGKILL included) shows as its parent changing; then it kills the game's process group (the game alone when the
+# game leads no group of its own). It ends by itself when the game does.
+WATCHDOG = '''
+import os, signal, sys, time
+harness, game = int(sys.argv[1]), int(sys.argv[2])
+while True:
+    try:
+        os.kill(game, 0)
+    except ProcessLookupError:
+        sys.exit(0)
+    except PermissionError:
+        pass
+    if os.getppid() != harness:
+        try:
+            if os.getpgid(game) == game:
+                os.killpg(game, signal.SIGKILL)
+            else:
+                os.kill(game, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        sys.exit(0)
+    time.sleep(0.2)
+'''
 
 
-class _JobExtended(ctypes.Structure):
-    _fields_ = [('BasicLimitInformation', _JobBasic), ('IoInfo', ctypes.c_uint64 * 6),
-                ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
-                ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+def watchdog(pid):
+    """Starts the orphan watchdog for game `pid` (POSIX): a session of its own, so a signal to the harness's group
+    (Ctrl+C) leaves it to do its work."""
+    return subprocess.Popen([sys.executable, '-I', '-c', WATCHDOG, str(os.getpid()), str(pid)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
 
 
-K32.CreateJobObjectW.restype = wintypes.HANDLE
-K32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
-K32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
-K32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+if WINDOWS:
+    class _JobBasic(ctypes.Structure):
+        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                    ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                    ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                    ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
+                    ('SchedulingClass', wintypes.DWORD)]
+
+    class _JobExtended(ctypes.Structure):
+        _fields_ = [('BasicLimitInformation', _JobBasic), ('IoInfo', ctypes.c_uint64 * 6),
+                    ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
+                    ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+    K32.CreateJobObjectW.restype = wintypes.HANDLE
+    K32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    K32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    K32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
 
 
 def bind_to_harness(pid):
     """Put the game (and the processes it starts) in a job that ends with this harness, however the harness ends:
     a harness that died mid-run (exit code 1, no traceback: build/play/20261202-031757-yoshi1) left the game
     running on the shared GPU. The job's handle is returned and kept open for the harness's life; the OS closes it
-    when the harness process goes, which ends every process in the job (KILL_ON_JOB_CLOSE). None if it fails."""
+    when the harness process goes, which ends every process in the job (KILL_ON_JOB_CLOSE). None if it fails.
+    Linux and macOS have no job object: the game's process group is killed when the harness exits normally or on
+    SIGTERM/SIGHUP, and an orphan watchdog (a small process of its own) kills it when the harness disappears any
+    other way (SIGKILL, a crash)."""
+    if not WINDOWS:
+        import atexit
+
+        atexit.register(kill, pid)
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, lambda *_: sys.exit(1))
+        watchdog(pid)
+        return pid
     job = K32.CreateJobObjectW(None, None)
     if not job:
         return None
@@ -116,11 +209,52 @@ def bind_to_harness(pid):
     return job
 
 
+def control_path(pid):
+    """The control socket of a game on Linux and macOS: front's `ctl::socket_path` ($XDG_RUNTIME_DIR when it is a
+    folder, else /tmp) + nxrs_ctl_<pid>."""
+    d = os.environ.get('XDG_RUNTIME_DIR')
+    return Path(d if d and Path(d).is_dir() else '/tmp') / ('nxrs_ctl_%d' % pid)
+
+
+def socket_exchange(path, line, timeout):
+    """One command over the AF_UNIX control socket (the socket may not exist yet while the game starts)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(max(deadline - time.monotonic(), .1))
+            s.connect(str(path))
+            break
+        except OSError:
+            s.close()
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(.2)
+    with s:
+        s.sendall((line + '\n').encode())
+        data = bytearray()
+        while True:
+            try:
+                b = s.recv(65536)
+            except OSError:
+                break  # the server closes after its reply
+            if not b:
+                break
+            data += b
+    return data.decode('utf-8', 'replace')
+
+
 def pipe(pid, line, timeout=10.0):
     """One control command (one line per connection); the reply text. TimeoutError when none comes."""
     out = {}
 
     def exchange():
+        if not WINDOWS:
+            try:
+                out['reply'] = socket_exchange(control_path(pid), line, timeout)
+            except OSError as e:
+                out['error'] = e
+            return
         try:
             name = r'\\.\pipe\nxrs_ctl_%d' % pid
             deadline = time.monotonic() + timeout
@@ -187,7 +321,70 @@ def library_exe(title):
     if len(hits) != 1:
         raise SystemExit('library title %r matches %d entries: %s' % (title, len(hits), [g['title'] for g in hits]))
     g = hits[0]
-    return Path(g['buildDir']) / (g['outputName'] + '.exe')
+    return game_exe(Path(g['buildDir']), g['outputName'])
+
+
+def game_exe(build_dir, name):
+    """A built game's executable: `<name>.exe` on Windows, the loader inside `<name>.app` on macOS (the engine's
+    `.app` output, `Contents/MacOS/<name>`), `<name>` on Linux."""
+    if WINDOWS:
+        return build_dir / (name + '.exe')
+    if MACOS:
+        return build_dir / (name + '.app') / 'Contents' / 'MacOS' / name
+    return build_dir / name
+
+
+def program_id(data):
+    """The program id (16 lowercase hex digits) in a data folder's exefs/main.npdm (META: the ACI0 offset at 0x70;
+    ACI0: the id at +0x10), None without one: the engine's `savehome::program_id`."""
+    try:
+        npdm = (Path(data) / 'exefs' / 'main.npdm').read_bytes()
+    except OSError:
+        return None
+    if npdm[:4] != b'META' or len(npdm) < 0x74:
+        return None
+    aci = int.from_bytes(npdm[0x70:0x74], 'little')
+    if npdm[aci:aci + 4] != b'ACI0' or len(npdm) < aci + 0x18:
+        return None
+    pid = int.from_bytes(npdm[aci + 0x10:aci + 0x18], 'little')
+    return '%016x' % pid if pid else None
+
+
+def has_files(folder):
+    """Whether a folder holds a file at any depth (a missing folder holds none)."""
+    return any(p.is_file() for p in Path(folder).rglob('*')) if Path(folder).is_dir() else False
+
+
+def real_save(exe, env=None, macos=MACOS):
+    """The title's real save folder, to copy for a run (never to run on): `<data>/save` in the build, except on
+    macOS, where the engine keeps it per user (SAVE-HOME; os `savehome`): `<home>/games/<program id>/save`, <home>
+    being NXRS_DATA_DIR, else ~/Library/Application Support/nxrs. A save still inside the build (one the engine has
+    not moved out yet) is the real one while that folder holds no file, as it is for the engine."""
+    env = os.environ if env is None else env
+    exe = Path(exe)
+    data = exe.parent / (exe.stem + '_data')
+    in_build = data / 'save'
+    if not macos:
+        return in_build
+    root = (env.get('NXRS_DATA_DIR') or '').strip()
+    if not root and env.get('HOME'):
+        root = str(Path(env['HOME']) / 'Library' / 'Application Support' / 'nxrs')
+    pid = program_id(data)
+    if not root or not pid:
+        return in_build
+    home = Path(root) / 'games' / pid / 'save'
+    return in_build if has_files(in_build) and not has_files(home) else home
+
+
+def copy_save(real, folder):
+    """A run's own save: a copy of `real` in the run folder (an empty folder when there is none); the run gets it
+    as NXOS_SAVE, so the real one is never written and the engine moves no save."""
+    save = Path(folder) / 'save'
+    if Path(real).is_dir():
+        shutil.copytree(real, save)
+    else:
+        save.mkdir()
+    return save
 
 
 class Run:
@@ -334,14 +531,11 @@ def start(a, sc, name):
         env['NXGFX_FAULT_SHOTS'] = str(folder / 'faults')
     if not a.real_save:
         # a scenario's `save` (a folder under the repo, e.g. build/saves/...) starts from that save instead
-        real = ROOT / sc['save'] if sc.get('save') else exe.parent / (exe.stem + '_data') / 'save'
+        real = ROOT / sc['save'] if sc.get('save') else real_save(exe)
         if sc.get('save') and not real.is_dir():
             raise SystemExit('no save at %s (scenario %s)' % (real, name))
-        if real.is_dir():
-            shutil.copytree(real, folder / 'save')
-        else:
-            (folder / 'save').mkdir()
-        env['NXOS_SAVE'] = str(folder / 'save')
+        env['NXOS_SAVE'] = str(copy_save(real, folder))
+        save_from = str(real)
     env.update(dict(kv.split('=', 1) for kv in [*sc.get('env', []), *a.env]))
     args = ['--fullscreen=0', '--metrics=1'] + ['--' + o for o in [*sc.get('options', []), *a.option]]
     seconds = a.seconds or sc['seconds']
@@ -349,11 +543,18 @@ def start(a, sc, name):
                 window=sc.get('window'), fps=sc.get('fps', 60), diag=a.diag, real_save=a.real_save,
                 env={k: v for k, v in env.items() if k.startswith('NX')},
                 steps=sc['steps'], checks=sc.get('checks', {}), started=stamp)
+    if sc.get('route'):
+        meta['route'] = sc['route']  # the scenario whose references this run's shots are held to
+    if not a.real_save:
+        meta['save_from'] = save_from  # the folder this run's save is a copy of
     (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
     print(folder, flush=True)
     run = Run(folder, exe, expand(sc['steps']), seconds, a.stall)
     with (folder / 'run.log').open('wb') as log:
-        proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent, env=env)
+        # Linux / macOS: a session (and process group) of its own, so `kill` ends the game with what it started
+        proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent, env=env,
+                                start_new_session=not WINDOWS)
+    CHILDREN[proc.pid] = proc
     run.pid = run.root = proc.pid
     run.job = bind_to_harness(proc.pid)  # kept open until this process ends: the game cannot outlive the harness
     run.note(started=str(exe), pid=proc.pid, bound_to_harness=run.job is not None)
@@ -415,10 +616,28 @@ def ab_report(name, runs):
     return '\n'.join(md)
 
 
+def with_route(scenarios, name):
+    """The scenario `name`, held to another's route when it says `route = "<scenario>"`: the same route driven with
+    extra control steps (nsmbu-fps: nsmbu with the frame rate switched on the way). Its checks are that scenario's
+    and its shots are compared with that scenario's references; it keeps none of its own."""
+    sc = dict(scenarios[name])
+    route = sc.get('route')
+    if route:
+        if route not in scenarios or scenarios[route].get('route'):
+            raise SystemExit('scenario %s: route = "%s" names no scenario with a route of its own' % (name, route))
+        if sc.get('checks'):
+            raise SystemExit('scenario %s: checks belong to its route scenario %s' % (name, route))
+        sc['checks'] = scenarios[route].get('checks', {})
+    return sc
+
+
 def checkpoint(folder, scenarios):
     """A known-good run's declared shots become its scenario's route references (scripts/checkpoints.json)."""
     folder = Path(folder)
     name = json.loads((folder / 'run.json').read_text(encoding='utf-8'))['scenario']
+    if scenarios.get(name, {}).get('route'):
+        raise SystemExit('scenario %s is held to the references of %s: checkpoint a run of that scenario'
+                         % (name, scenarios[name]['route']))
     checks = scenarios.get(name, {}).get('checks', {})
     if not checks:
         raise SystemExit('scenario %s declares no checks (scenarios.toml `checks = { shot = "what it shows" }`)' % name)
@@ -463,9 +682,9 @@ def main():
             print('%-14s %-38s %4d s  %s' % (name, sc['title'], sc['seconds'], sc.get('about', '')))
         return
     if a.ab_lanes:
-        ab_lanes(a, scenarios[a.scenario], a.scenario)
+        ab_lanes(a, with_route(scenarios, a.scenario), a.scenario)
     else:
-        start(a, scenarios[a.scenario], a.scenario)
+        start(a, with_route(scenarios, a.scenario), a.scenario)
 
 
 if __name__ == '__main__':

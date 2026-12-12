@@ -471,6 +471,32 @@ mod window {
     }
 }
 
+/// The prompt on macOS: the desktop's dialog (osascript); the pads answer through the state machines as on Windows.
+#[cfg(target_os = "macos")]
+mod window {
+    use super::*;
+
+    pub fn repaint() {}
+
+    pub fn run() {
+        // The state machine is advanced by the pads; show the current line once, then return to the caller's loop.
+        let (title, text) = SHOWN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|s| {
+                (
+                    String::from_utf16_lossy(&s.title[..s.title.len().saturating_sub(1)]),
+                    String::from_utf16_lossy(&s.text[..s.text.len().saturating_sub(1)]),
+                )
+            })
+            .unwrap_or_default();
+        if !crate::desk::message(&title, &text, false) {
+            crate::log!("prompt: no dialog shown on this display");
+        }
+    }
+}
+
 /// The prompt on the web: no window of its own yet (the page shows it with the shell, docs/35 W5); as on a Linux
 /// desktop without a dialog tool, the controllers answer it.
 #[cfg(target_os = "emscripten")]

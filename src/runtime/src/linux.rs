@@ -265,6 +265,11 @@ fn watch_register(addr: u64, n: u64) {
 
 /// Reserves [addr, addr+n) exactly there (no access), optionally write-watched.
 pub fn reserve(addr: u64, n: u64, watch: bool) -> bool {
+    // The backed 32-bit space (`NXRS_A32_BACKED=1`, docs/46 F1) is reserved already: its regions' reserves inside
+    // `Space::a32` are no-ops over the backing window, as on macOS.
+    if crate::a32::platform_addr(addr).is_some() {
+        return true;
+    }
     pstate();
     // SAFETY: MAP_FIXED_NOREPLACE never takes over an existing mapping
     let p = unsafe {
@@ -345,6 +350,7 @@ pub fn commit(addr: u64, n: u64) -> bool {
     if n == 0 {
         return true;
     }
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     // SAFETY: inside a reservation of ours
     let ok = unsafe {
         libc::mprotect(
@@ -363,6 +369,7 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     if n == 0 {
         return true;
     }
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     // SAFETY: inside a reservation of ours
     let ok = unsafe {
         libc::madvise(addr as *mut _, n as usize, libc::MADV_DONTNEED) == 0
@@ -379,6 +386,7 @@ pub fn protect(addr: u64, n: u64, prot: u8) -> bool {
     if n == 0 {
         return true;
     }
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     let p = match prot {
         0 => libc::PROT_NONE,
         1 => libc::PROT_READ,
@@ -429,6 +437,7 @@ pub fn read_nofault(addr: u64, out: &mut [u8]) -> bool {
 
 /// Every byte of [addr, addr+n) is mapped and readable.
 pub fn readable(addr: u64, n: u64) -> bool {
+    let addr = crate::a32::platform_addr(addr).unwrap_or(addr);
     let end = addr.saturating_add(n.max(1));
     let mut a = addr;
     let mut b = [0u8; 1];

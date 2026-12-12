@@ -196,20 +196,21 @@ fn button_layout_ini() {
         button_layout: "switch".into(),
         ..Game::default()
     };
+    let ini = game.ini_path();
     std::fs::remove_file(&path).unwrap();
     write_game_settings(&game, "xbox", &PlaySettings::default()).unwrap();
     assert!(
-        contains(&read(&path), "renderer=vulkan") && contains(&read(&path), "button_layout=switch")
+        contains(&read(&ini), "renderer=vulkan") && contains(&read(&ini), "button_layout=switch")
     );
     game.button_layout.clear();
     write_game_settings(&game, "xbox", &PlaySettings::default()).unwrap();
     assert!(
-        contains(&read(&path), "button_layout=xbox")
-            && !contains(&read(&path), "button_layout=switch")
+        contains(&read(&ini), "button_layout=xbox")
+            && !contains(&read(&ini), "button_layout=switch")
     );
-    let mut f = read(&path);
+    let mut f = read(&ini);
     f.extend_from_slice(b"\r\n[Display]\r\nfullscreen=0\r\n");
-    write(&path, &f);
+    write(&ini, &f);
     write_game_settings(&game, "xbox", &PlaySettings::default()).unwrap();
-    assert!(contains(&read(&path), "fullscreen=0") && !contains(&read(&path), "fullscreen=1"));
+    assert!(contains(&read(&ini), "fullscreen=0") && !contains(&read(&ini), "fullscreen=1"));
 }

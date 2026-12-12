@@ -7,6 +7,9 @@
 //! Linux: no system call reads another window's pixels on Wayland (and X11's XGetImage reads what covers it), so the
 //! window grab is the presented picture read back by graphics at the next present, the picture the window shows.
 
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::*;
 #[cfg(windows)]
@@ -158,7 +161,40 @@ pub fn write_png(path: &std::path::Path, f: &Frame) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The lanes without a Switch graphics device (the 3DS lane: its canvas is the front end's software
+/// present) register a capture of their own here — `screenshot_to` hands the path over and takes the
+/// answer (the harness's `shot` command, `play.py`'s sheets, docs/43 R19).
+static SHOT_HANDLER: Mutex<Option<Arc<dyn Fn(&std::path::Path) -> bool + Send + Sync>>> =
+    Mutex::new(None);
+
+pub fn set_3ds_shot_handler(f: Arc<dyn Fn(&std::path::Path) -> bool + Send + Sync>) {
+    *SHOT_HANDLER.lock().unwrap() = Some(f);
+}
+
+fn the_3ds_shot(path: &std::path::Path) -> bool {
+    let f = SHOT_HANDLER.lock().unwrap().clone();
+    f.is_some_and(|f| f(path))
+}
+
 #[cfg(target_os = "linux")]
+pub fn stamp() -> String {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn stamp() -> String {
     unsafe {
         let t = libc::time(std::ptr::null_mut());
@@ -194,9 +230,15 @@ pub fn captures_dir() -> std::path::PathBuf {
     d
 }
 
-/// The window to `path` (PNG): Linux reads the presented picture back at the next present and waits for it (2 s).
-#[cfg(target_os = "linux")]
+/// The window to `path` (PNG): Linux / macOS read the presented picture back at the next present and wait for it
+/// (2 s). macOS cannot ask the system for another window's pixels (and `CGWindowListCreateImage` is obsolete), so the
+/// presented picture read back is the capture, exactly as on Linux (docs/43 §5).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn screenshot_to(path: &std::path::Path) -> bool {
+    // the 3DS lane's own capture (its present loop writes the composited canvas)
+    if the_3ds_shot(path) {
+        return true;
+    }
     let t = std::time::Instant::now();
     let _ = std::fs::remove_file(path);
     let before = nxgfx::vk::shot::count();

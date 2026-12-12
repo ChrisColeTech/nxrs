@@ -15,6 +15,8 @@ pub mod ds;
 pub mod help;
 pub mod keys;
 pub mod lsfg;
+#[cfg(target_os = "macos")]
+pub mod menu_macos;
 pub mod metrics;
 pub mod rec;
 #[cfg(windows)]
@@ -23,6 +25,9 @@ pub mod screen_window;
 pub mod window;
 #[cfg(target_os = "linux")]
 #[path = "window_linux.rs"]
+pub mod window;
+#[cfg(target_os = "macos")]
+#[path = "window_macos.rs"]
 pub mod window;
 
 use std::path::{Path, PathBuf};
@@ -80,10 +85,10 @@ fn title_of(data: &Path, name: &str) -> String {
 
 /// A GUI-subsystem process started without redirected output has no stdout / stderr: the log goes to
 /// `<name>.log` beside the executable, so a player's run always leaves one.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn log_to_file_when_detached(dir: &Path, name: &str) {
-    // Linux: started from a desktop entry or a file manager, stderr is /dev/null (or closed): the log goes to the file
-    // then. A terminal, a pipe or a file keeps it.
+    // Linux/macOS: started from a desktop entry or a file manager, stderr is /dev/null (or closed): the log goes to
+    // the file then. A terminal, a pipe or a file keeps it.
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         let open = libc::fstat(2, &mut st) == 0;
@@ -281,7 +286,7 @@ pub fn install_exit_handlers() {
         }
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     unsafe {
         static SIG: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
         extern "C" fn on_sig(s: libc::c_int) {
@@ -306,6 +311,8 @@ pub fn install_exit_handlers() {
 }
 
 fn end_process() -> ! {
+    // the control socket, also when the watchdog ends a stuck exit before the graceful exit's own cleanup
+    ctl::cleanup();
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
@@ -313,9 +320,9 @@ fn end_process() -> ! {
             0,
         );
     }
-    // Linux: _exit ends the process at once, without joining the guest threads or running exit handlers (the drivers'
-    // atexit work under a live device can hang)
-    #[cfg(target_os = "linux")]
+    // Linux/macOS: _exit ends the process at once, without joining the guest threads or running exit handlers (the
+    // drivers' atexit work under a live device can hang)
+    #[cfg(unix)]
     unsafe {
         libc::_exit(0);
     }
@@ -327,6 +334,17 @@ pub fn quitting() -> bool {
     QUIT.load(Ordering::Acquire)
 }
 
+/// The window title's state for the Frame Rate toggle's display cap (slot 0, F4's): while a cap is in force, how
+/// many of the game's frames a second are shown; once it is gone, what F4 would say of the ini's limit (nothing
+/// at the usual 60).
+fn cap_state(cap: u32, limit: u32) -> String {
+    match (cap, limit) {
+        (0, 0) => "FPS limit: unlimited".into(),
+        (0, _) => String::new(),
+        (c, _) => format!("showing {c} fps"),
+    }
+}
+
 /// The 60 Hz front-end loop: input focus, the mouse stick, the ini (once a second), recordings, metrics, timed exits.
 fn front_loop() {
     let period = std::time::Duration::from_nanos(16_666_667);
@@ -334,6 +352,7 @@ fn front_loop() {
     let mut tick: u64 = 0;
     let mut fps_at = std::time::Instant::now();
     let mut fps_presents = nxos::nvn::presents();
+    let mut cap_said = 0u32;
     let seconds = std::env::var("NXRS_SECONDS")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
@@ -351,6 +370,12 @@ fn front_loop() {
             }
             fps_at = std::time::Instant::now();
             fps_presents = now_presents;
+            // the Frame Rate toggle's display cap beside the FPS (which stays the game's own frames a second)
+            let cap = nxconfig::fps_cap_live();
+            if cap != cap_said {
+                cap_said = cap;
+                window::set_state(0, &cap_state(cap, nxconfig::fps_limit_hz()));
+            }
             if nxconfig::poll() {
                 flog!(
                     "settings: {} reloaded",
@@ -531,11 +556,8 @@ fn hidden_keys_log() {
     }
 }
 
-/// Opens the window and starts the controllers, the loop, the control pipe and the metrics; returns once the window
-/// is up.
-pub fn start() {
-    nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
-    window::open(&game().title);
+/// Starts the controllers, the loop, the control pipe and the metrics (everything after the window is up).
+pub fn start_workers() {
     nxos::input::start();
     install_exit_handlers();
     ctl::start();
@@ -548,7 +570,18 @@ pub fn start() {
         .expect("front thread");
 }
 
+/// Opens the window and starts the controllers, the loop, the control pipe and the metrics; returns once the window
+/// is up. macOS has no `window::open`: its `run_main` owns the main thread, so `nxfront_main` uses `start_workers`
+/// on the guest worker instead (docs/43 §7).
+#[cfg(not(target_os = "macos"))]
+pub fn start() {
+    nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
+    window::open(&game().title);
+    start_workers();
+}
+
 /// `int nxfront_main(int argc, char **argv, const RtModule *mods, int count)`: the game's entry.
+#[cfg(not(target_os = "macos"))]
 #[no_mangle]
 pub unsafe extern "C" fn nxfront_main(
     argc: i32,
@@ -575,15 +608,80 @@ pub unsafe extern "C" fn nxfront_main(
     nxos::boot::nxos_main_with(ptrs.len() as i32, ptrs.as_ptr(), mods, count, None)
 }
 
+/// `int nxfront_main(...)` on macOS: the main thread owns the AppKit event loop; the guest's main runs on a worker
+/// with a 16 MiB stack and blocks until the window exists (docs/43 §7).
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn nxfront_main(
+    argc: i32,
+    argv: *const *const core::ffi::c_char,
+    mods: *const nxrt::dispatch::RtModule,
+    count: i32,
+) -> i32 {
+    // the guest map's fixed regions first, before the window and the GPU driver take address space
+    nxrt::process::claim_fixed_regions(mods, count);
+    let args: Vec<String> = (0..argc as usize)
+        .map(|i| {
+            std::ffi::CStr::from_ptr(*argv.add(i))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let rest = setup(&args);
+    nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
+    let cs: Vec<std::ffi::CString> = rest
+        .iter()
+        .map(|s| std::ffi::CString::new(s.as_str()).unwrap_or_default())
+        .collect();
+    let ptrs: Vec<*const core::ffi::c_char> = cs.iter().map(|c| c.as_ptr()).collect();
+    // the loader's raw pointers are borrowed by the guest worker for the whole run: the loader owns the argument
+    // block and the module table until `nxfront_main` returns, which is after the worker finished. They cross as plain
+    // addresses (their pointees already outlive the run), because `*const` is not `Send` and the edition-2021 move
+    // closure captures each field separately.
+    let args = (
+        ptrs.len() as i32,
+        ptrs.as_ptr() as usize,
+        mods as usize,
+        count,
+    );
+    // the guest main on a 16 MiB worker (docs/43 §7): it blocks until the window is up, then boots the game
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let handle = std::thread::Builder::new()
+        .name("guest main".into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            let _ = ready_rx.recv();
+            start_workers();
+            let (argc, argv, mods_addr, count) = args;
+            let code = nxos::boot::nxos_main_with(
+                argc,
+                argv as *const *const core::ffi::c_char,
+                mods_addr as *const nxrt::dispatch::RtModule,
+                count,
+                None,
+            );
+            window::quit_with(code);
+            code
+        });
+    let exit = window::run_main(game().title.clone(), ready_tx);
+    if let Ok(h) = handle {
+        let _ = h.join();
+    }
+    exit
+}
+
 /// `int nxfront32_main(int argc, char **argv)`: a 32-bit (AArch32) game's entry (A32-W8). The low 4 GiB the
 /// program lives in are reserved first, before the window and the GPU driver take address space there; then the
 /// front end as for a 64-bit game (ini, window, input, control pipe, metrics, log), then the os layer's 32-bit boot
-/// (`nxos::boot32`) from the data folder: `a32.tsv` and the modules' code libraries, `exefs/`, the RomFS.
+/// (`nxos::boot32`) from the data folder: `a32.tsv` and the modules' code libraries, `exefs/`, the RomFS. On macOS
+/// the reservation fails by name: the kernel maps nothing in the low 4 GiB of an arm64 process (measured:
+/// `mach_vm_map`/`mach_vm_allocate`/`mmap` fixed at 0x200000…0x100000000 all refuse), so the guest=host identity
+/// the Switch32 lane needs cannot exist there and a 32-bit title stops at once with that message.
 #[no_mangle]
 pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
     let space = match nxrt::a32::space() {
         Ok(s) => s,
-        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space (the low 4 GiB): {e}")),
+        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space: {e}")),
     };
     let args: Vec<String> = (0..argc as usize)
         .map(|i| {
@@ -593,14 +691,43 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
         })
         .collect();
     setup(&args);
-    start();
+    // macOS runs the boot on a worker beside the AppKit event loop, as the 64-bit `nxfront_main` does: `run_main`
+    // owns the main thread and signals the worker once the window is up (docs/43 §7); the guest map is backed there
+    // (`a32::space` above — the low 4 GiB itself is not reservable, docs/43 R19)
+    #[cfg(target_os = "macos")]
+    {
+        nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let handle = std::thread::Builder::new()
+            .name("a32 main".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let _ = ready_rx.recv();
+                start_workers();
+                boot32_game(space);
+                std::thread::park();
+            })
+            .expect("the a32 boot worker");
+        let _ = window::run_main(game().title.clone(), ready_tx);
+        let _ = handle.join();
+        0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        start();
+        boot32_game(space);
+        0
+    }
+}
+
+/// The 32-bit boot from the game's data folder (nxos::boot32), and the watcher that reports the main thread's end.
+fn boot32_game(space: nxrt::mem::Space) {
     let data = game().data.clone();
     let layout = nxos::boot32::Layout {
         table: data.join("a32.tsv"),
         exefs: data.join("exefs"),
-        save: std::env::var("NXOS_SAVE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| data.join("save")),
+        // NXOS_SAVE, else <data>/save; on macOS the per-user save folder (nxos::savehome), as the 64-bit boot
+        save: nxos::savehome::resolve(&data),
         trace: data.join("trace32.log"),
         data,
         graphics: true,
@@ -637,6 +764,17 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
 mod exit_tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    /// The title's state for the toggle's display cap: the cap while one is in force; after it, F4's words for an
+    /// unlimited ini and nothing for the usual limit.
+    #[test]
+    fn the_titles_state_for_the_display_cap() {
+        assert_eq!(super::cap_state(30, 60), "showing 30 fps");
+        assert_eq!(super::cap_state(60, 0), "showing 60 fps");
+        assert_eq!(super::cap_state(0, 0), "FPS limit: unlimited");
+        assert_eq!(super::cap_state(0, 60), "");
+        assert_eq!(super::cap_state(0, 144), "");
+    }
 
     /// nxnative hle_lifecycle.c's order: writers stopped, sound paused, graphics drained, then what the run keeps
     /// written; a drain that hangs is waited for only its time limit and the rest still runs.

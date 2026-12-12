@@ -695,6 +695,14 @@ impl Sub {
                     },
                 ];
                 let ci = vk::DescriptorPoolCreateInfo::default()
+                    // the stage sets are update-after-bind (no descriptor buffers, the device has the features:
+                    // docs/43 R16); a pool holding such sets must be created with the bit, and may hold plain sets
+                    // (upscale, frame generation, FSR) beside them
+                    .flags(if g.d.caps.stage_uab {
+                        vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND
+                    } else {
+                        vk::DescriptorPoolCreateFlags::empty()
+                    })
                     .max_sets(512)
                     .pool_sizes(&sizes);
                 unsafe { g.dev().create_descriptor_pool(&ci, None) }
@@ -2066,6 +2074,14 @@ fn trim_free(g: &Gpu, free: &mut [Sub], keep: usize) -> u64 {
         s.db_bound = None;
         s.stage_used = 0;
         s.arena_used = 0;
+        // and its descriptor pools past the first (reset at completion, never destroyed: one heavy frame's count was
+        // kept for the rest of the run); the submission is complete and idle, so no set of theirs is in use
+        if s.dpools.reusable.len() > 1 {
+            for p in s.dpools.reusable.drain(1..) {
+                unsafe { g.dev().destroy_descriptor_pool(p, None) };
+            }
+        }
+        s.dpool_i = 0;
     }
     if bytes >= 256 << 20 {
         crate::vklog!(

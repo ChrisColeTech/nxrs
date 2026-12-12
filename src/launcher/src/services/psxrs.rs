@@ -1,7 +1,7 @@
 //! psxrs-build, the second engine (psxrs's docs/03): where it is and what its `doctor` says. It never
 //! gates nxrs-build, and a psxrs entry can build once it is found (no version gate either).
 
-use super::data_dir::{app_dir, env};
+use super::data_dir::{env, release_dir};
 use super::run::run_captured;
 use super::toolchain::resolve;
 use crate::constants::{engine as e, timing, words_settings as w};
@@ -23,7 +23,7 @@ pub struct Psxrs {
 /// `PSXRS_BUILD` (a file or its folder), else the one chosen in Settings or with `--psxrs-build`,
 /// else a release's `psxrs-engine/` beside the launcher; empty when none is there.
 pub fn find(chosen: &str) -> String {
-    let bundled = join(&app_dir(), e::PSXRS_BUNDLED);
+    let bundled = join(&release_dir(), e::PSXRS_BUNDLED);
     find_in(&env(e::ENV_PSXRS_BUILD), chosen, &bundled)
 }
 

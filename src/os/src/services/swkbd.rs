@@ -374,6 +374,22 @@ mod window {
     }
 }
 
+/// The keyboard on macOS: the desktop's text box (`desk::entry`, osascript), as on Linux.
+#[cfg(target_os = "macos")]
+mod window {
+    pub fn input(title: &str, default: &str, max: usize) -> Option<String> {
+        let prompt = if max > 0 {
+            format!("Up to {max} characters (OK: use it, Cancel: keep the default)")
+        } else {
+            "OK: use it, Cancel: keep the default".to_string()
+        };
+        match crate::desk::entry(title, &prompt, default) {
+            Ok(Some(s)) => Some(s),
+            _ => Some(default.to_string()),
+        }
+    }
+}
+
 /// The keyboard window (Win32): a dark panel over the game's window with the game's title, the text in the Hind
 /// font (the default selected: the first key typed replaces it), Enter = OK, Esc = keep the default.
 #[cfg(windows)]
@@ -522,13 +538,17 @@ mod window {
         let (tx, rx) = mpsc::channel();
         let (title, default) = (title.to_string(), default.to_string());
         std::thread::spawn(move || unsafe {
-            let mut n = 0u32;
-            AddFontMemResourceEx(
-                FONT.as_ptr() as _,
-                FONT.len() as u32,
-                std::ptr::null(),
-                &mut n,
-            );
+            // the font once per process (each keyboard added another copy, never removed)
+            static FONT_ADDED: std::sync::Once = std::sync::Once::new();
+            FONT_ADDED.call_once(|| {
+                let mut n = 0u32;
+                AddFontMemResourceEx(
+                    FONT.as_ptr() as _,
+                    FONT.len() as u32,
+                    std::ptr::null(),
+                    &mut n,
+                );
+            });
             KB = Some(Kb {
                 title: w(&title),
                 text: default.encode_utf16().collect(),

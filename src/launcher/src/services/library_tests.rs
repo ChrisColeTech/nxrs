@@ -7,8 +7,8 @@ use super::library_file::{Store, load, save};
 use super::library_ops::{add, discover_builds, import_build};
 use super::services_tests::{tmp, write};
 use super::sources::game_from_source;
-use crate::constants::engine as e;
 use crate::model::card_state::card_state;
+use crate::model::game::Game;
 use crate::model::game_json;
 use crate::model::library::Library;
 use crate::model::path_text::{native, same_path};
@@ -114,21 +114,20 @@ fn discover_nsp_build_and_preserve_library() {
     let build = format!("{dir}/MKW NSP build");
     let name = "Mario Kart World 180";
     let source = format!("{dir}/Mario Kart World 1.8.0.nsp");
+    let built = Game {
+        build_dir: build.clone(),
+        output_name: name.into(),
+        ..Game::default()
+    };
     write(&source, b"fixture");
+    write(&built.executable(), b"fixture");
+    write(&built.code_module(), b"fixture");
     write(
-        &format!("{build}/{name}{}", e::EXECUTABLE_SUFFIX),
-        b"fixture",
-    );
-    write(&format!("{build}/{name}{}", e::MODULE_SUFFIX), b"fixture");
-    write(
-        &format!("{build}/{name}_data/romfs.nsp"),
+        &format!("{}/romfs.nsp", built.data_dir()),
         format!("SWRNSP1\n{}\n100\n200\n", native(&source)).as_bytes(),
     );
     write(&format!("{build}/{name}_build/gen/nxrs.gen.key"), b"k");
-    write(
-        &format!("{build}/{name}.ini"),
-        b"[Graphics]\nrenderer=vulkan\n",
-    );
+    write(&built.ini_path(), b"[Graphics]\nrenderer=vulkan\n");
     let mut library = Library::new(&format!("{dir}/library.json"));
     (library.jobs, library.color_mode) = (3, "light".into());
     let mut old = game_from_source(&format!("{dir}/Older game.nup"), "");

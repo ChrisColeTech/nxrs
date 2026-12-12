@@ -1,6 +1,7 @@
 # nxrs launcher in Rust + egui: rewrite plan
 
-Status: plan only, no code. Written 2026-11-20 from the Qt launcher at `D:\Projects\RecompLauncher` (`main`, `622d130`,
+Status: implemented (2026-12-09) on Windows, Linux and macOS; this file is the parity spec, and §7.1 records the
+macOS arms. Written 2026-11-20 from the Qt launcher at `D:\Projects\RecompLauncher` (`main`, `622d130`,
 release `0.5.7`) and the engine at `D:\Projects\RecompLauncherEngine` (`main`, `88b6f54`).
 
 The Qt launcher's **source** is the spec (owner rule: port from source, not docs). Every row of section 1 names the
@@ -21,7 +22,7 @@ Paths are relative to `D:\Projects\RecompLauncher`. `lib` = `src/launcher/librar
 
 | ID | Feature | Source |
 |---|---|---|
-| D-01 | `library.json` at `QStandardPaths::AppLocalDataLocation` with an empty organization: `%LOCALAPPDATA%\nxrs\library.json` (Linux `~/.local/share/nxrs/library.json`); `--library <file>` overrides | `main.cpp` `main` (setOrganizationName(""), setApplicationName("nxrs")) |
+| D-01 | `library.json` at `QStandardPaths::AppLocalDataLocation` with an empty organization: `%LOCALAPPDATA%\nxrs\library.json` (Linux `~/.local/share/nxrs/library.json`, macOS `~/Library/Application Support/nxrs/library.json`); `--library <file>` overrides | `main.cpp` `main` (setOrganizationName(""), setApplicationName("nxrs")) |
 | D-02 | One-time copy of the legacy data folders `RecompLauncher/RecompLauncher`, then `RecompLauncher/SwitchRecompLauncher`, into `nxrs` when `nxrs/library.json` does not exist; old folders untouched; skipped with `--library` | `main.cpp` `migrateLegacyData` |
 | D-03 | Load: missing file = empty library; unreadable or invalid JSON or `schema != 1` = error message, and the library is marked unwritable (never overwritten) | `Library::load`, `Library::save` (`writable`) |
 | D-04 | Top-level keys and clamps: `toolRoot`, `toolRootChosen`, `outputRoot`, `keysPath`, `nxrsBuild`, `jobs` (1..64, 8), `viewMode` (0..1), `coverWidth` (130..240, 180), `showBackground` (true), `colorMode` (dark/light, else dark), `accentColor` (lime), `buttonLayout` (normalized, else `switch`), `pauseOnFocusLoss`, `muteOnFocusLoss` (false), `docked` (true), `askUser` (false), `geometry`, `dockState` (Qt base64 blobs) | `Library::load` / `save` |
@@ -43,7 +44,7 @@ Paths are relative to `D:\Projects\RecompLauncher`. `lib` = `src/launcher/librar
 | G-04 | Display version from `<data>\control.nacp` at 0x3060 (digit-first only) | `Game::version` |
 | G-05 | "Has a build": not incomplete, exe + `<name>_code.dll/.so` + `<name>_data\` exist, built source = source (or no source), built update = chosen update; `updatePending` = built but with another update | `Game::hasBuild`, `updatePending`, `builtFiles`, `sameToken` |
 | G-06 | Import a native build: needs exe + code module + data; source from `romfs.nup` (line 1) or `romfs.nsp` (`SWRNSP1/2`, line 2); applied update from `SWRNSP2` `update` row; engine from `<name>_build*\gen\nxrs.gen.key`; renderer from INI; cover from `icon.jpg` / `icon.png` / `icon_AmericanEnglish.dat` in data | `gameFromExecutable`, `sourceOfBuild`, `builtWithNxrs`, `adoptBuiltUpdate` |
-| G-07 | Path equality: clean absolute, `/` and `\` equal, case-insensitive on Windows | `samePath` |
+| G-07 | Path equality: clean absolute, `/` and `\` equal, case-insensitive on Windows and macOS (APFS by default), case-sensitive on Linux | `samePath` |
 | G-08 | Build folder: `model::build_layout` (`<base>\nxrs\<name>`); an entry loaded from another engine moves to `nxrs_folder_for` its old folder and reads back what that folder has built; entries in the old layout (`SwitchRecomp Builds\<name> [nxrs]`) are migrated only when asked, by `--migrate-builds` or Settings > Build defaults > Old build folders > Move, never at window start (renamed, `buildDir` updated, running / in-use / taken skipped and reported, `library.pre-layout.json` first; LAUNCHER_CONTRACT.md v2) | `setGameEngine`, `buildFolderFor` |
 | G-09 | A package that holds game + DLC: the first build from it puts the package on the game's DLC list (never re-adds after the user removed it) | `adoptPackageDlc`, `BuildManager::reportsPackageDlc` |
 | G-10 | "Rebuild for full speed": `<data>\discovered.tsv` non-comment lines minus `hintsBuilt`, nxrs games only | `discoveredCount`, `newDiscoveries` |
@@ -61,7 +62,7 @@ Paths are relative to `D:\Projects\RecompLauncher`. `lib` = `src/launcher/librar
 | E-07 | .NET 10 check: `dotnet --list-runtimes` async, 10 s, `Microsoft.NETCore.App 10.` | `Window::refreshTools` |
 | E-08 | v1 (the legacy command line) arguments: not ported; nxrs-build still answers them (docs/LAUNCHER_CONTRACT.md) | `BuildManager::arguments`, `updateInfoArguments`, `dlcSyncArguments` |
 | E-09 | v2 (nxrs) arguments: `build <src> --outdir -o --jobs <game or default, 1..64> --machine [--no-update/--update] [--keys]`; `update-info --game <src> [--keys] <pkg>...`; `dlc sync --datadir <data> [--keys] <pkg>...`; `--keys` only when the file exists | `nxrsBuildArguments`, `nxrsUpdateInfoArguments`, `nxrsDlcSyncArguments` |
-| E-10 | Process: program = nxrs-build; working dir = its folder; stdout+stderr merged; `PYTHONUTF8=1`, `PYTHONUNBUFFERED=1`; Linux new session | `BuildManager::start`, `program`, `engineFolder` |
+| E-10 | Process: program = nxrs-build; working dir = its folder; stdout+stderr merged; `PYTHONUTF8=1`, `PYTHONUNBUFFERED=1`; Linux and macOS new process group | `BuildManager::start`, `program`, `engineFolder` |
 | E-11 | Doctor: `nxrs-build doctor`, `ok ` / `FAIL ` / note lines, `@` lines skipped, error when no checks; 60 s; tick/cross text | `parseNxrsDoctor`, `runNxrsDoctor`, `NxrsDoctor::text` |
 | E-12 | Engine badge: ready when nxrs-build can build; its problem text | `refreshTools`, `toolProblem` |
 | E-13 | Health text (nxrs-build path + contract + version, Keys), refreshed live in Settings | `refreshTools`, `healthText` |
@@ -77,7 +78,7 @@ Paths are relative to `D:\Projects\RecompLauncher`. `lib` = `src/launcher/librar
 | B-05 | Progress shown on the card (cover strip), in the status bar (phase n/m, bar) and in the card's button tooltip | `Window` progress connection, `GameCard::setBuildProgress` |
 | B-06 | Finish: cancelled text, failure "exit N" text, success requires the files (`hasBuild`), then writes the game's INI settings; texts exact | `BuildManager` finished lambda |
 | B-07 | After success: adopt package DLC, `builtSource`, `builtUpdate`, `lastBuilt`, `hintsBuilt`; DLC sync when the game has DLC (`--build` waits for it) | `Window` finished connection |
-| B-08 | Cancel: Windows `taskkill /PID <pid> /T /F`; Linux SIGTERM to the group, SIGKILL after 4 s; hard kill after 5 s; "Stopping build processes" | `BuildManager::cancel` |
+| B-08 | Cancel: Windows `taskkill /PID <pid> /T /F`; Linux and macOS SIGTERM to the process group, SIGKILL after 4 s; hard kill after 5 s; "Stopping build processes" | `BuildManager::cancel` |
 | B-09 | Close during a build: confirm, cancel, close when it ends | `Window::closeEvent` |
 
 ### 1.5 Play, stop, watch (`win`, `pw`)
@@ -88,9 +89,9 @@ Paths are relative to `D:\Projects\RecompLauncher`. `lib` = `src/launcher/librar
 | P-02 | DLC up to date before Play, else sync first, then Play (`DlcPlay`) | `play`, `dlcInstaller` finished |
 | P-03 | One-time save-copy offer after an engine switch: not ported (`savesOffered` kept in the file) | `play` |
 | P-04 | Writes renderer, effective button layout and play settings into the INI, then starts the exe detached (cwd = build dir, toolchain env); records pid and `lastPlayed`; "Game launched" | `play`, `writeGameSettings` |
-| P-05 | Running detection every 2.5 s by full exe path (Windows Toolhelp + `QueryFullProcessImageNameW`; Linux `/proc/*/exe`), so games started outside the launcher count | `findRunningGames`, poll timer |
+| P-05 | Running detection every 2.5 s by full exe path (Windows Toolhelp + `QueryFullProcessImageNameW`; Linux `/proc/*/exe`; macOS `proc_listpids` + `proc_pidpath`), so games started outside the launcher count | `findRunningGames`, poll timer |
 | P-06 | On a game's exit with new discoveries: status line "rebuild for full speed (n new functions...)" | poll timer |
-| P-07 | Stop: re-checks the pid's exe path, then `WM_CLOSE` to its visible windows (Linux `pidfd_send_signal SIGTERM`); never force-kills | `requestGameClose`, `Window::stop` |
+| P-07 | Stop: re-checks the pid's exe path, then `WM_CLOSE` to its visible windows (Linux `pidfd_send_signal SIGTERM`, macOS `kill(SIGTERM)`); never force-kills | `requestGameClose`, `Window::stop` |
 | P-08 | Enter / double-click: Play when built, else Properties > Build; card cover double-click: Play or Properties > General | `activateGame`, `GameCard` |
 
 ### 1.6 DLC (`win`, `dlcpanel.cpp`, `lib`)
@@ -134,7 +135,7 @@ Paths are relative to `D:\Projects\RecompLauncher`. `lib` = `src/launcher/librar
 
 | ID | Feature | Source |
 |---|---|---|
-| W-01 | Client-drawn title bar (36 px): accent app glyph, menus File/Game/Keys/View/Help in the caption row, themed min/max/close (close red `#c42b1c` / `#b3261e`), double-click maximize, right-click system menu, Windows Snap Layouts on the maximize button (`HTMAXBUTTON`), native resize borders and shadow, maximized top inset; Linux frameless with system move and 6 px edge resize | `TitleBar`, `CaptionButton`, `handleNativeEvent`, `EdgeResizer` |
+| W-01 | Client-drawn title bar (36 px): accent app glyph, menus File/Game/Keys/View/Help in the caption row, themed min/max/close (close red `#c42b1c` / `#b3261e`), double-click maximize, right-click system menu, Windows Snap Layouts on the maximize button (`HTMAXBUTTON`), native resize borders and shadow, maximized top inset; Linux frameless with system move and 6 px edge resize; **macOS native decorations (traffic lights), menu row and wordmark only, no custom caption buttons/drag/edge resize** | `TitleBar`, `CaptionButton`, `handleNativeEvent`, `EdgeResizer` |
 | W-02 | Menus. File: Add game (Ctrl+O), Add extracted folder…, Import build…, Settings, Exit (Alt+F4). Game: Play, Stop/Cancel build, Build/Rebuild (Ctrl+B), Install DLC…, Install Updates…, Remove from library…. Keys: Install keys…, Open keys folder. View: Gallery, List, Search & Filter (Ctrl+F), Show selected game background, Refresh library (F5), View console (Ctrl+L), Build output toggle. Help: About nxrs | `createMenusAndToolbar`, `createActions` |
 | W-03 | Commands strip: Add game split button (Add game / Add extracted folder / Import build), Search & Filter with active count | `createMenusAndToolbar` |
 | W-04 | Gallery: wrapping grid, card width 130..240 (slider), card height `w*0.64+78`; cover crop-to-fill, rounded 5; placeholder gamepad + "Add artwork" / "Image unavailable"; attention badge (pencil for Needs build, `!` otherwise); build progress strip; title footer (semibold, selected tint); primary button (Play/Build/Rebuild/Stop/Cancel build with painted icon) + Properties button | `GameCard`, `CoverView`, `localIcon` |
@@ -223,10 +224,10 @@ engine's docs) depend on them.
 | Window + UI | `eframe` 0.37, `egui` 0.37 | MSRV 1.95 (engine CI pins 1.99). Defaults kept (accesskit, wgpu, x11, wayland, fonts); `persistence` off: all state lives in `library.json` |
 | Tables | `egui_extras` 0.37 | `TableBuilder` for the list view (resizable columns, virtual rows) |
 | Images | `image` 0.25.10, `default-features = false`, `png`, `jpeg`, `webp`, `bmp`, `gif`, `rayon` | format guessed from content: `icon_AmericanEnglish.dat` is a JPEG |
-| File dialogs | `rfd` 0.18 | Windows common dialogs; Linux `xdg-portal` (default; no GTK dev packages to build) |
+| File dialogs | `rfd` 0.18 | Windows common dialogs; Linux `xdg-portal` (default; no GTK dev packages to build); macOS native panels |
 | JSON | `serde` 1, `serde_json` 1 | default `BTreeMap` objects = Qt's sorted keys |
 | Dates | `chrono` 0.4.45 | `NaiveDateTime` "yyyy-MM-ddTHH:mm:ss" local, as Qt writes |
-| Data folder | `dirs` 7 | `data_local_dir()/nxrs` = Qt's AppLocalDataLocation on both platforms |
+| Data folder | `dirs` 7 | `data_local_dir()/nxrs` = Qt's AppLocalDataLocation (`%LOCALAPPDATA%`, XDG, `~/Library/Application Support`) |
 | Ids | `uuid` 1 (v4) | lowercase hyphenated, no braces, as `QUuid::WithoutBraces` |
 | Names | `unicode-normalization` 0.1 | NFKD for `outputNameFor` (the engine's cli uses the same crate) |
 | Small parsers | `regex` 1 | progress, contract, title brackets |
@@ -265,7 +266,7 @@ src/launcher/
     jobs/              one module per engine job, all on worker threads
       runner.rs        spawn, merged pipe, line splitter, log file, cancel (job object / process group)
       build.rs  update_probe.rs  dlc_sync.rs  doctor.rs  tools_check.rs (toolchain + dotnet, off the UI thread)
-    process/           mod.rs, windows.rs, linux.rs: find running games, request close, launch detached
+    process/           mod.rs, windows.rs, linux.rs, macos.rs: find running games, request close, launch detached
     app/
       mod.rs           App state, event drain, the Action enum and its single dispatcher
       theme.rs fonts.rs icons.rs (painted glyphs: commandIcon, localIcon, accentGlyph)
@@ -392,6 +393,10 @@ hactool bundle. An entry saved with another engine loads as nxrs in an nxrs fold
 - Release notes: also list launcher commits (path `src/launcher/**`) from the engine repository if the source moves.
 - Linux runtime: the Rust binary loads X11/Wayland, xkbcommon and the GPU driver from the system at run time (no
   bundled `lib/` needed for the launcher); baseline stays Ubuntu 24.04.
+- **macOS:** the launcher builds for arm64 from `src/launcher` into the root `target/release/nxrs`; a `.app` +
+  `Info.plist` + ad-hoc signing is L-M6 (the binary runs directly until then). PR CI is unsigned and needs no
+  Apple secrets; Developer ID signing/notarization lives only in the release job (`APPLE_ID`, `APPLE_TEAM_ID`,
+  `APPLE_APP_PASSWORD` or an API key) and fails closed when absent.
 
 ### 5.2 Where the launcher lives [OWNER]
 
@@ -410,8 +415,9 @@ only behaviour and UI strings. The owner confirms the crate's licence.
 
 None by default: the launcher is not a member of the engine workspace, so `cargo build --workspace` and
 `cargo test --workspace` in `ci.yml` never see it. Launcher CI goes in a new workflow file
-`.github/workflows/launcher.yml` (Windows + Linux, `paths: src/launcher/**`, own cache key, a few minutes), so engine
-pushes do not run it and launcher pushes do not run the 90-minute engine jobs.
+`.github/workflows/launcher.yml` (Windows + Linux + a `macos-14` arm64 job, `paths: src/launcher/**`, own cache key,
+a few minutes), so engine pushes do not run it and launcher pushes do not run the 90-minute engine jobs. The macOS
+job only builds, tests and smoke-starts the binary; it does not sign or notarize.
 
 ---
 
@@ -485,6 +491,29 @@ pushes do not run it and launcher pushes do not run the 90-minute engine jobs.
   each menu, each dialog tab, light and dark, compared side by side with the Qt launcher's own `--screenshot` of the
   same view.
 
+### 7.1 macOS status (2026-12-09)
+
+Platform arms that the macOS port has added, with the rows they complete. The full record is
+`docs/41-MACOS-LEDGER.md`; the plan is `docs/40-MACOS-PORT-PLAN.md`.
+
+| Row | macOS implementation | Evidence |
+|---|---|---|
+| D-01 | `dirs::data_local_dir()` -> `~/Library/Application Support/nxrs` | startup log names the folder |
+| G-07 | `same_path` compares case-insensitively on macOS (APFS) | process tests pass |
+| B-08, E-10 | `process_group(0)` + `kill(-pgid)`; SIGTERM then SIGKILL after the grace | `tests/build_stream.rs` (cancel kills the tree) |
+| P-05 | `proc_listpids` + `proc_pidpath` full-path match | `tests/process.rs` |
+| P-07 | `proc_pidpath` re-check, then `kill(pid, SIGTERM)` | `tests/process.rs` |
+| W-01 | native decorations; `caption::os_draws_caption()` hides custom buttons/drag/edge resize; menus/wordmark stay | `tests/ui_scaffold.rs`, screenshot |
+| W-12 fonts | `/System/Library/Fonts` (+ `Supplemental`), `/Library/Fonts`, `~/Library/Fonts`; SF, Helvetica, Menlo, Hiragino, Apple Symbols | visual check, no panics |
+| E-01 output | `_code.dylib` from `constants::engine::MODULE_SUFFIX`; fake engine and tests ask the same constant | `tests/cli.rs`, `tests/relink.rs` |
+
+Commands run from `src/launcher` on this Mac: `cargo build --release`; `cargo test` (130 passed, 0 failed);
+`cargo clippy --all-targets -- -D warnings`; `cargo fmt`; a release-binary smoke start with a temp `NXRS_DATA_DIR`
+(killed by PID) and a `--screenshot` capture.
+
+Not yet done: L-M4 engine discovery (needs the macOS engine bundle), L-M6 `.app`/Info.plist/signing, L-M7 macOS CI.
+The binary runs directly today.
+
 ---
 
 ## 8. Phases, exit criteria, effort
@@ -503,6 +532,11 @@ Effort in agent-days. "A" = a second (Python) engine kept, "B" = nxrs only (the 
 | 7. Acceptance + cut-over | Owner runs the Rust launcher on the live library (backup made first), works through the parity list; fixes; Qt sources removed from the release; LAUNCHER.md / RELEASES.md / LAUNCHER_CONTRACT.md updated | Owner sign-off | 1.0 | 1.0 |
 | **Total** | | | **20.5** | **19.0** |
 | Contingency | Title bar, CI display, fonts | | +3 | +3 |
+
+**macOS (2026-12-09):** phase 0's title-bar/fonts work and phase 2's process plumbing have macOS arms done (native
+decorations, system fonts, `macos_process`); phases 1/3/4 are cross-platform code that now builds and tests on
+macOS; the engine bundle (phase 4's real Play), `.app` signing (phase 6) and the macOS CI job are still open. See
+§7.1.
 
 **Riskiest parts**
 

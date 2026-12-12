@@ -250,7 +250,7 @@ oefn!(device_id, |a| {
 // this one passed to ExecuteProgram (`NXRS_LAUNCH_PARAM`, a file), once
 oefn!(launch_param, |a| {
     static POPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let file = std::env::var_os("NXRS_LAUNCH_PARAM").and_then(|p| std::fs::read(p).ok());
+    let file = launch_param_file();
     // else the profile's launch_param (nxnative hle_oe.c): a program of a multi-program application run by itself
     // (Super Mario 3D All-Stars' games quit without the launcher's language and two volumes)
     let spec = crate::options::game("launch_param", "");
@@ -284,6 +284,21 @@ oefn!(launch_param, |a| {
 });
 oefn!(prev_program, |a| { previous_program() as i64 as u64 });
 
+/// The parameter file the program that started this one wrote (`NXRS_LAUNCH_PARAM`, in the temp folder), read once
+/// and removed: nothing else reads it, and each ExecuteProgram of a run left one behind.
+fn launch_param_file() -> Option<Vec<u8>> {
+    static FILE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("NXRS_LAUNCH_PARAM").and_then(|p| take_file(std::path::Path::new(&p))))
+        .clone()
+}
+
+/// A file's bytes, the file removed once read.
+fn take_file(p: &std::path::Path) -> Option<Vec<u8>> {
+    let b = std::fs::read(p).ok()?;
+    let _ = std::fs::remove_file(p);
+    Some(b)
+}
+
 /// The program that started this one with ExecuteProgram (`NXRS_PREV_PROGRAM`), else -1.
 fn previous_program() -> i32 {
     std::env::var("NXRS_PREV_PROGRAM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(-1)
@@ -300,7 +315,21 @@ fn program_exe(index: i32) -> Option<(i32, std::path::PathBuf)> {
         _ => (stem.clone(), 0),
     };
     let name = if index == 0 { base } else { format!("{base}_p{index}") };
-    Some((cur, exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX))))
+    let flat = exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    // macOS nests a program's loader in its .app (`<name>.app/Contents/MacOS/<name>`, docs/42): a successor built
+    // beside this one is `<name>_p1.app`'s, and its own data and ini sit beside it there
+    #[cfg(target_os = "macos")]
+    if !flat.is_file() && index != 0 {
+        let bundled = exe
+            .with_file_name(format!("{name}.app"))
+            .join("Contents")
+            .join("MacOS")
+            .join(&name);
+        if bundled.is_file() {
+            return Some((cur, bundled));
+        }
+    }
+    Some((cur, flat))
 }
 oefn!(default_res, |a| {
     let docked = opmode() == 1;
@@ -557,6 +586,16 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launch parameter file is read once and removed (each ExecuteProgram left one in the temp folder).
+    #[test]
+    fn the_launch_parameter_file_goes_once_read() {
+        let p = std::env::temp_dir().join(format!("nxrs_launch_test_{}.bin", std::process::id()));
+        std::fs::write(&p, [1u8, 2, 3]).unwrap();
+        assert_eq!(take_file(&p), Some(vec![1, 2, 3]));
+        assert!(!p.exists(), "removed once read");
+        assert_eq!(take_file(&p), None);
+    }
 
     /// The focus the game sees and its message 15: the window's state, 2 while a host applet is open over it, one
     /// message per change, none under focus handling modes 0 / 3 (nxnative hle_oe.c).

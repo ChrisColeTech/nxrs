@@ -33,6 +33,102 @@ pub struct GfxKey {
     pub ncolor: u8,
     pub depth: i32,
     pub samples: u8,
+    /// the vertex input layout's hash (0 = dynamic vertex input, set per draw). Non-zero only where the driver lacks
+    /// VK_EXT_vertex_input_dynamic_state (docs/43 R1): the layout is then baked into the pipeline. Not persisted to the
+    /// key file (the disk keys are vin 0), so `vin` changes nothing on Windows/Linux.
+    pub vin: u64,
+    /// the blend state's hash (0 = dynamic blend, set per draw). Non-zero only where the driver lacks eds3's blend
+    /// trio (MoltenVK): enable, equation and write mask are then baked into the pipeline, one variant per state.
+    pub blend: u64,
+    /// the depth clip range baked into the pipeline (0 = dynamic, set per draw; `CLIP_MINUS_ONE`; `CLIP_ZERO`).
+    /// Non-zero only where the driver lacks eds3's depth-clip-negative-one-to-one state (MoltenVK, measured:
+    /// `extendedDynamicState3DepthClipNegativeOneToOne = false` beside `depthClipControl = true`): the device's
+    /// depth mode is then in the pipeline's viewport state. Not persisted to the key file, as `vin`.
+    pub clip: u8,
+}
+
+/// `GfxKey::clip`: clip z in [-w, w] (NVN's default depth mode, NEAR_IS_MINUS_W).
+pub const CLIP_MINUS_ONE: u8 = 1;
+/// `GfxKey::clip`: clip z in [0, w] (nvnDeviceSetDepthMode NEAR_IS_ZERO; Vulkan's own default).
+pub const CLIP_ZERO: u8 = 2;
+
+/// The key's static clip range for a device: none where the driver sets the range per draw.
+pub fn static_clip(dynamic: bool, depth_zero: bool) -> u8 {
+    match (dynamic, depth_zero) {
+        (true, _) => 0,
+        (false, false) => CLIP_MINUS_ONE,
+        (false, true) => CLIP_ZERO,
+    }
+}
+
+/// The viewport state's depth clip control for a key with a static clip range (None: dynamic, nothing chained).
+/// Without it a pipeline clips z to Vulkan's [0, w]: a game in NVN's default depth mode lost everything in front of
+/// its clip space's middle, and a quad drawn at z = -w (NSMBU's blits, the last one into the window's image among
+/// them) was clipped away whole.
+fn clip_control(k: &GfxKey) -> Option<vk::PipelineViewportDepthClipControlCreateInfoEXT<'static>> {
+    (k.clip != 0).then(|| {
+        vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(k.clip == CLIP_MINUS_ONE)
+    })
+}
+
+/// A static blend state (`GfxKey::blend` names it): the color-blend attachment states the pipeline bakes, one
+/// attachment per render target, exactly what the eds3 dynamic commands would have set per draw.
+#[derive(Clone, Default)]
+pub struct StaticBlend {
+    pub atts: Vec<vk::PipelineColorBlendAttachmentState>,
+}
+
+/// The static blend states the draw path recorded, by their hash (`GfxKey::blend`).
+static BLEND_STATES: Mutex<Option<HashMap<u64, Arc<StaticBlend>>>> = Mutex::new(None);
+
+/// Records a static blend state for `hash` (kept if first, so the pipeline builders share one copy).
+pub fn store_blend(hash: u64, blend: StaticBlend) {
+    BLEND_STATES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(hash)
+        .or_insert_with(|| Arc::new(blend));
+}
+
+/// The static blend state for `hash`, or `None` (hash 0 / dynamic blend / never recorded).
+pub fn blend_of(hash: u64) -> Option<Arc<StaticBlend>> {
+    BLEND_STATES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&hash).cloned())
+}
+
+/// A static vertex input layout (`GfxKey::vin` names it): the classic binding/attribute descriptions and the divisor
+/// state for instance-rate streams, as a Vulkan pipeline's `VertexInputStateCreateInfo` uses them.
+#[derive(Clone, Default)]
+pub struct StaticVin {
+    pub binds: Vec<vk::VertexInputBindingDescription>,
+    pub attrs: Vec<vk::VertexInputAttributeDescription>,
+    pub divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT>,
+}
+
+/// The static vertex input layouts the draw path recorded, by their hash (`GfxKey::vin`).
+static VIN_LAYOUTS: Mutex<Option<HashMap<u64, Arc<StaticVin>>>> = Mutex::new(None);
+
+/// Records a static vertex input layout for `hash` (kept if first, so the pipeline builders share one copy).
+pub fn store_vin(hash: u64, vin: StaticVin) {
+    VIN_LAYOUTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(hash)
+        .or_insert_with(|| Arc::new(vin));
+}
+
+/// The static vertex input layout for `hash`, or `None` (hash 0 / dynamic vertex input / never recorded).
+pub fn vin_of(hash: u64) -> Option<Arc<StaticVin>> {
+    VIN_LAYOUTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&hash).cloned())
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -218,11 +314,17 @@ fn dynamic_states(g: &Gpu, tess: bool, mesh: bool) -> Vec<vk::DynamicState> {
         D::RASTERIZER_DISCARD_ENABLE,
         D::DEPTH_BIAS_ENABLE,
         D::PRIMITIVE_RESTART_ENABLE,
-        D::VERTEX_INPUT_EXT,
-        D::COLOR_BLEND_ENABLE_EXT,
-        D::COLOR_BLEND_EQUATION_EXT,
-        D::COLOR_WRITE_MASK_EXT,
     ];
+    // the blend trio is dynamic state only where the driver has eds3's blend features; without it the blend state is
+    // baked into each pipeline (the static fallback, the same pattern as the vertex input)
+    if c.blend_dyn {
+        v.extend([D::COLOR_BLEND_ENABLE_EXT, D::COLOR_BLEND_EQUATION_EXT, D::COLOR_WRITE_MASK_EXT]);
+    }
+    // the vertex input is dynamic state only where the driver has VK_EXT_vertex_input_dynamic_state; without it the
+    // layout is baked into each pipeline (the static fallback, docs/43 R1)
+    if c.vin {
+        v.push(D::VERTEX_INPUT_EXT);
+    }
     if mesh {
         // a mesh pipeline has no vertex input or input assembly: those states may not be dynamic
         v.retain(|d| {
@@ -727,14 +829,32 @@ fn build_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Result<vk::Pipeline, 
         .collect();
     let mesh = mods.iter().any(|m| m.mesh != 0);
     let tess = !mesh && mods.iter().any(|m| m.stage == 3 || m.stage == 4);
-    let vi = vk::PipelineVertexInputStateCreateInfo::default();
+    let vin_hold = if g.d.caps.vin { None } else { vin_of(k.vin) };
+    let mut vin_div = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default();
+    let vi = match vin_hold.as_deref() {
+        Some(vin) if !vin.divisors.is_empty() => {
+            vin_div = vin_div.vertex_binding_divisors(&vin.divisors);
+            vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&vin.binds)
+                .vertex_attribute_descriptions(&vin.attrs)
+                .push_next(&mut vin_div)
+        }
+        Some(vin) => vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&vin.binds)
+            .vertex_attribute_descriptions(&vin.attrs),
+        None => vk::PipelineVertexInputStateCreateInfo::default(),
+    };
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if tess {
         vk::PrimitiveTopology::PATCH_LIST
     } else {
         vk::PrimitiveTopology::TRIANGLE_LIST
     });
     let ts = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
-    let vp = vk::PipelineViewportStateCreateInfo::default();
+    let mut clip = clip_control(k);
+    let vp = match clip.as_mut() {
+        Some(c) => vk::PipelineViewportStateCreateInfo::default().push_next(c),
+        None => vk::PipelineViewportStateCreateInfo::default(),
+    };
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .line_width(1.0);
@@ -743,12 +863,21 @@ fn build_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Result<vk::Pipeline, 
         .rasterization_samples(samples_flag(k.samples))
         .sample_mask(&mask);
     let ds = vk::PipelineDepthStencilStateCreateInfo::default();
-    let att: Vec<vk::PipelineColorBlendAttachmentState> = (0..k.ncolor)
-        .map(|_| {
-            vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
-        })
-        .collect();
+    // the static blend fallback: without eds3's blend trio the attachment states are in the pipeline
+    let blend_hold = if g.d.caps.blend_dyn {
+        None
+    } else {
+        blend_of(k.blend)
+    };
+    let att: Vec<vk::PipelineColorBlendAttachmentState> = match blend_hold.as_deref() {
+        Some(blend) => blend.atts.clone(),
+        None => (0..k.ncolor)
+            .map(|_| {
+                vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)
+            })
+            .collect(),
+    };
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
     let dyns = dynamic_states(g, tess, mesh);
     let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
@@ -927,9 +1056,24 @@ fn link_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Option<vk::Pipeline> {
         .sample_mask(&mask);
     let flags = [tess as u8, mesh as u8];
     let mut parts = Vec::with_capacity(4);
-    // vertex input: the input assembly (the vertex layout and topology are dynamic)
+    // vertex input: the input assembly (the vertex layout and topology are dynamic where the driver has the state,
+    // else baked in from the recorded layout — the static fallback, docs/43 R1)
     if !mesh {
-        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let vin_hold = if g.d.caps.vin { None } else { vin_of(k.vin) };
+        let mut vin_div = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default();
+        let vi = match vin_hold.as_deref() {
+            Some(vin) if !vin.divisors.is_empty() => {
+                vin_div = vin_div.vertex_binding_divisors(&vin.divisors);
+                vk::PipelineVertexInputStateCreateInfo::default()
+                    .vertex_binding_descriptions(&vin.binds)
+                    .vertex_attribute_descriptions(&vin.attrs)
+                    .push_next(&mut vin_div)
+            }
+            Some(vin) => vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&vin.binds)
+                .vertex_attribute_descriptions(&vin.attrs),
+            None => vk::PipelineVertexInputStateCreateInfo::default(),
+        };
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if tess {
             vk::PrimitiveTopology::PATCH_LIST
         } else {
@@ -957,12 +1101,23 @@ fn link_gfx(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Option<vk::Pipeline> {
             key.extend_from_slice(&c.to_le_bytes());
         }
         key.extend_from_slice(&k.depth.to_le_bytes());
-        let att: Vec<vk::PipelineColorBlendAttachmentState> = (0..k.ncolor)
-            .map(|_| {
-                vk::PipelineColorBlendAttachmentState::default()
-                    .color_write_mask(vk::ColorComponentFlags::RGBA)
-            })
-            .collect();
+        // the static blend fallback: without eds3's blend trio the attachment states are in this part, and the
+        // state's hash joins the part's key so the states do not share one pipeline
+        let blend_hold = if g.d.caps.blend_dyn {
+            None
+        } else {
+            blend_of(k.blend)
+        };
+        key.extend_from_slice(&k.blend.to_le_bytes());
+        let att: Vec<vk::PipelineColorBlendAttachmentState> = match blend_hold.as_deref() {
+            Some(blend) => blend.atts.clone(),
+            None => (0..k.ncolor)
+                .map(|_| {
+                    vk::PipelineColorBlendAttachmentState::default()
+                        .color_write_mask(vk::ColorComponentFlags::RGBA)
+                })
+                .collect(),
+        };
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
         let mut r = ri();
         let ci = vk::GraphicsPipelineCreateInfo::default()
@@ -1011,6 +1166,11 @@ fn shader_part_key(k: &GfxKey, flags: [u8; 2], frag: bool) -> Vec<u8> {
             if i != 1 {
                 key.extend_from_slice(s);
             }
+        }
+        // a static clip range is in this part's viewport state (nothing added where it is dynamic: the key's bytes
+        // are as before there)
+        if k.clip != 0 {
+            key.push(k.clip);
         }
         key
     }
@@ -1067,7 +1227,11 @@ fn shader_parts(g: &Gpu, k: &GfxKey, mods: &[Arc<Module>]) -> Option<[vk::Pipeli
             })
             .collect();
         let key = shader_part_key(k, flags, false);
-        let vp = vk::PipelineViewportStateCreateInfo::default();
+        let mut clip = clip_control(k);
+        let vp = match clip.as_mut() {
+            Some(c) => vk::PipelineViewportStateCreateInfo::default().push_next(c),
+            None => vk::PipelineViewportStateCreateInfo::default(),
+        };
         let rs = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .line_width(1.0);
@@ -1985,6 +2149,45 @@ mod crashed_seen_tests {
         note_crashed_seen(a);
         assert!(crashed_seen(&a));
         assert!(!crashed_seen(&b), "another key still goes through linking and the list");
+    }
+}
+
+#[cfg(test)]
+mod static_clip_tests {
+    use super::*;
+
+    /// The depth clip range is in the key (and the pipeline's viewport state) only where the driver cannot set it
+    /// per draw, and then it is the device's depth mode: NVN's default clips z in [-w, w] (`negativeOneToOne`),
+    /// NEAR_IS_ZERO in [0, w]. With the dynamic state nothing is chained and the key is as it was.
+    #[test]
+    fn the_clip_range_is_static_only_without_the_dynamic_state() {
+        assert_eq!(static_clip(true, false), 0);
+        assert_eq!(static_clip(true, true), 0);
+        assert_eq!(static_clip(false, false), CLIP_MINUS_ONE);
+        assert_eq!(static_clip(false, true), CLIP_ZERO);
+        let key = |clip| GfxKey { clip, samples: 1, ..Default::default() };
+        assert!(clip_control(&key(0)).is_none(), "dynamic: nothing in the viewport state");
+        assert_eq!(clip_control(&key(CLIP_MINUS_ONE)).map(|c| c.negative_one_to_one), Some(vk::TRUE));
+        assert_eq!(clip_control(&key(CLIP_ZERO)).map(|c| c.negative_one_to_one), Some(vk::FALSE));
+    }
+
+    /// The two ranges are two pipelines: the key differs, and so does the pre-rasterization part's key (the part
+    /// that holds the viewport state); the dynamic key's part bytes are unchanged, and the key file's bytes do not
+    /// carry the range (as `vin` and `blend`).
+    #[test]
+    fn the_clip_range_tells_pipelines_apart() {
+        let key = |clip| {
+            let mut k = GfxKey { clip, samples: 1, ncolor: 1, ..Default::default() };
+            k.shaders[0] = [7; 8];
+            k
+        };
+        assert_ne!(key(CLIP_MINUS_ONE), key(CLIP_ZERO));
+        assert_ne!(key(0), key(CLIP_MINUS_ONE));
+        let part = |clip| shader_part_key(&key(clip), [0, 0], false);
+        assert_ne!(part(CLIP_MINUS_ONE), part(CLIP_ZERO));
+        assert_eq!(part(0).len() + 1, part(CLIP_ZERO).len(), "dynamic: the part key's bytes as before");
+        assert_eq!(shader_part_key(&key(CLIP_ZERO), [0, 0], true), shader_part_key(&key(0), [0, 0], true), "the fragment part has no viewport state");
+        assert_eq!(Key::Gfx(key(CLIP_MINUS_ONE)).to_bytes(), Key::Gfx(key(0)).to_bytes(), "not persisted");
     }
 }
 

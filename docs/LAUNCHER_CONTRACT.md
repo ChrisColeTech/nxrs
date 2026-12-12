@@ -64,6 +64,28 @@ Lines end in CRLF (Python's text mode); the launcher trims them. Exit codes: 0 d
 `<outdir>` defaults to `<the input's folder>\nxrs\<name>` (the launcher always passes it: the same folder, or
 `<Build location>\nxrs\<name>` when Settings > Build location is set).
 
+**macOS (SAVE-HOME, 2026-12-11).** The loader, the code module, `<name>_data` and `<name>.ini` are inside
+`<outdir>/<name>.app/Contents/MacOS`, and every build replaces that bundle. Two rules keep the player's files:
+
+- **The save is outside the build:** `<data folder>/games/<title id>/save`, `<data folder>` being `NXRS_DATA_DIR`
+  when set, else `~/Library/Application Support/nxrs` (the launcher's data folder), `<title id>` the 16 lower-case
+  hex digits of `exefs/main.npdm` (program N of a multi-program title: title id + N, a folder of its own).
+  `NXOS_SAVE` still names another save root for a run. The engine moves a save it finds in `<name>_data/save`
+  there at the game's first start, only when that folder holds no file: copied, compared byte for byte, then the
+  build's folder renamed `save.moved-<UTC time>` beside a `.txt` note (nothing deleted). Two saves that differ are
+  both left where they are; the one outside the build is used and the game's log names both (`[RED] save: two
+  saves that differ`). A build without a title id (and every 3DS title) keeps `<name>_data/save`. Windows and
+  Linux are unchanged: `<name>_data\save`.
+- **A build keeps the rest:** before the previous bundle is removed, its `<name>.ini` and its data folder's
+  `save`, `sdmc`, `cheats` (and anything kept beside them as `save.*`, `sdmc.*`, `cheats.*`) are renamed into the
+  new bundle (`Kept from the previous build: …`); the new bundle's own stub `.ini` gives way, a non-empty folder of
+  the new bundle does not (the previous one comes in as `<folder>.previous-build-<n>`). So `<name>.ini` is
+  "written when missing" on macOS too.
+
+The launcher's **Open save folder** opens the folder outside the build when it exists, else `<name>_data/save`.
+Remove with *Also delete the build* (below) takes only what is inside the build: the save outside it stays where
+it is, with or without the tick.
+
 **A built game carries its own data** (owner, 2026-11-26): the build writes the RomFS into the data folder, so the
 game plays with its package (and update and DLC packages) moved or deleted. A rebuild writes it again only when
 `romfs.source` changed (another package, update, or package file). Disk use is accepted.

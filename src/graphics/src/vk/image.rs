@@ -1919,10 +1919,38 @@ fn alias_overlap_on() -> bool {
     *ON.get_or_init(|| std::env::var("NXGFX_ALIAS_OVERLAP").as_deref() != Ok("0"))
 }
 
+#[cfg(test)]
+mod addr_forget_tests {
+    /// An address whose last image goes leaves `by_addr`; one still holding another image stays.
+    #[test]
+    fn the_last_serial_takes_its_address_with_it() {
+        let mut i = super::Images::default();
+        i.by_addr.insert(0x1000, vec![1, 2]);
+        i.by_addr.insert(0x2000, vec![3]);
+        i.addr_forget(0x1000, 1);
+        assert_eq!(i.by_addr.get(&0x1000), Some(&vec![2]));
+        i.addr_forget(0x2000, 3);
+        assert!(!i.by_addr.contains_key(&0x2000));
+        i.addr_forget(0x3000, 9);
+        assert_eq!(i.by_addr.len(), 1);
+    }
+}
+
 const PARK_FRAMES: u64 = 8;
 const PARK_MAX: usize = 512;
 
 impl Images {
+    /// Serial `s` leaves `by_addr` at `at`; an address left with no image goes too (one empty entry stayed per storage
+    /// address ever used, walked by the dirty-range checks).
+    fn addr_forget(&mut self, at: u64, s: u64) {
+        if let Some(v) = self.by_addr.get_mut(&at) {
+            v.retain(|x| *x != s);
+            if v.is_empty() {
+                self.by_addr.remove(&at);
+            }
+        }
+    }
+
     /// The texture objects with an image whose storage starts in [base, base + size) (a memory pool's; images of
     /// sparse virtual pools are not listed by address).
     pub fn serials_in(&self, base: u64, size: u64) -> Vec<u64> {
@@ -2626,7 +2654,23 @@ impl Gpu {
                 bc7 = true;
             }
         }
-        let feat = self.d.format_features(tf.vk);
+        let mut feat = self.d.format_features(tf.vk);
+        if feat.is_empty() {
+            // a Metal-backed device has no 24-bit depth (MoltenVK reports none): the depth formats fall to the
+            // device's — D24S8 to D32S8 (Metal's native Depth32Float_Stencil8), plain depth to D32 — same aspects,
+            // the depth precision the console's 24-bit paths lose is acceptable (docs/43 R17)
+            let fallback = match tf.vk {
+                vk::Format::D24_UNORM_S8_UINT => Some(vk::Format::D32_SFLOAT_S8_UINT),
+                vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D16_UNORM => {
+                    Some(vk::Format::D32_SFLOAT)
+                }
+                _ => None,
+            };
+            if let Some(f) = fallback.filter(|f| !self.d.format_features(*f).is_empty()) {
+                tf.vk = f;
+                feat = self.d.format_features(tf.vk);
+            }
+        }
         if feat.is_empty() {
             crate::log::red_once(&format!(
                 "format {:?} (NVN {:#x}) is not supported by the device",
@@ -2762,20 +2806,31 @@ impl Gpu {
         };
         let a = match pooled {
             Some(a) => a,
-            None => self
-                .alloc
-                .lock()
-                .unwrap()
-                .allocate(&AllocationCreateDesc {
+            None => {
+                let a = self.alloc.lock().unwrap().allocate(&AllocationCreateDesc {
                     name: "texture",
                     requirements: req,
                     location: MemoryLocation::GpuOnly,
                     linear: false,
                     allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-                })
-                .ok()?,
+                });
+                match a {
+                    Ok(a) => a,
+                    Err(_) => {
+                        // the image goes with the refused allocation (each retry made another)
+                        unsafe { self.dev().destroy_image(image, None) };
+                        return None;
+                    }
+                }
+            }
         };
-        unsafe { self.dev().bind_image_memory(image, a.memory(), a.offset()) }.ok()?;
+        if unsafe { self.dev().bind_image_memory(image, a.memory(), a.offset()) }.is_err() {
+            unsafe { self.dev().destroy_image(image, None) };
+            if let Err(a) = super::arena::free(a) {
+                let _ = self.alloc.lock().unwrap().free(a);
+            }
+            return None;
+        }
         Some(Image {
             tex: *t,
             image,
@@ -2993,12 +3048,13 @@ impl Gpu {
                 return None;
             }
             let mut im = imgs.by_serial.remove(&old)?;
+            // the old object's twins go: keyed by its serial, which no release reaches once its image is taken over
+            // (the new object makes its own twin from the image when a shader needs one)
+            self.forget_cube_twin(old);
             super::viewfast::bump(old);
             textrace::ev(old, || format!("image taken over by ser{}", t.serial));
             super::gate::note_takeover(old, t.serial);
-            if let Some(v) = imgs.by_addr.get_mut(&(t.mem as u64)) {
-                v.retain(|s| *s != old);
-            }
+            imgs.addr_forget(t.mem as u64, old);
             imgs.addr_gen += 1;
             let lo = im.tex.mem as u64;
             imgs.span_edit(lo, lo + im.tex.l.size, old, false);
@@ -4090,9 +4146,7 @@ impl Gpu {
         how_inc(4);
         watch_log("released", &im.tex, Some(im.gpu_owned));
         imgs.released.insert(serial, im.tex);
-        if let Some(v) = imgs.by_addr.get_mut(&(im.tex.mem as u64)) {
-            v.retain(|s| *s != serial);
-        }
+        imgs.addr_forget(im.tex.mem as u64, serial);
         imgs.addr_gen += 1;
         let lo = im.tex.mem as u64;
         imgs.span_edit(lo, lo + im.tex.l.size, serial, false);
@@ -4164,9 +4218,7 @@ impl Gpu {
         }
         let im = imgs.by_serial.remove(&serial)?;
         textrace::ev(serial, || "unread through the pool for long: released (MEM6)".to_string());
-        if let Some(v) = imgs.by_addr.get_mut(&(im.tex.mem as u64)) {
-            v.retain(|s| *s != serial);
-        }
+        imgs.addr_forget(im.tex.mem as u64, serial);
         imgs.addr_gen += 1;
         let lo = im.tex.mem as u64;
         imgs.span_edit(lo, lo + im.tex.l.size, serial, false);
@@ -4351,6 +4403,8 @@ impl Gpu {
                 continue;
             };
             if unsafe { self.dev().bind_image_memory(image, a.memory(), a.offset()) }.is_err() {
+                unsafe { self.dev().destroy_image(image, None) };
+                let _ = self.alloc.lock().unwrap().free(a);
                 continue;
             }
             let asp = aspect(&im.tf);

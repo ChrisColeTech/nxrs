@@ -4,7 +4,7 @@
 //! engine ship together, the contract never changed, and a slow first answer after a fresh engine
 //! build was refusing builds. nxrs-build found is ready to build; `doctor` says what else is missing.
 
-use super::data_dir::{app_dir, env};
+use super::data_dir::{env, release_dir};
 use super::files::{is_dir, is_file, read_text};
 use super::psxrs::Psxrs;
 use crate::constants::{engine as e, words_build as w};
@@ -41,7 +41,7 @@ pub fn resolve(path: &str, name: &str) -> String {
 
 impl Toolchain {
     /// `NXRS_BUILD`, else the one chosen in Settings, else the release's `nxrs-engine/` beside the
-    /// launcher, else nxrs-build beside the launcher itself; its version from `engine.json` beside it
+    /// launcher (beside the `.app` on macOS), else nxrs-build beside it; its version from `engine.json`
     /// when there is one. nxrs-build is never started here.
     pub fn find(chosen: &str, keys: &str) -> Toolchain {
         let mut t = Toolchain {
@@ -49,13 +49,13 @@ impl Toolchain {
             browser: super::browser::find(),
             ..Toolchain::default()
         };
-        let bundled = join(&app_dir(), e::BUNDLED_FOLDER);
-        // last, the launcher's own folder: a development build puts nxrs-build beside nxrs
+        let bundled = join(&release_dir(), e::BUNDLED_FOLDER);
+        // last, the release folder: a development build puts nxrs-build beside nxrs
         t.nxrs_build = [
             env(e::ENV_NXRS_BUILD),
             chosen.to_string(),
             bundled,
-            app_dir(),
+            release_dir(),
         ]
         .iter()
         .map(|c| resolve(c, e::NXRS_BUILD_NAME))

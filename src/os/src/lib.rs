@@ -8,7 +8,12 @@ pub mod boot32;
 pub mod cheats;
 pub mod clock;
 #[cfg(target_os = "linux")]
+#[path = "desk.rs"]
 pub mod desk;
+#[cfg(target_os = "macos")]
+#[path = "desk_macos.rs"]
+pub mod desk;
+pub mod fps;
 pub mod fpslock;
 pub mod fstep;
 pub mod gamefix;
@@ -26,6 +31,7 @@ pub mod mods;
 pub mod nvn;
 pub mod options;
 pub mod profile;
+pub mod savehome;
 pub mod sched;
 pub mod services;
 pub mod svc;

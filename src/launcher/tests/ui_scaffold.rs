@@ -29,10 +29,12 @@ fn opened(dir: &str, action: Action) -> Harness<'static, Shell> {
     h
 }
 
-/// The only buttons named like a dismissal: the main window caption's Close. No footer has one.
+/// The only buttons named like a dismissal: the main window caption's Close (none when macOS draws
+/// the traffic lights itself). No footer has one.
 fn no_footer_dismissal(h: &Harness<'static, Shell>) {
     let count = |name| h.query_all_by_role_and_label(Role::Button, name).count();
-    assert_eq!(count("Close"), 1, "only the main window's caption");
+    let caption_close = if cfg!(target_os = "macos") { 0 } else { 1 };
+    assert_eq!(count("Close"), caption_close, "only the OS caption");
     for name in ["Cancel", "No", "Yes", "Done"] {
         assert_eq!(count(name), 0, "{name}");
     }

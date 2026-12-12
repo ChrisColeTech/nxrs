@@ -1,15 +1,22 @@
-//! Guest memory and call helpers for host functions. Guest addresses are host addresses (the runtime's identity
-//! map), so these are plain unaligned loads and stores; the heap's pages are committed on first touch
-//! (`mem::prepare` commits a range up front before an OS call writes into it).
+//! Guest memory and call helpers for host functions. Guest addresses are host addresses on the identity lanes
+//! (Windows, Linux, the runtime's 64-bit lanes everywhere); where the 32-bit map is backed (macOS, docs/43 R19) a
+//! guest address is translated to its backing byte first (`nxrt::a32::host_of`), so every helper takes the guest
+//! address it is given and touches the right memory. The heap's pages are committed on first touch (`mem::prepare`
+//! commits a range up front before an OS call writes into it).
 
 use nxrt::boundary::{call_guest, GuestCall};
 use nxrt::cpu::Cpu;
 
+/// The host address of a guest address (`a32::host_of`: identity except where the 32-bit map is backed).
+fn host(a: u64) -> u64 {
+    nxrt::a32::host_of(a)
+}
+
 pub fn rd<T: Copy>(a: u64) -> T {
-    unsafe { core::ptr::read_unaligned(a as *const T) }
+    unsafe { core::ptr::read_unaligned(host(a) as *const T) }
 }
 pub fn wr<T: Copy>(a: u64, v: T) {
-    unsafe { core::ptr::write_unaligned(a as *mut T, v) }
+    unsafe { core::ptr::write_unaligned(host(a) as *mut T, v) }
 }
 pub fn r8(a: u64) -> u8 {
     rd(a)
@@ -46,7 +53,7 @@ pub fn out<T: Copy>(a: u64, v: T) {
 pub fn zero(a: u64, n: u64) {
     if a != 0 && n != 0 {
         crate::mem::prepare(a, n);
-        unsafe { core::ptr::write_bytes(a as *mut u8, 0, n as usize) }
+        unsafe { core::ptr::write_bytes(host(a) as *mut u8, 0, n as usize) }
     }
 }
 
@@ -54,7 +61,7 @@ pub fn bytes<'a>(a: u64, n: u64) -> &'a [u8] {
     if a == 0 || n == 0 {
         return &[];
     }
-    unsafe { core::slice::from_raw_parts(a as *const u8, n as usize) }
+    unsafe { core::slice::from_raw_parts(host(a) as *const u8, n as usize) }
 }
 
 pub fn bytes_mut<'a>(a: u64, n: u64) -> &'a mut [u8] {
@@ -62,7 +69,7 @@ pub fn bytes_mut<'a>(a: u64, n: u64) -> &'a mut [u8] {
         return &mut [];
     }
     crate::mem::prepare(a, n);
-    unsafe { core::slice::from_raw_parts_mut(a as *mut u8, n as usize) }
+    unsafe { core::slice::from_raw_parts_mut(host(a) as *mut u8, n as usize) }
 }
 
 pub fn write_bytes(a: u64, b: &[u8]) {
@@ -145,7 +152,8 @@ pub unsafe fn call(c: *mut Cpu, addr: u64, args: &[u64]) -> Option<u64> {
         let (saved, pc) = ((*c).x, (*c).pc);
         // a 64-bit host function's address (a thread entry, a callback) goes as its 32-bit token, which the A32
         // loop enters as that function; any other value must fit 32 bits
-        let window = nxrt::hostfn::HOSTFN_BASE..nxrt::hostfn::HOSTFN_BASE + nxrt::hostfn::HOSTFN_SIZE;
+        let window =
+            nxrt::hostfn::HOSTFN_BASE..nxrt::hostfn::HOSTFN_BASE + nxrt::hostfn::HOSTFN_SIZE;
         let words: Vec<u32> = args
             .iter()
             .map(|&a| {
@@ -247,7 +255,7 @@ pub fn readable(a: u64, n: u64) -> bool {
     a >= 0x1000 && (crate::mem::try_get().is_some_and(|m| m.mapped(a, n)) || host_readable(a, n))
 }
 
-#[cfg(any(target_os = "linux", target_os = "emscripten"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "emscripten"))]
 fn host_readable(a: u64, n: u64) -> bool {
     nxrt::mem::readable(a, n)
 }

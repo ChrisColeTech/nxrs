@@ -146,9 +146,10 @@ unsafe fn svc(c: *mut Cpu, imm: u32, pc: u64) -> u32 {
             Err(r) => c.x[0] = r as u64,
         },
         0x06 => {
-            // QueryMemory(x0 MemoryInfo*, x1 page info*, x2 address) -> w1 page info
+            // QueryMemory(x0 MemoryInfo*, x1 page info*, x2 address) -> w1 page info. The buffer is a guest
+            // pointer: its host address where the map is backed (docs/43 R19).
             let info = space.query(c.x[2]);
-            core::ptr::write_unaligned(c.x[0] as *mut crate::mem::MemoryInfo, info);
+            core::ptr::write_unaligned(crate::a32::host_of(c.x[0]) as *mut crate::mem::MemoryInfo, info);
             c.x[0] = R_OK;
             c.x[1] = 0;
         }
@@ -178,7 +179,7 @@ unsafe fn svc(c: *mut Cpu, imm: u32, pc: u64) -> u32 {
         }
         0x27 => {
             // OutputDebugString(x0 string, x1 size): the guest's output, to stdout.
-            let s = core::slice::from_raw_parts(c.x[0] as *const u8, c.x[1] as usize);
+            let s = core::slice::from_raw_parts(crate::a32::host_of(c.x[0]) as *const u8, c.x[1] as usize);
             let mut o = std::io::stdout().lock();
             let _ = o.write_all(s);
             let _ = o.flush();

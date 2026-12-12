@@ -219,12 +219,12 @@ pub fn memory_cap(pool: u64) {
 pub fn memory_cap(_pool: u64) {}
 
 /// The same cap on Linux (`linux::memory_cap`: a cgroup with memory.max, else a watchdog on the resident size).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn memory_cap(pool: u64) {
     if MEMORY_CAP.get().is_some() {
         return;
     }
-    let total = crate::linux::total_memory();
+    let total = crate::sys::total_memory();
     let mut cap = (total / 2)
         .clamp(12 << 30, 32 << 30)
         .max((pool + (8 << 30)).min(total));
@@ -239,7 +239,7 @@ pub fn memory_cap(pool: u64) {
         crate::rt::log("process memory cap: off (NXRS_MEMORY_CAP_GB=0)");
         return;
     }
-    match crate::linux::memory_cap(cap) {
+    match crate::sys::memory_cap(cap) {
         Ok(how) => crate::rt::log(&format!(
             "process memory cap: {} MB ({how}; half of the machine's {} MB, between 12 and 32 GB; NXRS_MEMORY_CAP_GB sets it, 0 = off). Past it this game stops instead of the machine",
             cap >> 20,
@@ -249,8 +249,25 @@ pub fn memory_cap(pool: u64) {
     }
 }
 
+/// What the front end removes on every way out the process takes itself (its control socket): set once at start-up.
+static EXIT_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Installs the exit hook (`run_exit_hook`); a second one is ignored.
+pub fn set_exit_hook(f: fn()) {
+    let _ = EXIT_HOOK.set(f);
+}
+
+/// Runs the exit hook, if any: on guest ExitProcess and every exit below (`exit`), a fatal error (`rt::fatal`,
+/// `rt::guest_fatal`) and a crash report (`fault`). It must not wait for a lock another thread may hold.
+pub fn run_exit_hook() {
+    if let Some(f) = EXIT_HOOK.get() {
+        f();
+    }
+}
+
 /// Ends the process: flushes the guest's output, exits with `code`.
 pub fn exit(code: i32) -> ! {
+    run_exit_hook();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::exit(code);

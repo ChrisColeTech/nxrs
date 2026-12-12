@@ -101,6 +101,18 @@ pub enum C {
     SeedsStale,
     /// presents of a GPU-drawn picture made without a pool sync of their own (`queue::present_lean`)
     PresentsLean,
+    /// (docs/46 F3) draws with no render target bound (every one, not only the first said)
+    NoTargetDraws,
+    /// (docs/46 F3, the 32-bit lane) texture objects the replay's record could not resolve (0 since A32-TARGETS: the
+    /// texture record is in the object, nothing to miss)
+    RecordMisses,
+    /// TextureCompare calls on an object that does not resolve (0 since A32-TARGETS, as the record's)
+    CompareMisses,
+    /// buffer procs on an object that does not resolve (the backed map's buffer table, `pool::buf_view`)
+    ProcMisses,
+    /// byte copies resolved by a descriptor several live textures share (the backed map's texture tables, removed by
+    /// A32-TARGETS: the texture record is in the object on every map, and this stays 0)
+    DescAmbiguous,
     N,
 }
 
@@ -174,6 +186,11 @@ const NAMES: [&str; C::N as usize] = [
     "sets_seeded",
     "seeds_stale",
     "presents_lean",
+    "no_target_draws",
+    "record_misses",
+    "compare_misses",
+    "proc_misses",
+    "descriptor_ambiguous",
 ];
 
 static COUNT: [AtomicU64; C::N as usize] = [const { AtomicU64::new(0) }; C::N as usize];
@@ -641,6 +658,24 @@ pub fn frame(frame: u64) {
         super::Gpu::try_get().map(|g| g.pipes.prebuilt.load(Ordering::Relaxed)).unwrap_or(0),
         dropped_total()
     );
+    // (docs/46 F3) the object-resolution counters, per frame: said only once any moved (the 32-bit lane's backed
+    // map; a 64-bit game never resolves through a side table)
+    let res = [C::NoTargetDraws, C::RecordMisses, C::CompareMisses, C::ProcMisses, C::DescAmbiguous];
+    if res.iter().any(|&c| cur[c as usize] != 0) {
+        crate::vklog!(
+            "object resolution up to frame {frame}, per frame: {:.1} draws with no render target, {:.1} record misses, {:.1} TextureCompare misses, {:.1} other proc misses, {:.1} ambiguous descriptor matches ({} / {} / {} / {} / {} in all)",
+            d(C::NoTargetDraws, &p) as f64 / df,
+            d(C::RecordMisses, &p) as f64 / df,
+            d(C::CompareMisses, &p) as f64 / df,
+            d(C::ProcMisses, &p) as f64 / df,
+            d(C::DescAmbiguous, &p) as f64 / df,
+            cur[C::NoTargetDraws as usize],
+            cur[C::RecordMisses as usize],
+            cur[C::CompareMisses as usize],
+            cur[C::ProcMisses as usize],
+            cur[C::DescAmbiguous as usize]
+        );
+    }
     st.prev = cur;
     st.prev_frame = frame;
     if frame - st.rsz_frame >= 600 {
@@ -744,7 +779,12 @@ fn private_mb() -> u64 {
 }
 #[cfg(target_os = "linux")]
 fn private_mb() -> u64 {
-    let (rss, swap) = nxrt::linux::process_memory();
+    let (rss, swap) = nxrt::sys::process_memory();
+    (rss + swap) >> 20
+}
+#[cfg(target_os = "macos")]
+fn private_mb() -> u64 {
+    let (rss, swap) = nxrt::sys::process_memory();
     (rss + swap) >> 20
 }
 /// The web: the linear memory's current size.

@@ -71,13 +71,8 @@ pub fn discover_builds(lib: &mut Library, folder: &str) -> usize {
     );
     let mut count = 0;
     for dir in folders {
-        for (name, is_dir) in list(&dir) {
-            let Some(stem) = name.strip_suffix(e::MODULE_SUFFIX).filter(|_| !is_dir) else {
-                continue;
-            };
-            let Ok(game) =
-                game_from_executable(&join(&dir, &format!("{stem}{}", e::EXECUTABLE_SUFFIX)))
-            else {
+        for loader in loaders_in(&dir) {
+            let Ok(game) = game_from_executable(&loader) else {
                 continue;
             };
             if !lib
@@ -91,4 +86,20 @@ pub fn discover_builds(lib: &mut Library, folder: &str) -> usize {
         }
     }
     count
+}
+
+/// The loaders of the native builds directly in `dir`: each `<name>_code` module's loader, and (macOS)
+/// the loader inside every `<name>.app` bundle there.
+fn loaders_in(dir: &str) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    let mut found = super::build_paths::app_loaders(dir);
+    #[cfg(not(target_os = "macos"))]
+    let mut found = Vec::new();
+    for (name, is_dir) in list(dir) {
+        let Some(stem) = name.strip_suffix(e::MODULE_SUFFIX).filter(|_| !is_dir) else {
+            continue;
+        };
+        found.push(join(dir, &format!("{stem}{}", e::EXECUTABLE_SUFFIX)));
+    }
+    found
 }

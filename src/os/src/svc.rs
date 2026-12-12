@@ -294,7 +294,11 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
         0x06 => {
             let info = m.query(cpu.x[2]);
             if cpu.x[0] != 0 {
-                core::ptr::write_unaligned(cpu.x[0] as *mut nxrt::mem::MemoryInfo, info);
+                // the guest's buffer: its host address where the map is backed (docs/43 R19)
+                core::ptr::write_unaligned(
+                    nxrt::a32::host_of(cpu.x[0]) as *mut nxrt::mem::MemoryInfo,
+                    info,
+                );
             }
             cpu.x[0] = 0;
             cpu.x[1] = 0;
@@ -412,7 +416,8 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
                 19 => Some(0),
                 20 => Some(user_exception_context()),
                 23 => Some(1),
-                24 => Some(96u64.saturating_sub(THREADS.load(Ordering::Relaxed))),
+                // the threads left of the application's 96: those it has now (created, not yet exited and freed)
+                24 => Some(96u64.saturating_sub(nxrt::kernel::get().thread_count() as u64)),
                 // 29, 30: Switch 2 kernels' newer ids (0); 33: their page size
                 25..=30 => Some(0),
                 33 => Some(0x1000),
@@ -436,7 +441,6 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
         0x08 => {
             // CreateThread(-> w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core): the scheduler
             // learns the thread here, and gives it a core when it starts (`Scheduler::thread_start`)
-            THREADS.fetch_add(1, Ordering::Relaxed);
             let (prio, core) = (cpu.x[4] as i32, cpu.x[5] as i32);
             let core = if core == -2 { 0 } else { core };
             cpu.x[5] = core as u32 as u64;
@@ -444,7 +448,10 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
                 return false;
             }
             if cpu.x[0] == 0 {
-                crate::sched::created(cpu.x[1] as u32, prio, core);
+                let h = cpu.x[1] as u32;
+                if let Some(id) = nxrt::kernel::get().thread_id(h) {
+                    crate::sched::created(h, id, prio, core);
+                }
             }
         }
         0x0B if crate::sched::active() && (cpu.x[0] as i64) <= 0 => {
@@ -463,7 +470,10 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
         0x27 => {
             // OutputDebugString(x0 string, x1 size): the guest's output, to stdout
             use std::io::Write;
-            let s = core::slice::from_raw_parts(cpu.x[0] as *const u8, cpu.x[1] as usize);
+            let s = core::slice::from_raw_parts(
+                nxrt::a32::host_of(cpu.x[0]) as *const u8,
+                cpu.x[1] as usize,
+            );
             let mut o = std::io::stdout().lock();
             let _ = o.write_all(s);
             let _ = o.flush();
@@ -475,8 +485,6 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
     }
     true
 }
-
-static THREADS: AtomicU64 = AtomicU64::new(1);
 
 fn entropy(i: u64) -> u64 {
     let t = nxrt::rt::now_ns();

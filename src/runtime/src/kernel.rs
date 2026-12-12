@@ -26,6 +26,9 @@ pub const R_OUT_OF_RANGE: u64 = 0xEE01;
 pub const R_BAD_HANDLE: u64 = 0xE401;
 pub const R_BAD_STATE: u64 = 0xFA01;
 pub const R_INVALID_ENUM: u64 = 0xF001;
+/// A lock, condition or address word the sync SVCs cannot touch: Horizon answers these with an invalid memory access,
+/// never a fault (Mario's nn::os lock on a garbage pointer hung the kernel's handoff in a fault storm, docs/43 R19).
+pub const R_INVALID_MEMORY: u64 = 0xDC01;
 pub const WAITERS_BIT: u32 = 0x4000_0000;
 pub const H_CUR_THREAD: u32 = 0xFFFF_8000;
 const H_FIRST: u32 = 0x1000;
@@ -121,21 +124,24 @@ pub struct Kernel {
 static KERNEL: OnceLock<Kernel> = OnceLock::new();
 
 /// What a scheduler (the os layer's virtual cores) is told and asked. Every method has a do-nothing default, so a
-/// scheduler implements what it needs. None is called with the kernel lock held.
+/// scheduler implements what it needs. None is called with the kernel lock held. Threads are named by their thread ID
+/// (svcGetThreadId's: unique in the run), never by handle: a handle the guest closed names the next object made, while
+/// its thread may still run.
 pub trait Scheduler: Sync {
-    /// A guest thread starts running on this host thread (before its entry), with its ideal core.
-    fn thread_start(&self, _handle: u32, _core: i32) {}
-    /// A guest thread is done (after ExitThread or its entry returned), on its own host thread.
-    fn thread_exit(&self, _handle: u32) {}
+    /// A guest thread starts running on this host thread (before its entry), with its ideal core; `handle` for logs.
+    fn thread_start(&self, _handle: u32, _id: u64, _core: i32) {}
+    /// A guest thread is done: after ExitThread or its entry returned, on its own host thread, or never started (its
+    /// handle closed first).
+    fn thread_exit(&self, _id: u64) {}
     /// The calling guest thread is about to block in an SVC (sleep, a lock, a condition variable, an address wait,
     /// WaitSynchronization): its core can go to another thread.
     fn block_enter(&self) {}
     /// It is back from the blocking SVC and wants its core again (may wait for one).
     fn block_leave(&self) {}
     /// SetThreadPriority was applied to a thread.
-    fn priority_changed(&self, _handle: u32, _prio: i32) {}
+    fn priority_changed(&self, _id: u64, _prio: i32) {}
     /// SetThreadCoreMask was applied to a thread.
-    fn affinity_changed(&self, _handle: u32, _core: i32, _mask: u64) {}
+    fn affinity_changed(&self, _id: u64, _core: i32, _mask: u64) {}
     /// GetCurrentProcessorNumber of the calling thread; None: the thread's ideal core.
     fn current_processor(&self) -> Option<u32> {
         None
@@ -213,6 +219,35 @@ fn ld32(a: u64) -> u32 {
     unsafe {
         (*(a as *const core::sync::atomic::AtomicU32)).load(core::sync::atomic::Ordering::SeqCst)
     }
+}
+
+/// The word at `a` (a host address, translated once at its SVC arm) is one the sync SVCs may read and write: either
+/// the region holding it is mapped read-write (a module's data segment, a stack, a physical map), or it is inside the
+/// heap region at all — the heap is reserved whole and its pages commit lazily on first touch, and the heap's grown
+/// extent lives in the os layer's state (`SetHeapSize`), which the kernel's tables do not follow. The caller answers
+/// a refusal with `R_INVALID_MEMORY` (Horizon's own behaviour for a bad address: the guest's word is left alone, and
+/// the kernel never faults on it — Mario's nn::os lock on a garbage pointer hung the unlock's handoff in a fault
+/// storm, docs/43 R19).
+fn sync_word(k: &Kernel, a: u64) -> bool {
+    let g = crate::a32::guest_of(a);
+    if k.space.query(g).perm == crate::mem::PERM_RW {
+        return true;
+    }
+    let h = k.space.heap;
+    if g >= h.base && g < h.end() {
+        return true;
+    }
+    // memory the os layer maps outside this table: MapPhysicalMemory runs in the alias region (Sonic X Shadow
+    // Generations' system allocator at 0x100704200000 keeps its locks there: refused, the game aborted at boot with
+    // 0xdc01), shared memory views
+    if crate::mem::os_mapped(g, 4) {
+        return true;
+    }
+    // the refused word, once each: the guest's pointer that reached a sync SVC unmapped
+    crate::rt::log(&format!(
+        "sync SVC: the word at guest {g:#x} is in no mapped region (ResultInvalidMemoryAccess)"
+    ));
+    false
 }
 fn ld64(a: u64) -> u64 {
     unsafe {
@@ -689,6 +724,12 @@ impl Kernel {
         lock(&self.g).threads.iter().filter(|t| t.is_some()).count()
     }
 
+    /// The thread ID of the thread a handle names (svcGetThreadId's), if it names one.
+    pub fn thread_id(&self, h: u32) -> Option<u64> {
+        let g = lock(&self.g);
+        g.thread_of(h).and_then(|i| g.threads[i].as_ref()).map(|t| t.id)
+    }
+
     pub fn create_event(&self) -> (u32, u32) {
         let mut g = lock(&self.g);
         let e = g
@@ -877,7 +918,7 @@ fn thread_main(slot: usize) {
 fn thread_body(slot: usize) {
     CUR.set(Some(slot));
     let k = get();
-    let (cpu, entry, arg, sp, tls, handle, main);
+    let (cpu, entry, arg, sp, tls, handle, id, main);
     {
         let mut g = lock(&k.g);
         loop {
@@ -890,22 +931,27 @@ fn thread_body(slot: usize) {
         }
         let t = g.t(slot);
         if !t.started {
+            // closed before it started: the scheduler forgets the thread it was told of at CreateThread
+            let id = t.id;
             drop(g);
+            sched().thread_exit(id);
             k.host_finished(slot);
             return;
         }
-        (cpu, entry, arg, sp, tls, handle) = (t.cpu, t.entry, t.arg, t.stack_top, t.tls, t.handle);
+        (cpu, entry, arg, sp, tls, handle, id) =
+            (t.cpu, t.entry, t.arg, t.stack_top, t.tls, t.handle, t.id);
         main = t.id == 0x51;
         // The thread's ID at ThreadLocalRegion+0x110: SDK 22's InternalCriticalSection compares a mutex's owner
         // word with the 32-bit ID it reads there (mrs tpidrro_el0; ldr w8, [x8, #0x110]). Left 0, it equals an
         // unlocked mutex's owner, every mutex reads as held by the caller and the SDK's allocator aborts at its
         // first lock (Ocarina of Time, SDK 22.2.8).
-        // SAFETY: the thread's own TLS region, 0x200 bytes, committed.
-        unsafe { ((tls + 0x110) as *mut u32).write_unaligned(t.id as u32) };
+        // SAFETY: the thread's own TLS region, 0x200 bytes, committed (its host address where the map is backed,
+        // docs/43 R19).
+        unsafe { (crate::a32::host_of(tls + 0x110) as *mut u32).write_unaligned(t.id as u32) };
     }
     let core = lock(&k.g).t(slot).core;
     crate::waitacct::thread_start(handle, entry);
-    sched().thread_start(handle, core);
+    sched().thread_start(handle, id, core);
     crate::profile::add_current(handle, cpu);
     CPU.set(cpu);
     // SAFETY: this thread owns its Cpu until it exits.
@@ -923,7 +969,7 @@ fn thread_body(slot: usize) {
             run(c, entry, main);
             CPU.set(core::ptr::null_mut());
             crate::profile::remove(handle);
-            sched().thread_exit(handle);
+            sched().thread_exit(id);
             k.host_finished(slot);
             return;
         }
@@ -943,7 +989,7 @@ fn thread_body(slot: usize) {
     }
     CPU.set(core::ptr::null_mut());
     crate::profile::remove(handle);
-    sched().thread_exit(handle);
+    sched().thread_exit(id);
     k.host_finished(slot);
 }
 
@@ -1077,9 +1123,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             match g.thread_of(c.x[0] as u32) {
                 Some(i) => {
                     g.t(i).prio = c.x[1] as i32;
-                    let h = g.t(i).handle;
+                    let id = g.t(i).id;
                     drop(g);
-                    sched().priority_changed(h, c.x[1] as i32);
+                    sched().priority_changed(id, c.x[1] as i32);
                     c.x[0] = R_OK;
                 }
                 None => c.x[0] = R_BAD_HANDLE,
@@ -1112,9 +1158,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                     } else {
                         t.mask
                     };
-                    let (h, core, mask) = (t.handle, t.core, t.mask);
+                    let (id, core, mask) = (t.id, t.core, t.mask);
                     drop(g);
-                    sched().affinity_changed(h, core, mask);
+                    sched().affinity_changed(id, core, mask);
                     c.x[0] = R_OK;
                 }
                 None => c.x[0] = R_BAD_HANDLE,
@@ -1137,9 +1183,15 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             c.x[1] = t.map_or(0, |i| g.threads[i].as_ref().unwrap().id);
         }
         0x1A => {
-            // ArbitrateLock(w0 owner handle, x1 address, w2 this thread's tag)
+            // ArbitrateLock(w0 owner handle, x1 address, w2 this thread's tag). The address is a guest pointer:
+            // in the backed 32-bit map it is turned into its host address once here, so the derefs and the waiters'
+            // keys stay consistent (docs/43 R19).
             let i = cur(imm);
-            let (addr, tag) = (c.x[1], c.x[2] as u32);
+            let (addr, tag) = (crate::a32::host_of(c.x[1]), c.x[2] as u32);
+            if !sync_word(k, addr) {
+                c.x[0] = R_INVALID_MEMORY;
+                return true;
+            }
             let mut g = lock(&k.g);
             let mut r = R_OK;
             let mut v = ld32(addr);
@@ -1168,14 +1220,31 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             c.x[0] = r;
         }
         0x1B => {
-            lock(&k.g).lock_handoff(c.x[0]);
-            c.x[0] = R_OK;
+            // The address is a guest pointer like the other sync arms: its host address here (a raw guest word was
+            // dereferenced on the backed map — Mario's unlock hung the kernel in a fault storm, docs/43 R19).
+            let addr = crate::a32::host_of(c.x[0]);
+            if !sync_word(k, addr) {
+                c.x[0] = R_INVALID_MEMORY;
+            } else {
+                lock(&k.g).lock_handoff(addr);
+                c.x[0] = R_OK;
+            }
         }
         0x1C => {
             // WaitProcessWideKeyAtomic(x0 lock address, x1 condition key, w2 tag, x3 timeout). The key is set
-            // before the lock is released: a signaller that reads key 0 in user mode skips svc 0x1D.
+            // before the lock is released: a signaller that reads key 0 in user mode skips svc 0x1D. Both are guest
+            // pointers: the host addresses once here (docs/43 R19), the lock word's bytes the same the guest touches.
             let i = cur(imm);
-            let (addr, key, tag, ns) = (c.x[0], c.x[1], c.x[2] as u32, c.x[3] as i64);
+            let (addr, key, tag, ns) = (
+                crate::a32::host_of(c.x[0]),
+                crate::a32::host_of(c.x[1]),
+                c.x[2] as u32,
+                c.x[3] as i64,
+            );
+            if !sync_word(k, addr) || !sync_word(k, key) {
+                c.x[0] = R_INVALID_MEMORY;
+                return true;
+            }
             let mut g = lock(&k.g);
             st32(key, 1);
             {
@@ -1192,8 +1261,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             c.x[0] = r;
         }
         0x1D => {
-            // SignalProcessWideKey(x0 key, w1 count; <= 0: all). Each woken waiter retakes its lock.
-            let (key, cnt) = (c.x[0], c.x[1] as i32);
+            // SignalProcessWideKey(x0 key, w1 count; <= 0: all). Each woken waiter retakes its lock. The key is a
+            // guest pointer: its host address once here, the same the waiters recorded (docs/43 R19).
+            let (key, cnt) = (crate::a32::host_of(c.x[0]), c.x[1] as i32);
             let mut g = lock(&k.g);
             let mut n = 0;
             while cnt <= 0 || n < cnt {
@@ -1214,7 +1284,7 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                 t.as_ref()
                     .is_some_and(|t| t.wkind == Wait::CondVar && t.wkey == key)
             });
-            if !left {
+            if !left && sync_word(k, key) {
                 st32(key, 0);
             }
             c.x[0] = R_OK;
@@ -1223,7 +1293,12 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
             // WaitForAddress(x0 address, w1 type, x2 value, x3 timeout): 0 wait if less than, 1 decrement if less
             // than then wait, 2 wait if equal, 3 wait if the 64-bit value is equal
             let i = cur(imm);
-            let (addr, ty, val, ns) = (c.x[0], c.x[1] as u32, c.x[2] as i32, c.x[3] as i64);
+            // x0 is a guest pointer: its host address once here (docs/43 R19)
+            let (addr, ty, val, ns) = (crate::a32::host_of(c.x[0]), c.x[1] as u32, c.x[2] as i32, c.x[3] as i64);
+            if !sync_word(k, addr) {
+                c.x[0] = R_INVALID_MEMORY;
+                return true;
+            }
             let mut g = lock(&k.g);
             let mut v = ld32(addr);
             let mut ok = match ty {
@@ -1257,8 +1332,13 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
         }
         0x35 => {
             // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake; 1 increment if equal and wake; 2 if
-            // equal, modify by the waiter count and wake
-            let (addr, ty, val, cnt) = (c.x[0], c.x[1] as u32, c.x[2] as i32, c.x[3] as i32);
+            // equal, modify by the waiter count and wake. The address is a guest pointer: its host address once
+            // here, the same the waiters recorded (docs/43 R19).
+            let (addr, ty, val, cnt) = (crate::a32::host_of(c.x[0]), c.x[1] as u32, c.x[2] as i32, c.x[3] as i32);
+            if !sync_word(k, addr) {
+                c.x[0] = R_INVALID_MEMORY;
+                return true;
+            }
             let mut g = lock(&k.g);
             let nw = g
                 .threads
@@ -1342,7 +1422,7 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                 return true;
             }
             let hs: Vec<u32> = (0..n)
-                .map(|k| unsafe { *((c.x[1] + 4 * k as u64) as *const u32) })
+                .map(|k| unsafe { *((crate::a32::host_of(c.x[1]) + 4 * k as u64) as *const u32) })
                 .collect();
             let mut g = lock(&k.g);
             let mut objs = vec![];
@@ -1451,9 +1531,9 @@ fn svc_inner(c: &mut Cpu, imm: u32) -> bool {
                     b[0x310..0x314].copy_from_slice(&(t.fpcr as u32).to_le_bytes());
                     b[0x314..0x318].copy_from_slice(&(t.fpsr as u32).to_le_bytes());
                     b[0x318..0x320].copy_from_slice(&t.tpidr.to_le_bytes());
-                    // SAFETY: the guest's output buffer
+                    // SAFETY: the guest's output buffer (its host address, docs/43 R19)
                     unsafe {
-                        core::ptr::copy_nonoverlapping(b.as_ptr(), c.x[0] as *mut u8, b.len())
+                        core::ptr::copy_nonoverlapping(b.as_ptr(), crate::a32::host_of(c.x[0]) as *mut u8, b.len())
                     };
                     R_OK
                 }

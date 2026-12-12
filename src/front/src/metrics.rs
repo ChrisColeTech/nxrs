@@ -25,7 +25,7 @@ struct M {
 static M_: Mutex<Option<M>> = Mutex::new(None);
 
 /// The process's CPU time (user + system), seconds.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn cpu_seconds() -> f64 {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
@@ -37,6 +37,26 @@ pub fn cpu_seconds() -> f64 {
 pub fn private_mb() -> f64 {
     let (rss, swap) = nxrt::linux::process_memory();
     (rss + swap) as f64 / 1048576.0
+}
+
+/// The process's resident memory in MB (macOS's nearest to Windows' private bytes; `task_info` gives it directly).
+#[cfg(target_os = "macos")]
+pub fn private_mb() -> f64 {
+    unsafe {
+        let mut info: libc::mach_task_basic_info_data_t = std::mem::zeroed();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        let r = libc::task_info(
+            libc::mach_task_self(),
+            libc::MACH_TASK_BASIC_INFO,
+            &mut info as *mut _ as libc::task_info_t,
+            &mut count,
+        );
+        if r == libc::KERN_SUCCESS {
+            info.resident_size as f64 / 1048576.0
+        } else {
+            0.0
+        }
+    }
 }
 
 #[cfg(windows)]

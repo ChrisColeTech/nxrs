@@ -52,7 +52,7 @@ fn steady_secs() -> i64 {
 }
 
 /// The host's offset from UTC now, in seconds (daylight saving included), and its zone abbreviation.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn local_offset() -> (i64, String) {
     // localtime_r: the zone the TZ variable or /etc/localtime names, daylight saving included
     let off = unsafe {
@@ -87,11 +87,19 @@ pub fn local_offset() -> (i64, String) {
     // SAFETY: libc calls on locals of the right layout
     let off = unsafe {
         let t = time(core::ptr::null_mut());
-        let mut tm = Tm { f: [0; 9], gmtoff: 0, zone: core::ptr::null() };
+        let mut tm = Tm {
+            f: [0; 9],
+            gmtoff: 0,
+            zone: core::ptr::null(),
+        };
         localtime_r(&t, &mut tm);
         tm.gmtoff as i64
     };
-    let name = if off == 0 { "UTC".to_string() } else { format!("UTC{:+}", off / 3600) };
+    let name = if off == 0 {
+        "UTC".to_string()
+    } else {
+        format!("UTC{:+}", off / 3600)
+    };
     (off, name)
 }
 

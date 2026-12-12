@@ -127,6 +127,7 @@ pub struct buf_builder_t {
 fits!(buf_builder_t, 0x40);
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct buf_t {
     pub magic: u32,
     pub pool: *const pool_t,

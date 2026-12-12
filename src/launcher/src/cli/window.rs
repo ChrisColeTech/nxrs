@@ -24,7 +24,9 @@ fn viewport(app: &App) -> egui::ViewportBuilder {
         .with_title(layout::WINDOW_TITLE)
         .with_inner_size(layout::WINDOW_SIZE)
         .with_min_inner_size(layout::WINDOW_MIN)
-        .with_decorations(cfg!(windows))
+        // Windows takes the caption over natively; Linux is frameless with egui's chrome; macOS keeps
+        // its native title bar and traffic lights (the menu row stays inside the window).
+        .with_decorations(!cfg!(target_os = "linux"))
         .with_drag_and_drop(true);
     if let Some(w) = &app.lib.window {
         v = v

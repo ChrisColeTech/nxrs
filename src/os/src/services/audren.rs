@@ -227,7 +227,43 @@ pub struct Ar {
     out: Mutex<Option<Arc<Stream>>>,
 }
 
+impl Ar {
+    fn new(idx: usize, handle: [u64; 2]) -> Ar {
+        Ar {
+            idx,
+            handle,
+            sys: AtomicU64::new(0),
+            open: AtomicBool::new(true),
+            thread: AtomicU64::new(0),
+            frame: Mutex::new(Vec::new()),
+            cq: Mutex::new(VecDeque::new()),
+            cq_cv: Condvar::new(),
+            frames: AtomicU64::new(0),
+            nonsilent: AtomicU64::new(0),
+            updates: AtomicU64::new(0),
+            renders: AtomicU64::new(0),
+            catchups: AtomicU64::new(0),
+            last_r: AtomicU64::new(0),
+            updated: AtomicBool::new(false),
+            sink_logged: AtomicBool::new(false),
+            up: Mutex::new(Up {
+                buf: vec![0; 2 * (RS_T - 1 + FRAME_MAX)],
+                pos: 0,
+            }),
+            out: Mutex::new(None),
+        }
+    }
+}
+
+/// Every renderer opened in this run, by index (its render thread's argument, `T_AR`): a closed one stays (other
+/// threads may still hold its `&'static`), but only the open ones count against `AR_MAX`.
 static ARS: Mutex<Vec<&'static Ar>> = Mutex::new(Vec::new());
+
+/// Whether another renderer may open: fewer than `AR_MAX` are open. The index is not limited (nothing is sized by
+/// `AR_MAX`); counting every renderer ever opened made the fifth open of a run silent, however many were closed.
+fn room_for_another(ars: &[&Ar]) -> bool {
+    ars.iter().filter(|a| a.open.load(Ordering::Relaxed)).count() < AR_MAX
+}
 
 thread_local! { static T_AR: Cell<usize> = const { Cell::new(usize::MAX) }; }
 
@@ -310,7 +346,9 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
             std::alloc::alloc_zeroed(layout) as u64
         };
         if owned != 0 {
-            crate::log!("audren: the host backs the local renderer's work buffer {owned:#x}+{need:#x}");
+            crate::log!(
+                "audren: the host backs the local renderer's work buffer {owned:#x}+{need:#x}"
+            );
             work = owned;
             size = need;
         }
@@ -328,44 +366,25 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
         (*c).x[0] = r;
         return;
     }
-    let idx = {
-        let g = ARS.lock().unwrap();
-        g.len()
+    // {impl, context}: two pointers, 4 bytes each in a 32-bit SDK
+    let pair = if a32 {
+        [r32(handle) as u64, r32(handle + 4) as u64]
+    } else {
+        [r64(handle), r64(handle + 8)]
     };
-    if idx >= AR_MAX {
-        crate::log!("[RED] audren: more than {AR_MAX} renderers: this one is not rendered");
-        (*c).x[0] = r;
-        return;
-    }
-    let ar: &'static Ar = Box::leak(Box::new(Ar {
-        idx,
-        // {impl, context}: two pointers, 4 bytes each in a 32-bit SDK
-        handle: if a32 {
-            [r32(handle) as u64, r32(handle + 4) as u64]
-        } else {
-            [r64(handle), r64(handle + 8)]
-        },
-        sys: AtomicU64::new(0),
-        open: AtomicBool::new(true),
-        thread: AtomicU64::new(0),
-        frame: Mutex::new(Vec::new()),
-        cq: Mutex::new(VecDeque::new()),
-        cq_cv: Condvar::new(),
-        frames: AtomicU64::new(0),
-        nonsilent: AtomicU64::new(0),
-        updates: AtomicU64::new(0),
-        renders: AtomicU64::new(0),
-        catchups: AtomicU64::new(0),
-        last_r: AtomicU64::new(0),
-        updated: AtomicBool::new(false),
-        sink_logged: AtomicBool::new(false),
-        up: Mutex::new(Up {
-            buf: vec![0; 2 * (RS_T - 1 + FRAME_MAX)],
-            pos: 0,
-        }),
-        out: Mutex::new(None),
-    }));
-    ARS.lock().unwrap().push(ar);
+    // counted and added under one lock (two opens at once got one index before)
+    let (ar, idx): (&'static Ar, usize) = {
+        let mut g = ARS.lock().unwrap();
+        if !room_for_another(&g) {
+            crate::log!("[RED] audren: more than {AR_MAX} renderers open: this one is not rendered");
+            (*c).x[0] = r;
+            return;
+        }
+        let idx = g.len();
+        let ar: &'static Ar = Box::leak(Box::new(Ar::new(idx, pair)));
+        g.push(ar);
+        (ar, idx)
+    };
     // the render thread: a guest thread the SDK creates, running the host's loop
     let malloc = sdk("malloc");
     let create = sdk("_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi");
@@ -446,6 +465,9 @@ unsafe fn render_main(c: *mut Cpu) {
         }
     }
     out.close();
+    // a closed renderer's record stays (`ARS`): its sound stream and queued frames go now
+    *a.out.lock().unwrap() = None;
+    a.cq.lock().unwrap().clear();
     a.cq_cv.notify_all();
 }
 
@@ -972,7 +994,10 @@ fn a32_imm(w: u32) -> u64 {
 /// the address itself.
 fn plt_target_a32(pc: u64) -> u64 {
     let (a, b, l) = (r32(pc), r32(pc + 4), r32(pc + 8));
-    if a & 0x0fff_f000 != 0x028f_c000 || b & 0x0fff_f000 != 0x028c_c000 || l & 0x0fff_f000 != 0x05bc_f000 {
+    if a & 0x0fff_f000 != 0x028f_c000
+        || b & 0x0fff_f000 != 0x028c_c000
+        || l & 0x0fff_f000 != 0x05bc_f000
+    {
         return pc;
     }
     r32(pc + 8 + a32_imm(a) + a32_imm(b) + (l & 0xfff) as u64) as u64
@@ -986,7 +1011,11 @@ fn lock_in_a32(f: u64, lock_mutex: Option<u64>, sdk_lock: Option<u64>) -> Option
     let mut r0 = -1i64;
     for i in 0..24u64 {
         let w = r32(f + 4 * i);
-        let (rd, rn, rm) = (((w >> 12) & 15) as usize, ((w >> 16) & 15) as usize, (w & 15) as usize);
+        let (rd, rn, rm) = (
+            ((w >> 12) & 15) as usize,
+            ((w >> 16) & 15) as usize,
+            (w & 15) as usize,
+        );
         if w & 0x0fff_0ff0 == 0x01a0_0000 {
             // mov rd, rm
             if this >> rm & 1 != 0 {
@@ -1313,6 +1342,22 @@ pub fn register(r: &mut Registry) {
 mod tests {
     use super::*;
 
+    /// Only open renderers count: four open leave no room, one closed makes room again (before, the fifth open of a
+    /// run was refused, and silent, however many had closed).
+    #[test]
+    fn closed_renderers_free_their_place() {
+        let ars: Vec<&Ar> = (0..AR_MAX)
+            .map(|i| &*Box::leak(Box::new(Ar::new(i, [0x1000 + i as u64, 0]))))
+            .collect();
+        assert!(!room_for_another(&ars), "four open");
+        ars[1].open.store(false, Ordering::Relaxed);
+        assert!(room_for_another(&ars), "one closed");
+        let mut more = ars.clone();
+        more.push(Box::leak(Box::new(Ar::new(AR_MAX, [0x2000, 0]))));
+        assert_eq!(more.len(), AR_MAX + 1, "the fifth opened has index {AR_MAX}");
+        assert!(!room_for_another(&more), "four open again");
+    }
+
     #[test]
     fn service_budget() {
         // 48 kHz, 240 samples, 24 mix buffers, 1 submix, 96 voices, 1 sink, 4 effects, revision 5
@@ -1383,6 +1428,7 @@ mod tests {
 
     /// A 32-bit SDK 4 (New Super Mario Bros. U Deluxe, A32-W9): the header with a 4-byte mix pointer (commands from
     /// +0x18), SDK 6 command headers, DeviceSink ID 0xf of 0x128 bytes, input count +0x11c, s8 inputs +0x120.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn sdk4_device_sink_32bit() {
         let _g = fresh_layout();

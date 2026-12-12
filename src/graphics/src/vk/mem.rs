@@ -402,7 +402,11 @@ pub(crate) fn compare_free(
             continue;
         }
         let c = claim[k].load(Ordering::Acquire);
-        if c == gen || claim[k].compare_exchange(c, gen, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if c == gen
+            || claim[k]
+                .compare_exchange(c, gen, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
             return false;
         }
         let s = (k as u64 * PAGE).saturating_sub(head) as usize;
@@ -424,7 +428,15 @@ static WEB_FREE_N: AtomicU64 = AtomicU64::new(0);
 /// Whether every page of [a, a + n) in a pool at `base` (`head` bytes after its first page, `size` bytes) is marked
 /// `gen` in `marks` (one per page from the first): such a range was compared and uploaded in this sync already.
 #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
-pub(crate) fn pages_marked(marks: &[std::sync::atomic::AtomicU32], base: u64, head: u64, size: u64, gen: u32, a: u64, n: u64) -> bool {
+pub(crate) fn pages_marked(
+    marks: &[std::sync::atomic::AtomicU32],
+    base: u64,
+    head: u64,
+    size: u64,
+    gen: u32,
+    a: u64,
+    n: u64,
+) -> bool {
     let lo = a.max(base) - base;
     let hi = a.saturating_add(n).min(base + size).saturating_sub(base);
     if lo >= hi {
@@ -432,7 +444,10 @@ pub(crate) fn pages_marked(marks: &[std::sync::atomic::AtomicU32], base: u64, he
     }
     let k0 = ((lo + head) / PAGE) as usize;
     let k1 = (hi + head).div_ceil(PAGE) as usize;
-    k1 <= marks.len() && marks[k0..k1].iter().all(|m| m.load(Ordering::Acquire) == gen)
+    k1 <= marks.len()
+        && marks[k0..k1]
+            .iter()
+            .all(|m| m.load(Ordering::Acquire) == gen)
 }
 
 static PLAIN: std::sync::RwLock<Option<std::sync::Arc<Plain>>> = std::sync::RwLock::new(None);
@@ -440,7 +455,11 @@ static PLAIN: std::sync::RwLock<Option<std::sync::Arc<Plain>>> = std::sync::RwLo
 /// [a, a + n) in a plain pool of `v` (the pool with the highest base at or below `a`, as `find`): (base, size, the
 /// next pool's base, buffer, buffer offset of base, the pool) for `resolve`'s `LAST`; None when it is in no pool or
 /// the pool is not plain.
-fn plain_find(v: &[(u64, u64, vk::Buffer, u64)], a: u64, n: u64) -> Option<(u64, u64, u64, vk::Buffer, u64, u64)> {
+fn plain_find(
+    v: &[(u64, u64, vk::Buffer, u64)],
+    a: u64,
+    n: u64,
+) -> Option<(u64, u64, u64, vk::Buffer, u64, u64)> {
     let i = v.partition_point(|x| x.0 <= a);
     let (base, size, buf, off) = *v.get(i.checked_sub(1)?)?;
     if a + n > base + size || buf == vk::Buffer::null() {
@@ -479,14 +498,35 @@ mod extents_tests {
     /// pool's end, the next pool's base kept.
     #[test]
     fn room_from_the_extents_copy_is_the_window_end() {
-        let e = Extents { gen: 1, v: vec![(0x1000, 0x1000, 0), (0x4000, 0x3000, 0x1000), (0x5800, 0x100, 0)] };
+        let e = Extents {
+            gen: 1,
+            v: vec![
+                (0x1000, 0x1000, 0),
+                (0x4000, 0x3000, 0x1000),
+                (0x5800, 0x100, 0),
+            ],
+        };
         assert_eq!(room_from(&e, 0x800).0, 0, "below every pool");
-        assert_eq!(room_from(&e, 0x1800), (0x800, Some((0x1000, 0x2000, 0x4000))));
+        assert_eq!(
+            room_from(&e, 0x1800),
+            (0x800, Some((0x1000, 0x2000, 0x4000)))
+        );
         assert_eq!(room_from(&e, 0x2000).0, 0, "past the first pool's end");
-        assert_eq!(room_from(&e, 0x4100), (0xf00, Some((0x4000, 0x5000, 0x5800))), "first window");
+        assert_eq!(
+            room_from(&e, 0x4100),
+            (0xf00, Some((0x4000, 0x5000, 0x5800))),
+            "first window"
+        );
         // (as the map's `room`: to the window's end; the next pool's base only bounds the remembered window)
-        assert_eq!(room_from(&e, 0x5000), (0x1000, Some((0x5000, 0x6000, 0x5800))), "second window");
-        assert_eq!(room_from(&e, 0x5880), (0x80, Some((0x5800, 0x5900, u64::MAX))));
+        assert_eq!(
+            room_from(&e, 0x5000),
+            (0x1000, Some((0x5000, 0x6000, 0x5800))),
+            "second window"
+        );
+        assert_eq!(
+            room_from(&e, 0x5880),
+            (0x80, Some((0x5800, 0x5900, u64::MAX)))
+        );
     }
 
     /// A plain pool's range resolves from the copy; a range past its pool, in no pool, or in a pool that is not plain
@@ -495,12 +535,23 @@ mod extents_tests {
     fn plain_pools_resolve_from_the_copy() {
         use ash::vk::Handle;
         let b = vk::Buffer::from_raw(7);
-        let v = vec![(0x1000, 0x1000, b, 0x100), (0x3000, 0x1000, vk::Buffer::null(), 0), (0x3800, 0x100, b, 0)];
-        assert_eq!(plain_find(&v, 0x1800, 0x10), Some((0x1000, 0x1000, 0x3000, b, 0x100, 0x1000)));
+        let v = vec![
+            (0x1000, 0x1000, b, 0x100),
+            (0x3000, 0x1000, vk::Buffer::null(), 0),
+            (0x3800, 0x100, b, 0),
+        ];
+        assert_eq!(
+            plain_find(&v, 0x1800, 0x10),
+            Some((0x1000, 0x1000, 0x3000, b, 0x100, 0x1000))
+        );
         assert_eq!(plain_find(&v, 0x1ff0, 0x20), None, "past the pool's end");
         assert_eq!(plain_find(&v, 0x800, 4), None, "in no pool");
         assert_eq!(plain_find(&v, 0x3100, 4), None, "not plain");
-        assert_eq!(plain_find(&v, 0x3810, 4), Some((0x3800, 0x100, u64::MAX, b, 0, 0x3800)), "a pool laid over");
+        assert_eq!(
+            plain_find(&v, 0x3810, 4),
+            Some((0x3800, 0x100, u64::MAX, b, 0, 0x3800)),
+            "a pool laid over"
+        );
     }
 
     #[test]
@@ -509,13 +560,31 @@ mod extents_tests {
         // a pool of 3 pages starting 0x100 into its first page (4 pages of marks), sync 7
         let marks: Vec<AtomicU32> = [7, 7, 6, 7].into_iter().map(AtomicU32::new).collect();
         let (base, head, size) = (0x1_0100, 0x100, 3 * PAGE);
-        assert!(pages_marked(&marks, base, head, size, 7, base, 0x100), "inside page 0");
-        assert!(pages_marked(&marks, base, head, size, 7, base + 0xe00, 0x300), "pages 0 and 1");
-        assert!(!pages_marked(&marks, base, head, size, 7, base + 0x1f00, 0x200), "page 2 compared in sync 6 only");
-        assert!(!pages_marked(&marks, base, head, size, 8, base, 4), "a later sync: nothing marked");
-        assert!(pages_marked(&marks, base, head, size, 7, base + 0x2f00, 0x100), "page 3 (the pool's last bytes)");
+        assert!(
+            pages_marked(&marks, base, head, size, 7, base, 0x100),
+            "inside page 0"
+        );
+        assert!(
+            pages_marked(&marks, base, head, size, 7, base + 0xe00, 0x300),
+            "pages 0 and 1"
+        );
+        assert!(
+            !pages_marked(&marks, base, head, size, 7, base + 0x1f00, 0x200),
+            "page 2 compared in sync 6 only"
+        );
+        assert!(
+            !pages_marked(&marks, base, head, size, 8, base, 4),
+            "a later sync: nothing marked"
+        );
+        assert!(
+            pages_marked(&marks, base, head, size, 7, base + 0x2f00, 0x100),
+            "page 3 (the pool's last bytes)"
+        );
         let none: Vec<AtomicU32> = Vec::new();
-        assert!(!pages_marked(&none, base, head, size, 7, base, 4), "no marks made yet");
+        assert!(
+            !pages_marked(&none, base, head, size, 7, base, 4),
+            "no marks made yet"
+        );
     }
 
     /// WEB-W10g: the per-pool pass split keeps its clock natively (only the web build leaves it out).
@@ -539,26 +608,88 @@ mod extents_tests {
         let marks = |v: [u32; 4]| -> Vec<AtomicU32> { v.into_iter().map(AtomicU32::new).collect() };
         let (ready, claim) = (marks([4, 4, 4, 4]), marks([4, 4, 4, 4]));
         // pages 0 and 1, unchanged: compared, claimed and marked ready for sync 5
-        assert!(compare_free(&guest, &snap, &ready, &claim, head, 5, 0, pg(2) as u64));
-        assert_eq!(ready.iter().map(|r| r.load(Ordering::Relaxed)).collect::<Vec<_>>(), vec![5, 5, 4, 4]);
+        assert!(compare_free(
+            &guest,
+            &snap,
+            &ready,
+            &claim,
+            head,
+            5,
+            0,
+            pg(2) as u64
+        ));
+        assert_eq!(
+            ready
+                .iter()
+                .map(|r| r.load(Ordering::Relaxed))
+                .collect::<Vec<_>>(),
+            vec![5, 5, 4, 4]
+        );
         // again: answered from the marks, nothing claimed twice
-        assert!(compare_free(&guest, &snap, &ready, &claim, head, 5, 0x10, 0x20));
+        assert!(compare_free(
+            &guest, &snap, &ready, &claim, head, 5, 0x10, 0x20
+        ));
         // pages 1-3: page 2 changed: refused, page 2 left claimed and not ready, page 3 not reached
-        assert!(!compare_free(&guest, &snap, &ready, &claim, head, 5, pg(1) as u64, size as u64));
+        assert!(!compare_free(
+            &guest,
+            &snap,
+            &ready,
+            &claim,
+            head,
+            5,
+            pg(1) as u64,
+            size as u64
+        ));
         assert_eq!(claim[2].load(Ordering::Relaxed), 5);
         assert_eq!(ready[2].load(Ordering::Relaxed), 4);
         assert_eq!(claim[3].load(Ordering::Relaxed), 4);
         // another use of page 2 in this sync: claimed and not ready, so the locked path
-        assert!(!compare_free(&guest, &snap, &ready, &claim, head, 5, pg(2) as u64, pg(2) as u64 + 8));
+        assert!(!compare_free(
+            &guest,
+            &snap,
+            &ready,
+            &claim,
+            head,
+            5,
+            pg(2) as u64,
+            pg(2) as u64 + 8
+        ));
         // page 3 alone is fine; the pool's last bytes
-        assert!(compare_free(&guest, &snap, &ready, &claim, head, 5, size as u64 - 4, size as u64));
+        assert!(compare_free(
+            &guest,
+            &snap,
+            &ready,
+            &claim,
+            head,
+            5,
+            size as u64 - 4,
+            size as u64
+        ));
         // the next sync compares again: page 2 unchanged once the snapshot took it
         let mut snap2 = snap.clone();
         snap2[pg(2) + 7] = guest[pg(2) + 7];
-        assert!(compare_free(&guest, &snap2, &ready, &claim, head, 6, 0, size as u64));
+        assert!(compare_free(
+            &guest,
+            &snap2,
+            &ready,
+            &claim,
+            head,
+            6,
+            0,
+            size as u64
+        ));
         assert!(ready.iter().all(|r| r.load(Ordering::Relaxed) == 6));
         // no marks for the range: the locked path
-        assert!(!compare_free(&guest, &snap, &marks([0; 4])[..2], &claim, head, 7, 0, size as u64));
+        assert!(!compare_free(
+            &guest,
+            &snap,
+            &marks([0; 4])[..2],
+            &claim,
+            head,
+            7,
+            0,
+            size as u64
+        ));
     }
 }
 
@@ -753,7 +884,10 @@ mod watch {
     fn thread_times() -> (u64, u64) {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let z = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         let (mut c, mut e, mut k, mut u) = (z, z, z, z);
         unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) };
         let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
@@ -770,7 +904,7 @@ mod watch {
 }
 // ---------- web: no write watch (wasm cannot track writes; docs/35 W4 replaces pool sync's use of it) ----------
 // Every answer is "not watched", which pool sync already treats as "take the whole range".
-#[cfg(target_os = "emscripten")]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod watch {
     pub fn take(_lo: u64, _hi: u64, _reset: bool) -> Option<Vec<u64>> {
         None
@@ -866,7 +1000,30 @@ pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     }
     std::borrow::Cow::Owned(v)
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
+    // mach_vm_read_overwrite on this process: a read that fails on pages with no storage or no access (guards, sparse
+    // ranges not yet mapped) instead of faulting, as the Linux read_nofault does. The texture checks hash guest pages:
+    // reading a guard page directly was a bus error (the first Sonic hashes, 2026-12-10, docs/43 §5 R17). The backed
+    // 32-bit map's bytes live in the backing window, so the read runs at the host address (docs/43 R19).
+    let a = nxrt::a32::host_of(a);
+    let mut v = vec![0u8; n as usize];
+    if n == 0 || nxrt::macos::read_nofault(a, &mut v) {
+        return std::borrow::Cow::Owned(v);
+    }
+    let mut at = a;
+    while at < a + n {
+        let e = ((at & !(PAGE - 1)) + PAGE).min(a + n);
+        let o = (at - a) as usize;
+        let dst = &mut v[o..o + (e - at) as usize];
+        if !nxrt::macos::read_nofault(at, dst) {
+            dst.fill(0);
+        }
+        at = e;
+    }
+    std::borrow::Cow::Owned(v)
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn guest_bytes(a: u64, n: u64) -> std::borrow::Cow<'static, [u8]> {
     let c = committed(a, n);
     if c.len() == 1 && c[0] == (a, n) {
@@ -929,9 +1086,32 @@ pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
     }
     nxrt::linux::committed_runs(a, n)
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+/// The committed parts of [a, a + n), as (guest address, bytes) — the caller's domain (its offsets and slice math
+/// stay guest-side; the slices they read go through `hp`, docs/43 R19).
+#[cfg(target_os = "macos")]
+pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
+    // the backed 32-bit map's reservations and page states live at the backing (docs/43 R19): ask there
+    let off = nxrt::a32::offset();
+    let Some(off) = off.filter(|_| a < 1 << 32) else {
+        if nxrt::macos::query(a).is_none() && nxrt::macos::allocation_of(a, a + n) == 0 {
+            return vec![(a, n)];
+        }
+        return nxrt::macos::committed_runs(a, n);
+    };
+    nxrt::macos::committed_runs(a + off, n)
+        .into_iter()
+        .map(|(b, m)| (b - off, m))
+        .collect()
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn committed(a: u64, n: u64) -> Vec<(u64, u64)> {
     vec![(a, n)]
+}
+
+/// The host pointer of a guest address (identity except where the 32-bit map is backed, docs/43 R19): the pools'
+/// CPU-side views of the game's memory.
+fn hp(a: u64) -> u64 {
+    nxrt::a32::host_of(a)
 }
 
 fn page_range(a: u64, n: u64) -> (u64, u64) {
@@ -1045,6 +1225,7 @@ pub fn pool_add(p: &pool_t) {
 
 fn release(g: &Gpu, p: Pool) {
     POOL_GEN.fetch_add(1, Ordering::Relaxed);
+    super::gmem::forget_pool(p.identity);
     // its pages read-write again (the memory goes back to the game, or to a pool made over it)
     if p.seal_entry {
         let (lo, hi) = page_range(p.base, p.size);
@@ -1066,14 +1247,26 @@ fn release(g: &Gpu, p: Pool) {
         }
     }
     for b in p.buf.iter().chain(p.wins.iter()) {
-        super::lost::ring::note_free(2, b.addr, b.size, vk::Handle::as_raw(b.buf), g.q.last_fence());
+        super::lost::ring::note_free(
+            2,
+            b.addr,
+            b.size,
+            vk::Handle::as_raw(b.buf),
+            g.q.last_fence(),
+        );
     }
     for b in p.wins {
         g.q.defer_after_use(Box::new(move |g: &Gpu| g.free_buffer(b)));
     }
     // (`hotcopy`) the import goes after the last submission that copies from it
     if let Some(b) = p.imp {
-        super::lost::ring::note_free(2, b.addr, b.size, vk::Handle::as_raw(b.buf), g.q.last_fence());
+        super::lost::ring::note_free(
+            2,
+            b.addr,
+            b.size,
+            vk::Handle::as_raw(b.buf),
+            g.q.last_fence(),
+        );
         g.q.defer_after_use(Box::new(move |g: &Gpu| g.free_buffer(b)));
     }
     if let Some(gr) = p.gran {
@@ -1131,7 +1324,10 @@ fn find(m: &Pools, a: u64, n: u64) -> Option<u64> {
 /// (OOT-MEM census) how many of `ranges` lie in no live memory pool.
 pub fn outside_pools(g: &Gpu, ranges: &[(u64, u64)]) -> usize {
     let m = g.mem.lock().unwrap();
-    ranges.iter().filter(|&&(a, n)| find(&m, a, n).is_none()).count()
+    ranges
+        .iter()
+        .filter(|&&(a, n)| find(&m, a, n).is_none())
+        .count()
 }
 
 /// Whether [a, a + n) lies in one known memory pool.
@@ -1170,7 +1366,12 @@ pub fn room(a: u64) -> u64 {
     };
     if lane_caches() {
         // the extents copy of this layout, without the pools' lock (made again under it below when it is older)
-        let cur = EXTENTS.read().unwrap().as_ref().filter(|e| e.gen == gen).cloned();
+        let cur = EXTENTS
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|e| e.gen == gen)
+            .cloned();
         if let Some(e) = cur {
             let (r, w) = room_from(&e, a);
             if let Some(w) = w {
@@ -1183,7 +1384,10 @@ pub fn room(a: u64) -> u64 {
         let now = LAYOUT_GEN.load(Ordering::Acquire);
         let e = std::sync::Arc::new(Extents {
             gen: now,
-            v: m.by_base.values().map(|p| (p.base, p.size, p.win)).collect(),
+            v: m.by_base
+                .values()
+                .map(|p| (p.base, p.size, p.win))
+                .collect(),
         });
         drop(m);
         let (r, w) = room_from(&e, a);
@@ -1269,6 +1473,13 @@ pub fn host_writable(a: u64, n: u64) -> bool {
     nxrt::mem::readable(a, n)
 }
 
+/// macOS: the guest page states say committed read-write.
+#[cfg(target_os = "macos")]
+pub fn host_writable(a: u64, n: u64) -> bool {
+    nxrt::mem::readable(a, n)
+        && matches!(nxrt::macos::query(a), Some((true, prot, _, _)) if prot & 2 != 0)
+}
+
 /// Whether the CPU wrote any page of [a, a + n) since the write watch was last taken there (a peek: nothing reset).
 pub fn cpu_written(a: u64, n: u64) -> bool {
     let (lo, hi) = page_range(a, n);
@@ -1352,11 +1563,23 @@ mod cold_rule_tests {
 
     #[test]
     fn a_pool_written_after_going_quiet_is_never_cold_again() {
-        assert!(!cold_rule(100, false, 160, true), "written 60 frames ago: asked at every sync");
-        assert!(cold_rule(100, false, 161, true), "61 quiet frames: asked once a frame");
+        assert!(
+            !cold_rule(100, false, 160, true),
+            "written 60 frames ago: asked at every sync"
+        );
+        assert!(
+            cold_rule(100, false, 161, true),
+            "61 quiet frames: asked once a frame"
+        );
         // the old rule made it cold again after every write, so a write after a frame's first sync waited a frame
-        assert!(!cold_rule(100, true, 10_000, true), "found written while cold once: asked at every sync");
-        assert!(cold_rule(100, true, 10_000, false), "NXGFX_POOL_STICKY=0: as before");
+        assert!(
+            !cold_rule(100, true, 10_000, true),
+            "found written while cold once: asked at every sync"
+        );
+        assert!(
+            cold_rule(100, true, 10_000, false),
+            "NXGFX_POOL_STICKY=0: as before"
+        );
     }
 }
 
@@ -1392,7 +1615,11 @@ pub fn sync_range(g: &Gpu, sub: &mut super::queue::Sub, a: u64, n: u64) {
     // a hot pool was asked at this submission's start; only a watched mirror's pages are taken here; a sealed one was
     // not written since it was sealed (a store would have woken it, and `watch_lock` took the woken ones back): only
     // what it holds pending
-    if !p.watched || p.placement != Placement::Mirror || !is_cold(p, frame) || (p.sealed && p.pending.is_empty()) {
+    if !p.watched
+        || p.placement != Placement::Mirror
+        || !is_cold(p, frame)
+        || (p.sealed && p.pending.is_empty())
+    {
         return;
     }
     // taking the watch and uploading the CPU writes: a first-use initialization in the upload buffer (`gate::pass_pre`)
@@ -1439,7 +1666,9 @@ pub fn sync_range(g: &Gpu, sub: &mut super::queue::Sub, a: u64, n: u64) {
         for &(ra, rn) in &ranges {
             if super::upskip::on() {
                 let (base, size) = (p.base, p.size);
-                super::upskip::upload_changed(base, size, ra, rn, &mut back, |at, b| p.upload_from(g, sub, at, b));
+                super::upskip::upload_changed(base, size, ra, rn, &mut back, |at, b| {
+                    p.upload_from(g, sub, at, b)
+                });
             } else {
                 p.upload_now(g, sub, ra, rn);
             }
@@ -1518,7 +1747,11 @@ impl Pool {
         v
     }
 
-    pub(super) fn ensure_buffer(&mut self, g: &Gpu, sub: &mut super::queue::Sub) -> Result<(), String> {
+    pub(super) fn ensure_buffer(
+        &mut self,
+        g: &Gpu,
+        sub: &mut super::queue::Sub,
+    ) -> Result<(), String> {
         if self.buf.is_some() {
             return Ok(());
         }
@@ -1556,9 +1789,17 @@ impl Pool {
             return self.make_sparse(g);
         }
         // (web) zeros after the pool, so a uniform binding near its end can take the size its shader declares
-        let tail = if cfg!(target_os = "emscripten") { WEB_POOL_TAIL } else { 0 };
+        let tail = if cfg!(target_os = "emscripten") {
+            WEB_POOL_TAIL
+        } else {
+            0
+        };
         let b = g.buffer(
-            if win == 0 { pool_buffer_len(self.size, max_buffer(g), tail) } else { win },
+            if win == 0 {
+                pool_buffer_len(self.size, max_buffer(g), tail)
+            } else {
+                win
+            },
             buf_usage(g),
             MemoryLocation::GpuOnly,
             "pool",
@@ -1612,7 +1853,7 @@ impl Pool {
             while at < a + n {
                 let m = (a + n - at).min(64 << 20);
                 for (buf, boff, pa, pn) in self.pieces(at, m) {
-                    let src = unsafe { core::slice::from_raw_parts(pa as *const u8, pn as usize) };
+                    let src = unsafe { core::slice::from_raw_parts(hp(pa) as *const u8, pn as usize) };
                     sub.upload(g, src, buf, boff);
                 }
                 at += m;
@@ -1662,7 +1903,14 @@ impl Pool {
         } else {
             0
         };
-        super::lost::ring::note_mem(11, addr, size, vk::Handle::as_raw(buf), g.q.last_fence(), "granules");
+        super::lost::ring::note_mem(
+            11,
+            addr,
+            size,
+            vk::Handle::as_raw(buf),
+            g.q.last_fence(),
+            "granules",
+        );
         self.buf = Some(Buf {
             buf,
             alloc: None,
@@ -1781,7 +2029,7 @@ impl Pool {
                 super::lazy::touch(lo, hi - lo);
                 super::upskip::forget(lo, hi - lo);
                 for (ca, cn) in committed(lo, hi - lo) {
-                    let src = unsafe { core::slice::from_raw_parts(ca as *const u8, cn as usize) };
+                    let src = unsafe { core::slice::from_raw_parts(hp(ca) as *const u8, cn as usize) };
                     sub.upload(g, src, buf, ca - self.base);
                     UPLOAD_BYTES.fetch_add(cn, Ordering::Relaxed);
                 }
@@ -1823,8 +2071,9 @@ impl Pool {
     }
 
     fn upload_now(&self, g: &Gpu, sub: &mut super::queue::Sub, a: u64, n: u64) {
-        // SAFETY: committed guest memory of this pool (the CPU-written range being uploaded)
-        let src = unsafe { core::slice::from_raw_parts(a as *const u8, n as usize) };
+        // SAFETY: committed guest memory of this pool (the CPU-written range being uploaded), at its host address
+        // where the map is backed (docs/43 R19)
+        let src = unsafe { core::slice::from_raw_parts(hp(a) as *const u8, n as usize) };
         self.upload_from(g, sub, a, src);
     }
 
@@ -1936,7 +2185,7 @@ impl Pool {
         {
             // only the committed parts can have been written (reading the rest faults)
             for (ca, cn) in committed(self.base, self.size) {
-                let cur = unsafe { core::slice::from_raw_parts(ca as *const u8, cn as usize) };
+                let cur = unsafe { core::slice::from_raw_parts(hp(ca) as *const u8, cn as usize) };
                 let o0 = (ca - self.base) as usize;
                 let mut i = 0usize;
                 while i < cur.len() {
@@ -1983,7 +2232,14 @@ impl Pool {
     /// (absolute); pieces under an in-flight write-back wait in `pending` for a later sync. Comparing every pool whole
     /// at every sync was 86 ms a frame in Anime Girls (WEB-W4 §5.2, WEB-W4b).
     #[cfg(target_os = "emscripten")]
-    fn web_sync(&mut self, g: &Gpu, sub: &mut super::queue::Sub, gen: u32, a: u64, n: u64) -> Vec<(u64, u64)> {
+    fn web_sync(
+        &mut self,
+        g: &Gpu,
+        sub: &mut super::queue::Sub,
+        gen: u32,
+        a: u64,
+        n: u64,
+    ) -> Vec<(u64, u64)> {
         if self.placement != Placement::Mirror || self.buf.is_none() || !web_by_use() {
             return Vec::new();
         }
@@ -2004,11 +2260,14 @@ impl Pool {
         }
         let (lo, hi) = (
             a.max(self.base) - self.base,
-            a.saturating_add(n).min(self.base + self.size).saturating_sub(self.base),
+            a.saturating_add(n)
+                .min(self.base + self.size)
+                .saturating_sub(self.base),
         );
         let t = std::time::Instant::now();
         // SAFETY: the pool's guest memory (linear memory on the web: every byte of it is readable)
-        let guest = unsafe { core::slice::from_raw_parts(self.base as *const u8, self.size as usize) };
+        let guest =
+            unsafe { core::slice::from_raw_parts(self.base as *const u8, self.size as usize) };
         let head = self.base - self.page_lo;
         if lo < hi && self.web_ready.len() == self.web_seen.len() {
             // pages a lane compared without the lock in this sync (`compare_free`, found unchanged) are not compared again
@@ -2034,7 +2293,10 @@ impl Pool {
         if changed.is_empty() {
             return changed;
         }
-        let mut ranges: Vec<(u64, u64)> = changed.into_iter().map(|(o, l)| (self.base + o, l)).collect();
+        let mut ranges: Vec<(u64, u64)> = changed
+            .into_iter()
+            .map(|(o, l)| (self.base + o, l))
+            .collect();
         // page generations, as `take_cpu_writes` marks them
         for &(s, l) in &ranges {
             let p0 = ((s - self.page_lo) / PAGE) as usize;
@@ -2063,7 +2325,9 @@ impl Pool {
         for &(ra, rn) in &ranges {
             if super::upskip::on() {
                 let (base, size) = (self.base, self.size);
-                super::upskip::upload_changed(base, size, ra, rn, &mut back, |at, b| self.upload_from(g, sub, at, b));
+                super::upskip::upload_changed(base, size, ra, rn, &mut back, |at, b| {
+                    self.upload_from(g, sub, at, b)
+                });
             } else {
                 self.upload_now(g, sub, ra, rn);
             }
@@ -2087,7 +2351,10 @@ impl Pool {
             return;
         }
         let lo = a.max(self.base) - self.base;
-        let hi = a.saturating_add(n).min(self.base + self.size).saturating_sub(self.base);
+        let hi = a
+            .saturating_add(n)
+            .min(self.base + self.size)
+            .saturating_sub(self.base);
         if lo >= hi {
             return;
         }
@@ -2312,7 +2579,9 @@ fn web_audit_note(left: Vec<(u64, u64, u64)>) {
     let list: Vec<String> = top
         .iter()
         .take(16)
-        .map(|((s, n), (c, pool))| format!("{s:#x}+{n:#x} (pool {pool:#x} +{:#x}) in {c}", s - pool))
+        .map(|((s, n), (c, pool))| {
+            format!("{s:#x}+{n:#x} (pool {pool:#x} +{:#x}) in {c}", s - pool)
+        })
         .collect();
     crate::vklog!(
         "web sync audit, last {} syncs: {} ranges in {} syncs ({:.1} KB a sync) were written before a sync and compared by no use in it; {} distinct{}{}",
@@ -2351,8 +2620,12 @@ pub fn web_compare(g: &Gpu, sub: &mut super::queue::Sub, ranges: &[(u64, u64)]) 
     let gen = m.gen;
     // the pools with a snapshot (those with a GPU buffer: a handful), each range checked against every one it overlaps
     // (pools may lie over each other or side by side under one texture's span)
-    let snapped: Vec<(u64, u64)> =
-        m.by_base.values().filter(|p| p.snapshot.is_some()).map(|p| (p.base, p.size)).collect();
+    let snapped: Vec<(u64, u64)> = m
+        .by_base
+        .values()
+        .filter(|p| p.snapshot.is_some())
+        .map(|p| (p.base, p.size))
+        .collect();
     for &(a, n) in ranges {
         let end = a.saturating_add(n);
         for &(b, s) in &snapped {
@@ -2373,16 +2646,22 @@ fn import(g: &Gpu, base: u64, size: u64) -> Result<(Buf, u64), String> {
     }
     let al = g.d.caps.import_align.max(PAGE);
     let lo = base & !(al - 1);
-    let hi = base.checked_add(size).and_then(|end| end.checked_add(al - 1))
-        .ok_or("import range overflow")? & !(al - 1);
-    if size == 0 { return Err("empty import range".into()); }
+    let hi = base
+        .checked_add(size)
+        .and_then(|end| end.checked_add(al - 1))
+        .ok_or("import range overflow")?
+        & !(al - 1);
+    if size == 0 {
+        return Err("empty import range".into());
+    }
     let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
     let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
     let r = unsafe {
         (g.d.emh.fp().get_memory_host_pointer_properties_ext)(
             g.dev().handle(),
             ht,
-            lo as *const core::ffi::c_void,
+            // the guest pool's bytes live at their backing address where the map is backed (docs/43 R19)
+            nxrt::a32::host_of(lo) as *const core::ffi::c_void,
             &mut hp,
         )
     };
@@ -2395,30 +2674,33 @@ fn import(g: &Gpu, base: u64, size: u64) -> Result<(Buf, u64), String> {
         .usage(buf_usage(g))
         .push_next(&mut ext);
     let (buf, mem) = super::queue::submission_safety::create_bound_buffer(
-    || unsafe { g.dev().create_buffer(&ci, None) }.map_err(|e| format!("{e}")), |buf| {
-    let req = unsafe { g.dev().get_buffer_memory_requirements(*buf) };
-    let ty =
-        g.d.mem_type(
-            req.memory_type_bits & hp.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE,
-        )
-        .ok_or("no memory type")?;
-    let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
-        .handle_type(ht)
-        .host_pointer(lo as *mut core::ffi::c_void);
-    let mut fl =
-        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    let mut ai = vk::MemoryAllocateInfo::default()
-        .allocation_size(hi - lo)
-        .memory_type_index(ty)
-        .push_next(&mut imp);
-    if g.d.caps.bda {
-        ai = ai.push_next(&mut fl);
-    }
-    unsafe { g.dev().allocate_memory(&ai, None) }.map_err(|e| format!("import: {e}"))
-    }, |buf, mem| unsafe { g.dev().bind_buffer_memory(*buf, *mem, 0) }.map_err(|e| format!("{e}")),
+        || unsafe { g.dev().create_buffer(&ci, None) }.map_err(|e| format!("{e}")),
+        |buf| {
+            let req = unsafe { g.dev().get_buffer_memory_requirements(*buf) };
+            let ty =
+                g.d.mem_type(
+                    req.memory_type_bits & hp.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE,
+                )
+                .ok_or("no memory type")?;
+            let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
+                .handle_type(ht)
+                .host_pointer(nxrt::a32::host_of(lo) as *mut core::ffi::c_void);
+            let mut fl = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut ai = vk::MemoryAllocateInfo::default()
+                .allocation_size(hi - lo)
+                .memory_type_index(ty)
+                .push_next(&mut imp);
+            if g.d.caps.bda {
+                ai = ai.push_next(&mut fl);
+            }
+            unsafe { g.dev().allocate_memory(&ai, None) }.map_err(|e| format!("import: {e}"))
+        },
+        |buf, mem| unsafe { g.dev().bind_buffer_memory(*buf, *mem, 0) }.map_err(|e| format!("{e}")),
         |buf| unsafe { g.dev().destroy_buffer(buf, None) },
-        |mem| unsafe { g.dev().free_memory(mem, None) })?;
+        |mem| unsafe { g.dev().free_memory(mem, None) },
+    )?;
     let addr = if g.d.caps.bda {
         unsafe {
             g.dev()
@@ -2433,7 +2715,8 @@ fn import(g: &Gpu, base: u64, size: u64) -> Result<(Buf, u64), String> {
             alloc: None,
             mem,
             size: hi - lo,
-            ptr: lo as *mut u8,
+            // the CPU's view of the imported bytes: their backing address where the map is backed (docs/43 R19)
+            ptr: nxrt::a32::host_of(lo) as *mut u8,
             addr,
         },
         base - lo,
@@ -2456,16 +2739,27 @@ pub fn buffer_address(buf: vk::Buffer) -> Option<u64> {
 /// Pool release is deferred through the open recording by `release`/`defer_after_use`.
 pub(crate) fn prepared_span(g: &Gpu, a: u64, n: u64) -> Option<(vk::Buffer, u64)> {
     let end = a.checked_add(n)?;
-    if a == 0 || n == 0 || crate::nvn::vpool::is_sparse(a) { return None; }
+    if a == 0 || n == 0 || crate::nvn::vpool::is_sparse(a) {
+        return None;
+    }
     let m = g.mem.lock().unwrap();
     let (&base, p) = m.by_base.range(..=a).next_back()?;
     if end > p.base.checked_add(p.size)? || p.gran.is_some() || !p.deferred.is_empty() {
         return None;
     }
-    if m.by_base.range((std::ops::Bound::Excluded(base), std::ops::Bound::Unbounded))
-        .next().is_some_and(|(&next, _)| end > next) { return None; }
+    if m.by_base
+        .range((std::ops::Bound::Excluded(base), std::ops::Bound::Unbounded))
+        .next()
+        .is_some_and(|(&next, _)| end > next)
+    {
+        return None;
+    }
     let (buffer, offset, _, _) = p.one(a, n)?;
-    let owner = p.buf.iter().chain(p.wins.iter()).find(|b| b.buf == buffer)?;
+    let owner = p
+        .buf
+        .iter()
+        .chain(p.wins.iter())
+        .find(|b| b.buf == buffer)?;
     (offset.checked_add(n)? <= owner.size).then_some((buffer, offset))
 }
 
@@ -2525,7 +2819,12 @@ fn resolve_in(
     // the lane caches: a plain pool's range from the copy of this generation, without the pools' lock
     let plain = lane_caches() && !super::gate::all();
     if plain {
-        let cur = PLAIN.read().unwrap().as_ref().filter(|s| s.gen == gen).cloned();
+        let cur = PLAIN
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|s| s.gen == gen)
+            .cloned();
         if let Some(s) = cur {
             if let Some((lo, size, next, buf, off, pool)) = plain_find(&s.v, a, n1) {
                 // (web) a pool compared by use: only a range brought up to date in this sync already, and never kept
@@ -2537,11 +2836,17 @@ fn resolve_in(
                             // WEB-W10g: the range's first use in this sync compares its pages here, without the lock
                             // SAFETY: the pool's guest memory (linear memory on the web: every byte readable) and its
                             // snapshot's bytes, which stay where they are for this copy's generation (`WebPlain`)
-                            let guest = unsafe { core::slice::from_raw_parts(pool as *const u8, size as usize) };
-                            let snap = unsafe { core::slice::from_raw_parts(w.snap as *const u8, w.snap_len) };
+                            let guest = unsafe {
+                                core::slice::from_raw_parts(pool as *const u8, size as usize)
+                            };
+                            let snap = unsafe {
+                                core::slice::from_raw_parts(w.snap as *const u8, w.snap_len)
+                            };
                             let lo = a.max(pool) - pool;
                             let hi = a.saturating_add(n1).min(pool + size) - pool;
-                            let ok = compare_free(guest, snap, &w.marks, &w.claims, w.head, s.sync, lo, hi);
+                            let ok = compare_free(
+                                guest, snap, &w.marks, &w.claims, w.head, s.sync, lo, hi,
+                            );
                             // the copy is still this generation's: the snapshot was not replaced meanwhile
                             ok && POOL_GEN.load(Ordering::Acquire) == gen && {
                                 WEB_FREE_N.fetch_add(1, Ordering::Relaxed);
@@ -2590,7 +2895,8 @@ fn resolve_in(
                     let compared = p.snapshot.is_some() && web_by_use() && !web_marks(p);
                     #[cfg(not(target_os = "emscripten"))]
                     let compared = false;
-                    let plain = p.gran.is_none() && p.win == 0 && p.deferred.is_empty() && !compared;
+                    let plain =
+                        p.gran.is_none() && p.win == 0 && p.deferred.is_empty() && !compared;
                     let (buf, off) = match &p.buf {
                         Some(b) if plain => (b.buf, p.buf_off),
                         _ => (vk::Buffer::null(), 0),
@@ -2604,8 +2910,18 @@ fn resolve_in(
                 .values()
                 .filter(|p| p.snapshot.is_some() && web_by_use() && web_marks(p))
                 .map(|p| {
-                    let (snap, snap_len) = p.snapshot.as_ref().map(|s| (s.as_ptr() as usize, s.len())).unwrap_or((0, 0));
-                    let w = WebPlain { marks: p.web_ready.clone(), claims: p.web_claim.clone(), head: p.base - p.page_lo, snap, snap_len };
+                    let (snap, snap_len) = p
+                        .snapshot
+                        .as_ref()
+                        .map(|s| (s.as_ptr() as usize, s.len()))
+                        .unwrap_or((0, 0));
+                    let w = WebPlain {
+                        marks: p.web_ready.clone(),
+                        claims: p.web_claim.clone(),
+                        head: p.base - p.page_lo,
+                        snap,
+                        snap_len,
+                    };
                     (p.base, w)
                 })
                 .collect();
@@ -2799,7 +3115,10 @@ mod without_pages_tests {
         let p = super::PAGE;
         let r = [(0, 4 * p), (10 * p, p), (20 * p + 8, 2 * p)];
         let mut pages = vec![10 * p, 2 * p, 0];
-        assert_eq!(super::without_pages(&r, &mut pages), vec![(p, p), (3 * p, p), (20 * p + 8, 2 * p)]);
+        assert_eq!(
+            super::without_pages(&r, &mut pages),
+            vec![(p, p), (3 * p, p), (20 * p + 8, 2 * p)]
+        );
         assert_eq!(super::without_pages(&r, &mut []), r.to_vec());
     }
 }
@@ -3058,11 +3377,30 @@ mod watch_batch_tests {
     fn a_run_spans_only_small_gaps() {
         let mb = 1u64 << 20;
         let near = [(0, 0, 400 * mb, 1), (401 * mb, 401 * mb, 800 * mb, 1)];
-        assert_eq!(watch_batch_end(&near, 0), (2, 800 * mb), "a 1 MiB gap is walked");
-        let far = [(0, 0, 400 * mb, 1), (401 * mb + PAGE, 401 * mb + PAGE, 800 * mb, 1)];
-        assert_eq!(watch_batch_end(&far, 0), (1, 400 * mb), "past 1 MiB: two calls");
-        let three = [(0, 0, PAGE, 1), (mb, mb, mb + PAGE, 1), (2 * mb + PAGE, 2 * mb + PAGE, 3 * mb, 1)];
-        assert_eq!(watch_batch_end(&three, 0), (3, 3 * mb), "each gap is judged by itself");
+        assert_eq!(
+            watch_batch_end(&near, 0),
+            (2, 800 * mb),
+            "a 1 MiB gap is walked"
+        );
+        let far = [
+            (0, 0, 400 * mb, 1),
+            (401 * mb + PAGE, 401 * mb + PAGE, 800 * mb, 1),
+        ];
+        assert_eq!(
+            watch_batch_end(&far, 0),
+            (1, 400 * mb),
+            "past 1 MiB: two calls"
+        );
+        let three = [
+            (0, 0, PAGE, 1),
+            (mb, mb, mb + PAGE, 1),
+            (2 * mb + PAGE, 2 * mb + PAGE, 3 * mb, 1),
+        ];
+        assert_eq!(
+            watch_batch_end(&three, 0),
+            (3, 3 * mb),
+            "each gap is judged by itself"
+        );
         let other_allocation = [(0, 0, PAGE, 1), (2 * PAGE, 2 * PAGE, 3 * PAGE, 2)];
         assert_eq!(watch_batch_end(&other_allocation, 0), (1, PAGE));
     }
@@ -3134,7 +3472,10 @@ static SCAN_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// `full` false: a walk that left the cold pools out counts as a scan that did (a mid-frame sync's).
 fn note_walk(tail: u64, signals: u64, full: bool) {
     let _l = SCAN_MU.lock().unwrap();
-    for (t, s) in [(&SCAN_TAIL_FULL, &SCAN_SIG_FULL), (&SCAN_TAIL_ANY, &SCAN_SIG_ANY)] {
+    for (t, s) in [
+        (&SCAN_TAIL_FULL, &SCAN_SIG_FULL),
+        (&SCAN_TAIL_ANY, &SCAN_SIG_ANY),
+    ] {
         if !full && std::ptr::eq(t, &SCAN_TAIL_FULL) {
             continue;
         }
@@ -3169,7 +3510,12 @@ fn scan_covers(due: Option<u64>, full: bool) -> bool {
     if !*ON.get_or_init(|| std::env::var("NXGFX_SCAN_COVER").as_deref() != Ok("0")) {
         return false;
     }
-    let last = if full { &SCAN_TAIL_FULL } else { &SCAN_TAIL_ANY }.load(Ordering::Acquire);
+    let last = if full {
+        &SCAN_TAIL_FULL
+    } else {
+        &SCAN_TAIL_ANY
+    }
+    .load(Ordering::Acquire);
     let sig = if full { &SCAN_SIG_FULL } else { &SCAN_SIG_ANY }.load(Ordering::Acquire);
     // no CPU event signal since that scan started (a signal may release work that reads newer CPU writes)
     due.is_some_and(|d| d != 0 && d <= last) && sig == cpu_signals()
@@ -3543,7 +3889,10 @@ fn scan_list(m: &Pools, keep: impl Fn(&Pool) -> bool) -> (Vec<WatchedPool>, u64)
     }
     let (mut out, mut open_b) = (Vec::new(), 0u64);
     for p in m.by_base.values().filter(|p| {
-        p.watched && matches!(p.placement, Placement::Mirror | Placement::Host) && !p.sealed && keep(p)
+        p.watched
+            && matches!(p.placement, Placement::Mirror | Placement::Host)
+            && !p.sealed
+            && keep(p)
     }) {
         let (lo, hi) = page_range(p.base, p.size);
         if p.tracked {
@@ -3629,7 +3978,9 @@ fn scan_lists(m: &Pools, skip: impl Fn(&Pool) -> bool) -> ScanLists {
 fn watched_pools_where(m: &Pools, keep: impl Fn(&Pool) -> bool) -> Vec<WatchedPool> {
     m.by_base
         .values()
-        .filter(|p| p.watched && matches!(p.placement, Placement::Mirror | Placement::Host) && keep(p))
+        .filter(|p| {
+            p.watched && matches!(p.placement, Placement::Mirror | Placement::Host) && keep(p)
+        })
         .map(|p| {
             let (lo, hi) = page_range(p.base, p.size);
             (p.base, lo, hi, p.alloc_base)
@@ -3830,7 +4181,11 @@ fn seal_some(g: &Gpu) {
     // every 300 frames: why the watched mirrors not sealed are not (bytes, pools by reason)
     if frame % 300 == 0 {
         let mut why: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-        for p in m.by_base.values().filter(|p| p.watched && p.placement == Placement::Mirror && !p.sealed) {
+        for p in m
+            .by_base
+            .values()
+            .filter(|p| p.watched && p.placement == Placement::Mirror && !p.sealed)
+        {
             let (lo, hi) = page_range(p.base, p.size);
             let r = if p.tracked {
                 "tracked with chunks open"
@@ -3855,8 +4210,15 @@ fn seal_some(g: &Gpu) {
             e.0 += p.size;
             e.1 += 1;
         }
-        let s: Vec<String> = why.iter().map(|(k, (b, n))| format!("{k} {n} ({} MB)", b >> 20)).collect();
-        crate::vklog!("sealed pools: not sealed now: {}; this pass's lock and census {:.2} ms", s.join(", "), t0.elapsed().as_secs_f64() * 1e3);
+        let s: Vec<String> = why
+            .iter()
+            .map(|(k, (b, n))| format!("{k} {n} ({} MB)", b >> 20))
+            .collect();
+        crate::vklog!(
+            "sealed pools: not sealed now: {}; this pass's lock and census {:.2} ms",
+            s.join(", "),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
     }
     // chunk tracking: the tracked pools' open chunks quiet for a while are closed again (protected, then their write
     // watch taken: a store made before the protection goes up at the next sync); one left with no open chunk is sealed
@@ -3864,7 +4226,12 @@ fn seal_some(g: &Gpu) {
     let wb = super::seal::wb_chunks();
     if chunks {
         let cq = super::seal::quiet_chunk_frames();
-        let open: Vec<u64> = m.by_base.values().filter(|p| p.tracked && !p.sealed).map(|p| p.base).collect();
+        let open: Vec<u64> = m
+            .by_base
+            .values()
+            .filter(|p| p.tracked && !p.sealed)
+            .map(|p| p.base)
+            .collect();
         for b in open {
             let p = m.by_base.get_mut(&b).unwrap();
             let lo = page_range(p.base, p.size).0;
@@ -4023,8 +4390,13 @@ fn walker_covers_ex(due: Option<u64>, present: bool) -> bool {
         // a walk for syncs is ending early for this present's full walk (`walk_some`), or that one is about to start:
         // wait for it (a piece at most) rather than scan every pool here; not longer than the scan would take (the
         // walker builds its list under the pool lock, which a landing may hold for milliseconds)
-        let coming = (w.running && !w.job.as_ref().is_some_and(|j| j.full)) || (w.want && !w.running);
-        if job.is_none() && present && coming && t_wait.elapsed() < std::time::Duration::from_millis(2) {
+        let coming =
+            (w.running && !w.job.as_ref().is_some_and(|j| j.full)) || (w.want && !w.running);
+        if job.is_none()
+            && present
+            && coming
+            && t_wait.elapsed() < std::time::Duration::from_millis(2)
+        {
             drop(w);
             std::thread::yield_now();
             continue;
@@ -4084,7 +4456,13 @@ mod walker_tests {
         }
         let keep = std::mem::replace(
             &mut *WALK.lock().unwrap(),
-            WalkState { want: false, running: false, done_tail: 10, job: None, waiting: 0 },
+            WalkState {
+                want: false,
+                running: false,
+                done_tail: 10,
+                job: None,
+                waiting: 0,
+            },
         );
         assert!(walker_covers(Some(10)));
         assert!(walker_covers(Some(3)));
@@ -4103,7 +4481,10 @@ mod walker_tests {
         WALK.lock().unwrap().job = Some(job(12, now));
         assert!(walker_covers_ex(Some(12), false));
         WALK.lock().unwrap().job = Some(job(12, now.wrapping_sub(1)));
-        assert!(!walker_covers_ex(Some(12), false), "a CPU signal since the walk started");
+        assert!(
+            !walker_covers_ex(Some(12), false),
+            "a CPU signal since the walk started"
+        );
         *WALK.lock().unwrap() = keep;
     }
 
@@ -4303,7 +4684,11 @@ pub fn begin_submit_ex(
             let (asked, open_b) = scan_list(&m, |p| !skip(p));
             // a tracked pool is asked by this scan even when no chunk of it is open (its writes are then all taken
             // already): the per-pool pass must not ask its whole range itself
-            for p in m.by_base.values().filter(|p| p.tracked && !p.sealed && p.watched) {
+            for p in m
+                .by_base
+                .values()
+                .filter(|p| p.tracked && !p.sealed && p.watched)
+            {
                 taken.entry(p.base).or_default();
             }
             (all_watched, asked, open_b)
@@ -4449,7 +4834,11 @@ pub fn begin_submit_ex(
     } else {
         Vec::new()
     };
-    let Pools { by_base, busy: busy_set, .. } = &mut *m;
+    let Pools {
+        by_base,
+        busy: busy_set,
+        ..
+    } = &mut *m;
     let mut one = |p: &mut Pool| {
         if !p.tex_dirty.is_empty() {
             all.append(&mut p.tex_dirty);
@@ -4461,7 +4850,8 @@ pub fn begin_submit_ex(
             return;
         }
         // sealed: no store since it was sealed; only what it holds (pending, deferred, a page a run's call handed it)
-        if p.sealed && p.pending.is_empty() && p.deferred.is_empty() && !taken.contains_key(&p.base) {
+        if p.sealed && p.pending.is_empty() && p.deferred.is_empty() && !taken.contains_key(&p.base)
+        {
             return;
         }
         // no scan this time: a watched pool's writes were taken by the last one (what it left pending or deferred
@@ -4517,7 +4907,8 @@ pub fn begin_submit_ex(
                     for &(a, n) in &ranges {
                         let (now, later) = split_inflight(a, n, &mine);
                         keep.extend(now);
-                        WB_HELD_B.fetch_add(later.iter().map(|r| r.1).sum::<u64>(), Ordering::Relaxed);
+                        WB_HELD_B
+                            .fetch_add(later.iter().map(|r| r.1).sum::<u64>(), Ordering::Relaxed);
                         p.pending.extend(later);
                     }
                     if !p.pending.is_empty() {
@@ -4570,7 +4961,9 @@ pub fn begin_submit_ex(
                 // charged with what is uploaded (audit M2)
                 let sent = if super::upskip::on() {
                     let (base, size) = (p.base, p.size);
-                    super::upskip::upload_changed(base, size, a, n, &mut back, |at, b| p.upload_from(g, sub, at, b))
+                    super::upskip::upload_changed(base, size, a, n, &mut back, |at, b| {
+                        p.upload_from(g, sub, at, b)
+                    })
                 } else {
                     p.upload_now(g, sub, a, n);
                     n
@@ -4646,7 +5039,11 @@ pub fn begin_submit_ex(
                         super::hotcopy::POOLS_B.fetch_add(p.size, Ordering::Relaxed);
                     }
                     Err(e) => {
-                        crate::vklog!("hot copy: pool {:#x} (+{:#x}) not imported ({e}): staged as before", p.base, p.size);
+                        crate::vklog!(
+                            "hot copy: pool {:#x} (+{:#x}) not imported ({e}): staged as before",
+                            p.base,
+                            p.size
+                        );
                         super::hotcopy::REFUSED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -4696,8 +5093,13 @@ pub fn note_gpu_write(g: &Gpu, sub: &mut super::queue::Sub, a: u64, n: u64) {
     note_gpu_write_version(g, sub, a, n, None);
 }
 
-pub(crate) fn note_gpu_write_version(g: &Gpu, sub: &mut super::queue::Sub, a: u64, n: u64,
-    identity: Option<u64>) {
+pub(crate) fn note_gpu_write_version(
+    g: &Gpu,
+    sub: &mut super::queue::Sub,
+    a: u64,
+    n: u64,
+    identity: Option<u64>,
+) {
     if n == 0 {
         return;
     }
@@ -4736,7 +5138,13 @@ pub(crate) fn note_gpu_write_version(g: &Gpu, sub: &mut super::queue::Sub, a: u6
     // the same range noted again by this recording with no pool change since (a storage buffer bound draw after draw):
     // the note it made stands (the same pool, pieces and identity; `note_writeback` would find it), so the pool lock is
     // not taken again (OOT-DESC: those takes waited for the completion thread's landings). `NXGFX_NOTE_MEMO=0`: off
-    let key = (sub.serial, POOL_GEN.load(Ordering::Acquire), a, n, identity.unwrap_or(u64::MAX));
+    let key = (
+        sub.serial,
+        POOL_GEN.load(Ordering::Acquire),
+        a,
+        n,
+        identity.unwrap_or(u64::MAX),
+    );
     if note_memo_on() && note_memo::seen(key) {
         super::perf::inc(super::perf::C::Writebacks);
         return;
@@ -4767,7 +5175,8 @@ pub(crate) fn note_gpu_write_version(g: &Gpu, sub: &mut super::queue::Sub, a: u6
                 let now = POOL_GEN.load(Ordering::Acquire);
                 let f: Found = find(&m, a, n).and_then(|b| {
                     let p = &m.by_base[&b];
-                    (p.placement == Placement::Mirror && p.buf.is_some()).then(|| (b, p.identity, p.pieces(a, n)))
+                    (p.placement == Placement::Mirror && p.buf.is_some())
+                        .then(|| (b, p.identity, p.pieces(a, n)))
                 });
                 drop(m);
                 if now == gen {
@@ -4781,7 +5190,9 @@ pub(crate) fn note_gpu_write_version(g: &Gpu, sub: &mut super::queue::Sub, a: u6
                 f
             }
         };
-        let Some((b, pool_identity, pieces)) = found else { return };
+        let Some((b, pool_identity, pieces)) = found else {
+            return;
+        };
         if !writeback_identity_matches(identity, pool_identity) {
             return;
         }
@@ -4795,7 +5206,9 @@ pub(crate) fn note_gpu_write_version(g: &Gpu, sub: &mut super::queue::Sub, a: u6
     let m = super::gate::lock(&g.mem, 0);
     let Some(b) = find(&m, a, n) else { return };
     let p = &m.by_base[&b];
-    if !writeback_identity_matches(identity, p.identity) { return; }
+    if !writeback_identity_matches(identity, p.identity) {
+        return;
+    }
     if p.placement == Placement::Mirror && p.buf.is_some() {
         super::perf::inc(super::perf::C::Writebacks);
         // one write-back per window the range lies in
@@ -4841,7 +5254,10 @@ mod note_memo {
             super::put(k);
             assert!(super::seen(k));
             assert!(!super::seen((8, 3, 0x1000, 0x40, 9)), "another recording");
-            assert!(!super::seen((7, 4, 0x1000, 0x40, 9)), "the pools changed since");
+            assert!(
+                !super::seen((7, 4, 0x1000, 0x40, 9)),
+                "the pools changed since"
+            );
             assert!(!super::seen((7, 3, 0x1000, 0x80, 9)), "another range");
             assert!(!super::seen((7, 3, 0x1000, 0x40, 1)), "another identity");
             assert!(!super::seen((0, 0, 0, 0, 0)), "an empty slot is no note");
@@ -4855,13 +5271,24 @@ mod note_memo {
 
 /// A child submission's write-backs join its parent's (`queue::child_join`), merged as one submission's are: a range
 /// segments wrote one after another is copied and landed once.
-pub(crate) fn join_writebacks(parent: &mut super::queue::Sub, wbs: Vec<(u64, u64, u64, vk::Buffer, u64, u64)>) {
+pub(crate) fn join_writebacks(
+    parent: &mut super::queue::Sub,
+    wbs: Vec<(u64, u64, u64, vk::Buffer, u64, u64)>,
+) {
     for (b, a, n, buf, off, identity) in wbs {
         note_writeback(parent, b, a, n, buf, off, identity);
     }
 }
 
-fn note_writeback(sub: &mut super::queue::Sub, b: u64, a: u64, n: u64, buf: vk::Buffer, off: u64, identity: u64) {
+fn note_writeback(
+    sub: &mut super::queue::Sub,
+    b: u64,
+    a: u64,
+    n: u64,
+    buf: vk::Buffer,
+    off: u64,
+    identity: u64,
+) {
     {
         // ranges that follow each other (or one inside another) in the same pool's buffer are one copy
         for w in sub.writebacks.iter_mut().rev() {
@@ -4965,7 +5392,10 @@ pub fn apply_writebacks(
     // own lock) chosen before the pool lock (OOT-FPS: ~1.2 ms a frame under it, every page of ~67 MB of ranges); used
     // below for the write-backs of watched pools only
     let tl = std::time::Instant::now();
-    let mut lazies: Vec<Vec<u64>> = wbs.iter().map(|w| super::lazy::take_lazy(w.1, w.2)).collect();
+    let mut lazies: Vec<Vec<u64>> = wbs
+        .iter()
+        .map(|w| super::lazy::take_lazy(w.1, w.2))
+        .collect();
     super::lazy::T_TAKE.fetch_add(tl.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let t0 = std::time::Instant::now();
     let mut m = g.mem.lock().unwrap();
@@ -4980,7 +5410,9 @@ pub fn apply_writebacks(
         let Some(p) = m.by_base.get_mut(&pool) else {
             continue;
         };
-        if !writeback_identity_matches(Some(identity), p.identity) { continue; }
+        if !writeback_identity_matches(Some(identity), p.identity) {
+            continue;
+        }
         // the GPU writes it: unsealed whole before its bytes land (lazy write-back owns its held pages' protection, and a
         // landing's stores are no CPU writes), and not sealed again while write-backs keep coming
         p.wb_frame = super::present::frames();
@@ -5035,12 +5467,20 @@ pub fn apply_writebacks(
             }
             // pages a scan took and left for the next sync (the pool walker's, a landing's) are CPU writes too
             if !p.pending.is_empty() {
-                lazy.retain(|&pg| !p.pending.iter().any(|&(pa, pn)| pg < pa + pn && pa < pg + PAGE));
+                lazy.retain(|&pg| {
+                    !p.pending
+                        .iter()
+                        .any(|&(pa, pn)| pg < pa + pn && pa < pg + PAGE)
+                });
             }
             // and so are the ones the upload budget left for later (taken from the watch, not on the device yet: held,
             // a bring-back before their upload put the buffer's page over them, UPSYNC2 L6)
             if !p.deferred.is_empty() {
-                lazy.retain(|&pg| !p.deferred.iter().any(|&(pa, pn)| pg < pa + pn && pa < pg + PAGE));
+                lazy.retain(|&pg| {
+                    !p.deferred
+                        .iter()
+                        .any(|&(pa, pn)| pg < pa + pn && pa < pg + PAGE)
+                });
             }
         }
         super::lazy::T_TAKE.fetch_add(tl.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -5096,7 +5536,11 @@ pub fn apply_writebacks(
                 fresh.sort_unstable();
                 let (lo, hi) = (fresh[0], fresh[fresh.len() - 1] + PAGE);
                 if let Some(cpu) = watch::take(lo, hi, false) {
-                    let written: Vec<u64> = fresh.iter().copied().filter(|pg| cpu.binary_search(pg).is_ok()).collect();
+                    let written: Vec<u64> = fresh
+                        .iter()
+                        .copied()
+                        .filter(|pg| cpu.binary_search(pg).is_ok())
+                        .collect();
                     for pg in super::lazy::unhold(&written) {
                         let o = (pg - a) as usize;
                         let at = |q: *const u8| if q.is_null() { q } else { unsafe { q.add(o) } };
@@ -5179,7 +5623,10 @@ pub(crate) fn merge_changed_bytes(guest: &mut [u8], after: &[u8], before: &[u8])
     // never overwritten)
     let word = |s: &[u8], i: usize| u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
     // 0x80 in each byte of `x` that is not zero
-    let nz = |x: u64| ((x & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f) | x) & 0x8080_8080_8080_8080;
+    let nz = |x: u64| {
+        ((x & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f) | x)
+            & 0x8080_8080_8080_8080
+    };
     let n = guest.len();
     let mut i = 0;
     while i + 8 <= n {
@@ -5279,7 +5726,10 @@ mod changed_pages_tests {
         s[p4..p4 + 8].copy_from_slice(&[9; 8]);
         let lo = |p: u64| (p * PAGE).saturating_sub(100);
         let got = changed_pages(a, n, &s, &b, &[0x1000_0000 + 4 * PAGE]);
-        assert_eq!(got, vec![(0, lo(1)), (lo(2), lo(3)), (lo(3), lo(4)), (lo(5), n)]);
+        assert_eq!(
+            got,
+            vec![(0, lo(1)), (lo(2), lo(3)), (lo(3), lo(4)), (lo(5), n)]
+        );
     }
 
     /// OOT-FPS: the word-at-a-time merge gives the guest bytes and the kept count of the byte-by-byte one, over
@@ -5316,7 +5766,11 @@ mod changed_pages_tests {
                         kept += 1;
                     }
                 }
-                assert_eq!(super::merge_changed_bytes(&mut guest, &after, &before), kept, "len {len}");
+                assert_eq!(
+                    super::merge_changed_bytes(&mut guest, &after, &before),
+                    kept,
+                    "len {len}"
+                );
                 assert_eq!(guest, want, "len {len}");
             }
         }
@@ -5444,18 +5898,33 @@ mod web_pool_tail_tests {
         let size = 16 << 20;
         // Anime Girls' uniform ring: banks of 1.5-6.5 KiB in a pool's last 64 KiB (W4c run12, run13-off)
         let off = size - 1536;
-        assert!(bindable(off, 65536, size) < 65536, "a buffer of the pool's size alone: zeros were bound");
+        assert!(
+            bindable(off, 65536, size) < 65536,
+            "a buffer of the pool's size alone: zeros were bound"
+        );
         let len = pool_buffer_len(size, 1 << 32, WEB_POOL_TAIL);
         assert_eq!(len, size + WEB_POOL_TAIL);
-        assert_eq!(bindable(off, 65536, len), 65536, "the bank bound whole, the tail past the pool zeros");
-        assert_eq!(bindable(size - 4, 65536, len), 65536, "the pool's last word too");
+        assert_eq!(
+            bindable(off, 65536, len),
+            65536,
+            "the bank bound whole, the tail past the pool zeros"
+        );
+        assert_eq!(
+            bindable(size - 4, 65536, len),
+            65536,
+            "the pool's last word too"
+        );
     }
 
     #[test]
     fn a_pool_at_the_largest_buffer_keeps_its_size() {
         assert_eq!(pool_buffer_len(1 << 20, 1 << 20, WEB_POOL_TAIL), 1 << 20);
         assert_eq!(pool_buffer_len(u64::MAX, u64::MAX, WEB_POOL_TAIL), u64::MAX);
-        assert_eq!(pool_buffer_len(1 << 20, 1 << 30, 0), 1 << 20, "native: no tail");
+        assert_eq!(
+            pool_buffer_len(1 << 20, 1 << 30, 0),
+            1 << 20,
+            "native: no tail"
+        );
     }
 }
 
@@ -5478,7 +5947,10 @@ mod web_sync_audit_tests {
         assert_eq!(flags, vec![true, false, true, true]);
         assert_eq!(
             flagged_runs(&flags, head, size),
-            vec![(0, PAGE - head), (2 * PAGE - head, size - (2 * PAGE - head))]
+            vec![
+                (0, PAGE - head),
+                (2 * PAGE - head, size - (2 * PAGE - head))
+            ]
         );
         assert!(flagged_runs(&[false; 4], head, size).is_empty());
     }
@@ -5511,7 +5983,11 @@ mod compare_by_use_tests {
         g[3 * 4096 + 9] ^= 0x80;
         let (changed, _) = compare_unseen(&g, &mut s, &mut seen, 0, 1, 0, 2 * 4096);
         assert!(changed.is_empty(), "page 3 is not used yet");
-        assert_ne!(s[3 * 4096 + 9], g[3 * 4096 + 9], "its snapshot still has the old bytes");
+        assert_ne!(
+            s[3 * 4096 + 9],
+            g[3 * 4096 + 9],
+            "its snapshot still has the old bytes"
+        );
         // used later in the same sync, or in a later one: found
         let (changed, _) = compare_unseen(&g, &mut s, &mut seen, 0, 1, 3 * 4096, 4 * 4096);
         assert_eq!(changed, vec![(3 * 4096, 4096)]);
@@ -5521,16 +5997,24 @@ mod compare_by_use_tests {
     fn a_page_is_compared_once_a_sync_and_nothing_is_lost_across_syncs() {
         let (mut g, mut s, mut seen) = pool(2);
         g[10] = 0xaa;
-        assert_eq!(compare_unseen(&g, &mut s, &mut seen, 0, 1, 0, 4096).0, vec![(0, 4096)]);
+        assert_eq!(
+            compare_unseen(&g, &mut s, &mut seen, 0, 1, 0, 4096).0,
+            vec![(0, 4096)]
+        );
         // written again after its compare in this sync: not looked at again in it
         g[11] = 0xbb;
         let (changed, looked) = compare_unseen(&g, &mut s, &mut seen, 0, 1, 0, 64);
         assert!(changed.is_empty() && looked == 0);
         // the next sync's use finds the second write
-        assert_eq!(compare_unseen(&g, &mut s, &mut seen, 0, 2, 0, 64).0, vec![(0, 4096)]);
+        assert_eq!(
+            compare_unseen(&g, &mut s, &mut seen, 0, 2, 0, 64).0,
+            vec![(0, 4096)]
+        );
         assert_eq!(s, g);
         // unchanged since: found nothing
-        assert!(compare_unseen(&g, &mut s, &mut seen, 0, 3, 0, 8192).0.is_empty());
+        assert!(compare_unseen(&g, &mut s, &mut seen, 0, 3, 0, 8192)
+            .0
+            .is_empty());
     }
 
     #[test]
@@ -5540,12 +6024,23 @@ mod compare_by_use_tests {
         let mut s = g.clone();
         let mut seen = vec![0u32; 2];
         g[4000] = 1;
-        assert!(compare_unseen(&g, &mut s, &mut seen, 100, 1, 0, 3996).0.is_empty(), "page 0 only");
-        assert_eq!(compare_unseen(&g, &mut s, &mut seen, 100, 1, 3996, 4000).0, vec![(3996, 4004)]);
+        assert!(
+            compare_unseen(&g, &mut s, &mut seen, 100, 1, 0, 3996)
+                .0
+                .is_empty(),
+            "page 0 only"
+        );
+        assert_eq!(
+            compare_unseen(&g, &mut s, &mut seen, 100, 1, 3996, 4000).0,
+            vec![(3996, 4004)]
+        );
         // both pages written: one run
         g[1] = 1;
         g[7999] = 1;
-        assert_eq!(compare_unseen(&g, &mut s, &mut seen, 100, 2, 0, 8000).0, vec![(0, 8000)]);
+        assert_eq!(
+            compare_unseen(&g, &mut s, &mut seen, 100, 2, 0, 8000).0,
+            vec![(0, 8000)]
+        );
     }
 
     #[test]
@@ -5573,7 +6068,10 @@ mod room_cache_tests {
         assert!(room_hit(e, 7, 0x2fff));
         assert!(!room_hit(e, 7, 0x3000), "past the next pool's base");
         assert!(!room_hit(e, 7, 0xfff));
-        assert!(!room_hit(e, 8, 0x2000), "a pool came, went or got its buffer");
+        assert!(
+            !room_hit(e, 8, 0x2000),
+            "a pool came, went or got its buffer"
+        );
         assert!(!room_hit((0, 0, 0, 0), 0, 0));
         let e = (7, 0x1000, 0x5000, u64::MAX);
         assert!(room_hit(e, 7, 0x4fff));
@@ -5592,29 +6090,56 @@ mod scan_cover_tests {
         let s = cpu_signals();
         assert!(!scan_covers(Some(1), false), "no scan yet");
         note_scan(5, s, false);
-        assert!(scan_covers(Some(5), false), "a scan began once op 5 was queued");
+        assert!(
+            scan_covers(Some(5), false),
+            "a scan began once op 5 was queued"
+        );
         assert!(scan_covers(Some(3), false), "and covers the ops before it");
-        assert!(!scan_covers(Some(6), false), "op 6 was queued after the scan began");
-        assert!(!scan_covers(Some(5), true), "that scan left cold pools out: a frame's first submission scans");
-        assert!(!scan_covers(None, false), "not from the queue (parked rest, one-off): scans");
+        assert!(
+            !scan_covers(Some(6), false),
+            "op 6 was queued after the scan began"
+        );
+        assert!(
+            !scan_covers(Some(5), true),
+            "that scan left cold pools out: a frame's first submission scans"
+        );
+        assert!(
+            !scan_covers(None, false),
+            "not from the queue (parked rest, one-off): scans"
+        );
         assert!(!scan_covers(Some(0), false));
         note_scan(9, s, true);
-        assert!(scan_covers(Some(9), true), "a scan of every pool covers a frame's first submission");
+        assert!(
+            scan_covers(Some(9), true),
+            "a scan of every pool covers a frame's first submission"
+        );
         assert!(scan_covers(Some(9), false));
         note_scan(12, s, false);
-        assert!(!scan_covers(Some(10), true), "the last full scan began before op 10");
+        assert!(
+            !scan_covers(Some(10), true),
+            "the last full scan began before op 10"
+        );
         assert!(scan_covers(Some(10), false));
         // The audit's case: op 10 waits on an event the CPU signals after this scan, having written what the op's
         // draws read; the wait passes at replay, so nothing parks. The scan no longer covers it.
         note_cpu_signal();
-        assert!(!scan_covers(Some(10), false), "a CPU event signal since the scan: scan again");
+        assert!(
+            !scan_covers(Some(10), false),
+            "a CPU event signal since the scan: scan again"
+        );
         assert!(!scan_covers(Some(9), true));
         note_scan(13, cpu_signals(), false);
-        assert!(scan_covers(Some(10), false), "a scan after the signal covers it again");
+        assert!(
+            scan_covers(Some(10), false),
+            "a scan after the signal covers it again"
+        );
         // A parked queue's rest (op 14 parked at a wait) runs on as the newest op taken (`queue::resume_due`): op 15
         // of another queue signals its event on the GPU, and op 15's own sync scanned once it was queued.
         note_scan(15, cpu_signals(), false);
-        assert!(scan_covers(Some(15), false), "released by op 15's GPU signal: op 15's scan covers the rest");
+        assert!(
+            scan_covers(Some(15), false),
+            "released by op 15's GPU signal: op 15's scan covers the rest"
+        );
         assert!(
             !scan_covers(Some(16), false),
             "released by op 16, queued after that scan began (the CPU may have written before queuing it)"
@@ -5630,13 +6155,25 @@ mod scan_cover_tests {
         let mut word = 0u32;
         crate::nvn::sync::event_publish(&mut word, 0, 3, false);
         assert_eq!(word, 3);
-        assert!(scan_covers(Some(20), false), "a GPU signal landed: op 20's scan still covers");
+        assert!(
+            scan_covers(Some(20), false),
+            "a GPU signal landed: op 20's scan still covers"
+        );
         crate::nvn::sync::event_publish(&mut word, 0, 4, true);
-        assert!(!scan_covers(Some(20), false), "the game's nvnEventSignal: scan again");
+        assert!(
+            !scan_covers(Some(20), false),
+            "the game's nvnEventSignal: scan again"
+        );
         // a walk for syncs (cold pools left out) stands for a mid-frame scan only, never a frame's first
         note_walk(30, cpu_signals(), false);
-        assert!(scan_covers(Some(30), false), "a walk without the cold pools covers a mid-frame sync");
-        assert!(!scan_covers(Some(30), true), "but not a frame's first sync, which asks the cold pools too");
+        assert!(
+            scan_covers(Some(30), false),
+            "a walk without the cold pools covers a mid-frame sync"
+        );
+        assert!(
+            !scan_covers(Some(30), true),
+            "but not a frame's first sync, which asks the cold pools too"
+        );
         note_walk(31, cpu_signals(), true);
         assert!(scan_covers(Some(31), true), "a full walk covers both");
     }
@@ -5707,14 +6244,21 @@ mod seal_tests {
     fn queued_flushes_become_pending_at_the_next_lock() {
         let p = PAGE;
         let mut m = pools(&[(0, 4 * p), (100 * p, 2 * p)]);
-        FLUSHED.lock().unwrap().extend([(p, 64), (100 * p + 8, 16), (900 * p, 8)]);
+        FLUSHED
+            .lock()
+            .unwrap()
+            .extend([(p, 64), (100 * p + 8, 16), (900 * p, 8)]);
         take_flushed(&mut m);
         assert!(FLUSHED.lock().unwrap().is_empty());
         assert_eq!(m.by_base[&0].pending, vec![(p, 64)]);
         assert_eq!(m.by_base[&(100 * p)].pending, vec![(100 * p + 8, 16)]);
         assert!(m.busy.contains(&0) && m.busy.contains(&(100 * p)));
         flushed_into(&mut m, 2 * p, 4);
-        assert_eq!(m.by_base[&0].pending, vec![(p, 64), (2 * p, 4)], "a flush under the lock: the same");
+        assert_eq!(
+            m.by_base[&0].pending,
+            vec![(p, 64), (2 * p, 4)],
+            "a flush under the lock: the same"
+        );
     }
 
     /// The walker's pages go to every watched pool holding them, nested ones too, with the watched list kept between
@@ -5727,7 +6271,8 @@ mod seal_tests {
         let mut stash = vec![p, 3 * p, 110 * p, 120 * p, 300 * p];
         drain_walk(&mut m, &mut stash);
         assert!(stash.is_empty());
-        let got = |m: &Pools, b: u64| -> Vec<u64> { m.by_base[&b].pending.iter().map(|r| r.0).collect() };
+        let got =
+            |m: &Pools, b: u64| -> Vec<u64> { m.by_base[&b].pending.iter().map(|r| r.0).collect() };
         assert_eq!(got(&m, 0), vec![p, 3 * p]);
         assert_eq!(got(&m, 100 * p), vec![110 * p, 120 * p]);
         assert_eq!(got(&m, 110 * p), vec![110 * p], "the nested pool too");
@@ -5772,7 +6317,15 @@ mod seal_tests {
     #[test]
     fn one_walk_makes_the_scan_lists() {
         let p = PAGE;
-        let mut m = pools(&[(0, 4 * p), (4 * p, 2 * p), (8 * p, p), (12 * p, 3 * p), (20 * p, p), (30 * p, 2 * p), (40 * p, p)]);
+        let mut m = pools(&[
+            (0, 4 * p),
+            (4 * p, 2 * p),
+            (8 * p, p),
+            (12 * p, 3 * p),
+            (20 * p, p),
+            (30 * p, 2 * p),
+            (40 * p, p),
+        ]);
         m.by_base.get_mut(&(4 * p)).unwrap().sealed = true;
         m.by_base.get_mut(&(8 * p)).unwrap().watched = false;
         m.by_base.get_mut(&(12 * p)).unwrap().placement = Placement::Vram;
@@ -5788,10 +6341,18 @@ mod seal_tests {
         assert_eq!(l.all_watched, watched_pools(&m));
         let (asked, open_b) = scan_list(&m, |q| !skip(q));
         assert_eq!((&l.asked, l.open_b), (&asked, open_b));
-        let cold: Vec<u64> = m.by_base.values().filter(|q| q.watched && skip(q)).map(|q| q.base).collect();
+        let cold: Vec<u64> = m
+            .by_base
+            .values()
+            .filter(|q| q.watched && skip(q))
+            .map(|q| q.base)
+            .collect();
         assert_eq!(l.cold, cold);
         assert_eq!(l.tracked, vec![20 * p], "tracked and not sealed");
-        assert!(l.asked.iter().all(|a| a.0 != 4 * p && a.0 != 8 * p && a.0 != 12 * p && a.0 != 30 * p));
+        assert!(l
+            .asked
+            .iter()
+            .all(|a| a.0 != 4 * p && a.0 != 8 * p && a.0 != 12 * p && a.0 != 30 * p));
     }
 
     /// A pool is sealed only after `quiet` frames without a CPU write and without a landing, with nothing waiting to go
@@ -5804,23 +6365,41 @@ mod seal_tests {
         assert!(!seal_eligible(&p, 159, q, false), "written 59 frames ago");
         assert!(seal_eligible(&p, 160, q, false));
         // chunk tracking: a pool the CPU writes is armed too, pending pages and all
-        assert!(seal_eligible(&p, 101, q, true), "written last frame, chunk tracking");
+        assert!(
+            seal_eligible(&p, 101, q, true),
+            "written last frame, chunk tracking"
+        );
         p.pending.push((0x10000, 8));
         assert!(seal_eligible(&p, 101, q, true), "pending, chunk tracking");
         assert!(!seal_eligible(&p, 160, q, false));
         p.pending.clear();
         p.tracked = true;
-        assert!(!seal_eligible(&p, 160, q, true), "tracked already: its chunks close by `close_quiet`");
+        assert!(
+            !seal_eligible(&p, 160, q, true),
+            "tracked already: its chunks close by `close_quiet`"
+        );
         p.tracked = false;
         p.wb_frame = 150;
         assert!(!seal_eligible(&p, 160, q, false), "a landing 10 frames ago");
-        assert!(!seal_eligible(&p, 160, q, true), "a landing 10 frames ago, chunk tracking");
+        assert!(
+            !seal_eligible(&p, 160, q, true),
+            "a landing 10 frames ago, chunk tracking"
+        );
         // WB-CHUNKS: with chunk tracking a pool with landings is armed too (a landing opens only its chunks)
-        assert!(seal_eligible_with(&p, 160, q, true, true), "a landing 10 frames ago, WB-CHUNKS");
-        assert!(!seal_eligible_with(&p, 160, q, false, true), "WB-CHUNKS needs chunk tracking");
+        assert!(
+            seal_eligible_with(&p, 160, q, true, true),
+            "a landing 10 frames ago, WB-CHUNKS"
+        );
+        assert!(
+            !seal_eligible_with(&p, 160, q, false, true),
+            "WB-CHUNKS needs chunk tracking"
+        );
         p.wb_frame = 0;
         for (what, f) in [
-            ("pending", (|p: &mut Pool| p.pending.push((0x10000, 8))) as fn(&mut Pool)),
+            (
+                "pending",
+                (|p: &mut Pool| p.pending.push((0x10000, 8))) as fn(&mut Pool),
+            ),
             ("deferred", |p| p.deferred.push((0x10000, 8))),
             ("tex_dirty", |p| p.tex_dirty.push((0x10000, 8))),
             ("sealed", |p| p.sealed = true),
@@ -5856,7 +6435,12 @@ mod seal_tests {
         let c = seal::CHUNK;
         let n = 4 * c;
         let a = unsafe {
-            VirtualAlloc(core::ptr::null(), n as usize, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)
+            VirtualAlloc(
+                core::ptr::null(),
+                n as usize,
+                MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
         } as u64;
         assert!(a != 0);
         let mut m = pools(&[(a, n), (0x7000_0000_0000, PAGE)]);
@@ -5869,15 +6453,30 @@ mod seal_tests {
             p.sealed = true;
         }
         let only_a = |l: Vec<WatchedPool>| l.into_iter().filter(|e| e.0 == a).collect::<Vec<_>>();
-        assert!(only_a(scan_list(&m, |_| true).0).is_empty(), "sealed: not asked");
-        assert_eq!(scan_list(&m, |_| true).0.len(), 1, "the untracked pool whole");
+        assert!(
+            only_a(scan_list(&m, |_| true).0).is_empty(),
+            "sealed: not asked"
+        );
+        assert_eq!(
+            scan_list(&m, |_| true).0.len(),
+            1,
+            "the untracked pool whole"
+        );
         unsafe { ((a + 2 * c + 8) as *mut u8).write_volatile(3) };
         drain_woken(&mut m);
         assert!(!m.by_base[&a].sealed);
         let (l, open_b) = scan_list(&m, |_| true);
-        assert_eq!(only_a(l), vec![(a, a + 2 * c, a + 3 * c, 1)], "its open chunk only");
+        assert_eq!(
+            only_a(l),
+            vec![(a, a + 2 * c, a + 3 * c, 1)],
+            "its open chunk only"
+        );
         assert_eq!(open_b, c);
-        assert_eq!(watch::take(a + 2 * c, a + 3 * c, true).unwrap(), vec![a + 2 * c], "the store is there");
+        assert_eq!(
+            watch::take(a + 2 * c, a + 3 * c, true).unwrap(),
+            vec![a + 2 * c],
+            "the store is there"
+        );
         seal::remove(a, a + n);
         unsafe { VirtualFree(a as *mut _, 0, MEM_RELEASE) };
     }
@@ -5926,13 +6525,21 @@ mod seal_tests {
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let n = 4 * super::super::seal::CHUNK;
         let a = unsafe {
-            VirtualAlloc(core::ptr::null(), n as usize, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE)
+            VirtualAlloc(
+                core::ptr::null(),
+                n as usize,
+                MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
         } as u64;
         assert!(a != 0);
         let mut m = pools(&[(a, n)]);
         {
             let p = m.by_base.get_mut(&a).unwrap();
-            assert_eq!(super::super::seal::arm(a, a, a + n, n).0, super::super::seal::Arm::Done);
+            assert_eq!(
+                super::super::seal::arm(a, a, a + n, n).0,
+                super::super::seal::Arm::Done
+            );
             p.seal_entry = true;
             p.sealed = true;
             p.dirty_frame = 0;
@@ -5944,7 +6551,11 @@ mod seal_tests {
         let p = &m.by_base[&a];
         assert!(!p.sealed, "woken: asked by the scans again");
         assert!(!is_cold(p, super::super::present::frames()), "and not cold");
-        assert_eq!(watch::take(a, a + n, true).unwrap(), vec![a + 0x2000], "the store is in the write watch");
+        assert_eq!(
+            watch::take(a, a + n, true).unwrap(),
+            vec![a + 0x2000],
+            "the store is in the write watch"
+        );
         super::super::seal::remove(a, a + n);
         unsafe { VirtualFree(a as *mut _, 0, MEM_RELEASE) };
     }
@@ -5976,12 +6587,20 @@ mod inflight_tests {
     #[test]
     fn copy_sync_takes_only_its_range_of_pending() {
         let (inside, outside) = super::split_pending(
-            vec![(0x0, 0x1000), (0x1800, 0x1000), (0x4000, 0x1000), (0x2000, 0x400)],
+            vec![
+                (0x0, 0x1000),
+                (0x1800, 0x1000),
+                (0x4000, 0x1000),
+                (0x2000, 0x400),
+            ],
             0x2000,
             0x3000,
         );
         assert_eq!(inside, vec![(0x2000, 0x800), (0x2000, 0x400)]);
-        assert_eq!(outside, vec![(0x0, 0x1000), (0x1800, 0x800), (0x4000, 0x1000)]);
+        assert_eq!(
+            outside,
+            vec![(0x0, 0x1000), (0x1800, 0x800), (0x4000, 0x1000)]
+        );
         let (inside, outside) = super::split_pending(vec![(0x1000, 0x4000)], 0x2000, 0x3000);
         assert_eq!(inside, vec![(0x2000, 0x1000)]);
         assert_eq!(outside, vec![(0x1000, 0x1000), (0x3000, 0x2000)]);

@@ -10,7 +10,7 @@
 #[allow(unused_imports)]
 use crate::boundary;
 use crate::cpu::Cpu;
-#[cfg(any(target_os = "linux", target_os = "emscripten"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use host::{ConvertThreadToFiberEx, CreateFiberEx, DeleteFiber, SwitchToFiber};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -55,6 +55,19 @@ struct Fiber {
 }
 
 unsafe impl Send for Fiber {}
+
+/// A fiber's `Cpu` is its own: no thread record names it (the kernel's records name only the thread's own `Cpu`, set
+/// once at CreateThread; a switch copies state into a fiber's `Cpu`, never its address). It goes with the last `Arc`,
+/// which for a fiber `release` lets go of is the table's or a `CURRENT`/`LEAVING` slot's; a fiber finalized while
+/// suspended inside its function never drops (its abandoned frames keep their count), so its `Cpu` stays.
+impl Drop for Fiber {
+    fn drop(&mut self) {
+        if !self.cpu.is_null() {
+            // SAFETY: `initialize` made it with Box::into_raw and nothing else frees it
+            drop(unsafe { Box::from_raw(self.cpu) });
+        }
+    }
+}
 
 static FIBERS: Mutex<Option<HashMap<u64, Arc<Mutex<Fiber>>>>> = Mutex::new(None);
 
@@ -251,7 +264,7 @@ unsafe fn initialize(c: *mut Cpu) {
     #[cfg(windows)]
     let entry: unsafe extern "system" fn(*mut core::ffi::c_void) =
         core::mem::transmute(crate::asm::nxrt_fiber_entry as *const () as usize);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let entry: unsafe extern "C" fn(*mut core::ffi::c_void) = crate::asm::nxrt_fiber_entry;
     #[cfg(target_os = "emscripten")]
     let entry: unsafe extern "C" fn(*mut core::ffi::c_void) = host::never_entered;
@@ -270,6 +283,7 @@ unsafe fn initialize(c: *mut Cpu) {
         .host = host as usize;
     if let Some(old) = map.insert(addr, f) {
         release(
+            &old,
             &old.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
@@ -298,7 +312,7 @@ unsafe fn finalize(c: *mut Cpu) {
             &format!("FinalizeFiber({addr:#x}): the fiber is running"),
         );
     }
-    release(&g);
+    release(&f, &g);
     guest_state(addr, 0);
 }
 
@@ -306,16 +320,29 @@ unsafe fn finalize(c: *mut Cpu) {
 /// allows: its stack is simply abandoned) still has frames of ours on that stack: the SwitchToFiber host call, the
 /// guest call and `nxrt_fiber_run`. None of them holds a lock while suspended (`switch_to` takes none across the
 /// switch) and nothing can resume them once the fiber left the table, so the stack is freed under them; what they
-/// own (the fiber's `Arc`, its `Cpu`, which a thread record may still name) is leaked, not freed. Keeping every such
-/// host fiber cost Super Smash Bros. Ultimate ~100 MB of committed stack a minute (11,471 fibers in 14 min).
-unsafe fn release(g: &Fiber) {
+/// own (the fiber's `Arc`, and through it its `Cpu`) is leaked, not freed. Keeping every such host fiber cost Super
+/// Smash Bros. Ultimate ~100 MB of committed stack a minute (11,471 fibers in 14 min).
+///
+/// The host fiber was given one strong count of the fiber (`CreateFiberEx`'s parameter): a fiber never started still
+/// holds it there, and a completed one's `nxrt_fiber_run` frame took it and was left for good at the fiber's last
+/// switch. Both are given back here, so the fiber (and its `Cpu`, `Drop`) goes with the table's `Arc`. A fiber
+/// suspended inside its function keeps it with its abandoned frames.
+///
+/// The caller holds `f`'s lock (`g`) and its own `Arc` of it, so the count given back is never the last.
+unsafe fn release(f: &Arc<Mutex<Fiber>>, g: &Fiber) {
     if g.state == St::Started && crate::rt::trace("fiber") {
         crate::rt::log(&format!(
             "fiber {:#x}: finalized while suspended; its host stack is freed",
             g.addr
         ));
     }
-    DeleteFiber(g.host as *const _);
+    if g.host != 0 {
+        DeleteFiber(g.host as *const _);
+    }
+    if g.state != St::Started {
+        // SAFETY: the count `initialize` handed to the host fiber with Arc::into_raw, owned by nothing that runs again
+        Arc::decrement_strong_count(Arc::as_ptr(f));
+    }
 }
 
 /// SwitchToFiber(x0 FiberType*; NULL: the thread's own context)
@@ -389,7 +416,10 @@ mod host {
     fn refuse() -> ! {
         crate::rt::fatal("this game uses nn::os fibers, which web builds cannot run yet (docs/35)")
     }
-    pub unsafe fn ConvertThreadToFiberEx(_p: *const core::ffi::c_void, _flags: u32) -> *mut core::ffi::c_void {
+    pub unsafe fn ConvertThreadToFiberEx(
+        _p: *const core::ffi::c_void,
+        _flags: u32,
+    ) -> *mut core::ffi::c_void {
         refuse()
     }
     pub unsafe fn CreateFiberEx(
@@ -415,10 +445,15 @@ mod host {
 /// Host fibers on Linux, with the Win32 calls' shape: a fiber is a stack of its own (mmap, a guard page below it) and
 /// the stack pointer it was left at; `nxrt_ctx_switch` (asm.rs) saves the callee-saved registers and the FP control
 /// state (FIBER_FLAG_FLOAT_SWITCH's: x86-64 MXCSR and the x87 control word, AArch64 FPCR) on the stack it leaves.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(non_snake_case)]
 mod host {
     use std::cell::Cell;
+
+    #[cfg(target_os = "linux")]
+    const MAP_STACK: i32 = libc::MAP_STACK;
+    #[cfg(target_os = "macos")]
+    const MAP_STACK: i32 = 0;
 
     pub struct HostFiber {
         sp: usize,
@@ -457,7 +492,7 @@ mod host {
             core::ptr::null_mut(),
             size,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_STACK,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | MAP_STACK,
             -1,
             0,
         );
@@ -545,13 +580,23 @@ mod host {
             "call nxrt_test_fiber_body",
             "ud2",
         );
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
         core::arch::global_asm!(
             ".globl nxrt_test_fiber_tramp",
             ".p2align 4",
             "nxrt_test_fiber_tramp:",
             "mov x0, x19",
             "bl nxrt_test_fiber_body",
+            "brk #0",
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        core::arch::global_asm!(
+            ".section __TEXT,__text,regular,pure_instructions",
+            ".globl _nxrt_test_fiber_tramp",
+            ".p2align 4",
+            "_nxrt_test_fiber_tramp:",
+            "mov x0, x19",
+            "bl _nxrt_test_fiber_body",
             "brk #0",
         );
         extern "C" {
@@ -637,5 +682,54 @@ mod host {
             .join()
             .unwrap();
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "emscripten")))]
+mod release_tests {
+    use super::*;
+
+    /// A fiber as `initialize` leaves it (its `Cpu` boxed, one count given to the host fiber), in `state`, with no host
+    /// fiber of its own; the table's `Arc` and a weak handle to see whether it went.
+    fn fiber(state: St) -> (Arc<Mutex<Fiber>>, std::sync::Weak<Mutex<Fiber>>) {
+        let f = Arc::new(Mutex::new(Fiber {
+            addr: 0x1000,
+            func: 0,
+            arg: 0,
+            stack: 0,
+            size: 0,
+            cpu: Box::into_raw(Cpu::new_boxed()),
+            host: 0,
+            state,
+            running: false,
+        }));
+        let _ = Arc::into_raw(f.clone());
+        let w = Arc::downgrade(&f);
+        (f, w)
+    }
+
+    fn finalized(f: Arc<Mutex<Fiber>>) {
+        // SAFETY: no host fiber (host 0); the count given back is the one `fiber` handed out
+        unsafe { release(&f, &f.lock().unwrap()) };
+    }
+
+    /// A fiber never started, or completed, goes (with its `Cpu`) once finalized: before, the host fiber's count kept
+    /// it, and its `Cpu`, for the rest of the run.
+    #[test]
+    fn a_finalized_new_or_completed_fiber_goes() {
+        for st in [St::New, St::Completed] {
+            let (f, w) = fiber(st);
+            finalized(f);
+            assert!(w.upgrade().is_none(), "{st:?}: the fiber is gone");
+        }
+    }
+
+    /// A fiber suspended inside its function keeps the count its abandoned frames hold: it stays.
+    #[test]
+    fn a_fiber_finalized_while_suspended_stays() {
+        let (f, w) = fiber(St::Started);
+        finalized(f);
+        let kept = w.upgrade().expect("a suspended fiber's frames still hold it");
+        assert_eq!(Arc::strong_count(&kept), 2);
     }
 }

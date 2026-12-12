@@ -125,6 +125,18 @@ pub(crate) fn web_canvas(p: &mut Presenter) {
     p.stale = true;
 }
 
+/// The Vulkan surface of the host window (macOS: `VK_EXT_metal_surface` over the `CAMetalLayer` the front hands
+/// over in `hwnd`).
+#[cfg(target_os = "macos")]
+fn create_surface(g: &Gpu, p: &Presenter) -> Result<vk::SurfaceKHR, String> {
+    let ci = vk::MetalSurfaceCreateInfoEXT::default().layer(p.hwnd as *const _);
+    unsafe {
+        ash::ext::metal_surface::Instance::new(&g.d.entry, &g.d.instance)
+            .create_metal_surface(&ci, None)
+    }
+    .map_err(|e| format!("surface (metal): {e}"))
+}
+
 /// The Vulkan surface of the host window.
 #[cfg(windows)]
 fn create_surface(g: &Gpu, p: &Presenter) -> Result<vk::SurfaceKHR, String> {
@@ -174,9 +186,11 @@ pub fn set_window(hwnd: isize, hinstance: isize) {
 }
 
 /// The options the display follows (nxconfig, applied live): `fps_limit` (0 unlimited, 30, 60..240; F4 switches
-/// 60 / unlimited) and `forced_vsync`.
+/// 60 / unlimited) and `forced_vsync`. A display cap set while the game runs (the Frame Rate menu, control `fps`:
+/// 30 or 60, `nxconfig::set_fps_cap_live`) stands in for `fps_limit` while it is set; without one this is
+/// `fps_limit_hz()` itself.
 fn fps_limit() -> u32 {
-    nxconfig::fps_limit_hz()
+    nxconfig::fps_cap_hz()
 }
 
 /// The game's frame pacing for a present interval: one display slot (1/60 s) per interval unit; with `fps_limit` 0
@@ -206,11 +220,38 @@ fn show(now: Instant) -> bool {
     if hz != 30 {
         return true;
     }
+    if nxconfig::fps_cap_live() == 30 {
+        // the Frame Rate toggle's `30 fps`: 30 a second also when the game's frames come unevenly
+        static DUE: Mutex<Option<Instant>> = Mutex::new(None);
+        return due_30(&mut DUE.lock().unwrap(), now);
+    }
     let mut l = LAST.lock().unwrap();
     match *l {
         Some(t) if now.duration_since(t).as_secs_f64() < 1.0 / 30.0 - 0.002 => false,
         _ => {
             *l = Some(now);
+            true
+        }
+    }
+}
+
+/// The live 30 cap's rule (the Frame Rate toggle's `30 fps`): a present is shown when its slot of a steady 1/30 s
+/// clock has come (2 ms early counts), and the clock keeps its phase, so a game whose frames come unevenly (10 ms,
+/// 10 ms, 33 ms: the same 60 a second) still shows 30 a second, never more. A present two slots late or more
+/// restarts the clock at itself (a stall is not made up for with a burst). `fps_limit=30`'s own rule (at least 1/30 s − 2 ms since the last shown image)
+/// shows the same on evenly spaced frames and fewer on uneven ones (20 a second measured on NSMBU's course while
+/// its pipelines compiled, wave FPS-MENU); it is left as it was.
+fn due_30(due: &mut Option<Instant>, now: Instant) -> bool {
+    const SLOT: std::time::Duration = std::time::Duration::from_nanos(1_000_000_000 / 30);
+    const EARLY: std::time::Duration = std::time::Duration::from_millis(2);
+    match *due {
+        Some(d) if now + EARLY < d => false,
+        Some(d) if now < d + 2 * SLOT => {
+            *due = Some(d + SLOT);
+            true
+        }
+        _ => {
+            *due = Some(now + SLOT);
             true
         }
     }
@@ -877,20 +918,26 @@ pub fn present_rgba(w: u32, h: u32, rgba: &[u8]) -> u64 {
                 let image =
                     unsafe { g.dev().create_image(&info, None) }.map_err(|e| e.to_string())?;
                 let req = unsafe { g.dev().get_image_memory_requirements(image) };
-                let a = g
-                    .alloc
-                    .lock()
-                    .unwrap()
-                    .allocate(&AllocationCreateDesc {
-                        name: "cpu picture",
-                        requirements: req,
-                        location: gpu_allocator::MemoryLocation::GpuOnly,
-                        linear: false,
-                        allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-                    })
-                    .map_err(|e| e.to_string())?;
-                unsafe { g.dev().bind_image_memory(image, a.memory(), a.offset()) }
-                    .map_err(|e| e.to_string())?;
+                let a = g.alloc.lock().unwrap().allocate(&AllocationCreateDesc {
+                    name: "cpu picture",
+                    requirements: req,
+                    location: gpu_allocator::MemoryLocation::GpuOnly,
+                    linear: false,
+                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                });
+                // a refusal gives back what was made (each present tries again)
+                let a = match a {
+                    Ok(a) => a,
+                    Err(e) => {
+                        unsafe { g.dev().destroy_image(image, None) };
+                        return Err(e.to_string());
+                    }
+                };
+                if let Err(e) = unsafe { g.dev().bind_image_memory(image, a.memory(), a.offset()) } {
+                    unsafe { g.dev().destroy_image(image, None) };
+                    let _ = g.alloc.lock().unwrap().free(a);
+                    return Err(e.to_string());
+                }
                 Ok(CpuImage {
                     image,
                     alloc: Some(a),
@@ -1152,7 +1199,10 @@ mod tests {
         });
         let t0 = std::time::Instant::now();
         super::drain_presents();
-        assert!(t0.elapsed() >= std::time::Duration::from_millis(25), "returned before the present was made");
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_millis(25),
+            "returned before the present was made"
+        );
         assert_eq!(*n.lock().unwrap(), 0);
         let _ = cv;
         t.join().unwrap();
@@ -1165,7 +1215,7 @@ mod tests {
         assert_eq!(l, "pacing: 60.00 FPS | p95 16.60 p99 40.00 max 40.00 ms | >16.67 1 >33/50/100 1/0/0 (last 60 intervals)");
     }
 
-    use super::destination;
+    use super::{destination, due_30};
 
     #[test]
     fn a_window_just_above_the_picture_shows_it_one_to_one() {
@@ -1198,6 +1248,57 @@ mod tests {
         // smaller than the picture: scaled down to fit, as before
         assert_eq!(destination(2560, 1440, 1280, 800), [0, 40, 1280, 720]);
         assert_eq!(destination(2560, 1440, 933, 524), [1, 0, 931, 524]);
+    }
+
+    /// The live 30 cap: presents every 1/60 s show every second one; presents that come unevenly at the same 60 a
+    /// second (10, 10, 10, 36.7 ms) still show 30 a second, where the 1/30 s − 2 ms spacing rule shows fewer; a
+    /// game at 30 shows every frame; after a stall the clock restarts and no burst follows.
+    #[test]
+    fn the_live_30_cap_shows_30_a_second_on_uneven_frames() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let run = |gaps_us: &[u64], secs: u64| -> (u32, u32) {
+            let (mut due, mut last) = (None, None::<Instant>);
+            let (mut shown, mut spaced) = (0u32, 0u32);
+            let (mut t, mut i) = (t0, 0usize);
+            while t < t0 + Duration::from_secs(secs) {
+                if due_30(&mut due, t) {
+                    shown += 1;
+                }
+                // fps_limit=30's own rule, for the comparison
+                if !last.is_some_and(|l| t.duration_since(l).as_secs_f64() < 1.0 / 30.0 - 0.002) {
+                    last = Some(t);
+                    spaced += 1;
+                }
+                t += Duration::from_micros(gaps_us[i % gaps_us.len()]);
+                i += 1;
+            }
+            (shown, spaced)
+        };
+        let (even, even_spaced) = run(&[16_667], 10);
+        assert!((299..=301).contains(&even), "{even}");
+        assert!((299..=301).contains(&even_spaced), "{even_spaced}");
+        let (uneven, uneven_spaced) = run(&[10_000, 10_000, 10_000, 36_667], 10);
+        assert!((295..=301).contains(&uneven), "{uneven}");
+        assert!(
+            uneven_spaced < 250,
+            "the spacing rule shows fewer: {uneven_spaced}"
+        );
+        let (thirty, _) = run(&[33_333], 10);
+        assert!((299..=301).contains(&thirty), "{thirty}");
+        let (slow, _) = run(&[50_000], 10);
+        assert_eq!(slow, 200, "a game below 30 shows every frame");
+        // a second's stall, then 60 a second again: 30 in the second after it, not a burst
+        let mut due = None;
+        assert!(due_30(&mut due, t0));
+        let mut n = 0;
+        for k in 0..60u64 {
+            n += due_30(
+                &mut due,
+                t0 + Duration::from_millis(1000) + Duration::from_micros(16_667 * k),
+            ) as u32;
+        }
+        assert!((30..=31).contains(&n), "{n}");
     }
 }
 

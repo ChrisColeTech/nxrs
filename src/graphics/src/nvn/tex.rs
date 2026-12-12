@@ -25,6 +25,100 @@ unsafe fn csb<'a>(b: *const NVNsamplerBuilder) -> &'a samp_par {
     &(*(b as *const samp_builder_t)).p
 }
 
+// ---- the texture record on every map (docs/DECISIONS §11 D1, A32-TARGETS) ----
+// The host's `tex_t` lives in the game's `NVNtexture` itself, on the 64-bit lanes and on both 32-bit maps (identity
+// and backed). A 32-bit SDK's `NVNtexture` is 0xC0 bytes and its builder 0x80, and the game treats both as opaque:
+// NSMBU's engine keeps each texture in a holder (`NVNtexture` at holder +0x40, its pool id at +0x100, an owner flag at
+// +0x104, the view at +0x130) and fills the holder by MOVING the texture into it — `f_00B20BBC` and its two siblings
+// zero a 0xC0 temporary on the stack, build a 0x80 builder beside it, `nvnTextureInitialize` the temporary, and
+// `f_00B17844` (`nvnTextureCompare(temp, held)`; when they differ: `nvnTextureFinalize(held)` if it owned one,
+// `nvnTexturePoolRegisterTexture(.., temp)`, then `memcpy(held, temp, 0xC0)`) takes it over; holders are copied the
+// same way (`f_00B176C0`, `f_00B17754`: memcpy, a registration of the copy, and later a Finalize of that copy alone).
+// Every later call (SetRenderTargets, Compare, Finalize) names a copy, never the address Initialize saw. So the
+// record has to be whole in the object's bytes: the serial (the replay's key to the host image), the storage and the
+// layout travel with each copy, and a Finalize through one copy leaves the others' records as they are.
+//
+// The backed map (macOS) kept this state in tables keyed by the object's ADDRESS (docs/43 R19, on guard evidence
+// docs/46 F2 showed was views and pools misread as textures, and stack slots the host itself had re-initialized):
+// the entry stayed with the stack temporary and was replaced by the next texture initialized there, so every moved
+// texture — the main scene's colour and depth targets among them — was "never initialized": 284 draws a frame had
+// no render target and 884 records a frame missed. The tables, their descriptor-match and "game-filled" decodes
+// (the latter read the holder's own header 0x28 bytes before the texture as a texture) are gone.
+
+/// The host's `tex_t` view of a texture object: the object's own bytes, on every lane. (An `Option` for its callers'
+/// sake: the backed map's side tables could miss; the record in place cannot.)
+pub(crate) fn tex_view(t: *const NVNtexture) -> Option<tex_t> {
+    Some(unsafe { *(t as *const tex_t) })
+}
+
+#[cfg(test)]
+mod moved_texture_tests {
+    use super::*;
+
+    /// A 32-bit SDK's `NVNtexture`: 0xC0 bytes, 8-aligned.
+    type Obj = [u64; 0x18];
+
+    /// The game's way to a texture (NSMBU `f_00B20BBC`): a zeroed temporary, a builder filled through the procs
+    /// with the storage set, `nvnTextureInitialize` on the temporary.
+    unsafe fn init_in(slot: *mut Obj, pool: *mut pool_t, off: isize, w: i32, h: i32) {
+        *slot = [0; 0x18];
+        let mut builder = [0u64; 0x10];
+        let b = builder.as_mut_ptr() as *mut NVNtextureBuilder;
+        nvnTextureBuilderSetDefaults(b);
+        nvnTextureBuilderSetSize2D(b, w, h);
+        nvnTextureBuilderSetFormat(b, 0x25);
+        nvnTextureBuilderSetStorage(b, pool as *mut NVNmemoryPool, off);
+        assert_eq!(nvnTextureInitialize(slot as *mut NVNtexture, b), 1);
+    }
+
+    /// A32-TARGETS: the game initializes each texture in one stack temporary and moves it into its holder with
+    /// memcpy (`f_00B17844`), then initializes the next texture in the same slot. Each holder's copy is the whole
+    /// record of its own texture — serial, descriptor, storage — whatever the slot holds by then, and
+    /// `nvnTextureCompare` tells a new temporary over the same storage from one over another, and from an empty
+    /// holder. (The unit tests run on the identity map, where the record was always in place; on the backed map
+    /// the same calls went to tables keyed by the slot's address until this wave, and the game run is what shows
+    /// that lane.)
+    #[test]
+    fn a_moved_texture_keeps_its_whole_record() {
+        unsafe {
+            let mut storage = vec![0u8; 0x100000];
+            let mut pool = pool_t { magic: MAGIC_POOL, flags: 0, mem: storage.as_mut_ptr(), size: 0x100000, vp: core::ptr::null_mut(), vmode: 0, serial: 0 };
+            let pp = &mut pool as *mut pool_t;
+            let slot: *mut Obj = Box::into_raw(Box::new([0u64; 0x18]));
+            let held: [*mut Obj; 2] = [Box::into_raw(Box::new([0u64; 0x18])), Box::into_raw(Box::new([0u64; 0x18]))];
+            let empty: *mut Obj = Box::into_raw(Box::new([0u64; 0x18]));
+            for (h, (off, w, hgt)) in held.iter().zip([(0isize, 64, 32), (0x40000, 16, 16)]) {
+                init_in(slot, pp, off, w, hgt);
+                core::ptr::copy_nonoverlapping(slot as *const u8, *h as *mut u8, 0xC0); // the move
+            }
+            let rec = |p: *mut Obj| tex_view(p as *const NVNtexture).unwrap();
+            let (a, b) = (rec(held[0]), rec(held[1]));
+            assert_eq!((a.magic, a.d.width, a.d.height, a.off), (MAGIC_TEX, 64, 32, 0));
+            assert_eq!((b.magic, b.d.width, b.d.height, b.off), (MAGIC_TEX, 16, 16, 0x40000));
+            assert_eq!(a.mem, storage.as_mut_ptr(), "the first holder names the first texture's storage");
+            assert_eq!(b.mem, storage.as_mut_ptr().add(0x40000));
+            assert!(a.serial != 0 && b.serial != 0 && a.serial != b.serial, "each has its own host image");
+            assert_eq!(rec(slot).serial, b.serial, "the slot still holds the last texture's bytes");
+            // the per-frame question the game asks before it replaces what a holder has
+            init_in(slot, pp, 0, 64, 32);
+            assert_ne!(rec(slot).serial, a.serial, "a new texture, the same storage");
+            assert_eq!(rec(held[0]).serial, a.serial, "the holder's record is untouched by the slot's reuse");
+            assert_eq!(nvnTextureCompare(slot as *const NVNtexture, held[0] as *const NVNtexture), 1, "unchanged: the game keeps the holder's");
+            assert_eq!(nvnTextureCompare(slot as *const NVNtexture, held[1] as *const NVNtexture), 0);
+            assert_eq!(nvnTextureCompare(slot as *const NVNtexture, empty as *const NVNtexture), 0, "an empty holder equals nothing");
+            for p in held.into_iter().chain([slot, empty]) {
+                drop(Box::from_raw(p));
+            }
+        }
+    }
+}
+
+/// `tex_view` for a proc that cannot proceed without it. The record is in the object, so nothing misses here (the
+/// name is kept for its callers; the backed map's tables, which could miss, are gone — see the note above).
+pub(crate) fn tex_view_or_say(t: *const NVNtexture, _what: &str) -> Option<tex_t> {
+    tex_view(t)
+}
+
 /// (MEM4, nxnative's `tex_bytes_elsewhere`) A texture whose texels live only in its image: block-linear, not a buffer
 /// texture, in a pool the CPU cannot reach. Its storage's bytes are never its texels here, so its address does not
 /// make the pool reachable through raw global memory.
@@ -92,7 +186,9 @@ nvn_fns! {
     fn nvnTextureBuilderSetFormat(b: *mut NVNtextureBuilder, f: i32) { tb(b).d.format = f; }
     fn nvnTextureBuilderSetSamples(b: *mut NVNtextureBuilder, s: i32) { tb(b).d.samples = s; }
     fn nvnTextureBuilderSetStride(b: *mut NVNtextureBuilder, s: isize) { tb(b).d.stride = s as u32; }
-    fn nvnTextureBuilderSetStorage(b: *mut NVNtextureBuilder, p: *mut NVNmemoryPool, off: isize) { tb(b).pool = p as *mut pool_t; tb(b).off = off as i64; }
+    fn nvnTextureBuilderSetStorage(b: *mut NVNtextureBuilder, p: *mut NVNmemoryPool, off: isize) {
+        tb(b).pool = p as *mut pool_t; tb(b).off = off as i64;
+    }
     fn nvnTextureBuilderSetPackagedTextureLayout(b: *mut NVNtextureBuilder, l: *const NVNpackagedTextureLayout) {
         let o = tb(b);
         o.has_layout = (!l.is_null()) as u8;
@@ -103,11 +199,14 @@ nvn_fns! {
             o.d.pkg_layout = ((*l).layout[0] as i32 | (((*l).layout[1] & 0xf) as i32) << 8) + 1;
         }
     }
-    fn nvnTextureBuilderSetPackagedTextureData(b: *mut NVNtextureBuilder, data: *const u8) { tb(b).pkg_data = data; }
+    fn nvnTextureBuilderSetPackagedTextureData(b: *mut NVNtextureBuilder, data: *const u8) {
+        tb(b).pkg_data = data;
+    }
     fn nvnTextureBuilderSetSwizzle(b: *mut NVNtextureBuilder, r: i32, g: i32, bl: i32, a: i32) {
+        let swz = (r as u16 & 7) | (g as u16 & 7) << 3 | (bl as u16 & 7) << 6 | (a as u16 & 7) << 9;
         let o = tb(b);
         o.bits |= 1;
-        o.swz = (r as u16 & 7) | (g as u16 & 7) << 3 | (bl as u16 & 7) << 6 | (a as u16 & 7) << 9;
+        o.swz = swz;
     }
     fn nvnTextureBuilderSetDepthStencilMode(b: *mut NVNtextureBuilder, m: i32) {
         let o = tb(b);
@@ -122,8 +221,12 @@ nvn_fns! {
     fn nvnTextureBuilderGetFormat(b: *const NVNtextureBuilder) -> i32 { ctb(b).d.format }
     fn nvnTextureBuilderGetSamples(b: *const NVNtextureBuilder) -> i32 { ctb(b).d.samples }
     fn nvnTextureBuilderGetStride(b: *const NVNtextureBuilder) -> isize { ctb(b).d.stride as isize }
-    fn nvnTextureBuilderGetMemoryPool(b: *const NVNtextureBuilder) -> *mut NVNmemoryPool { ctb(b).pool as *mut NVNmemoryPool }
-    fn nvnTextureBuilderGetMemoryOffset(b: *const NVNtextureBuilder) -> isize { ctb(b).off as isize }
+    fn nvnTextureBuilderGetMemoryPool(b: *const NVNtextureBuilder) -> *mut NVNmemoryPool {
+        ctb(b).pool as *mut NVNmemoryPool
+    }
+    fn nvnTextureBuilderGetMemoryOffset(b: *const NVNtextureBuilder) -> isize {
+        ctb(b).off as isize
+    }
     fn nvnTextureBuilderGetStorageSize(b: *const NVNtextureBuilder) -> usize {
         let l = layout::tex_layout(&ctb(b).d);
         if l.bpb == 0 { crate::log::red_once(&format!("TextureBuilderGetStorageSize: unknown format {:#x}", ctb(b).d.format)); }
@@ -187,18 +290,33 @@ nvn_fns! {
     fn nvnTextureGetFormat(t: *const NVNtexture) -> i32 { ctx(t).d.format }
     fn nvnTextureGetSamples(t: *const NVNtexture) -> i32 { ctx(t).d.samples }
     fn nvnTextureGetStride(t: *const NVNtexture) -> isize { ctx(t).d.stride as isize }
-    fn nvnTextureGetStorageSize(t: *const NVNtexture) -> i32 { ctx(t).l.size as i32 }
-    fn nvnTextureGetMemoryPool(t: *const NVNtexture) -> *mut NVNmemoryPool { ctx(t).pool as *mut NVNmemoryPool }
-    fn nvnTextureGetMemoryOffset(t: *const NVNtexture) -> isize { ctx(t).off as isize }
+    fn nvnTextureGetStorageSize(t: *const NVNtexture) -> i32 {
+        match tex_view_or_say(t, "TextureGetStorageSize") {
+            Some(v) => v.l.size as i32,
+            None => 0,
+        }
+    }
+    fn nvnTextureGetMemoryPool(t: *const NVNtexture) -> *mut NVNmemoryPool {
+        match tex_view_or_say(t, "TextureGetMemoryPool") {
+            Some(v) => v.pool as *mut NVNmemoryPool,
+            None => core::ptr::null_mut(),
+        }
+    }
+    fn nvnTextureGetMemoryOffset(t: *const NVNtexture) -> isize {
+        match tex_view_or_say(t, "TextureGetMemoryOffset") {
+            Some(v) => v.off as isize,
+            None => 0,
+        }
+    }
     fn nvnTextureGetTextureAddress(t: *const NVNtexture) -> u64 {
-        let o = ctx(t);
+        let Some(o) = tex_view_or_say(t, "TextureGetTextureAddress") else { return 0 };
         if o.pool.is_null() {
             return 0;
         }
-        let a = (*o.pool).mem as u64 + o.off as u64;
+        let a = unsafe { (*o.pool).mem as u64 } + o.off as u64;
         // (MEM4) a GPU address given out, unless the texture's texels live only in its image (block-linear, not a
         // buffer texture, in storage the CPU cannot reach): a pointer to its bytes finds nothing the GPU wrote there
-        if !texels_elsewhere((*o.pool).flags, o.d.target as i32, o.d.flags as u32) {
+        if !texels_elsewhere(unsafe { (*o.pool).flags }, o.d.target as i32, o.d.flags as u32) {
             crate::vk::gmem::addressed(a, o.l.size.max(1));
         }
         a
@@ -208,21 +326,23 @@ nvn_fns! {
     /// host decides its own placement.
     fn nvnTextureGetStorageClass(t: *const NVNtexture) -> i32 { let _ = t; 0 }
     fn nvnTextureGetViewOffset(t: *const NVNtexture, v: *const NVNtextureView) -> isize {
-        let o = ctx(t);
+        let Some(o) = tex_view_or_say(t, "TextureGetViewOffset") else { return 0 };
         view_offset(&o.d, o.l.layer_size, (v as *const view_t).as_ref())
     }
     fn nvnTextureCompare(a: *const NVNtexture, bb: *const NVNtexture) -> NVNboolean {
-        let (x, y) = (ctx(a), ctx(bb));
+        let (Some(x), Some(y)) = (tex_view_or_say(a, "TextureCompare"), tex_view_or_say(bb, "TextureCompare")) else {
+            return 0;
+        };
         (x.d == y.d && x.mem == y.mem && x.swizzle() == y.swizzle()) as u8
     }
     // ReadTexels / WriteTexels: tightly packed rows of the region (or the strides given), in the texture's format.
     fn nvnTextureWriteTexels(t: *const NVNtexture, v: *const NVNtextureView, r: *const NVNcopyRegion, data: *const u8) {
-        let o = *ctx(t);
+        let Some(o) = tex_view_or_say(t, "TextureWriteTexels") else { return };
         let (row, img) = region_pitch(o.d.format, &*r);
         vk::Gpu::with(|g| g.write_texels(&o, (v as *const view_t).as_ref().copied(), &*r, data, row, img));
     }
     fn nvnTextureWriteTexelsStrided(t: *const NVNtexture, v: *const NVNtextureView, r: *const NVNcopyRegion, data: *const u8, row: isize, img: isize) {
-        let o = *ctx(t);
+        let Some(o) = tex_view_or_say(t, "TextureWriteTexelsStrided") else { return };
         let (r0, i0) = region_pitch(o.d.format, &*r);
         let row = if row != 0 { row as usize } else { r0 };
         let img = if img != 0 { img as usize } else { i0.max(row) };
@@ -236,7 +356,7 @@ nvn_fns! {
     /// The caller must keep the storage live and free of conflicting accesses through the blocking
     /// call; it must not overlap the runtime's staging source or live shared Rust references.
     fn nvnTextureReadTexels(t: *const NVNtexture, v: *const NVNtextureView, r: *const NVNcopyRegion, data: *mut u8) {
-        let o = *ctx(t);
+        let Some(o) = tex_view_or_say(t, "TextureReadTexels") else { return };
         let (row, img) = region_pitch(o.d.format, &*r);
         let (vw, rg, dp) = ((v as *const view_t).as_ref().copied(), *r, data as usize);
         // SAFETY: this unsafe NVN entry's caller provides the writable packed extent and lifetime.
@@ -254,7 +374,7 @@ nvn_fns! {
     /// All offsets/lengths must fit usize/isize and the destination allocation; these are caller
     /// obligations, not checks made by the guest bridge. Overlapping destination rows copy in order.
     fn nvnTextureReadTexelsStrided(t: *const NVNtexture, v: *const NVNtextureView, r: *const NVNcopyRegion, data: *mut u8, row: isize, img: isize) {
-        let o = *ctx(t);
+        let Some(o) = tex_view_or_say(t, "TextureReadTexelsStrided") else { return };
         let (r0, i0) = region_pitch(o.d.format, &*r);
         let row = if row != 0 { row as usize } else { r0 };
         let img = if img != 0 { img as usize } else { i0.max(row) };

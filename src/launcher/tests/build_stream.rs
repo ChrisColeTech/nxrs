@@ -24,32 +24,22 @@ fn unbuilt(dir: &str) -> Game {
     }
 }
 
-/// How many fake engines run (listed, never killed, by image name). On Linux every process whose
-/// executable is the fake counts (`find_running_games` keeps one PID per game, so it can't count two).
+/// How many fake engines run: the launcher's own full-path scan with one entry per process it may
+/// find (two ids for one executable count twice), so Windows, Linux and macOS use the same rule.
 fn fake_processes() -> usize {
-    let name = std::path::Path::new(FAKE)
-        .file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    if !cfg!(windows) {
-        let want = std::fs::canonicalize(FAKE).ok();
-        let Ok(procs) = std::fs::read_dir("/proc") else {
-            return 0;
-        };
-        return procs
-            .flatten()
-            .filter(|e| std::fs::read_link(e.path().join("exe")).ok() == want)
-            .count();
-    }
-    let out = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("IMAGENAME eq {name}.exe"), "/NH"])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| l.to_lowercase().starts_with(&name))
-        .count()
+    let fake = std::path::Path::new(FAKE);
+    let dir = fake.parent().unwrap().to_string_lossy().into_owned();
+    let stem = fake.file_stem().unwrap().to_string_lossy().into_owned();
+    let games: Vec<Game> = ["a", "b"]
+        .iter()
+        .map(|id| Game {
+            id: (*id).into(),
+            build_dir: dir.clone(),
+            output_name: stem.clone(),
+            ..Game::default()
+        })
+        .collect();
+    nxrs_launcher::services::platform::find_running_games(&games).len()
 }
 
 #[test]

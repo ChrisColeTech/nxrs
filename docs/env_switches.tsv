@@ -1,6 +1,9 @@
 name	class	meaning	where
 NXGFX_A2C	switch	Alpha to coverage as the game sets it; the control command `a2c 0` (or `NXGFX_A2C=0`) turns it off live	src/graphics/src/lib.rs
-NXGFX_ADDR_REPORT	diagnostic	VK_EXT_device_address_binding_report (`NXGFX_ADDR_REPORT=1`, on with `NXGFX_CHECKPOINTS=all`): every device address	src/graphics/src/vk/lost.rs
+NXGFX_A32_CALLERS	diagnostic	`NXGFX_A32_CALLERS=<prefix>` (the 32-bit lane): each distinct caller (lr) of every NVN proc whose name starts with the prefix is logged once, with r0-r3 (`nvnTexture` takes the texture, view, builder and pool procs; a full name takes one proc). The call sites lead into the game's own wrapper code in `main.patched.bin` (A32-TARGETS: the texture-moving functions were found this way)	src/os/src/boot32.rs
+NXGFX_A32_GUARD	diagnostic	The 32-bit lane's NVN object guard (AARCH32-PLAN §2.6, docs/46 F2): `1` logs the bytes the game changes in an NVN object between two host calls on it (once per kind and offset, with the caller's lr); `hostwrite` logs the bytes the host's own proc writes into the object during the call (once per kind, proc and offset); `all` both. Kinds by proc family: textures, texture views (16 bytes), texture and sampler pools, memory pools, buffers, command buffers, programs, samplers, syncs, events, queues, windows, the device; builders are not watched. Any other value: off, said in the log	src/os/src/boot32.rs
+NXGFX_A32_GUARD_DUMP	diagnostic	`NXGFX_A32_GUARD_DUMP=<path>` (with `NXGFX_A32_GUARD=1` or `all`): the full before/after byte image of each kind and address the guard first sees changed, appended to the file	src/os/src/boot32.rs
+NXGFX_ADDR_REPORTdiagnostic	VK_EXT_device_address_binding_report (`NXGFX_ADDR_REPORT=1`, on with `NXGFX_CHECKPOINTS=all`): every device address	src/graphics/src/vk/lost.rs
 NXGFX_ALIAS	switch	`0` gives every texture an image of its own instead of aliasing images over the same storage of the same shape	src/graphics/src/vk/image.rs
 NXGFX_ALPHA_TEST	switch	The alpha test applied in the pixel shader (`NXGFX_ALPHA_TEST=0` off).	src/graphics/src/lib.rs
 NXGFX_APPEND_RESET	switch	frame begins. Records written by dispatches or by the CPU are not touched. `NXGFX_APPEND_RESET=0` turns it off.	src/graphics/src/vk/exec.rs
@@ -236,6 +239,7 @@ NXGFX_VIN_SKIP	switch	NXGFX_VIN_SKIP=0: vertex input set up at every draw.	src/g
 NXGFX_VIN_TEST_DIR	test		src/graphics/src/vk/shader.rs
 NXGFX_VRAM_EVICT	switch	VRAM budget (on by default; `NXGFX_VRAM_EVICT=0` off): once a frame, the device-local heaps'	src/graphics/src/vk/image.rs
 NXGFX_VRAM_EVICT_PCT	switch	VRAM eviction: over the budget's threshold (`NXGFX_VRAM_EVICT_PCT`, 0 here so any use is	src/graphics/src/vk/image.rs, src/graphics/tests/gpu.rs
+NXGFX_VULKAN_LIB	path	`NXGFX_VULKAN_LIB=<file>`: the Vulkan loader to load, named outright (macOS: a program the game starts can have a dyld search without the loader); unset: the system's search, then on macOS the Homebrew paths `/usr/local/lib` and `/opt/homebrew/lib`	src/graphics/src/vk/device.rs, src/gpu3ds/src/vk.rs, src/cli/src/main.rs
 NXGFX_WAIT_DIAG	switch	Opt-in CPU-side wait ledger (NXGFX_WAIT_DIAG=1). No driver calls or guest-memory reads on the observer.	src/graphics/src/vk/wait_diag.rs, src/os/src/services/codec_video.rs
 NXGFX_WATCH_ADDR	switch	`NXGFX_WATCH_ADDR=<hex>`: images made / released over that address are logged (diagnostics).	src/graphics/src/vk/image.rs, src/graphics/src/vk/mem.rs
 NXGFX_WB_GUARD	switch	stale, the black stretches). Those pieces upload once it has landed (NXGFX_WB_GUARD=0: uploaded at once, as before).	src/graphics/src/vk/mem.rs
@@ -278,7 +282,8 @@ NXOS_HOME_QUIT	switch	Home closes it. The ini's `home_quit=0` (or `NXOS_HOME_QUI
 NXOS_HOST_CPUS	switch	host cores the guest scheduler uses (1-63; default the machine's)	src/os/src/boot.rs
 NXOS_INIT_ARRAY	switch		src/os/src/boot.rs
 NXOS_LANG	switch	operation-mode notification; the language is the `language` setting (`NXOS_LANG` overrides).	src/os/src/services/oe.rs
-NXOS_MOVIE_DUMP	diagnostic	NXOS_MOVIE_DUMP=<dir>: the first pictures handed out, as PNG (a check of what the game was given)	src/os/src/services/movie.rs
+NXOS_MOVIE_DUMP	diagnostic	NXOS_MOVIE_DUMP=<dir>: the first pictures handed out (the first 8, then every 100th), as PNG and as the client's NV12 buffer (`.nv12`), and each VP8 / VP9 decoder's packets as `movie-<id>.ivf`, so the pictures can be checked against another decoder's (`ffmpeg -i`) of the same stream	src/os/src/services/movie.rs
+NXOS_MOVIE_NO_CODEC	diagnostic	NXOS_MOVIE_NO_CODEC=1: no movie::Decoder opens its codec, so each takes the failure path (red line, the client's error event, GetLastError): what a game does with a movie the host cannot decode	src/os/src/services/movie.rs
 NXOS_NICK	switch	(`NXOS_NICK` overrides): opened at launch, answered by the user picker, always registered. With `ask_user=1` and	src/os/src/services/account.rs
 NXOS_NS2_STRICT	switch	catch-all session for a name nobody registered (`Unknown`; `NXOS_NS2_STRICT=1` refuses it as for a Switch game).	src/os/src/ipc/mod.rs
 NXOS_NVN_BT	switch	`NXOS_NVN_BT=<proc>`: the first 64 calls of that proc log their arguments and the	src/os/src/nvn/mod.rs
@@ -290,6 +295,7 @@ NXOS_SWKBD	switch	the `keyboard_text` setting ("Player"). With no window to show
 NXOS_TRACE	diagnostic	`NXOS_TRACE=svc,ipc,hle,nvn,fs` (or `all`).	src/os/src/lib.rs
 NXOS_WWATCH_CHANGED	diagnostic	`NXOS_WWATCH_CHANGED=1`: the write watch (control `wpage` / `wtrace`) logs only writes that change the bytes (MKW-ATLAS)	src/os/src/wwatch.rs
 NXOS_WWATCH_LINES	diagnostic	`NXOS_WWATCH_LINES=<n>`: the most writes a write watch logs (default 600)	src/os/src/wwatch.rs
+NXRS_A32_BACKED	diagnostic	`NXRS_A32_BACKED=1` (Linux and Windows; docs/46 F1): a 32-bit game's address space is backed off-identity by one host window (a guest address is guest + the window's base), as macOS always does, instead of reserved at the guest addresses; default off (the identity map). For telling a cause of the backed map from the rest	src/runtime/src/a32/mod.rs
 NXRS_BUILD	switch	`NXRS_BUILD`: a development nxrs-build (a file or its folder).	src/launcher/src/constants/engine.rs, src/launcher/tests/common/mod.rs, src/launcher/tests/process.rs
 NXRS_CFLAGS	switch	`NXRS_CFLAGS`: extra compiler flags for the game code, split on white space (e.g. `-march`	src/cli/src/pipeline.rs
 NXRS_CHEAT_0000ABCD	test	a patch-set name the runtime's patchset unit test declares (not read at run time)	src/runtime/src/patchset.rs
