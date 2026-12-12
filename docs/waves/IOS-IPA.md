@@ -975,8 +975,8 @@ what the A14's Metal refuses.
 | P0 toolchain | built | both Rust targets installed; every build since |
 | P1 engine compiles for iOS | built | both triples build; macOS tests at base counts; Linux and Windows `cargo check`; CI green on Linux at `152a65a` (Windows was still running when last read) |
 | P2 layout: simulator and 32-bit device | built | simulator: the macOS layout; device: the backed map at `0x300000000` on the iPad (the lead's log) |
-| P2 probe | built | simulator; in the title's app by `NXRS_IOS_PROBE`; the deliberate fault's report in `run.log`. Not run on a device |
-| P2 64-bit device layout (`IOS_FIRST_BASE`, compact map) | not built | needs the probe's address-space lines from a device to pick a base (docs/47 §B2 options 1-3); a 64-bit title is refused by name until then |
+| P2 probe | built | simulator; in the title's app by `NXRS_IOS_PROBE`; the deliberate fault's report in `run.log`. §8k: run on the iPad three times with the lines for the 64-bit layout (the handover has the numbers) |
+| P2 64-bit device layout (`IOS_FIRST_BASE`, compact map) | not built | the probe's lines from the iPad now exist (the handover): one base where a 5 GiB window fits, 12 GiB, 6 GiB of address space in all; a 64-bit title's compact map has to be sized against that before any code (docs/47 §B2 option 1, else the entitlement of option 2); a 64-bit title is refused by name until then |
 | P3 MoltenVK | built | simulator (instance, device, swapchain); the Mac as an iPad app and the iPad (the lead's runs: frames, 147 draws) |
 | P4 codecs | built | archives reproducible, linked; no movie has been played on iOS |
 | P5 window, lifecycle | built | winit; landscape; the game held while the app is not active or in the background (§8i). Proven: the simulator's log around a trip to Settings (the probe: no guest). Not proven: a game held and resumed on a device |
