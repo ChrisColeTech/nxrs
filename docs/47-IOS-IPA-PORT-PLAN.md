@@ -578,6 +578,46 @@ On iOS the engine logs, every 10 s and at start, the resident size and `os_proc_
 (P2 owns the call; the line is the macOS memory watchdog's sample, `src/runtime/src/macos.rs:14-15`, with
 the second figure added). This is the figure I3's decision rule and C2.3's jetsam row read.
 
+### C2.6 The simulator's GPU cannot hold the renderer (found in M0, 2026-12-11)
+
+Measured with the probe app in the iOS 26.0 simulator (`docs/waves/IOS-IPA.md` §7; log
+`build/ios/probe/m0-run.log`):
+
+- **What the renderer needs.** Every pipeline shares one layout: 6 stage sets of 176 bindings each
+  (`src/graphics/src/vk/layout.rs:25,38`) and a pool set of at least 256 textures and 64 samplers. Before any
+  layout is made the engine adds up what that asks of the device and compares it with the device's
+  update-after-bind limits (`layout.rs:231` `fit`, the limits read at `layout.rs:350-375`, the call at
+  `layout.rs:433`), and refuses the device by name when it does not fit (`layout.rs:299`), because a layout
+  past a device's limits is undefined behaviour.
+- **What the simulator's device reports** (MoltenVK 1.4.2 on "Apple iOS simulator GPU", GPU family Apple 2):
+
+| Limit (update-after-bind) | The layout needs | The simulator allows |
+|---|---|---|
+| samplers per stage | 384 | 16 |
+| uniform buffers per stage | 160 | 31 |
+| storage buffers per stage | 160 | 31 |
+| sampled images per stage | 912 | 31 |
+| storage images per stage | 672 | 31 |
+| resources per stage | 1912 | 62 |
+| samplers per set | 448 | 80 |
+| sampled images per set | 992 | 155 |
+
+- **So** `Gpu::get` fails in the simulator before the first frame, for every NVN title. It is not a matter of
+  BC textures (§C2.1), and there is no "present with stand-ins": the device object the renderer hangs from does
+  not exist. The numbers are the layout's structure, not sizes to turn down. M1 was therefore redefined by the
+  lead: a title starts in the simulator and stops at this check, with the reason logged.
+- **What a supported device is expected to report, unproven.** On this Mac's GPU the same MoltenVK reports
+  500000 samplers and 1000000 resources per stage (docs/43 R16; `layout.rs:725-728`), because Metal there has
+  argument buffers of tier 2 (`MTLArgumentBuffersTier2`: arrays of textures and samplers inside an argument
+  buffer, which is what lets MoltenVK lift the per-stage counts); the simulator's Metal device has tier 1.
+  From general knowledge (Appendix B) every Apple GPU from the A13 on has tier 2, so an A17 Pro iPhone and an
+  M1 iPad should report the Mac's limits. Nothing here shows it: the probe's first run on a device does (its
+  log says "the Vulkan device is up", or prints this refusal with the device's numbers).
+- **One correction came out of it.** `vkCreateDevice` itself was refused first: the engine asked for the
+  `descriptorIndexing` umbrella bit unconditionally, which MoltenVK reports false where the whole extension is
+  not there. It is now asked for only where reported (`src/graphics/src/vk/device.rs`, at the Vulkan 1.2
+  feature list); the four features the engine needs are still required one by one.
+
 ## D. Verification: what can be proven here, and what cannot
 
 | Claim | Provable on this machine | How |

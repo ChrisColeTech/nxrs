@@ -158,7 +158,123 @@ container's `Documents` and nothing else.
 Not done in M0: the probe's deliberate fault (docs/47 C2.3); the periodic memory line in a game (C2.5; the probe
 has it); the icon; pads, audio session, touch overlay (P5 proper).
 
-## 8. Next step (waits for the lead's answer to the M0 report)
+## 8. M1 (redefined) and M2: NSMBU for the simulator and as a device `.ipa` (2026-12-11)
+
+The lead's decision on §9's choices: 3 now (M2), 2 put to the owner, 1 not started; M1 redefined as "NSMBU starts
+in the simulator and stops at the renderer's device check, with the reason logged".
+
+**Built.** `nxrs-build build <package> --target ios|ios-sim` for a 32-bit title (`src/cli/src/pipeline.rs`
+`build_a32`, `src/cli/src/cc.rs` `Clang::for_ios`, `src/cli/src/ios.rs`): the output folder is beside the native
+one (`<input folder>/nxrs-ios/<name>` or `nxrs-ios-sim/<name>`); everything the app carries is made inside the app
+from the start (`<name>.app/<name>` the one executable, `<name>.app/<name>_data` with `code32/`, the RomFS, the
+shaders), the generated C and objects in `<name>_build` outside it; each `code32` library is ad-hoc signed where it
+lies; the executable is the entry file, the engine and the app's `main`; then the icon (the title's own, two loose
+PNGs named in the plist), `Info.plist` (name and version from the control data, `com.nxrs.t<title id>`), `legal/`,
+the signature, and for a device the `.ipa` and `build.json`. A 64-bit title is refused by name (docs/47 §B2).
+`NXRS_IOS_PROBE` in `Documents/env.txt` runs the probe from the same app (`=fault`: with a deliberate fault at 5 s).
+Files (P7): the app's `main` sends the log, the settings file and the save home to `Documents`; the front end's
+"beside the game" folder is `Documents` on iOS (captures, `threads.txt`, the 32-bit trace); graphics' caches are
+`Library/Caches/nxrs`, started from the build's `shader-variants.tsv` and `pipeline-keys.bin`. On iOS the front
+loop logs resident memory and `os_proc_available_memory()` every 10 s.
+
+Commands (keys: `NXRS_PROD_KEYS`; `G` the title folder, `N` the name, both builds 282 s):
+
+```sh
+target/release/nxrs-build build "$G/<base>.nsp" --update "$G/<update>.nsp" --target ios-sim \
+    --shaders-from "$G/nxrs/$N/$N.app/Contents/MacOS/${N}_data"      # and --target ios
+```
+
+**M1: the simulator run** (`build/ios/nsmbu-sim-run.log`, iPhone 17 Pro, iOS 26.0; `xcrun simctl install` of the
+3.2 GB app took 8 s):
+
+| Reached | Log line |
+|---|---|
+| The backed map | `[a32] the guest map is backed at 0x7000000000` |
+| Settings in Documents | `settings …/Documents/<name>.ini` |
+| The window and MoltenVK | `window: 2250x1146 client`, `[vk] device 0 Apple iOS simulator GPU (Vulkan 1.3.357)` |
+| The control socket | `control socket: /tmp/nxrs_ctl_58890` (an installed app binds it: the harness route holds) |
+| Caches out of the bundle | `graphics: caches in …/Library/Caches/nxrs` |
+| The modules from the bundle | `a32: main: 290467 code entries`, `sdk: 160063 code entries`, `loaded main 0x200000+0xcd1000, sdk 0x1000000+0x941000` |
+| Guest code running | `nn::init::Start`, both `DT_INIT` returned, `heap 2.15 GB` |
+| The RomFS from the bundle | `fs: RomFS from folder …/<name>.app/<name>_data/romfs` |
+| **The stop** | `[RED] nvnDeviceInitialize: no Vulkan device: the shared pipeline layout (6 stage sets of 176 bindings, …) exceeds this device's descriptor limits: maxPerStageDescriptorUpdateAfterBindSamplers: needs 384, the device allows 16; …` at 1.23 s |
+| After it | the game reads its null device: `[RED] thread 0x1001 stops: guest fault: read32 at 0x00000010`, `the 32-bit main thread ended`; the app stays up and writes the memory line every 10 s (`resident 247 MB`) |
+
+Nothing in the bundle changed during the run (`find <installed app> -newer <launch>`: 0 files). Written: `Documents/`
+`<name>.ini`, `run.log`, `threads.txt`, `trace32.log`; `Library/Caches/nxrs/astc_bc7.pack`, `.idx`,
+`shader-variants.tsv`. `build/ios/nsmbu-sim.png` is black, as it must be. The save in that run was under
+`Library/Application Support/nxrs`; the app's `main` now sets the save home to `Documents` (`Documents/games/<id>/save`),
+in the device build below; not run again in the simulator.
+
+**The probe from the title's app, and a fault** (`build/ios/nsmbu-sim-probe-fault.log`): with `NXRS_IOS_PROBE=fault`
+in `Documents/env.txt` the log has `boot: env NXRS_IOS_PROBE=fault (Documents/env.txt)`, the probe's lines and
+picture, `the deliberate fault now`, and then nothing: **the engine's own fault report was not written** for this
+host fault (the handler is installed, `nxrt::fault::install`; why its report did not come is not found). What did
+arrive is the system's crash report, `~/Library/Logs/DiagnosticReports/<name>-2026-12-11-223846.ips`:
+`EXC_BAD_ACCESS`, `KERN_INVALID_ADDRESS at 0x10`, thread `probe fault`, frames symbolised. Guest faults do reach
+the log (the two red lines of M1). So on a device today: a guest fault is in `run.log`; a host fault is only in the
+`.ips`. Open.
+
+**Orientation (the lead's point 3).** The plist's landscape keys are honoured. `simctl io screenshot` saves the
+panel's own portrait scan-out whatever the app's orientation; the app was landscape (`2250x1146 client`, a
+`2622x1206` swapchain). Rotated a quarter turn, `build/ios/probe/m0-landscape.png` shows the eight bars upright
+side by side with the camera housing on the left.
+
+**M2: the device `.ipa`** `"$G/nxrs-ios/$N/$N.ipa"`:
+
+| Check | Result |
+|---|---|
+| Size | 2,473,681,989 bytes (2.30 GiB): **the `.ipa` itself is over 2 GiB**; 3,230,689,014 bytes unpacked; 11,760 entries; `unzip -tq`: no errors |
+| Largest single files | `romfs/Sound/Sound.bfsar` 354 MB, `code32/main.dylib` 238 MB, `code32/sdk.dylib` 100 MB, the executable 67.5 MB: none near 2 GiB |
+| Layout | `Payload/<name>.app/`: the executable (mode 755), `Info.plist`, `PkgInfo`, two icon PNGs, `legal/`, `<name>_data/` (`a32.tsv`, `code32/`, `control.nacp`, `exefs/`, `romfs/`, `shaders/`, the icon source); no `_CodeSignature`, no `.ini`, no build folder |
+| Platform | executable and both libraries: platform 2 (iOS), `minos 17.0` |
+| `otool -L` | executable: `/usr/lib/` libc++, libobjc, libiconv, libresolv, libSystem and 13 system frameworks, nothing else. Libraries: their own `@rpath/<module>.dylib` name and `/usr/lib/libSystem.B.dylib` |
+| `dlopen` paths | `a32.tsv`: `code32/main.dylib`, `code32/sdk.dylib`, relative to the data folder, which the app's `main` sets to `<executable>_data` inside the bundle; the simulator run loaded them that way |
+| Signatures | all three `Signature=adhoc`, `TeamIdentifier=not set`; the executable carries `com.apple.developer.kernel.increased-memory-limit` |
+| Plist | `New Super Mario Bros. U Deluxe`, `1.0.2`, `com.nxrs.t0100ea80032ea000`, `CFBundleIcons` and `~ipad` naming the two PNGs |
+| The native build | its files' modification times equal those recorded before the iOS builds (`build/ios/native-before.txt`) |
+
+**Signing order, for whoever signs it for a device** (a tool or `codesign`; nothing here was signed with an identity):
+
+1. Unzip. Sign each code library with the identity: `Payload/<name>.app/<name>_data/code32/main.dylib`, then
+   `sdk.dylib` (`codesign --force --sign <SHA-1> <library>`). They are nested code in a place a signer does not
+   look by itself (a data folder, not `Frameworks/`): a tool that re-signs only `Frameworks/` and the executable
+   would leave them ad-hoc, and the device would refuse to load them (risk I11; the fix is then to move them under
+   `Frameworks/`, one line in `a32.tsv`'s paths).
+2. Put the profile in as `Payload/<name>.app/embedded.mobileprovision`.
+3. Sign the app last, with the profile's entitlements: `codesign --force --sign <SHA-1> --entitlements <from the
+   profile> Payload/<name>.app`. This seals every file of the bundle, the data included (11,700 files hashed).
+4. Zip `Payload/` again, or install the folder.
+
+## 8a. Option 2, prepared and not started: the device build run on this Mac
+
+Needs the owner's word (it signs with the personal team). Nothing below was run except the read-only first line.
+From general knowledge of Xcode's tools, unverified here.
+
+```sh
+# 1. this Mac's provisioning id (read-only; it begins 00008142-)
+system_profiler SPHardwareDataType | grep 'Provisioning UDID'
+# 2. a development profile for the bundle id that names this Mac: a free team gets one only from Xcode. A stub
+#    iOS app project with PRODUCT_BUNDLE_IDENTIFIER=com.nxrs.t0100ea80032ea000, built once for the Mac:
+xcodebuild -project Stub.xcodeproj -scheme Stub -destination 'platform=macOS,variant=Designed for iPad' \
+    -allowProvisioningUpdates DEVELOPMENT_TEAM=38TMCKFV3V CODE_SIGN_STYLE=Automatic build
+#    the profile is then in ~/Library/Developer/Xcode/UserData/Provisioning Profiles; pick it by team and app id:
+security cms -D -i <profile> | plutil -extract Entitlements xml1 -o ent.plist -
+# 3. sign in §8's order with the personal team's identity BY ITS SHA-1 (docs/47 §D1), never by name
+ID=516AE0C294B2C3D7DB03E23D917E956316AABF41
+codesign --force --sign $ID "$APP/${N}_data/code32/main.dylib"
+codesign --force --sign $ID "$APP/${N}_data/code32/sdk.dylib"
+cp <profile> "$APP/embedded.mobileprovision"
+codesign --force --sign $ID --entitlements ent.plist "$APP"
+codesign --verify --deep --strict "$APP" && codesign -dv "$APP" 2>&1 | grep TeamIdentifier   # must say 38TMCKFV3V
+# 4. launch: an iOS app on an Apple-silicon Mac
+open "$APP"
+```
+
+What it would show that nothing so far does: the engine's device coming up through MoltenVK in an iOS process on a
+real GPU, and NSMBU's picture from the exact file a device gets. What it would not: a device's address space.
+
+## 9. The choices put to the lead after M0 (kept for the record)
 
 M1 as written cannot be met in the simulator (finding 2). The choices, for the lead:
 

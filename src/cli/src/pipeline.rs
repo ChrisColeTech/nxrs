@@ -52,6 +52,9 @@ pub struct BuildArgs {
     pub web: bool,
     /// `--shaders-from <data folder>`: another build's translated shaders imported (`shaderimport`)
     pub shaders_from: Option<PathBuf>,
+    /// `--target ios` / `ios-sim` (docs/47 P6): an app for a device (an unsigned `.ipa`) or for the simulator, into
+    /// `<input folder>/nxrs-ios/<name>` or `nxrs-ios-sim/<name>` by default
+    pub ios: Option<crate::ios::Target>,
 }
 
 /// What the build produced.
@@ -127,6 +130,36 @@ pub fn default_web_outdir(input: &Path, name: &str) -> PathBuf {
         .unwrap_or(Path::new("."))
         .join(WEB_BUILDS_FOLDER)
         .join(name)
+}
+
+/// The folder beside the input that holds its iOS builds (`--target ios` / `ios-sim`, docs/47 P6):
+/// `<the input's folder>/nxrs-ios/<name>` for a device, `nxrs-ios-sim/<name>` for the simulator.
+pub fn default_ios_outdir(input: &Path, name: &str, t: crate::ios::Target) -> PathBuf {
+    let abs = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+    abs.parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("nxrs-{}", t.folder()))
+        .join(name)
+}
+
+/// The title's name in `<data>/control.nacp` (the first language entry that has one).
+fn title_of_control(data: &Path) -> Option<String> {
+    let n = std::fs::read(data.join("control.nacp")).ok()?;
+    (0..16).find_map(|i| {
+        let b = n.get(i * 0x300..i * 0x300 + 0x200)?;
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        (end > 0).then(|| String::from_utf8_lossy(&b[..end]).into_owned())
+    })
+}
+
+/// The title's display version in `<data>/control.nacp` (16 bytes at 0x3060), when it is digits and dots (what a
+/// bundle's version may be).
+fn control_version(data: &Path) -> Option<String> {
+    let n = std::fs::read(data.join("control.nacp")).ok()?;
+    let b = n.get(0x3060..0x3070)?;
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    let v = String::from_utf8_lossy(&b[..end]).into_owned();
+    (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(v)
 }
 
 /// The web build's entry (`int (int argc, char **argv, const RtModule *mods, int count)`), the web front's
@@ -1243,9 +1276,22 @@ fn build_a32(
         .or_else(|| files.get("main.npdm").and_then(|n| npdm_name(n)))
         .unwrap_or_else(|| source_name(&a.input));
     let name = output_name(&title);
-    let outdir = std::path::absolute(a.outdir.clone().unwrap_or_else(|| default_outdir(&a.input, &name)))?;
+    // an iOS build (docs/47 P6) has a folder of its own beside the native one, as a web build has
+    // (`<input folder>/nxrs-ios/<name>` for a device, `nxrs-ios-sim/<name>` for the simulator), and everything the
+    // app carries is made inside the app from the start: `<app>/<name>` (the one executable), `<app>/<name>_data`
+    let outdir = std::path::absolute(a.outdir.clone().unwrap_or_else(|| match a.ios {
+        Some(t) => default_ios_outdir(&a.input, &name, t),
+        None => default_outdir(&a.input, &name),
+    }))?;
     std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
-    let base = outdir.join(&name);
+    let ios_app = a.ios.map(|t| crate::ios::app_dir(t, &outdir, &name));
+    if let Some(app) = &ios_app {
+        std::fs::create_dir_all(app).with_context(|| format!("creating {}", app.display()))?;
+    }
+    let base = match &ios_app {
+        Some(app) => app.join(&name),
+        None => outdir.join(&name),
+    };
     let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
     let (exe, dll, data) = (
         with(exe_ext()),
@@ -1256,6 +1302,8 @@ fn build_a32(
         check_writable(&[&exe, &dll])?;
     }
     let build_dir = match &game.applied {
+        // (an iOS build's generated C and objects stay outside the app)
+        _ if ios_app.is_some() => outdir.join(format!("{name}_build")),
         Applied::Separate(_) => with(&format!("_build_v{}", game.exefs.version.unwrap_or(0))),
         Applied::LeftOut => with("_build_base"),
         _ => with("_build"),
@@ -1336,7 +1384,8 @@ fn build_a32(
         .collect();
     crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
     let ini = with(".ini");
-    if !ini.exists() {
+    // (an iOS app's settings file is made in its Documents folder at the first start: the bundle is read-only)
+    if !ini.exists() && ios_app.is_none() {
         std::fs::write(&ini, ini_text(&name))?;
     }
     timings.push(("data", t.elapsed().as_secs_f64()));
@@ -1345,7 +1394,16 @@ fn build_a32(
         return Ok(Built { exe, data, timings });
     }
     let clang = clang.ok_or_else(|| anyhow!("no compiler"))?;
-    let engine = cc::find_engine(true, clang.gnu)?;
+    let ios_clang = match a.ios {
+        Some(t) => Some(clang.for_ios(t)?),
+        None => None,
+    };
+    let clang = ios_clang.as_ref().unwrap_or(clang);
+    // the host's engine library; an iOS build links the target's own (`ios::link_exe` finds it)
+    let engine = match a.ios {
+        Some(t) => cc::Engine { lib: crate::ios::find_engine(t)?, front: true },
+        None => cc::find_engine(true, clang.gnu)?,
+    };
 
     // ---- shaders (beside the compile), compile and link
     let compile_link = |timings: &mut Vec<(&'static str, f64)>| -> Result<()> {
@@ -1387,12 +1445,17 @@ fn build_a32(
             let lib = code.join(format!("{}.{}", m.name, dll_ext()));
             let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
             cc::link_code_dll(clang, &objs, &obj, &lib)?;
+            // iOS loads only signed code: each module library gets an ad-hoc signature where it lies in the app
+            if a.ios.is_some() {
+                crate::ios::sign_library(&lib)?;
+            }
             out.say(&format!("  {}: {} of {} units compiled, the rest reused; {}", m.name, rep.compiled, rep.units, lib.display()));
         }
         out.say(&format!("  compile: {compiled} of {total} units compiled, the rest reused ({:.1}s)", t.elapsed().as_secs_f64()));
         timings.push(("compile", t.elapsed().as_secs_f64()));
         let t = Instant::now();
-        out.say(&format!("Linking {} ...", dll.file_name().unwrap().to_string_lossy()));
+        let linked = if a.ios.is_some() { &exe } else { &dll };
+        out.say(&format!("Linking {} ...", linked.file_name().unwrap().to_string_lossy()));
         out.progress("link", 0, 0);
         out.say(&format!("  with {} (nxfront32_main)", engine.lib.file_name().unwrap().to_string_lossy()));
         let obj = Host::Front32.obj_dir(&build_dir);
@@ -1407,6 +1470,14 @@ fn build_a32(
         };
         cc::compile(clang, std::slice::from_ref(&unit), &build_dir, 1, &|_| {})?;
         let objs = std::slice::from_ref(&unit.obj);
+        // iOS: one executable (the entry file, the engine, the app's `main`), no code library and no loader, and no
+        // link record (`relink` is not offered for iOS, docs/47 P6)
+        if let Some(target) = a.ios {
+            crate::ios::link_exe(target, "nxrs_game_main", objs, &obj, &exe)?;
+            out.progress("link", 1, 1);
+            timings.push(("link", t.elapsed().as_secs_f64()));
+            return Ok(());
+        }
         cc::link_dll(clang, objs, &engine, &obj, &dll)?;
         cc::link_exe(clang, &obj, &exe)?;
         LinkRecord::of(&name, clang, Host::Front32, objs).write(&build_dir)?;
@@ -1436,6 +1507,37 @@ fn build_a32(
     timings.push(("shaders", shader_secs));
     timings.push(("total", t_all.elapsed().as_secs_f64()));
     out.say(&format!("Built {}", exe.display()));
+    // iOS: the app around the executable (plist, icon, notices, the ad-hoc signature), and a device build's `.ipa`
+    if let (Some(target), Some(app)) = (a.ios, &ios_app) {
+        let version = control_version(&data).unwrap_or_else(|| "1.0".into());
+        let bundle_id = format!("com.nxrs.t{:016x}", game.exefs.title_id.unwrap_or(0));
+        let info = crate::ios::AppInfo {
+            exe: &name,
+            bundle_id: &bundle_id,
+            display: &title_of_control(&data).unwrap_or_else(|| title.clone()),
+            version: &version,
+        };
+        if !crate::ios::add_icon(app, &data.join("icon_AmericanEnglish.dat"))? {
+            out.say("  no icon in the title's control data: the app has none");
+        }
+        crate::ios::finish_app(target, app, &info, &[crate::ios::ENTITLEMENT_MEMORY])?;
+        let libraries: Vec<String> =
+            layout.iter().map(|m| format!("{name}_data/code32/{}.{}", m.name, dll_ext())).collect();
+        let ipa = if target == crate::ios::Target::Device {
+            let ipa = outdir.join(format!("{name}.ipa"));
+            out.say(&format!("Packing {} ...", ipa.display()));
+            let bytes = crate::ios::write_ipa(app, &ipa)?;
+            out.say(&format!("  {} MB, unsigned (the executable and the code libraries ad-hoc signed)", bytes >> 20));
+            Some(ipa)
+        } else {
+            None
+        };
+        std::fs::write(
+            outdir.join("build.json"),
+            crate::ios::build_json(target, &info, app, ipa.as_deref(), &libraries),
+        )?;
+        return Ok(Built { exe, data, timings });
+    }
     // macOS: the same `.app` bundle as a 64-bit build (the launcher and the player resolve it there)
     #[cfg(target_os = "macos")]
     {
@@ -1825,7 +1927,18 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
                 if a.web { "the web" } else { "--interp-only" }
             );
         }
+        if a.ios.is_some() && !cfg!(target_os = "macos") {
+            bail!("Cannot build {} for iOS here: an iOS app is built on a Mac with Xcode's iOS platform", a.input.display());
+        }
         return build_a32(a, out, &game, clang.as_ref(), t_all);
+    }
+    // a 64-bit title's guest addresses are host addresses fixed at build time, and a device has no place for the
+    // module window (docs/47 §B2): until the device layout is settled only 32-bit titles are built for iOS
+    if a.ios.is_some() {
+        bail!(
+            "Cannot build {} for iOS yet: it is a 64-bit program, and nxrs builds only 32-bit (AArch32) titles for iOS so far (docs/47 §B2)",
+            a.input.display()
+        );
     }
     // a title on Nintendo's SDK runs on the whole engine; homebrew brings its own and gets the runtime alone
     let engine = match &clang {

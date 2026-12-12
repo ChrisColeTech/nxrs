@@ -336,7 +336,26 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
     let skip = profiles::by_title(prof.program_id).and_then(|p| p.settings.shader_key_skip);
     nxgfx::set_shader_key_skip(skip);
     nxgfx::set_shader_dir(shaders.clone());
-    nxgfx::set_cache_dir(data.clone());
+    // the pipeline cache, the pipeline keys, the shader recipes and the ASTC pack: beside the data on a desktop. An
+    // iOS app's data is inside its read-only bundle, so they live in the app's Library/Caches (rebuildable, not in
+    // backups; docs/47 P7), started from what the build shipped (the keys and recipes an earlier native run learned)
+    #[cfg(target_os = "ios")]
+    let cache = {
+        let dir = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Library").join("Caches").join("nxrs"))
+            .unwrap_or_else(|| data.clone());
+        let _ = std::fs::create_dir_all(&dir);
+        for seed in ["shader-variants.tsv", "pipeline-keys.bin"] {
+            if !dir.join(seed).exists() && data.join(seed).is_file() {
+                let _ = std::fs::copy(data.join(seed), dir.join(seed));
+            }
+        }
+        crate::log!("graphics: caches in {}", dir.display());
+        dir
+    };
+    #[cfg(not(target_os = "ios"))]
+    let cache = data.clone();
+    nxgfx::set_cache_dir(cache);
     crate::log!(
         "graphics: NVN on Vulkan, {} procs, SDK {major}{}, shaders {}",
         nxgfx::nvn::procs().len(),

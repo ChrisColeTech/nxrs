@@ -95,6 +95,10 @@ impl Clang {
         if unix {
             v.push("-fPIC".into());
         }
+        // an iOS target: its SDK, and the oldest supported chip as the macOS game code has it
+        if let Some((_, sdk)) = &self.ios {
+            v.extend(["-isysroot".into(), sdk.display().to_string(), MARCH_MACOS.into()]);
+        }
         v
     }
 }
@@ -183,6 +187,8 @@ pub struct Clang {
     pub gnu: bool,
     /// `--target web`: Emscripten's compiler driver instead of clang (`path` is then emsdk's Python).
     pub web: Option<Emsdk>,
+    /// `--target ios` / `ios-sim` (docs/47 P6): Xcode's clang for that triple, with the SDK it compiles against.
+    pub ios: Option<(crate::ios::Target, PathBuf)>,
 }
 
 /// A pinned Emscripten SDK (docs/35): emcc.py run by the SDK's own Python with its own config file, so nothing from
@@ -250,8 +256,24 @@ impl Clang {
         c
     }
 
+    /// This compiler for an iOS target: Xcode's own clang and the target's SDK; objects are keyed by the triple.
+    pub fn for_ios(&self, t: crate::ios::Target) -> Result<Clang> {
+        let (path, sdk) = crate::ios::toolchain(t)?;
+        let (version, id) = version_of(&path)?;
+        Ok(Clang {
+            path,
+            version,
+            id: format!("{id}\ntarget {}", t.triple()),
+            gnu: false,
+            web: None,
+            ios: Some((t, sdk)),
+        })
+    }
+
     pub fn target(&self) -> &'static str {
-        if self.web.is_some() {
+        if let Some((t, _)) = &self.ios {
+            t.triple()
+        } else if self.web.is_some() {
             "wasm64-unknown-emscripten"
         } else if cfg!(target_os = "linux") {
             TARGET_LINUX
@@ -518,6 +540,7 @@ pub fn find_clang(cc_hint: Option<&str>) -> Result<Clang> {
             id: format!("{id}\ntarget {TARGET_GNU}"),
             gnu: true,
             web: None,
+            ios: None,
         });
     }
     let tried = candidates(cc_hint);
@@ -537,6 +560,7 @@ pub fn find_clang(cc_hint: Option<&str>) -> Result<Clang> {
                 id: format!("{id}\ntarget {target}"),
                 gnu: false,
                 web: None,
+                ios: None,
             });
         }
     }
@@ -602,6 +626,7 @@ pub fn find_emcc() -> Result<Clang> {
             id: String::new(),
             gnu: false,
             web: Some(web),
+            ios: None,
         };
         let o = c.command().arg("--version").output().context("running emcc --version")?;
         let first = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string();
@@ -946,8 +971,13 @@ pub fn response_file(objs: &[PathBuf]) -> String {
 }
 
 fn run_link(clang: &Clang, args: &[String], cwd: &Path) -> Result<()> {
+    let sysroot: Vec<String> = match &clang.ios {
+        Some((_, sdk)) => vec!["-isysroot".into(), sdk.display().to_string()],
+        None => vec![],
+    };
     let out = Command::new(&clang.path)
         .arg(format!("--target={}", clang.target()))
+        .args(&sysroot)
         .args(args)
         .current_dir(cwd)
         .output()
@@ -1794,6 +1824,7 @@ mod tests {
             id: "clang version 0\ntarget x".into(),
             gnu: false,
             web: None,
+            ios: None,
         }
     }
 

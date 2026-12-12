@@ -31,8 +31,7 @@ mod carry;
 mod cc;
 mod cheats;
 mod fpsfind;
-// iOS outputs are made on a Mac (Xcode's clang, codesign): docs/47 P6
-#[cfg(target_os = "macos")]
+// iOS outputs (docs/47 P6): made on a Mac (Xcode's clang, codesign); the other hosts compile it and refuse by name
 mod ios;
 mod mods;
 mod out;
@@ -288,6 +287,7 @@ fn run_v1(args: Vec<String>) -> i32 {
         interp_only: a.interp_only,
         web: false,
         shaders_from: None,
+        ios: None,
     };
     build(&o, &b)
 }
@@ -481,8 +481,10 @@ enum Cmd {
         /// (diagnostics) translate no function: the runtime interprets the whole game
         #[arg(long, hide = true)]
         interp_only: bool,
-        /// `web`: a browser build (wasm + JS, docs/35) into <input folder>\nxrs-web\<name> instead of a Windows build
-        #[arg(long, value_parser = ["web"])]
+        /// `web`: a browser build (wasm + JS, docs/35) into <input folder>\nxrs-web\<name> instead of a Windows build;
+        /// `ios`: an iOS app for a device, packed as an unsigned .ipa, into <input folder>/nxrs-ios/<name>;
+        /// `ios-sim`: the same app for the iOS simulator, into <input folder>/nxrs-ios-sim/<name> (docs/47; on a Mac)
+        #[arg(long, value_parser = ["web", "ios", "ios-sim"])]
         target: Option<String>,
         /// another build's data folder: its translated shaders (those its runs translated live) are imported, for a
         /// title that makes its shaders at run time; a web build cannot translate them in the browser
@@ -727,6 +729,7 @@ fn run_v2(args: Vec<String>) -> i32 {
                 ignored: None,
                 interp_only,
                 web: target.as_deref() == Some("web"),
+                ios: target.as_deref().and_then(ios::Target::parse),
                 shaders_from,
             };
             build(&o, &b)

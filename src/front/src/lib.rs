@@ -366,6 +366,11 @@ fn front_loop() {
     loop {
         window::poll_input();
         rec::tick();
+        // iOS: the memory line every 10 s (what is left when the system ends the app for memory, docs/47 C2.5)
+        #[cfg(target_os = "ios")]
+        if tick % 600 == 0 {
+            probe::memory_line("while the game runs");
+        }
         if tick % 60 == 0 {
             let now_presents = nxos::nvn::presents();
             let elapsed = fps_at.elapsed().as_secs_f64();
@@ -512,6 +517,12 @@ pub fn setup(args: &[String]) -> Vec<String> {
         }
     }
     hidden_keys_log();
+    // iOS: an app's bundle is read-only (and signed), so what the front end writes "beside the game" (captures,
+    // threads.txt, the 32-bit trace) goes to the app's Documents folder, where the Files app shows it (docs/47 P7)
+    #[cfg(target_os = "ios")]
+    let exe_dir = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Documents"))
+        .unwrap_or(exe_dir);
     let _ = GAME.set(Game {
         exe_dir,
         name,
@@ -732,7 +743,12 @@ fn boot32_game(space: nxrt::mem::Space) {
         exefs: data.join("exefs"),
         // NXOS_SAVE, else <data>/save; on macOS the per-user save folder (nxos::savehome), as the 64-bit boot
         save: nxos::savehome::resolve(&data),
-        trace: data.join("trace32.log"),
+        // (beside the data on a desktop; an iOS app's data is in its read-only bundle)
+        trace: if cfg!(target_os = "ios") {
+            game().exe_dir.join("trace32.log")
+        } else {
+            data.join("trace32.log")
+        },
         data,
         graphics: true,
     };

@@ -42,10 +42,11 @@ impl Target {
         }
     }
     /// The clang target.
-    pub fn triple(self) -> String {
+    pub fn triple(self) -> &'static str {
+        // IOS_MIN spelled out (a test holds the two together)
         match self {
-            Target::Device => format!("arm64-apple-ios{IOS_MIN}"),
-            Target::Sim => format!("arm64-apple-ios{IOS_MIN}-simulator"),
+            Target::Device => "arm64-apple-ios17.0",
+            Target::Sim => "arm64-apple-ios17.0-simulator",
         }
     }
     /// The Rust target the engine library is built for.
@@ -114,6 +115,7 @@ pub const STUB_C: &str = r#"#include <limits.h>
 #include <unistd.h>
 
 int NXRS_ENTRY(int argc, char **argv);
+int nxfront_probe_main(int argc, char **argv);
 
 static void env_file(const char *path) {
     FILE *f = fopen(path, "r");
@@ -153,6 +155,9 @@ int main(int argc, char **argv) {
     snprintf(a, sizeof a, "%s/env.txt", doc);
     env_file(a);
     setenv("NXRS_NAME", name, 0);
+    /* the per-user home of the save (<home>/games/<title id>/save, os savehome): Documents, so the Files app
+       shows the save and it can be copied in or out */
+    setenv("NXRS_DATA_DIR", doc, 0);
     snprintf(a, sizeof a, "%s/%s.ini", doc, name);
     setenv("NXRS_INI", a, 0);
     snprintf(a, sizeof a, "%s_data", self);
@@ -160,6 +165,9 @@ int main(int argc, char **argv) {
     snprintf(a, sizeof a, "%s_data/exefs", self);
     setenv("NXRT_EXEFS", a, 0);
     chdir(doc);
+    /* NXRS_IOS_PROBE in Documents/env.txt: the probe instead of the game (the device's address space, memory
+       limit and GPU into run.log; `fault` also ends it with a deliberate fault, to show the report arrives) */
+    if (getenv("NXRS_IOS_PROBE")) return nxfront_probe_main(argc, argv);
     return NXRS_ENTRY(argc, argv);
 }
 "#;
@@ -285,13 +293,68 @@ fn xml(s: &str) -> String {
 /// storyboard (`UILaunchScreen` empty), `Documents` shown in the Files app, landscape on a phone and every
 /// orientation on an iPad, no status bar, a game for Game Mode, physical controllers.
 pub fn info_plist(t: Target, a: &AppInfo) -> String {
+    info_plist_with(t, a, false)
+}
+
+/// The icon files `add_icon` writes, as the plist names them (file name stems; UIKit adds `@2x` and `~ipad`).
+const ICONS: &[(&str, &str, u32)] = &[
+    ("AppIcon60x60", "AppIcon60x60@2x.png", 120),
+    ("AppIcon76x76", "AppIcon76x76@2x~ipad.png", 152),
+];
+
+/// The title's own icon (a JPEG or PNG, the 256x256 one of its control data) as the app's: scaled by `sips` into
+/// the two loose PNG files an app without an asset catalog names in its plist. False when there is no such file.
+pub fn add_icon(app: &Path, picture: &Path) -> Result<bool> {
+    if !picture.is_file() {
+        return Ok(false);
+    }
+    for (_, file, px) in ICONS {
+        run(
+            Command::new("sips")
+                .args([
+                    "-s",
+                    "format",
+                    "png",
+                    "-z",
+                    &px.to_string(),
+                    &px.to_string(),
+                ])
+                .arg(picture)
+                .arg("--out")
+                .arg(app.join(file)),
+            "sips (the app icon)",
+        )?;
+    }
+    Ok(true)
+}
+
+/// `info_plist`, with the icon keys when the bundle has `add_icon`'s files.
+pub fn info_plist_with(t: Target, a: &AppInfo, icon: bool) -> String {
     let (platform, supported) = t.platform();
     let land = "<string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationLandscapeLeft</string>";
-    let caps = if t == Target::Device {
-        "<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>\n"
-    } else {
-        ""
+    let icons = |stem: &str| {
+        format!(
+            "<dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>{stem}</string></array>\
+             <key>CFBundleIconName</key><string>AppIcon</string></dict></dict>"
+        )
     };
+    let caps = format!(
+        "{}{}",
+        if t == Target::Device {
+            "<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>\n"
+        } else {
+            ""
+        },
+        if icon {
+            format!(
+                "<key>CFBundleIcons</key>{}\n<key>CFBundleIcons~ipad</key>{}\n",
+                icons(ICONS[0].0),
+                icons(ICONS[1].0)
+            )
+        } else {
+            String::new()
+        }
+    );
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
          \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\
@@ -380,7 +443,8 @@ pub const LEGAL_REQUIRED: &[&str] = &["MoltenVK.txt", "libopus.txt", "libvpx.txt
 /// Finishes `<app>` around an executable already in it: `Info.plist`, `PkgInfo`, `legal/`, then the signature
 /// (ad-hoc only): a device build's executable alone, carrying `entitlements`; a simulator app whole.
 pub fn finish_app(t: Target, app: &Path, info: &AppInfo, entitlements: &[&str]) -> Result<()> {
-    std::fs::write(app.join("Info.plist"), info_plist(t, info))?;
+    let icon = app.join(ICONS[0].1).is_file();
+    std::fs::write(app.join("Info.plist"), info_plist_with(t, info, icon))?;
     std::fs::write(app.join("PkgInfo"), b"APPL????")?;
     let legal = app.join("legal");
     std::fs::create_dir_all(&legal)?;
@@ -530,7 +594,14 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Res
 /// Writes `<ipa>`: `Payload/<app folder's name>/...`, every file deflated (or stored when that is not smaller, for
 /// files read whole), folders as entries, Unix modes kept, zip64 where a size or an offset needs it.
 pub fn write_ipa(app: &Path, ipa: &Path) -> Result<u64> {
-    use std::os::unix::fs::PermissionsExt;
+    // (an iOS app is packed on a Mac; the other hosts only compile this)
+    #[cfg(unix)]
+    let mode_of = |m: &std::fs::Metadata| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode_of = |_: &std::fs::Metadata| 0o644u32;
     let app_name = app
         .file_name()
         .ok_or_else(|| anyhow!("{}: not an app folder", app.display()))?
@@ -562,7 +633,7 @@ pub fn write_ipa(app: &Path, ipa: &Path) -> Result<u64> {
             continue;
         }
         let meta = std::fs::metadata(&path)?;
-        let mode = 0o100000 | (meta.permissions().mode() & 0o777);
+        let mode = 0o100000 | mode_of(&meta);
         let mut e = Entry {
             name,
             mode,
@@ -642,6 +713,62 @@ pub fn write_ipa(app: &Path, ipa: &Path) -> Result<u64> {
     std::fs::rename(&part, ipa)
         .with_context(|| format!("{} -> {}", part.display(), ipa.display()))?;
     Ok(size)
+}
+
+// ---------------------------------------------------------------- a title's app
+
+/// Where a title's app is built in its output folder: `Payload/<name>.app` for a device (what the `.ipa` zips),
+/// `<name>.app` for the simulator. The data folder is made inside it from the start (`<app>/<name>_data`), so a
+/// multi-gigabyte RomFS is written once and never moved.
+pub fn app_dir(t: Target, outdir: &Path, name: &str) -> PathBuf {
+    match t {
+        Target::Device => outdir.join("Payload").join(format!("{name}.app")),
+        Target::Sim => outdir.join(format!("{name}.app")),
+    }
+}
+
+/// An ad-hoc signature on a code library inside the bundle (a 32-bit title's module libraries, `code32/*.dylib`):
+/// iOS loads only signed code, and whoever signs the app for a device signs these again, each before the app
+/// (docs/waves/IOS-IPA.md, "Signing order").
+pub fn sign_library(lib: &Path) -> Result<()> {
+    let _ = Command::new("xattr").arg("-c").arg(lib).status();
+    run(
+        Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(lib),
+        "codesign (ad-hoc, a code library)",
+    )
+    .map(|_| ())
+}
+
+/// `build.json` beside a title's app: what was built, for the launcher and for whoever signs it.
+pub fn build_json(
+    t: Target,
+    info: &AppInfo,
+    app: &Path,
+    ipa: Option<&Path>,
+    libraries: &[String],
+) -> String {
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    serde_json::to_string_pretty(&serde_json::json!({
+        "contract": crate::CONTRACT,
+        "target": t.folder(),
+        "triple": t.triple(),
+        "minimum_ios": IOS_MIN,
+        "bundle_id": info.bundle_id,
+        "name": info.display,
+        "version": info.version,
+        "app": app.display().to_string(),
+        "executable": info.exe,
+        "data": format!("{}_data", info.exe),
+        "code_libraries": libraries,
+        "signature": "ad-hoc (no identity)",
+        "entitlements": if t == Target::Device { vec![ENTITLEMENT_MEMORY] } else { vec![] },
+        "ipa": ipa.map(|p| p.display().to_string()),
+        "ipa_bytes": ipa.map(size),
+    }))
+    .unwrap_or_default()
+        + "\n"
 }
 
 // ---------------------------------------------------------------- the probe app
@@ -826,6 +953,11 @@ mod tests {
         assert_eq!(Target::parse("ios"), Some(Target::Device));
         assert_eq!(Target::parse("ios-sim"), Some(Target::Sim));
         assert_eq!(Target::parse("web"), None);
+        assert_eq!(Target::Device.triple(), format!("arm64-apple-ios{IOS_MIN}"));
+        assert_eq!(
+            Target::Sim.triple(),
+            format!("arm64-apple-ios{IOS_MIN}-simulator")
+        );
         assert_eq!(Target::Device.triple(), "arm64-apple-ios17.0");
         assert_eq!(Target::Sim.triple(), "arm64-apple-ios17.0-simulator");
         assert_eq!(

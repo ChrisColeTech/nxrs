@@ -99,7 +99,10 @@ fn address_space() {
 
 /// Resident memory, the machine's memory, and on iOS the room left before the system ends the app
 /// (`os_proc_available_memory`, the figure jetsam acts on).
-fn memory_line(when: &str) {
+///
+/// A game on iOS writes the same line every 10 s (`front_loop`): an app the system ends for memory leaves no line
+/// of its own and no crash report, so the last of these is what says how close it was (docs/47 C2.3, C2.5).
+pub fn memory_line(when: &str) {
     let (rss, _) = nxrt::sys::process_memory();
     #[cfg(target_os = "ios")]
     let room = {
@@ -115,7 +118,7 @@ fn memory_line(when: &str) {
     #[cfg(not(target_os = "ios"))]
     let room = String::new();
     crate::flog!(
-        "probe: memory {when}: resident {} MB of {} MB in the machine{room}",
+        "memory {when}: resident {} MB of {} MB in the machine{room}",
         rss >> 20,
         nxrt::sys::total_memory() >> 20
     );
@@ -185,6 +188,19 @@ pub unsafe extern "C" fn nxfront_probe_main(
         })
         .collect();
     crate::setup(&args);
+    // NXRS_IOS_PROBE=fault: five seconds in, a write to an address nothing maps, so that the way a crash reaches the
+    // owner is known to work before a game depends on it: the engine's fault report in the log (docs/47 C2.3)
+    if std::env::var("NXRS_IOS_PROBE").as_deref() == Ok("fault") {
+        nxrt::fault::install();
+        let _ = std::thread::Builder::new()
+            .name("probe fault".into())
+            .spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                crate::flog!("probe: the deliberate fault now (a write to address 0x10; NXRS_IOS_PROBE=fault)");
+                // SAFETY: none; the fault is the point
+                unsafe { std::ptr::write_volatile(0x10 as *mut u32, 1) };
+            });
+    }
     nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let _worker = std::thread::Builder::new()
