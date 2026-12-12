@@ -499,6 +499,10 @@ enum Cmd {
         /// its provisioning profile, or the build fails (docs/LAUNCHER_CONTRACT.md, iOS builds)
         #[arg(long)]
         sign: Option<String>,
+        /// with --target ios or ios-sim: the prefix of the app's bundle id, `<prefix>.t<title id>` (default
+        /// com.nxrs; NXRS_IOS_BUNDLE_PREFIX the same). A signed build needs a profile for the resulting id
+        #[arg(long)]
+        bundle_prefix: Option<String>,
     },
     /// Link a built game again with the engine libraries beside nxrs-build (after a change to the host: runtime,
     /// os, graphics, front end), from the objects its last full build kept: no source package, no translation, no
@@ -723,10 +727,17 @@ fn run_v2(args: Vec<String>) -> i32 {
             target,
             shaders_from,
             sign,
+            bundle_prefix,
         } => {
             // an identity signs an iOS device build and nothing else: refused, not ignored
             if let Err(e) = ios::sign_goes_with(sign.as_deref(), target.as_deref()) {
                 return usage_error(&e);
+            }
+            // the bundle id's prefix: checked now, read where the app is made (`pipeline`, through the environment)
+            let from_env = std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok();
+            match ios::bundle_prefix(bundle_prefix.as_deref().or(from_env.as_deref())) {
+                Ok(p) => std::env::set_var("NXRS_IOS_BUNDLE_PREFIX", p),
+                Err(e) => return usage_error(&e),
             }
             if let Some(n) = pkg.program {
                 std::env::set_var("NXRS_PROGRAM_INDEX", n.to_string());

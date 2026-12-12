@@ -1522,7 +1522,10 @@ fn build_a32(
     // iOS: the app around the executable (plist, icon, notices, the ad-hoc signature), and a device build's `.ipa`
     if let (Some(target), Some(app)) = (a.ios, &ios_app) {
         let version = control_version(&data).unwrap_or_else(|| "1.0".into());
-        let bundle_id = crate::ios::title_bundle_id(game.exefs.title_id.unwrap_or(0));
+        // the prefix: --bundle-prefix (checked before the build began) or the default
+        let prefix = crate::ios::bundle_prefix(std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok().as_deref())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let bundle_id = crate::ios::title_bundle_id_under(&prefix, game.exefs.title_id.unwrap_or(0));
         let info = crate::ios::AppInfo {
             exe: &name,
             bundle_id: &bundle_id,

@@ -380,6 +380,11 @@ fn front_loop() {
         if tick % 600 == 0 && memory_line_wanted() {
             probe::memory_line("while the game runs");
         }
+        // and the thread account every 5 s: which threads used the CPU, on which kind of core
+        #[cfg(target_vendor = "apple")]
+        if tick % 300 == 0 && memory_line_wanted() {
+            probe::thread_line();
+        }
         // iOS: `NXRS_SHOTS=10,30,60` (Documents/env.txt): the presented picture into Documents/captures at those
         // seconds (`shot-<seconds>.png`). Nothing outside a device's app can ask it for a picture, and whoever runs
         // it may not see its screen: the files come back through the Files app or the container's download

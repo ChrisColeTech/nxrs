@@ -125,21 +125,73 @@ pub fn memory_line(when: &str) {
     );
 }
 
+/// The thread account's words: each thread's CPU time between two readings `secs` apart, the busiest first, as
+/// milliseconds of CPU a second, the share of it on performance cores, and its priority (now / base). Threads
+/// under 1 ms a second are left out; `most` threads at most.
+pub fn thread_words(before: &[nxrt::sys::ThreadUse], after: &[nxrt::sys::ThreadUse], secs: f64, most: usize) -> String {
+    let secs = secs.max(1e-3);
+    let mut rows: Vec<(f64, String)> = after
+        .iter()
+        .filter_map(|a| {
+            let b = before.iter().find(|b| b.tid == a.tid);
+            let cpu = a.cpu_ns.saturating_sub(b.map_or(0, |b| b.cpu_ns)) as f64 / 1e6 / secs;
+            if cpu < 1.0 {
+                return None;
+            }
+            let cores = match (a.cores, b.and_then(|b| b.cores)) {
+                (Some((p1, e1)), was) => {
+                    let (p0, e0) = was.unwrap_or((0, 0));
+                    let (p, e) = (p1.saturating_sub(p0) as f64, e1.saturating_sub(e0) as f64);
+                    if p + e > 0.0 {
+                        format!("{:.0}% on performance cores", 100.0 * p / (p + e))
+                    } else {
+                        "core type not counted".into()
+                    }
+                }
+                _ => "core type unknown".into(),
+            };
+            let name = if a.name.is_empty() { format!("thread {}", a.tid) } else { a.name.clone() };
+            Some((cpu, format!("{name} {cpu:.0} ms/s ({cores}, priority {}/{})", a.priority.0, a.priority.1)))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let all = rows.iter().fold(0.0f64, |s, r| s + r.0);
+    let shown: Vec<String> = rows.iter().take(most).map(|r| r.1.clone()).collect();
+    format!("{all:.0} ms of CPU a second in {} threads: {}", rows.len(), shown.join("; "))
+}
+
+/// The thread account, every 5 s from the front loop: which threads used the CPU since the last line, on which
+/// kind of core and at what priority (iOS puts a thread of low priority on the efficiency cores).
+pub fn thread_line() {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Vec<nxrt::sys::ThreadUse>)>> =
+        std::sync::Mutex::new(None);
+    let now = (std::time::Instant::now(), nxrt::sys::threads());
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((t, before)) = last.as_ref() {
+        crate::flog!(
+            "threads: {}",
+            thread_words(before, &now.1, now.0.duration_since(*t).as_secs_f64(), 14)
+        );
+    }
+    *last = Some(now);
+}
+
 /// The footprint's parts for the memory line: the figure the system ends an app at and what the kernel says it is
 /// made of. "other" is what the kernel names no part for (page tables, memory the GPU's driver maps for us).
 pub fn footprint_words(f: nxrt::sys::Footprint) -> String {
     let mb = |v: u64| v >> 20;
-    let named = f.internal + f.compressed + f.purgeable;
+    let named = f.internal + f.compressed;
     format!(
-        "; footprint {} MB (peak {}): anonymous in memory {}, compressed {}, purgeable not volatile {} (graphics \
-         tagged {}), other {}; outside the footprint: file pages {} MB, reusable {} MB",
+        "; footprint {} MB (peak {}): anonymous in memory {}, compressed {}, the rest {} (what the GPU's driver \
+         holds unmapped, page tables); the kernel's tags: graphics {}, purgeable not volatile {}; outside the \
+         footprint: file pages {} MB, reusable {} MB",
         mb(f.footprint),
         mb(f.peak),
         mb(f.internal),
         mb(f.compressed),
-        mb(f.purgeable),
-        mb(f.graphics),
         mb(f.footprint.saturating_sub(named)),
+        mb(f.graphics),
+        mb(f.purgeable),
         mb(f.external),
         mb(f.reusable)
     )
@@ -232,4 +284,78 @@ pub unsafe extern "C" fn nxfront_probe_main(
             run();
         });
     crate::window::run_main("nxrs probe".into(), ready_tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use nxrt::sys::{Footprint, ThreadUse};
+
+    fn t(tid: u64, name: &str, cpu_ms: u64, cores: Option<(u64, u64)>, pri: i32) -> ThreadUse {
+        ThreadUse {
+            tid,
+            name: name.into(),
+            cpu_ns: cpu_ms * 1_000_000,
+            cores: cores.map(|(p, e)| (p * 1_000_000, e * 1_000_000)),
+            priority: (pri, pri),
+        }
+    }
+
+    #[test]
+    fn the_thread_account_is_the_difference_of_two_readings_busiest_first() {
+        let before = [t(1, "guest 0x1", 1000, Some((900, 100)), 31), t(2, "replay", 500, Some((0, 500)), 20)];
+        let after = [
+            t(1, "guest 0x1", 3000, Some((1400, 1600)), 31),
+            t(2, "replay", 4500, Some((0, 4500)), 20),
+            t(3, "", 1002, None, 4),
+            t(4, "new", 50, Some((50, 0)), 47),
+        ];
+        let s = super::thread_words(&before, &after, 5.0, 14);
+        // 2000 + 4000 + 50 ms over 5 s; thread 3 used 200 ms/s but had no reading before, so all of it counts
+        assert_eq!(
+            s,
+            "1410 ms of CPU a second in 4 threads: replay 800 ms/s (0% on performance cores, priority 20/20); guest \
+             0x1 400 ms/s (25% on performance cores, priority 31/31); thread 3 200 ms/s (core type unknown, priority \
+             4/4); new 10 ms/s (100% on performance cores, priority 47/47)"
+        );
+        // only the busiest are shown, the sum is of all; a thread under 1 ms a second is not counted
+        let s = super::thread_words(&before, &after, 5.0, 1);
+        assert!(s.starts_with("1410 ms of CPU a second in 4 threads: replay 800 ms/s") && !s.contains("guest"), "{s}");
+        assert_eq!(super::thread_words(&after, &after, 5.0, 14), "0 ms of CPU a second in 0 threads: ");
+    }
+
+    #[test]
+    fn the_footprint_words_name_each_part_and_what_is_left() {
+        let m = 1u64 << 20;
+        let s = super::footprint_words(Footprint {
+            footprint: 2400 * m,
+            peak: 2500 * m,
+            internal: 300 * m,
+            compressed: 900 * m,
+            external: 40 * m,
+            graphics: 800 * m,
+            purgeable: 1000 * m,
+            reusable: 7 * m,
+        });
+        assert_eq!(
+            s,
+            "; footprint 2400 MB (peak 2500): anonymous in memory 300, compressed 900, the rest 1200 (what the GPU's \
+             driver holds unmapped, page tables); the kernel's tags: graphics 800, purgeable not volatile 1000; \
+             outside the footprint: file pages 40 MB, reusable 7 MB"
+        );
+    }
+
+    /// The kernel's own answers on this machine: this thread is there with CPU time, and the footprint is not 0.
+    #[test]
+    fn this_process_has_threads_and_a_footprint() {
+        let mut x = 0u64;
+        for i in 0..20_000_000u64 {
+            x = x.wrapping_mul(31).wrapping_add(i);
+        }
+        std::hint::black_box(x);
+        let all = nxrt::sys::threads();
+        assert!(all.iter().any(|t| t.cpu_ns > 0), "{all:?}");
+        assert!(all.iter().all(|t| t.priority.1 > 0), "{all:?}");
+        let f = nxrt::sys::footprint().unwrap();
+        assert!(f.footprint > 1 << 20 && f.internal > 0, "{f:?}");
+    }
 }

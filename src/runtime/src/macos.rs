@@ -965,6 +965,91 @@ pub fn process_memory() -> (u64, u64) {
     }
 }
 
+/// One thread of this process for the thread account: its CPU time so far and where it ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadUse {
+    /// The system's thread id.
+    pub tid: u64,
+    pub name: String,
+    /// User and system time so far, nanoseconds.
+    pub cpu_ns: u64,
+    /// Of it, on performance cores and on efficiency cores (`None`: the kernel did not say).
+    pub cores: Option<(u64, u64)>,
+    /// The scheduler's priority now and its base (47 user-interactive, 37 user-initiated, 31 default, 20
+    /// utility, 4 background).
+    pub priority: (i32, i32),
+}
+
+#[repr(C)]
+struct ThreadExtendedInfo {
+    user_time: u64,
+    system_time: u64,
+    cpu_usage: i32,
+    policy: i32,
+    run_state: i32,
+    flags: i32,
+    sleep_time: i32,
+    curpri: i32,
+    priority: i32,
+    maxpriority: i32,
+    name: [u8; 64],
+}
+
+const THREAD_IDENTIFIER_INFO: u32 = 4;
+const THREAD_EXTENDED_INFO: u32 = 5;
+/// `proc_pidinfo`'s per-thread counters by core type (XNU `proc_info_private.h`; not in the SDK's headers): an
+/// 8-byte head, then for each core type (performance first) instructions, cycles, user time, system time (Mach
+/// time units) and energy.
+const PROC_PIDTHREADCOUNTS: i32 = 34;
+
+extern "C" {
+    fn task_threads(task: mach_port_t, list: *mut *mut mach_port_t, count: *mut u32) -> kern_return_t;
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut libc::c_void, size: i32) -> i32;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> kern_return_t;
+}
+
+/// Every thread of this process with its CPU time so far, by core type where the kernel says (`thread_account`
+/// in the front end turns two of these into a line). Costs a few system calls a thread.
+pub fn threads() -> Vec<ThreadUse> {
+    let mut out = Vec::new();
+    // SAFETY: Mach queries of our own task; every port and the list are given back
+    unsafe {
+        let mut tb = [0u32; 2];
+        mach_timebase_info(&mut tb);
+        let (num, den) = (tb[0].max(1) as u64, tb[1].max(1) as u64);
+        let (mut list, mut n) = (core::ptr::null_mut::<mach_port_t>(), 0u32);
+        if task_threads(mach_task_self_, &mut list, &mut n) != KERN_SUCCESS {
+            return out;
+        }
+        let pid = libc::getpid();
+        for &port in core::slice::from_raw_parts(list, n as usize) {
+            let mut id = [0u64; 3];
+            let mut count = 6u32;
+            let mut ext: ThreadExtendedInfo = core::mem::zeroed();
+            let mut ecount = (core::mem::size_of::<ThreadExtendedInfo>() / 4) as u32;
+            if thread_info(port, THREAD_IDENTIFIER_INFO as _, id.as_mut_ptr() as *mut i32, &mut count) == KERN_SUCCESS
+                && thread_info(port, THREAD_EXTENDED_INFO as _, &mut ext as *mut _ as *mut i32, &mut ecount)
+                    == KERN_SUCCESS
+            {
+                let end = ext.name.iter().position(|b| *b == 0).unwrap_or(64);
+                let mut buf = [0u64; 11];
+                let got = proc_pidinfo(pid, PROC_PIDTHREADCOUNTS, id[0], buf.as_mut_ptr() as *mut _, 88);
+                let cores = (got >= 88).then(|| ((buf[3] + buf[4]) * num / den, (buf[8] + buf[9]) * num / den));
+                out.push(ThreadUse {
+                    tid: id[0],
+                    name: String::from_utf8_lossy(&ext.name[..end]).into_owned(),
+                    cpu_ns: ext.user_time + ext.system_time,
+                    cores,
+                    priority: (ext.curpri, ext.priority),
+                });
+            }
+            mach_port_deallocate(mach_task_self_, port);
+        }
+        mach_vm_deallocate(mach_task_self_, list as u64, n as u64 * 4);
+    }
+    out
+}
+
 /// `task_vm_info` through its fourth revision (`<mach/task_info.h>`, packed to 4 bytes there; every field here is
 /// 8 bytes wide but the two counts, which sit together, so the plain C layout is the same).
 #[repr(C)]
