@@ -285,6 +285,122 @@ pub struct QState {
     /// uniform banks on the CPU see them, as the GPU will (nxnative `ubo_read`). A segment starts with the updates of
     /// the stream before it (the pre-pass queues them; `fork_state` carries them).
     ub_upd: UbUpdates,
+    /// inline uniform updates made while a pass is open and kept until it ends (`ub_inpass`): the draws after one
+    /// bind its staged bytes in place of the pool's range, and the copies into the pool are made when the pass ends
+    /// (`flush_inpass`). Empty outside a pass; a segment starts and ends with none (it ends its pass).
+    inpass: Vec<InPassUpdate>,
+    /// their generation in the set keys (`SetKey::inl`): new at every kept update, 0 while none is kept
+    inl: u64,
+}
+
+/// One inline uniform update kept until its pass ends: guest [dst, dst + n), its bytes staged at `stage` (`len`
+/// bytes: `n` rounded up to 256, zeros after the update's), and where the pool's buffer holds the range.
+#[derive(Clone, Copy)]
+struct InPassUpdate {
+    dst: u64,
+    n: u64,
+    stage: (vk::Buffer, u64),
+    len: u64,
+    pool: (vk::Buffer, u64),
+}
+
+/// Inline uniform updates inside a pass keep it open (`NXGFX_UB_INPASS=1`; off by default). Each pass ended and
+/// begun again costs a tile-based GPU a store and a load of every attachment (15 passes a frame in NSMBU's course,
+/// about 0.1 ms each on an A14). Off, an update ends the pass and copies at once, as before.
+///
+/// Off by default because it is half of what NSMBU needs: this rule binds an update's staged bytes where a
+/// uniform binding lies wholly inside the update. NSMBU binds a whole 64 KiB buffer and updates 0x40 bytes of it
+/// before each draw, so the binding is never inside the update and every such pass still ends, one record later
+/// (`inpass_conflict` says so in the log). What it needs is the whole block's bytes at each draw: a copy of the
+/// pool's range with the submission's updates laid over it, made before the pass begins
+/// (docs/waves/IOS-IPA.md §8l).
+fn ub_inpass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NXGFX_UB_INPASS").as_deref() == Ok("1"))
+}
+
+/// The staged bytes that stand for the pool's [a, a + n) while its update is kept (`QState::inpass`): the last
+/// kept update that holds the whole range, as (buffer, offset, bytes left in its staged copy).
+fn inpass_staged(kept: &[InPassUpdate], a: u64, n: u64) -> Option<(vk::Buffer, u64, u64)> {
+    kept.iter()
+        .rev()
+        .find(|u| a >= u.dst && a + n <= u.dst + u.n)
+        .map(|u| (u.stage.0, u.stage.1 + (a - u.dst), u.len - (a - u.dst)))
+}
+
+/// Whether guest [a, a + n) meets a kept update's range.
+fn inpass_meets(kept: &[InPassUpdate], a: u64, n: u64) -> bool {
+    a != 0 && n != 0 && kept.iter().any(|u| a < u.dst + u.n && u.dst < a.saturating_add(n))
+}
+
+/// Whether a plain draw may go on in the open pass while updates are kept: nothing it can read of the pool's
+/// buffers meets a kept range, except uniform bindings that lie wholly inside the update that last covered them
+/// (those bind the staged bytes, `ubo_info`). Asked of everything bound, used by the draw's shaders or not: a
+/// uniform binding that straddles a kept range, a storage buffer or a vertex buffer over one, or an index buffer
+/// there (`index`: its address and the most bytes the draw reads of it, (0, 0) for none) reads the pool's buffer,
+/// which does not hold the update yet.
+fn inpass_draw_ok(qs: &QState, index: (u64, u64)) -> bool {
+    inpass_conflict(qs, index).is_none()
+}
+
+/// `inpass_draw_ok`'s reason for a draw that may not go on: what reads which kept range through the pool.
+fn inpass_conflict(qs: &QState, index: (u64, u64)) -> Option<String> {
+    let kept = &qs.inpass;
+    if qs.tf_on || qs.tf_active != 0 {
+        return Some("transform feedback is on".into());
+    }
+    for st in 0..7 {
+        for (k, &(a, n)) in qs.ubo[st].iter().enumerate() {
+            // a later kept update over part of a binding that an earlier one held whole: the pool's buffer has
+            // neither, the earlier staged copy lacks the later bytes
+            if inpass_meets(kept, a, n) {
+                let whole = kept.iter().rposition(|u| a >= u.dst && a + n <= u.dst + u.n);
+                let last = kept.iter().rposition(|u| a < u.dst + u.n && u.dst < a + n);
+                if whole.is_none() || whole != last {
+                    let u = &kept[last.unwrap_or(0)];
+                    return Some(format!(
+                        "stage {st}'s uniform binding {k} at {a:#x}+{n:#x} is not wholly inside the update at \
+                         {:#x}+{:#x}",
+                        u.dst, u.n
+                    ));
+                }
+            }
+        }
+        for (k, &(a, n)) in qs.ssbo[st].iter().enumerate() {
+            if inpass_meets(kept, a, n) {
+                return Some(format!("stage {st}'s storage binding {k} at {a:#x}+{n:#x} is over an update"));
+            }
+        }
+    }
+    if let Some((k, &(a, n))) = qs.vbuf.iter().enumerate().find(|(_, &(a, n))| inpass_meets(kept, a, n)) {
+        return Some(format!("vertex buffer {k} at {a:#x}+{n:#x} is over an update"));
+    }
+    inpass_meets(kept, index.0, index.1)
+        .then(|| format!("the index buffer at {:#x}+{:#x} is over an update", index.0, index.1))
+}
+
+/// The kept updates' copies into the pool's buffers, in the order they were made; the pass has just ended.
+fn flush_inpass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
+    if qs.inpass.is_empty() {
+        return;
+    }
+    for u in std::mem::take(&mut qs.inpass) {
+        unsafe {
+            g.dev().cmd_copy_buffer(
+                sub.main,
+                u.stage.0,
+                u.pool.0,
+                &[vk::BufferCopy {
+                    src_offset: u.stage.1,
+                    dst_offset: u.pool.1,
+                    size: u.n,
+                }],
+            )
+        };
+        super::mem::note_gpu_write(g, sub, u.dst, u.n);
+    }
+    qs.inl = 0;
+    barrier(g, sub);
 }
 
 /// Inline uniform updates queued in one submission: (guest address, offset into `bytes`, length), and the span of
@@ -376,6 +492,9 @@ struct SetKey {
     /// (the inline-update generation, the uniform buffers whose memory the set reads a storage address from, by bit
     /// (bank - 3)): (0, 0) for a set that reads none
     ugen: (u64, u16),
+    /// the generation of the inline uniform updates kept in the open pass (`QState::inl`; 0 with none): a set
+    /// made while one is kept may bind its staged bytes in place of the pool's range
+    inl: u64,
     extent: (u32, u32),
     pools: (i32, i32),
     dispatch: [u32; 3],
@@ -547,6 +666,11 @@ fn patch_classes_x(old: &SetKey, new: &SetKey, cross: bool) -> Option<u32> {
     if old.ugen.0 != new.ugen.0 {
         c |= new.ugen.1 as u32;
     }
+    // a uniform binding may name a kept update's staged bytes in one and the pool's buffer in the other: every
+    // uniform slot again
+    if old.inl != new.inl {
+        c |= 0xffff;
+    }
     if old.bgen[0] != new.bgen[0] || old.base_instance != new.base_instance || old.dispatch != new.dispatch {
         c |= CL_C0;
     }
@@ -700,6 +824,7 @@ fn set_key(
         ubo: masked_ubos(&qs.ubo[st], d.ubo),
         pgen: if d.push { qs.pgen } else { 0 },
         ugen: ub_read_key(qs, &d),
+        inl: if d.ubo != 0 { qs.inl } else { 0 },
         extent: if d.support {
             (qs.pass_extent.width, qs.pass_extent.height)
         } else {
@@ -1174,6 +1299,8 @@ impl QState {
             scache: Default::default(),
             ndve: Default::default(),
             ub_upd: Default::default(),
+            inpass: Vec::new(),
+            inl: 0,
             vis_on: false,
             occl_q: None,
             last_color: vk::Extent2D::default(),
@@ -3238,6 +3365,8 @@ fn end_pass_open(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
         unsafe { g.dev().cmd_end_rendering(sub.main) };
         qs.in_pass = false;
         barrier(g, sub);
+        // the inline uniform updates kept while the pass was open reach the pool's buffers now (`ub_inpass`)
+        flush_inpass(g, sub, qs);
         if let Some(p) = qs.raw_probe.borrow_mut().as_mut() {
             p.after_init_pass(g, sub);
         }
@@ -5471,12 +5600,23 @@ fn ubo_info(
     (a, n): (u64, u64),
     zero: vk::Buffer,
     max_ubo: u64,
+    kept: &[InPassUpdate],
 ) -> vk::DescriptorBufferInfo {
     let range = if a != 0 && n != 0 {
         ub_bound(n, room_cached(a), max_ubo)
     } else {
         0
     };
+    // an inline update kept while its pass is open (`ub_inpass`): its staged bytes stand for the pool's range
+    if range != 0 && !kept.is_empty() {
+        if let Some((buffer, offset, left)) = inpass_staged(kept, a, n) {
+            return vk::DescriptorBufferInfo {
+                buffer,
+                offset,
+                range: range.min(left),
+            };
+        }
+    }
     let r = if range != 0 {
         resolve_cached(g, sub, a, range)
     } else {
@@ -5712,7 +5852,7 @@ fn stage_set(
                         } else if dumping {
                             said.push(format!("c{k}@{a:#x}+{n:#x}"));
                         }
-                        ubo_info(g, sub, m, k, (a, n), zero, max_ubo)
+                        ubo_info(g, sub, m, k, (a, n), zero, max_ubo, &qs.inpass)
                     }
                     _ => vk::DescriptorBufferInfo {
                         buffer: zero,
@@ -6930,6 +7070,7 @@ mod set_patch_tests {
             ubo: [(0, 0); 16],
             pgen: 5,
             ugen: (0, 0),
+            inl: 0,
             extent: (64, 64),
             pools: (0, 0),
             dispatch: [0; 3],
@@ -10900,15 +11041,18 @@ fn is_draw(opc: u32) -> bool {
 }
 
 /// Records before which a segment may start: each ends the pass first and changes no state a later draw reads from
-/// the pass itself.
+/// the pass itself. An inline uniform update is one only where it ends the pass (not with `ub_inpass`: a segment
+/// cut there would end the pass the update is meant to keep open).
 fn is_cut(opc: u32) -> bool {
+    if opc == op::UPDATE_UB {
+        return !ub_inpass();
+    }
     matches!(
         opc,
         op::SET_RT
             | op::BARRIER
             | op::DISPATCH
             | op::COPY_B2B
-            | op::UPDATE_UB
             | op::CLEAR_BUF
             | op::COPY_B2T
             | op::COPY_T2B
@@ -12789,6 +12933,45 @@ fn state_op(g: &Gpu, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
 /// Records that record commands: draws, dispatches, copies, events, counters.
 fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
     let dev = g.dev();
+    // inline uniform updates are kept while their pass is open (`ub_inpass`): only another update, or a plain draw
+    // that reads none of their ranges through the pool's buffers, goes on in that pass; anything else ends it
+    // first (an indirect or multi draw, a draw over a kept range, every other record), which makes the copies
+    if !qs.inpass.is_empty() {
+        let why = match opc {
+            op::UPDATE_UB => None,
+            op::DRAW => {
+                let d: p_draw = rd_payload(rec);
+                if d.ind != 0 || d.mdi_cnt != 0 {
+                    Some("an indirect draw".to_string())
+                } else {
+                    inpass_conflict(qs, (0, 0))
+                }
+            }
+            op::DRAW_IDX => {
+                let d: p_draw_idx = rd_payload(rec);
+                // at most four bytes an index, whatever its type
+                let bytes = (d.count.max(0) as u64 * 4).max(1);
+                if d.ind != 0 || d.mdi_cnt != 0 {
+                    Some("an indirect draw".to_string())
+                } else {
+                    inpass_conflict(qs, (d.ibuf, bytes))
+                }
+            }
+            // a record that ends the pass anyway, or one this rule does not cover
+            _ => Some(String::new()),
+        };
+        if let Some(why) = why {
+            if !why.is_empty() {
+                // a pass this rule could not keep open: counted as the update that ended it, and the first few said
+                super::perf::inc(super::perf::C::UbPassEnds);
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                    crate::vklog!("inline uniform update: its pass is ended before a draw after all: {why} (NXGFX_UB_INPASS)");
+                }
+            }
+            end_pass(g, sub, qs);
+        }
+    }
     match opc {
         op::DRAW => draw(g, sub, qs, rd_payload(rec)),
         op::DRAW_IDX => draw_idx(g, sub, qs, rd_payload(rec)),
@@ -12822,12 +13005,34 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
         }
         op::UPDATE_UB => {
             super::perf::inc(super::perf::C::UbUpdates);
+            let [dst, n]: [u64; 2] = unsafe { rd_at(rec, 0) };
+            let data = &rec[24..24 + n as usize];
+            // inside a pass the update is kept and the pass stays open (`ub_inpass`): the draws after it bind the
+            // staged bytes, the copy into the pool's buffer is made when the pass ends. Not where the update's
+            // range is one a draw may read through the pool's buffer (`inpass_draw_ok` at each draw)
+            if qs.in_pass && ub_inpass() && n != 0 {
+                if let Some((db, doff, _)) = super::mem::resolve(g, sub, dst, n) {
+                    qs.ugen = new_bgen();
+                    if ub_update_kept(dst, n, rec.len()) {
+                        qs.ub_upd.push(dst, data);
+                    }
+                    let len = (n + 255) & !255;
+                    let stage = if len == n {
+                        sub.stage_bytes(g, data)
+                    } else {
+                        let mut padded = vec![0u8; len as usize];
+                        padded[..n as usize].copy_from_slice(data);
+                        sub.stage_bytes(g, &padded)
+                    };
+                    qs.inpass.push(InPassUpdate { dst, n, stage, len, pool: (db, doff) });
+                    qs.inl = new_bgen();
+                    return true;
+                }
+            }
             if qs.in_pass {
                 super::perf::inc(super::perf::C::UbPassEnds);
             }
             end_pass(g, sub, qs);
-            let [dst, n]: [u64; 2] = unsafe { rd_at(rec, 0) };
-            let data = &rec[24..24 + n as usize];
             // a cached set holding a storage address read from uniform memory is stale after this (`SetKey::ugen`)
             qs.ugen = new_bgen();
             // queued for handle reads by the same rule as the segments' pre-pass (audit L1), before the pool is made
@@ -13643,6 +13848,102 @@ fn emit_op3(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
 #[cfg(test)]
 mod downstream_tests {
     use super::*;
+
+    fn kept(dst: u64, n: u64, stage_off: u64) -> InPassUpdate {
+        InPassUpdate {
+            dst,
+            n,
+            stage: (vk::Buffer::null(), stage_off),
+            len: (n + 255) & !255,
+            pool: (vk::Buffer::null(), dst),
+        }
+    }
+
+    /// A uniform binding inside a kept inline update binds its staged bytes: the last update that holds the whole
+    /// binding, at the binding's offset in it, with what is left of the staged copy; a binding no kept update
+    /// holds whole keeps the pool's buffer.
+    #[test]
+    fn a_binding_inside_a_kept_update_takes_its_staged_bytes() {
+        let k = [kept(0x1000, 0x1a0, 0x4000), kept(0x2000, 0x100, 0x5000), kept(0x1000, 0x1a0, 0x6000)];
+        // the later update of the same range wins
+        assert_eq!(inpass_staged(&k, 0x1000, 0x1a0), Some((vk::Buffer::null(), 0x6000, 0x200)));
+        // a binding of a part of it, at its offset
+        assert_eq!(inpass_staged(&k, 0x1100, 0x80), Some((vk::Buffer::null(), 0x6100, 0x100)));
+        assert_eq!(inpass_staged(&k, 0x2000, 0x100), Some((vk::Buffer::null(), 0x5000, 0x100)));
+        // past the update's end, before it, or elsewhere: the pool's buffer
+        assert_eq!(inpass_staged(&k, 0x1100, 0x100), None);
+        assert_eq!(inpass_staged(&k, 0xf00, 0x200), None);
+        assert_eq!(inpass_staged(&k, 0x3000, 0x100), None);
+        assert_eq!(inpass_staged(&[], 0x1000, 0x1a0), None);
+    }
+
+    /// A plain draw goes on in the open pass only while nothing it can read through the pool's buffers meets a kept
+    /// update: a uniform binding inside the last update over it is fine (it binds the staged bytes); one that
+    /// straddles an update, one a later update covers in part, a storage or vertex buffer over an update, an index
+    /// buffer at one, or transform feedback end the pass first.
+    #[test]
+    fn a_draw_that_reads_a_kept_range_through_the_pool_ends_the_pass() {
+        let mut qs = QState::new(false);
+        qs.inpass = vec![kept(0x1000, 0x200, 0x4000)];
+        qs.ubo[0][0] = (0x1000, 0x200);
+        qs.ubo[1][2] = (0x1100, 0x40);
+        qs.ubo[1][3] = (0x8000, 0x100); // elsewhere
+        qs.ssbo[1][0] = (0x9000, 0x1000);
+        qs.vbuf[0] = (0xa000, 0x1000);
+        assert!(inpass_draw_ok(&qs, (0, 0)));
+        assert!(inpass_draw_ok(&qs, (0x800, 0x800)), "an index buffer that ends where the update begins");
+        assert!(inpass_draw_ok(&qs, (0x1200, 0x4000)), "one that begins where it ends");
+        assert!(!inpass_draw_ok(&qs, (0x800, 0x801)), "an index buffer that runs into the update");
+        // a uniform binding that straddles the update's end
+        qs.ubo[2][0] = (0x1180, 0x100);
+        assert!(!inpass_draw_ok(&qs, (0, 0)));
+        qs.ubo[2][0] = (0, 0);
+        // a later update over part of a binding the first one held whole
+        qs.inpass.push(kept(0x1100, 0x20, 0x5000));
+        assert!(!inpass_draw_ok(&qs, (0, 0)), "c0 at 0x1000+0x200 has the later bytes in neither copy");
+        qs.inpass.pop();
+        assert!(inpass_draw_ok(&qs, (0, 0)));
+        // a storage buffer, then a vertex buffer, over the update
+        qs.ssbo[4][5] = (0x11f0, 0x20);
+        assert!(!inpass_draw_ok(&qs, (0, 0)));
+        qs.ssbo[4][5] = (0, 0);
+        qs.vbuf[3] = (0xf00, 0x101);
+        assert!(!inpass_draw_ok(&qs, (0, 0)));
+        qs.vbuf[3] = (0, 0);
+        assert!(inpass_draw_ok(&qs, (0, 0)));
+        qs.tf_on = true;
+        assert!(!inpass_draw_ok(&qs, (0, 0)), "transform feedback writes pool memory in the pass");
+    }
+
+    /// A set made while an update is kept is not the set of the same bindings made before or after: the key holds
+    /// the kept updates' generation, and a patch between the two writes every uniform slot again.
+    #[test]
+    fn a_set_key_changes_with_the_kept_updates() {
+        let old = SetKey { inl: 0, ..patch_tests_key() };
+        let new = SetKey { inl: 77, ..patch_tests_key() };
+        assert!(old != new);
+        assert_eq!(patch_classes(&old, &new), Some(0xffff));
+        assert_eq!(patch_classes(&old, &old), Some(0));
+    }
+
+    fn patch_tests_key() -> SetKey {
+        SetKey {
+            module: (16, [1; 8]),
+            bgen: [3, 4],
+            ubo: [(0, 0); 16],
+            pgen: 5,
+            ugen: (0, 0),
+            inl: 0,
+            extent: (64, 64),
+            pools: (0, 0),
+            dispatch: [0; 3],
+            base_instance: 0,
+            serial: 9,
+            image_gen: 1,
+            chunk: 0,
+            mesh: (0, 0, 0),
+        }
+    }
 
     /// A segment's entry state carries every state field and no pass or per-submission cache; `state_diff` names a
     /// field that differs.

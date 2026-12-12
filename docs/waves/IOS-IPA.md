@@ -829,67 +829,184 @@ layout (`probe: layout: …`: the executable's and the shared cache's addresses,
 5 GiB window can be reserved, the address space that can be held at once). The DROP rows of `docs/PORT_PLAN.md`
 and `--bundle-prefix` in the contract. `relink` for iOS is not built: docs/47 leaves it to the macOS fix.
 
+## 8l. The write watch for Apple systems, and the uniform-update passes raised (2026-12-12, a fifth agent)
+
+**The watch (`runtime/src/macos.rs`, shared by macOS and iOS; `NXRS_WRITE_WATCH`).** Page protection and the
+fault handler, as §8f designed it, with these rules, each held by a unit test:
+
+- The marks are two bits of the page-state bytes (`PSTATE`), one byte a 4 KiB guest page; a 16 KiB host page is
+  *armed* (protected to read) when all four of its guest pages are committed read-write. A store faults; the hook
+  (`watch_fault`, SIGBUS on arm64 Darwin) marks the four guest pages written and opens the host page. A reset
+  clears the marks of the guest pages asked about and protects the host page again. Two pools that share a host
+  page each keep their own marks (hazard 2).
+- A read-write page that is not armed reads as written (hazard 4), and so does every page of a host page of mixed
+  states (its real protection is what the last change of a neighbour left: `set_prot` widens to the host page).
+  A host page whose four guest pages are alike and not read-write (not committed, no access, read-only) cannot be
+  stored into as it stands; its pages are answered only when marked. Without this rule a pool's untouched
+  lazy-heap pages were answered at every sync (3,670 pages a frame in NSMBU).
+- Every change of a page's state marks it, and `commit`, `decommit`, `protect` and `release` first take the watch
+  off the host pages they touch, under the watch's lock (hazard 3). One spin lock orders the handler, the resets
+  and the protection changes; its holders touch no guest memory.
+- A system call's own store into a protected page fails with EFAULT (hazard 1, shown by a test on anonymous
+  memory and on a shared file mapping, which is what the guest's memory is on iOS): `mem::open_for_write` marks
+  and opens a range first, and `os::mem::prepare`, the existing "before an OS call writes guest memory" call,
+  runs it. No read-like system call in the tree takes a guest pointer today (file and socket reads go through a
+  host buffer); a reset between the opening and the call protects the pages again, so a caller that ever does
+  must retry on EFAULT.
+- A page written at three resets in a row turns *hot*: left open and answered as written for sixty resets, then
+  watched again (`NXRS_WRITE_WATCH_HOT`). A store into a watched page costs 2.9 us on the M5 (the ignored test
+  `measure_a_watched_store_and_a_reset`); a page rewritten every frame is cheaper read than faulted.
+- The comparison mode the lead asked for: `NXRS_WRITE_WATCH=check` keeps a copy of every page a reset answers and
+  compares the pages it did not answer with their copy at one reset in eight (`checkall`: at every reset); a
+  difference is a missed write, logged in red and counted in the pools line. It runs under the watch's lock.
+
+Also corrected, both the ledger's open item: `Fault::write` and `exec` are read from the exception syndrome in
+the signal context (a test faults a page by read and by write and reads the flag and SIGBUS), and
+`os/src/wwatch.rs`'s hook takes SIGBUS on Apple hosts, translates the fault's host address to the guest's, asks
+the page state at the host address and widens its ranges to host pages (it never saw a write on a Mac).
+
+**What the watch switches on in the graphics layer, and what was held back.** A watched pool takes the paths
+Windows and Linux take (`vk/mem.rs` `p.watched`). Two of them were never reached on Apple and are now off there by
+rule, as before the watch: lazy write-back (`vk/lazy.rs`: it makes single 4 KiB pages inaccessible, a 16 KiB host
+page would take three neighbours along, and its hook tests SIGSEGV) and hot copies (`vk/hotcopy.rs`, imports of
+guest pages: `NXGFX_HOT_COPY=1` turns them on; with the watch NSMBU imported two pools and drew right, nothing
+measured). Sealing was Windows-only already.
+
+**A trap in the Mac runs (an hour lost to it).** The Mac's display went off (screen locked) at 16:28. From then
+on every run of the test build dropped to about 40 frames a second with 50-120 ms stalls and went off route, watch
+on or off; I took it for the watch's cost and told the lead so before finding it. Mac runs are now wrapped in
+`caffeinate -d -u` (the lock screen stays, the display is on): 52 frames a second in the scenario's window where
+the fourth agent's runs with an unlocked screen had 56.
+
+**Results, Mac** (the `nsmbu` scenario on the macOS test build, display awake, the same build):
+
+| Run | Route | Scenario window | Pool sync a frame, opening / map and course |
+|---|---|---|---|
+| watch off (`p5-off2`) | on route | 52.4 fps | 1.08 ms / 1.52 ms |
+| watch on (`p5-w9`, sheet read) | on route | 52.1 fps | 0.32 ms / 0.82 ms |
+| comparison mode (`p5-wchk2`, `-wchk3`, `p5-chk4`) | on route to the map; the course shots come late (the compare slows the game) | not valid | 0 missed writes in each, 22,000-52,000 pages compared a frame |
+
+The watch run: 367 faults a frame on average (most 821), 1,930 pages answered, 464 of them hot or mixed. A stack
+sample of a watch run has the fault handler in at most 1.3% of any thread's samples.
+
+**Results, iPad** (the course stretch of §8k, the route with the file-3 guard, `…/scratchpad/ipad-docs/<label>`).
+Comparison mode, docked (`p5-chk-docked`): 0 missed writes over the run to the course and the hops, the picture
+right (`captures/stand.png`), 253 faults a frame on average (most 814). Then three runs each with the watch on:
+
+| | Before (§8k's three runs) | Watch on | Pool sync in the stretch | Faults a frame |
+|---|---|---|---|---|
+| docked 1080p | 43.6, 43.6, 46.8 fps | 46.3, 44.4, 42.9 fps (`p5-w-docked1..3`) | 2.39 ms -> 1.22, 1.31, 1.38 | 186-190 |
+| handheld 720p | 57.4, 54.3, 52.9 fps | 55.9, 56.2, 54.2 fps (`p5-w-hh1..3`) | 1.86 ms -> 1.20, 1.19, 1.31 | 204-206 |
+
+**What it bought: 0.6 to 1.1 ms of the replay thread a frame, and no frame rate.** Both means are inside the
+run-to-run spread (docked 44.7 before, 44.5 after; handheld 54.9 and 55.4). The pool sync did not go to nothing as
+§8k expected: about 1.2 ms is left with the watch (the walk over 327 pools, the hashing of the answered pages),
+and the game stores into about 200 host pages of its pools every frame. The frame is still the GPU's: 14.3-14.5 ms
+docked, 9.9-10.0 ms handheld by the engine's timestamps, with 143 draws in 76 passes. **60 is not reached.** The
+watch is the default on iOS on these results (`WATCH_DEFAULT`) and off on macOS, whose comparison runs had no
+missed write but did not keep the scenario's timed route through the course.
+
+**The chain and the split after this round** (handheld; docked in brackets): pool sync 1.2 ms (1.3); the first
+quarter translated and encoded about 1.4 ms; the GPU 9.9-10.0 ms (14.3-14.5), of which the game's own work about
+8.5 (12) and the engine's about 1.5-2.3 (the 15 passes split by uniform updates 1.5, the present 0.5-0.8); about
+1 ms of latency a submission; the game's 1.3 ms. Frame 17.8-18.4 ms handheld (21.6-23.3 docked) against 16.7. The
+next millisecond, by size: the uniform-update passes (1.5 ms of GPU, the work package in the handover), the
+latency of three submissions a frame, the first part's translation and encoding. Docked needs 5 ms, more than the
+engine's whole share: at 1080p the game's own GPU work on this chip is about 12 ms beside a chain of about 5, so
+60 docked is not reachable by engine work found so far; that is the owner's handheld decision.
+
+**The uniform-update passes: built as designed, no gain in NSMBU, raised with the lead.** `NXGFX_UB_INPASS`
+(`vk/exec.rs`): an update made in an open pass is kept (`QState::inpass`), the draws after it bind its staged bytes
+where a uniform binding lies wholly inside the update (`ubo_info`), the copies into the pool are made when the
+pass ends (`flush_inpass`); a draw that could read the range through the pool's buffer ends the pass first
+(`inpass_conflict`: a binding not inside the update, a storage, vertex or index buffer over it, an indirect draw,
+transform feedback); set keys and patches carry the kept updates' generation; a segment is not cut at an update.
+Measured (`p5-ub1` to `-ub3`): still 15 updates a frame ending a pass, 75 passes, because NSMBU binds a whole
+64 KiB uniform buffer and updates 0x40 bytes of it at +0x10 before each draw: the binding is never inside the
+update. The rule is in the source, off on every host. The form that fits is the handover's work package.
+
+
 ## 8f. Handover (2026-12-12): what is built, what is next, what the plan does not say
 
-**State (rewritten by the fourth agent; §8k is the story since the third handover).** The NSMBU device output
+**State (rewritten by the fifth agent; §8l is the story since the fourth handover).** The NSMBU device output
 under `nxrs-ios/` is built from this branch's last code commit and is the build on the iPad 10th generation (A14,
-4 GB). In Acorn Plains-1, standing at the start (§8k's stretch): **44-47 frames a second docked, 53-57 handheld**,
-from 35.6 and 46.4; the world map 56 and 58. **60 is not reached.** The chain of a frame now: pool sync 1.4 ms,
-the first quarter of the frame translated and encoded 1.4 ms, the GPU 12-13 ms handheld or 16 ms docked (its own
-work 11 and 14 ms by its timestamps, about 1 ms of latency a submission), 1.3 ms of the game between waking from
-its fence and the next hand-over. A two-player mode's controller prompt is an alert now. The device is run through
-the lead's scripts (the owner's authorisation; the identity is in the scripts, never in the repository);
-`…/scratchpad/p4/` holds this agent's scripts (`build.sh`, `mac.sh`, `course.py`, `passes.py`, `save-pull.sh`).
-**Rules learned the hard way:** a copy of the device's save before every new route (`save-pull.sh`), no L or R in
-the file select, routes that are not about saves use file 3 (Right twice before the first A), one background task
-at a time, repository files only through the editor tools.
+4 GB), with the write watch on by default. In Acorn Plains-1, standing at the start (§8k's stretch): **43-46
+frames a second docked, 54-56 handheld**, as before this round (§8l's table: the watch took 0.6-1.1 ms off the
+pool sync and nothing off the frame). **60 is not reached.** The chain and the split are at the end of §8l's
+results. The device is run through the lead's scripts (the owner's authorisation; the identity is in the scripts,
+never in the repository, and the scripts are run, not printed); `…/scratchpad/p4/` holds the fourth agent's
+scripts (`build.sh`, `mac.sh`, `course20.py`, `save-pull.sh`), `…/scratchpad/p5/` this one's (`route3s.txt`,
+`perf6.sh`, `macsum.sh`). **Rules learned the hard way:** a copy of the device's save before every new route
+(`save-pull.sh`), no L or R in the file select, routes that are not about saves use file 3, one background task
+at a time, repository files only through the editor tools, and **a Mac run is only valid with the display awake**
+(`caffeinate -d -u -t <seconds> &` around it; `pmset -g log | grep 'Display is turned'` says when it went off: a
+locked, dark Mac runs the test build at 40 frames a second with stalls, whatever the build).
 
-**The fourth agent's brief and what of it was not done** (the owner's rule: said plainly). Done: the course route
-and baseline, the account of cause 2, two corrections that moved the rate (§8k's table), dialogs on iOS with the
-freeze reproduced and answered, controller motion, the backup exclusion, the FPS counter row, the probe's 64-bit
-lines, the DROP rows, `--bundle-prefix` in the contract. **Not done:** 60 frames a second; the two items the lead
-then ordered first, a write watch for Apple systems and the passes split by inline uniform updates (design notes
-below, neither built); `relink` for iOS (not owed: docs/47 leaves it out of the first version, the lead agreed);
-of the loose ends, the allocator's slack and a nearly full disk were not touched. What the device runs listed at
-the end of §8k did and did not reach is said there.
+**The fifth agent's brief and what of it was not done** (the owner's rule: said plainly). Done: the write watch
+for macOS and iOS with its unit tests, its comparison mode and the two `wwatch.rs` corrections; its Mac and iPad
+proof and measurement; the course stretch three runs docked and handheld; the file-3 guard in the route
+(`19:Right,19.6:Right` before the first A, and `20.4:!shot_file.png` to show which file is chosen); the pad's
+placement checked against the plan (below); `cargo check --workspace --all-targets` for Linux and Windows.
+**Not done:** 60 frames a second; the uniform-update passes in a form that gains anything (raised with the lead,
+who made it the work package below); the 737,280-byte allocations and the allocator's slack; the 30-minute
+looping session on the device; a nearly full disk. The guard is proven: `captures/file.png` of `p5-w-hh3` shows the
+cursor on file 3, which has a save (files 1 and 2 read NEW), so the course is entered 70 s after the start.
+**Not proven:** the watch through a long session, a second title, or a 64-bit macOS title; the comparison mode with the Mac scenario on route to its end.
 
-**The write watch for Apple systems (ordered by the lead, designed, not built).** Where it goes:
-`runtime/src/macos.rs` `watched` and `written_pages` are stubs ("No push write watch yet"), and
-`graphics/src/vk/mem.rs` `mod watch` for hosts other than Windows and Linux answers "not watched", so every pool
-sync compares its mirrors with snapshots (22 MB, 1.4-1.7 ms a frame on the A14, on the chain; the Mac pays it
-too). Mach has no dirty bit that can be reset (`mach_vm_page_range_query` reports dirty pages of anonymous memory
-for good), so it has to be page protection: `written_pages(reset)` write-protects the pages it answers for; the
-fault hook (`macos.rs` `HOOKS`; the signal is SIGBUS on arm64 Darwin, and `Fault::write` is not filled in: the
-ledger's item about `os/src/wwatch.rs:167`, which tests `SIGSEGV`) marks the page written and opens it. What
-makes it risky, each needing its own test: (1) a system call writing into a protected guest page fails with
-EFAULT instead of faulting (a file read straight into pool memory): the file and socket reads into guest memory
-must open the range first; (2) the host page is 16 KiB and a guest page 4 KiB, so a pool shares host pages with
-its neighbours; (3) every change of protection or commitment by the guest or by the engine's other users of
-protection (`vk/lazy.rs`, `os/src/wwatch.rs`) must mark the pages unwatched and written, or a write is missed;
-(4) pages never asked about must read as written. The lead asked for a comparison mode (the byte compare run
-beside the watch, reporting any write the watch missed, kept as a switch), tests of the watch itself and the
-`nsmbu` scenario on the Mac build. **The uniform-update passes (ordered, not built):** `UPDATE_UB` in
-`vk/exec.rs` `emit_op2` ends the pass to copy the staged bytes into the pool's buffer; 15 passes a frame in the
-course are split that way (about 0.1 ms of GPU each on the A14). Keeping the pass open needs the draws that follow
-to bind the staged copy in place of the pool's range (and every other bind of that range in the pass to end it),
-with the copy made at the pass's end; the descriptor set caches are keyed by address (`SetKey`, `ugen`) and would
-hand out a set that names the pool's buffer.
+**The pad over the picture (the lead's question; proposed, not changed).** docs/47 says only "a UIKit overlay
+... one layout first" and cites nxnative, whose front end in landscape centres the picture and draws the
+controls over it (`dm/ios/Sources/front_ios.m`, its first lines), as ours does; the plan is silent on bars. On
+the iPad 10th generation in landscape (1180x820 points) the 16:9 picture is 664 points high with a 78-point bar
+above and below; a cluster with its shoulder row is 7.2 units, 307 points at the default size, so it cannot sit
+in a bar. Proposal: (1) on a screen less wide than 16:9, put the picture at the top, so one 156-point bar is
+under it and the lower half of both clusters (the stick, the D-pad, B and the lower face buttons) is off the
+picture; (2) make the idle look fainter, as nxnative's is (its idle fill is white at 0.14 and its outline at
+0.38, ours a grey at 0.35-0.45 with a 0.6 outline and 0.85 text); the Opacity row of the gear menu already
+scales it. Neither is built: the owner's choice.
 
-**More for whoever builds the watch.** The lead's conditions: built for macOS and iOS both; chosen by measurement
-with the reason said; tests of the watch itself; the `nsmbu` scenario on the Mac build; a comparison mode kept as
-a switch that runs the byte compare beside the watch and reports any write the watch missed. A shape that fits
-`macos.rs`: two bitmaps over 16 KiB host pages (armed, written), reserved lazily as `PSTATE` is; `written_pages`
-answers "written" for a page that is not armed, arms a page (protection lowered to read) only when all four of its
-4 KiB guest pages are `PS_RW` (`set_prot` widens every change to the host page, so a page shared with read-only
-or uncommitted neighbours stays unwatched and compared as today), and on reset clears the written bit and lowers
-the protection again; the fault hook (`add_fault_hook`; hooks run last-added first) sets the written bit of an
-armed page and raises its protection, and passes every other fault on; `commit`, `decommit`, `protect` and
-`release` clear the armed bit of the host pages they touch. `Fault::write` can be read from the signal context's
-`__es.__esr` (bit 6, WnR) where `interrupted()` already walks the same structure, and the ledger's item stands:
-`os/src/wwatch.rs`'s Darwin hook tests `SIGSEGV` where arm64 Darwin raises `SIGBUS` for a protection fault. The
-reads that go into guest memory by system call are few (`os/src/services/fs.rs` 3 call sites, `fsp.rs` 2,
-`socket.rs` 1 by a count of `read`-like calls; check each): they must open the range first (mark written, raise
-the protection), or a load into pool memory returns EFAULT.
+**Work package: the uniform-update passes, the form that fits NSMBU (owed, the lead's order; about 1.5 ms of GPU
+a frame on the A14).** The pattern: one uniform buffer of 64 KiB bound whole (`BIND_UBO` at one address, size
+0x10000), and before each of 15 draws a frame an `UPDATE_UB` of 0x40 bytes at +0x10 while the pass is open. Each
+draw must read the whole block with that draw's bytes in it, so a staged copy of the update alone cannot stand
+for the binding (what `NXGFX_UB_INPASS` does today; its conflict rule ends the pass and its log line names the
+binding and the update).
+
+1. *What to build.* For each update met in an open pass, a scratch copy of the block as the draw after it must
+   see it: the pool's range with every inline update of this submission up to and including this one laid over
+   it. The copies cannot be recorded inside the pass (no buffer copy in a rendering instance), so they are made
+   before it: either in the submission's upload commands, which run before `sub.main` (pool's buffer -> scratch,
+   then the updates' staged bytes over it, a chain: scratch i is scratch i-1 plus update i, and every update to
+   that block after the chain starts, in a pass or not, makes a new scratch, since the upload commands all run
+   before any draw), or by looking ahead from the record that begins the pass to its end and recording the
+   copies in `sub.main` just before `begin_pass`. The draws then bind the scratch for that binding
+   (`ubo_info`, where `inpass_staged` is asked today); the updates still reach the pool's buffer when the pass
+   ends (`flush_inpass`, `note_gpu_write`: the write-back to guest memory depends on it).
+2. *The declared block size.* The engine binds `ub_bound(n, …)`, the binding's size rounded up, not what the
+   shader declares; with it each copy is 64 KiB (15 a frame is 1 MB of GPU copies, and every update of the block
+   after the chain starts adds one). The block's size from the shader's reflection (`Module::res` has the bank
+   only) makes it a few hundred bytes. Needed before this is cheap enough to be a gain.
+3. *What it touches.* The upload ordering: the pool sync's uploads are recorded at `begin_submit`, before
+   translation, so a copy recorded during translation sees them; an upload recorded later for the same range
+   (`sync_range` at a buffer-to-texture copy, the pre-pass copy at `vk/mem.rs` `take` under `gate::pre_lock`)
+   would land after the copy and is not in it: such a range must end the pass as today. The parallel lanes: each
+   segment ends its pass at its end and starts with no kept update (`fork_state`), a lane's upload commands go
+   through the shared upload buffer's lock in a parallel run, and the order of two lanes' copies there is not the
+   stream's order: the chain must be per segment, starting from the pool's buffer plus `ub_upd` (which
+   `fork_state` carries: every update of the stream before the segment), or the stream kept in one piece where a
+   block's chain would cross a cut. `is_cut` already stops cutting at an update while the switch is on.
+4. *Hazards.* A GPU write into the block's range in the same submission by anything but an inline update
+   (transform feedback, a compute store, a buffer copy): the scratch lacks it, end the pass. A second binding of
+   part of the block, a storage / vertex / index buffer over it: `inpass_conflict` as it stands. The set caches:
+   `SetKey::inl` already keys a set by the kept updates' generation and `patch_classes_x` remakes every uniform
+   slot. Reading the block from guest memory instead of the pool's buffer is wrong: the replay runs after the
+   game has gone on, and guest memory may hold the next frame's bytes.
+5. *How to prove it.* Unit tests of the chain's contents (update inside, at the edge, two updates of one block,
+   an update outside a pass between two inside). On the Mac with `NXGFX_UB_INPASS=1` (display awake): the
+   `nsmbu` scenario on route, sheets read, and in the course the lines `replay up to frame …` going from
+   `99 uniform updates (15.0 ending a pass)` and 75-76 passes to 0 ending and about 61 passes, with the pass
+   dump (`NXGFX_DUMP_AT_S`) no longer naming "uniform update" as what ended a pass. On the iPad: the course
+   stretch three runs docked and handheld against this round's table, GPU ms a frame down by about 1.5, pictures
+   `stand.png` and `hops.png` read.
 
 **The 64-bit layout, from the probe on the iPad** (`NXRS_IOS_PROBE=1`, three starts: p4-probe1, 2, 3; no
 extended-addressing entitlement). The same every time: the largest single reservation 5 GiB (6 and more refused);
@@ -926,13 +1043,19 @@ what the A14's Metal refuses.
 
 **Next, in order.**
 
-1. **Frame rate** (the lead's order after note 3): the write watch for Apple systems, then the passes split by
-   inline uniform updates (both designed above), then the same stretch again docked and handheld (§8k's route and
-   `course.py`), then, if 60 is still not reached, the floor split into the game's own GPU work at each resolution
-   and the engine's, in milliseconds, for the owner's handheld question.
-2. The loose ends: the 155 MB of 737,280-byte allocations in the engine's heap (`MallocStackLogging` on the Mac
-   build), the allocator's slack (§8i's next form), a 30-minute session on the device with a looping route (memory
-   room, disk, stalls), a nearly full disk.
+1. **Frame rate:** the uniform-update work package above (1.5 ms of GPU), then the course stretch again docked
+   and handheld (`…/p5/route3s.txt`, `course20.py`), then the latency of the three submissions a frame and the
+   first part's translation and encoding. Docked at 60 is the owner's handheld decision (§8l).
+2. The loose ends, none touched this round: the 155 MB of 737,280-byte allocations in the engine's heap
+   (`MallocStackLogging=1` on the Mac build, `heap <pid> -addresses all` for one of that size, `malloc_history`
+   for its stack), the allocator's slack (§8i's next form), a 30-minute session on the device with a looping route
+   (memory room, disk, stalls, thermal state, frame rate over time; a route that keeps walking after
+   `on:Course/1-1.sarc` loops through deaths and the map), a nearly full disk (on the Mac: a small disk image as
+   `NXRS_GUEST_FILE_DIR` with `NXRS_GUEST_FILE=1`, to see the stop with exit 87; on the device only the start-up
+   refusal can be shown, by `NXRS_GUEST_FILE_MIN_FREE` above what is free).
+2a. The watch: the comparison mode through the Mac scenario on route to its end (a keyed route as the device's,
+   or `NXRS_WRITE_WATCH_CHECK_EVERY=64`), then the macOS default; lazy write-back and hot copies on Apple hosts
+   are off by rule and would each need building for 16 KiB host pages (§8l).
 3. On the device, what is built and unproven: a finger on an alert, the text prompt, the gear menu and its FPS
    Counter row under a finger, the D-pad and the right stick, a controller (buttons, rumble, motion), the hold on
    the way to the home screen and back, sound after an interruption.
@@ -997,7 +1120,7 @@ what the A14's Metal refuses.
 | P10 docs | built | contract, DECISIONS §12, README, env switches, this document, a status table at the head of docs/47; §8k: the DROP rows of `docs/PORT_PLAN.md` revised (five rows), `--bundle-prefix` in the contract |
 | C2.1 textures | superseded and built | BC decoded on the CPU (§8d, §8g, §8h: BC4 into R8, BC5 into R8G8). Proven: the Mac with decode forced. Not proven: the iPad's picture. Native ASTC pass-through not built (ASTC still decodes to RGBA8) |
 | Memory on a 4 GB device (not in the plan) | built | §8h, §8i: no driver pipeline cache, images with memory of their own, fewer spares; §8j: the guest's memory in files, the linear upscale. Proven on the iPad: 300 s with 1.5-1.7 GB of room (perf8), the device kept (r7, perf1-9). Without the files the same route was ended at 158 s (perf4) |
-| Frame rate on an A14 (not in the plan) | part | §8j: the 32-bit run loop's clock and hashing gone (the main thread 24 → 8 ms a frame), the sharp upscale off on iOS. §8k: clears as load values and the frame's first quarter handed to the GPU early. Proven on the iPad, Acorn Plains-1 standing: 35.6 → 44-47 docked, 46.4 → 53-57 handheld; the world map 56-58. **60 not reached**: the frame is the replay's start (2.8 ms), the GPU's 12-16 ms and 1.3 ms of the game, one after the other; a write watch for Apple systems and the uniform-update passes are designed in the handover, not built |
+| Frame rate on an A14 (not in the plan) | part | §8j: the 32-bit run loop's clock and hashing gone (the main thread 24 → 8 ms a frame), the sharp upscale off on iOS. §8k: clears as load values and the frame's first quarter handed to the GPU early. Proven on the iPad, Acorn Plains-1 standing: 35.6 → 44-47 docked, 46.4 → 53-57 handheld; the world map 56-58. **60 not reached**: the frame is the replay's start (2.8 ms), the GPU's 12-16 ms and 1.3 ms of the game, one after the other. §8l: the write watch for Apple systems (page protection; on by default on iOS after a comparison run with no missed write on the iPad): the course's pool sync 2.4 -> 1.3 ms docked, 1.9 -> 1.2 handheld, the frame rate unchanged (43-46 docked, 54-56 handheld, three runs each). The uniform-update passes: the rule of the design is built behind `NXGFX_UB_INPASS` and gains nothing in NSMBU; the form that does is the handover's work package, not built |
 | C2.2 shaders | as measured | `--shaders-from` imported the two run-time shaders; a shader first met on iOS has no translator |
 | C2.3 diagnosing a device failure | built | fault report fixed and seen in the simulator; memory line every 10 s (seen in the iPad log); `.ips` route seen in the simulator |
 | C2.4 licences | built | `legal/` in every bundle, tested |

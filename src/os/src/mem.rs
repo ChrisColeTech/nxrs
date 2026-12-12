@@ -173,6 +173,9 @@ fn commit_rw(a: u64, n: u64) -> bool {
 /// Commits the heap pages of [a, a+n) that are inside the heap's current size (a no-op elsewhere): host code calls
 /// it before an OS call writes guest memory, since a kernel write to an uncommitted page fails instead of faulting.
 pub fn prepare(a: u64, n: u64) {
+    // Apple's write watch protects pages, and the kernel fails a call whose own store meets one (EFAULT): the
+    // watched pages of the range, in the heap or not, are opened and marked written first
+    rmem::open_for_write(a, n);
     let Some(m) = MEM.get() else { return };
     let (hb, hs) = (m.space.heap.base, m.st.lock().unwrap().heap_size);
     let lo = a.max(hb) & !(PAGE - 1);

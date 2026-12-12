@@ -5,8 +5,9 @@
 //!   protection; commit is `mach_vm_protect` read-write (after `MADV_FREE_REUSE`), decommit is
 //!   `MADV_FREE_REUSABLE` + no access. Darwin has no `MAP_FIXED_NOREPLACE`, so a fixed `mach_vm_map` is the
 //!   collision-safe form: it fails instead of replacing an existing mapping.
-//! - **Write watch.** There is no `userfaultfd`. Until the push model lands (`mprotect` + `SIGBUS`, docs/43 P2-M6)
-//!   `written_pages` answers `None` and callers use their snapshot path, as for memory without a watch on Windows.
+//! - **Write watch.** There is no `userfaultfd` and no dirty bit that can be reset, so the watch is page protection
+//!   and the fault handler (docs/43 P2-M6; the rules are at `written_pages`). Off (`NXRS_WRITE_WATCH`), it answers
+//!   `None` and callers use their snapshot path, as for memory without a watch on Windows.
 //! - **Faults.** One `sigaction` handler for SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP passes each fault to the hooks;
 //!   the interrupted pc/sp come from `thread_get_state(ARM_THREAD_STATE64)`, not from `ucontext` (libc exposes no
 //!   Darwin `ucontext_t`).
@@ -160,6 +161,9 @@ const PS_FREE: u8 = 0;
 const PS_RESERVED: u8 = 1;
 const PS_NONE: u8 = 2;
 const PS_RW: u8 = 4;
+/// The state's bits of a page's byte; the two above them are the write watch's (`W_ARMED`, `W_WRITTEN`). `ps_set`
+/// writes whole bytes, so every change of a page's state also takes its watch away.
+const PS_MASK: u8 = 0x0f;
 
 static PSTATE: AtomicU64 = AtomicU64::new(0);
 /// Guest 4 KiB page states above the map (host tables, tests): one byte a page, per reservation.
@@ -214,8 +218,10 @@ fn ps_set(addr: u64, n: u64, v: u8) {
     }
     let end = (addr + n).min(PS_LIMIT);
     let (a, b) = (addr / PAGE, end.div_ceil(PAGE));
+    // every change of a page's state is, for the write watch, a change of the page: it loses its armed mark and
+    // reads as written until its next reset (the callers hold the watch's lock: `watch_changing`)
     // SAFETY: inside the map
-    unsafe { core::ptr::write_bytes(pstate().add(a as usize), v, (b - a) as usize) };
+    unsafe { core::ptr::write_bytes(pstate().add(a as usize), v | W_WRITTEN, (b - a) as usize) };
 }
 
 fn ps_get(addr: u64) -> u8 {
@@ -229,8 +235,8 @@ fn ps_get(addr: u64) -> u8 {
             None => PS_FREE,
         };
     }
-    // SAFETY: inside the map
-    unsafe { *pstate().add((addr / PAGE) as usize) }
+    // SAFETY: inside the map; the write watch's two bits of the byte are not part of the state
+    unsafe { *pstate().add((addr / PAGE) as usize) & PS_MASK }
 }
 
 fn track(addr: u64, n: u64) {
@@ -311,6 +317,7 @@ pub fn release(addr: u64) {
         .unwrap_or_else(|p| p.into_inner())
         .remove(&addr);
     if let Some(n) = n {
+        let _w = watch_changing(addr, n);
         // SAFETY: a whole reservation of ours
         unsafe { mach_vm_deallocate(mach_task_self_, addr, n) };
         if addr >= PS_LIMIT {
@@ -337,12 +344,17 @@ pub fn commit(addr: u64, n: u64) -> bool {
             libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSE);
         }
     }
-    let ok = set_prot(addr, n, VM_PROT_READ | VM_PROT_WRITE);
-    if ok {
-        ps_set(addr, n, PS_RW);
-        if guest {
-            crate::guestfile::committed(addr, n);
+    let ok = {
+        // the watch's lock ends before the guest file's own work below, which may touch the pages
+        let _w = watch_changing(addr, n);
+        let ok = set_prot(addr, n, VM_PROT_READ | VM_PROT_WRITE);
+        if ok {
+            ps_set(addr, n, PS_RW);
         }
+        ok
+    };
+    if ok && guest {
+        crate::guestfile::committed(addr, n);
     }
     ok
 }
@@ -354,19 +366,24 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     let off = crate::a32::BACKING.load(Ordering::Relaxed);
     let guest = off != 0 && addr < 1 << 32;
     let addr = if guest { addr + off } else { addr };
-    if !guest {
-        // SAFETY: inside a reservation of ours; FREE_REUSABLE is Darwin's release for anonymous pages
-        unsafe {
-            libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSABLE);
+    let ok = {
+        // the watch leaves the pages before their bytes are given up
+        let _w = watch_changing(addr, n);
+        if !guest {
+            // SAFETY: inside a reservation of ours; FREE_REUSABLE is Darwin's release for anonymous pages
+            unsafe {
+                libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSABLE);
+            }
         }
-    }
-    let ok = set_prot(addr, n, VM_PROT_NONE);
-    if ok {
-        ps_set(addr, n, PS_RESERVED);
-        if guest {
-            // in files: what the game gives back leaves the files too (anonymous: it stays, as it always has)
-            crate::guestfile::decommitted(addr, n);
+        let ok = set_prot(addr, n, VM_PROT_NONE);
+        if ok {
+            ps_set(addr, n, PS_RESERVED);
         }
+        ok
+    };
+    if ok && guest {
+        // in files: what the game gives back leaves the files too (anonymous: it stays, as it always has)
+        crate::guestfile::decommitted(addr, n);
     }
     ok
 }
@@ -382,6 +399,7 @@ pub fn protect(addr: u64, n: u64, prot: u8) -> bool {
         1 => VM_PROT_READ,
         _ => VM_PROT_READ | VM_PROT_WRITE,
     };
+    let _w = watch_changing(addr, n);
     let ok = set_prot(addr, n, p);
     if ok {
         ps_set(addr, n, PS_NONE + prot.min(2));
@@ -470,7 +488,7 @@ pub fn committed_in(a: u64, n: u64) -> u64 {
     let e = end.div_ceil(PAGE);
     while i < e {
         // SAFETY: inside the map
-        if unsafe { *p.add(i as usize) } >= PS_NONE {
+        if unsafe { *p.add(i as usize) } & PS_MASK >= PS_NONE {
             total += PAGE;
         }
         i += 1;
@@ -562,9 +580,376 @@ pub fn limit_cpus(_n: u32) -> bool {
     false
 }
 
-/// No push write watch yet (docs/43 P2-M6): always false.
-pub fn watched(_addr: u64) -> bool {
+// ---------------------------------------------------------------- write watch
+//
+// Mach keeps no dirty bit that can be reset, so the watch is page protection (docs/43 P2-M6, docs/waves/IOS-IPA.md
+// §8l). A host page (16 KiB) whose four guest pages are all committed read-write is *armed* by the first
+// `written_pages(.., reset)` that covers part of it: its protection drops to read. The first store into it faults;
+// `watch_fault` marks its four guest pages written and opens it again. A reset clears the marks of the guest pages it
+// was asked about and protects their host pages again. The rules that keep a store from being missed:
+//
+// - a read-write guest page that is not armed reads as written (never asked about), and so does every page of a
+//   host page whose four guest pages are not in one state (its real protection is whatever the last change of a
+//   neighbour left, `set_prot` widens to the host page: it may take stores without a fault);
+// - a host page whose four guest pages are alike and not read-write (not committed, no access, read-only) cannot
+//   be stored into as it stands: its pages are answered only when marked, and
+// - every change of a page's state marks it (`ps_set`), and every change of protection or commitment (`commit`,
+//   `decommit`, `protect`, `release`) first takes the watch off the host pages it touches and marks all their
+//   guest pages (`watch_changing`), so they read as written until a reset;
+// - the marks are per guest page: a reset by one pool leaves the marks of a neighbour's guest pages in the same host
+//   page standing;
+// - the kernel does not fault for a system call's own store into a protected page, it fails the call (EFAULT): host
+//   code opens the range first (`watch_open`, through `mem::open_for_write`; `os::mem::prepare` calls it).
+//
+// The marks are the two top bits of the page state bytes (`PSTATE`); one spin lock orders the fault handler, the
+// resets and the protection changes (the handler cannot take a mutex). Its holders touch no guest memory.
+
+const W_ARMED: u8 = 0x40;
+const W_WRITTEN: u8 = 0x80;
+const HOST_PAGE: u64 = 0x4000;
+
+/// 0 not decided, 1 off, 2 on, 3 on with the byte compare beside it (one reset in eight), 4 the same at every reset.
+static W_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Whether any page was ever armed: until then the protection changes skip the lock.
+static W_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static W_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Counters since the start: faults taken, resets, guest pages answered as written, of them not armed, host pages
+/// taken off the watch by a protection or commitment change, pages opened for a host write, protection calls.
+pub static W_FAULTS: AtomicU64 = AtomicU64::new(0);
+pub static W_TAKES: AtomicU64 = AtomicU64::new(0);
+pub static W_PAGES: AtomicU64 = AtomicU64::new(0);
+pub static W_UNARMED: AtomicU64 = AtomicU64::new(0);
+pub static W_DISARMED: AtomicU64 = AtomicU64::new(0);
+pub static W_OPENED: AtomicU64 = AtomicU64::new(0);
+pub static W_PROTECTS: AtomicU64 = AtomicU64::new(0);
+/// The comparison mode's: guest pages compared, and pages whose bytes changed with no mark (a missed write).
+pub static W_CHECKED: AtomicU64 = AtomicU64::new(0);
+pub static W_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// Host pages that turned hot (written at `W_HOT_AFTER` resets in a row: left open for `HOT_FOR` resets).
+pub static W_HOT: AtomicU64 = AtomicU64::new(0);
+/// Resets in a row at which a host page was found written before it is hot (1..=3; 0: never, every written page
+/// is protected again at once). `NXRS_WRITE_WATCH_HOT`.
+static W_HOT_AFTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+/// `check` compares the pages a reset did not answer at one reset in this many, chosen at random (8;
+/// `NXRS_WRITE_WATCH_CHECK_EVERY`).
+static W_CHECK_EVERY: AtomicU64 = AtomicU64::new(8);
+/// Resets a hot page stays open for (at most 63: six bits of its byte).
+const HOT_FOR: u8 = 60;
+/// One byte a host page below `PS_LIMIT`: its streak of written resets (bits 0-1) and the resets it stays hot
+/// for (bits 2-7). Only pages a reset met cost memory.
+static WHOT: AtomicU64 = AtomicU64::new(0);
+
+fn whot(h: u64) -> &'static std::sync::atomic::AtomicU8 {
+    let mut m = WHOT.load(Ordering::Acquire) as *mut u8;
+    if m.is_null() {
+        let n = (PS_LIMIT / HOST_PAGE) as usize;
+        // SAFETY: an anonymous mapping of our own; only the pages written cost memory
+        let new = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                n,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if new == libc::MAP_FAILED {
+            crate::rt::fatal("memory: the write watch's hot-page map could not be reserved");
+        }
+        m = match WHOT.compare_exchange(0, new as u64, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => new as *mut u8,
+            Err(other) => {
+                // SAFETY: our own mapping, never published
+                unsafe { libc::munmap(new, n) };
+                other as *mut u8
+            }
+        };
+    }
+    // SAFETY: inside the map; AtomicU8 has the layout of u8
+    unsafe { &*(m.add((h / HOST_PAGE) as usize) as *const std::sync::atomic::AtomicU8) }
+}
+
+/// Sets the streak of written resets after which a page is hot (0: never): tests.
+pub fn watch_set_hot(after: u8) {
+    W_HOT_AFTER.store(after.min(3), Ordering::Relaxed);
+}
+
+/// Whether the watch is the default. `NXRS_WRITE_WATCH=0` / `1` / `check` decides for one run; `check` runs the
+/// byte compare beside the watch and reports every page that changed without a mark.
+///
+/// On iOS: the comparison mode ran NSMBU's course route on an iPad (A14) with no missed write, and the pool sync
+/// of the course fell from 2.4 to 1.3 ms a frame docked (1.9 to 1.2 handheld). Off on macOS: its comparison runs
+/// had no missed write either, but none of them kept the `nsmbu` scenario's timed route through the course (the
+/// compare slows the game), and the macOS titles link their own engine (docs/waves/IOS-IPA.md §8l).
+const WATCH_DEFAULT: bool = cfg!(target_os = "ios");
+
+fn watch_mode() -> u8 {
+    let m = W_MODE.load(Ordering::Relaxed);
+    if m != 0 {
+        return m;
+    }
+    let m = match std::env::var("NXRS_WRITE_WATCH").as_deref() {
+        Ok("0") => 1,
+        Ok("1") => 2,
+        Ok("check") => 3,
+        Ok("checkall") => 4,
+        _ if WATCH_DEFAULT => 2,
+        _ => 1,
+    };
+    if let Some(n) = std::env::var("NXRS_WRITE_WATCH_HOT").ok().and_then(|v| v.parse::<u8>().ok()) {
+        watch_set_hot(n);
+    }
+    if let Some(n) = std::env::var("NXRS_WRITE_WATCH_CHECK_EVERY").ok().and_then(|v| v.parse::<u64>().ok()) {
+        W_CHECK_EVERY.store(n.max(1), Ordering::Relaxed);
+    }
+    let _ = W_MODE.compare_exchange(0, m, Ordering::Relaxed, Ordering::Relaxed);
+    W_MODE.load(Ordering::Relaxed)
+}
+
+/// Sets the watch's mode for this process (1 off, 2 on, 3 on with the byte compare): tests, and a front end that
+/// reads its own switch.
+pub fn watch_set(mode: u8) {
+    W_MODE.store(mode.clamp(1, 4), Ordering::Relaxed);
+}
+
+/// Whether the write watch is on and, with it, whether the byte compare runs beside it.
+pub fn watch_state() -> (bool, bool) {
+    let m = watch_mode();
+    (m >= 2, m >= 3)
+}
+
+struct WLock;
+
+fn wlock() -> WLock {
+    let mut spins = 0u32;
+    while W_LOCK.swap(true, Ordering::Acquire) {
+        spins += 1;
+        if spins < 200 {
+            core::hint::spin_loop();
+        } else {
+            // SAFETY: sched_yield is async-signal-safe
+            unsafe { libc::sched_yield() };
+        }
+    }
+    WLock
+}
+
+impl Drop for WLock {
+    fn drop(&mut self) {
+        W_LOCK.store(false, Ordering::Release);
+    }
+}
+
+/// The state byte of the guest page at `addr` (below `PS_LIMIT`), as an atomic.
+fn wbyte(p: *mut u8, addr: u64) -> &'static std::sync::atomic::AtomicU8 {
+    // SAFETY: inside the map; AtomicU8 has the layout of u8
+    unsafe { &*(p.add((addr / PAGE) as usize) as *const std::sync::atomic::AtomicU8) }
+}
+
+/// Before the protection or commitment of [addr, addr+n) (a host address) changes: the host pages it touches leave
+/// the watch (they read as written until a reset arms them again). The lock is held until the caller has made its
+/// change, so the fault handler cannot open a page between the two.
+fn watch_changing(addr: u64, n: u64) -> Option<WLock> {
+    if watch_mode() < 2 || addr >= PS_LIMIT || n == 0 {
+        return None;
+    }
+    let g = wlock();
+    let p = pstate();
+    let (a, e) = (
+        addr & !(HOST_PAGE - 1),
+        ((addr + n + HOST_PAGE - 1) & !(HOST_PAGE - 1)).min(PS_LIMIT),
+    );
+    let mut h = a;
+    while h < e {
+        if wbyte(p, h).load(Ordering::Relaxed) & W_ARMED != 0 {
+            W_DISARMED.fetch_add(1, Ordering::Relaxed);
+        }
+        for k in 0..HOST_PAGE / PAGE {
+            // not armed, and written: the change reaches the whole host page (`set_prot` widens to it)
+            let b = wbyte(p, h + k * PAGE);
+            b.store(b.load(Ordering::Relaxed) & PS_MASK | W_WRITTEN, Ordering::Relaxed);
+        }
+        h += HOST_PAGE;
+    }
+    Some(g)
+}
+
+/// Raw protection of whole host pages, for the watch (the page states are not touched).
+fn watch_protect(a: u64, n: u64, write: bool) {
+    W_PROTECTS.fetch_add(1, Ordering::Relaxed);
+    let prot = if write {
+        VM_PROT_READ | VM_PROT_WRITE
+    } else {
+        VM_PROT_READ
+    };
+    // SAFETY: host pages of a reservation of ours, committed read-write by their page states
+    unsafe { mach_vm_protect(mach_task_self_, a, n, 0, prot) };
+}
+
+/// The host page at `h` is armed: each of its four guest pages carries the mark.
+fn armed(p: *mut u8, h: u64) -> bool {
+    (0..HOST_PAGE / PAGE).all(|k| wbyte(p, h + k * PAGE).load(Ordering::Relaxed) & W_ARMED != 0)
+}
+
+/// A fault on an armed page is a store into it: its guest pages are marked written and it is opened. Faults on
+/// every other page are passed on. One case is neither: a store that faulted on a page whose watch another thread
+/// took away before this handler ran; where the kernel says the page can be written now, the store is tried again.
+unsafe fn watch_fault(f: &mut Fault) -> bool {
+    if !(f.sig == libc::SIGBUS || f.sig == libc::SIGSEGV)
+        || f.addr >= PS_LIMIT
+        || !W_ANY.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let p = PSTATE.load(Ordering::Acquire) as *mut u8;
+    if p.is_null() {
+        return false;
+    }
+    let h = f.addr & !(HOST_PAGE - 1);
+    {
+        let _g = wlock();
+        if armed(p, h) {
+            watch_protect(h, HOST_PAGE, true);
+            for k in 0..HOST_PAGE / PAGE {
+                wbyte(p, h + k * PAGE).fetch_or(W_WRITTEN, Ordering::Relaxed);
+            }
+            W_FAULTS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    if wbyte(p, f.addr).load(Ordering::Relaxed) & PS_MASK == PS_RW && (f.write || !f.kind_known) {
+        if let Some((_, _, prot, _)) = kernel_region(f.addr, 1) {
+            return prot & VM_PROT_WRITE != 0;
+        }
+    }
     false
+}
+
+/// Whether `addr` (a host address) lies in memory the write watch answers for.
+pub fn watched(addr: u64) -> bool {
+    watch_mode() >= 2 && addr < PS_LIMIT && allocation_of(addr, addr + 1) != 0
+}
+
+/// Before host code hands [addr, addr+n) (a host address) to a system call that stores into it: the armed pages of
+/// the range are marked written and opened. A system call's store into a protected page does not fault, it fails
+/// (EFAULT). A reset that runs between this call and the system call protects the pages again: a caller that cannot
+/// rule that out retries the call after another `watch_open` when it fails with EFAULT.
+pub fn watch_open(addr: u64, n: u64) {
+    if !W_ANY.load(Ordering::Acquire) || addr >= PS_LIMIT || n == 0 {
+        return;
+    }
+    let p = pstate();
+    let (a, e) = (
+        addr & !(HOST_PAGE - 1),
+        ((addr + n + HOST_PAGE - 1) & !(HOST_PAGE - 1)).min(PS_LIMIT),
+    );
+    // without the lock first: most ranges hold no armed page
+    let mut any = false;
+    let mut h = a;
+    while h < e {
+        if wbyte(p, h).load(Ordering::Relaxed) & W_ARMED != 0 {
+            any = true;
+            break;
+        }
+        h += HOST_PAGE;
+    }
+    if !any {
+        return;
+    }
+    let _g = wlock();
+    let mut h = a;
+    while h < e {
+        if armed(p, h) {
+            watch_protect(h, HOST_PAGE, true);
+            for k in 0..HOST_PAGE / PAGE {
+                wbyte(p, h + k * PAGE).fetch_or(W_WRITTEN, Ordering::Relaxed);
+            }
+            W_OPENED.fetch_add(1, Ordering::Relaxed);
+        }
+        h += HOST_PAGE;
+    }
+}
+
+/// The comparison mode's copies of the guest pages asked about, by address.
+static W_SHADOW: Mutex<Option<std::collections::HashMap<u64, Box<[u8]>>>> = Mutex::new(None);
+
+/// The bytes of the guest page at `g` into `cur`, without a fault (the caller holds the watch's lock, which the
+/// fault handler takes): read directly where the host page's four guest pages are alike and readable, through the
+/// kernel elsewhere. False where the page cannot be read.
+fn watch_read(p: *mut u8, g: u64, cur: &mut [u8]) -> bool {
+    let st = wbyte(p, g).load(Ordering::Relaxed) & PS_MASK;
+    if st < PS_NONE + 1 {
+        return false;
+    }
+    let h = g & !(HOST_PAGE - 1);
+    if (0..HOST_PAGE / PAGE).all(|k| wbyte(p, h + k * PAGE).load(Ordering::Relaxed) & PS_MASK == st) {
+        // SAFETY: a committed, readable page (its host page's protection is its own state's)
+        unsafe { core::ptr::copy_nonoverlapping(g as *const u8, cur.as_mut_ptr(), PAGE as usize) };
+        return true;
+    }
+    read_nofault(g, cur)
+}
+
+/// The byte compare beside the watch (`NXRS_WRITE_WATCH=check` / `checkall`), after a reset of [lo, hi) answered
+/// `written`, under the watch's lock (a store into a protected page waits in the fault handler meanwhile). The copy
+/// of every answered page is made again. With `full`, every page that was not answered is compared with its copy:
+/// bytes that differ there are a store the watch did not see, a missed write. `check` compares the unanswered pages
+/// at one reset in eight, chosen at random (the pools are asked several times a frame, 900 MB of ranges in NSMBU): a
+/// page that was missed and not answered since stays different from its copy, so it is found at a later reset;
+/// `checkall` compares at every reset.
+fn watch_check(p: *mut u8, lo: u64, hi: u64, written: &[u64], full: bool) {
+    let mut sh = W_SHADOW.lock().unwrap_or_else(|e| e.into_inner());
+    let sh = sh.get_or_insert_with(std::collections::HashMap::new);
+    let mut cur = vec![0u8; PAGE as usize];
+    let mut wi = 0usize;
+    let mut g = lo;
+    while g < hi {
+        while wi < written.len() && written[wi] < g {
+            wi += 1;
+        }
+        let answered = wi < written.len() && written[wi] == g;
+        if !answered && !full {
+            g += PAGE;
+            continue;
+        }
+        if !watch_read(p, g, &mut cur) {
+            sh.remove(&g);
+            g += PAGE;
+            continue;
+        }
+        if !answered {
+            W_CHECKED.fetch_add(1, Ordering::Relaxed);
+        }
+        match sh.get_mut(&g) {
+            Some(old) => {
+                if old[..] != cur[..] {
+                    let now = wbyte(p, g).load(Ordering::Relaxed);
+                    if !answered && now & W_WRITTEN == 0 {
+                        let n = W_MISSED.fetch_add(1, Ordering::Relaxed);
+                        if n < 40 {
+                            let at = old.iter().zip(cur.iter()).position(|(x, y)| x != y).unwrap_or(0);
+                            eprintln!(
+                                "[RED] [mem] write watch: page {:#x} (guest {:#x}) changed at +{at:#x} ({:#04x} -> \
+                                 {:#04x}) with no fault taken: a missed write (NXRS_WRITE_WATCH=check)",
+                                g,
+                                crate::a32::guest_of(g),
+                                old[at],
+                                cur[at]
+                            );
+                        }
+                    }
+                    old.copy_from_slice(&cur);
+                }
+            }
+            None => {
+                sh.insert(g, cur.clone().into_boxed_slice());
+            }
+        }
+        g += PAGE;
+    }
 }
 
 /// The base of the reservation holding all of [lo, hi), 0 when none does.
@@ -576,10 +961,156 @@ pub fn allocation_of(lo: u64, hi: u64) -> u64 {
     }
 }
 
-/// The pages of [addr, addr+n) written since the last reset; None without a write watch, so callers compare
-/// snapshots (as on Windows without MEM_WRITE_WATCH).
-pub fn written_pages(_addr: u64, _n: u64, _reset: bool) -> Option<Vec<u64>> {
-    None
+/// The guest pages (4 KiB) of [addr, addr+n) (a host address) written since their last reset, ascending; None where
+/// the watch is off or the range leaves the page state map, so callers compare snapshots (as on Windows without
+/// MEM_WRITE_WATCH). A page that is not armed is answered as written. `reset` clears the marks of the pages asked
+/// about, protects their host pages again and arms the host pages that can be armed (all four guest pages committed
+/// read-write); the caller reads the pages it was given after this returns, so a store that lands while the reset
+/// runs is in what it reads.
+pub fn written_pages(addr: u64, n: u64, reset: bool) -> Option<Vec<u64>> {
+    let mode = watch_mode();
+    if mode < 2 || n == 0 || addr.saturating_add(n) > PS_LIMIT {
+        return None;
+    }
+    let p = pstate();
+    let (lo, hi) = (addr & !(PAGE - 1), (addr + n + PAGE - 1) & !(PAGE - 1));
+    if reset && !W_ANY.load(Ordering::Acquire) {
+        add_fault_hook(watch_fault);
+        W_ANY.store(true, Ordering::Release);
+    }
+    let mut out = Vec::new();
+    let hot_after = W_HOT_AFTER.load(Ordering::Relaxed);
+    let g = wlock();
+    // host pages to protect, as one run at a time
+    let (mut run_a, mut run_e) = (0u64, 0u64);
+    let mut unarmed = 0u64;
+    let mut h = lo & !(HOST_PAGE - 1);
+    while h < hi {
+        let (g0, g1) = (h.max(lo), (h + HOST_PAGE).min(hi));
+        let mut close = false;
+        if armed(p, h) {
+            let mut q = g0;
+            while q < g1 {
+                let b = wbyte(p, q);
+                if b.load(Ordering::Relaxed) & W_WRITTEN != 0 {
+                    out.push(q);
+                    if reset {
+                        b.fetch_and(!W_WRITTEN, Ordering::Relaxed);
+                        close = true;
+                    }
+                }
+                q += PAGE;
+            }
+            if reset && hot_after != 0 {
+                let hb = whot(h);
+                let v = hb.load(Ordering::Relaxed);
+                if close {
+                    // written again: after `hot_after` resets in a row the page is hot, and stays open and off
+                    // the watch for `HOT_FOR` resets (answered as written at each: its fault and the two
+                    // protection calls a reset cost more than reading it)
+                    let streak = (v & 3) + 1;
+                    if streak >= hot_after {
+                        for k in 0..HOST_PAGE / PAGE {
+                            wbyte(p, h + k * PAGE).store(PS_RW, Ordering::Relaxed);
+                        }
+                        watch_protect(h, HOST_PAGE, true);
+                        hb.store(HOT_FOR << 2 | (hot_after - 1).min(3), Ordering::Relaxed);
+                        W_HOT.fetch_add(1, Ordering::Relaxed);
+                        close = false;
+                    } else {
+                        hb.store(streak, Ordering::Relaxed);
+                    }
+                } else if g0 == h && g1 == h + HOST_PAGE && v != 0 {
+                    hb.store(0, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let s0 = wbyte(p, h).load(Ordering::Relaxed) & PS_MASK;
+            let uniform = (1..HOST_PAGE / PAGE)
+                .all(|k| wbyte(p, h + k * PAGE).load(Ordering::Relaxed) & PS_MASK == s0);
+            if uniform && s0 != PS_RW {
+                // not committed, no access or read-only, all four alike: the host page's own protection is that
+                // (the last change of any of them set it), so nothing can store into it as it stands, and every
+                // change of state marks the page (`ps_set`): only marked pages are answered
+                let mut q = g0;
+                while q < g1 {
+                    let b = wbyte(p, q);
+                    if b.load(Ordering::Relaxed) & W_WRITTEN != 0 {
+                        out.push(q);
+                        if reset {
+                            b.fetch_and(!W_WRITTEN, Ordering::Relaxed);
+                        }
+                    }
+                    q += PAGE;
+                }
+            } else {
+                // read-write and not armed, or a host page of mixed states (its protection is whatever the last
+                // change of a neighbour left: it may take stores no fault reports): written, every time
+                let mut q = g0;
+                while q < g1 {
+                    out.push(q);
+                    q += PAGE;
+                }
+                unarmed += (g1 - g0) / PAGE;
+                // a hot page stays as it is until its count of resets runs out
+                let mut hot = false;
+                if reset && uniform && hot_after != 0 {
+                    let hb = whot(h);
+                    let v = hb.load(Ordering::Relaxed);
+                    if v >> 2 != 0 {
+                        hb.store(((v >> 2) - 1) << 2 | v & 3, Ordering::Relaxed);
+                        hot = true;
+                    }
+                }
+                if reset && uniform && !hot {
+                    // armed now: the pages asked about start clean (they were answered), the others of the host
+                    // page keep reading as written until their own reset
+                    for k in 0..HOST_PAGE / PAGE {
+                        let q = h + k * PAGE;
+                        let v = if q >= lo && q < hi {
+                            PS_RW | W_ARMED
+                        } else {
+                            PS_RW | W_ARMED | W_WRITTEN
+                        };
+                        wbyte(p, q).store(v, Ordering::Relaxed);
+                    }
+                    close = true;
+                }
+            }
+        }
+        if close {
+            if run_e == h {
+                run_e = h + HOST_PAGE;
+            } else {
+                if run_e > run_a {
+                    watch_protect(run_a, run_e - run_a, false);
+                }
+                (run_a, run_e) = (h, h + HOST_PAGE);
+            }
+        }
+        h += HOST_PAGE;
+    }
+    if run_e > run_a {
+        watch_protect(run_a, run_e - run_a, false);
+    }
+    if reset {
+        W_TAKES.fetch_add(1, Ordering::Relaxed);
+        W_PAGES.fetch_add(out.len() as u64, Ordering::Relaxed);
+        W_UNARMED.fetch_add(unarmed, Ordering::Relaxed);
+        if mode >= 3 {
+            // under the lock: a store after the reset waits in the fault handler until the compare is done
+            static PICK: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+            let mut x = PICK.load(Ordering::Relaxed);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            PICK.store(x, Ordering::Relaxed);
+            let every = W_CHECK_EVERY.load(Ordering::Relaxed).max(1);
+            watch_check(p, lo, hi, &out, mode == 4 || x % every == 0);
+        }
+    }
+    drop(g);
+    Some(out)
 }
 
 // ---------------------------------------------------------------- faults
@@ -589,11 +1120,13 @@ pub struct Fault {
     pub sig: i32,
     /// The faulting data address (SIGSEGV / SIGBUS).
     pub addr: u64,
-    /// The access was a write. Darwin's signal frame carries no fault error word; false until the push watch
-    /// needs it (the lazy-heap hook uses `addr`, not this).
+    /// The access was a write: on arm64 the exception syndrome's WnR bit of a data abort, read from the signal
+    /// context (`fault_kind`). False where the kind is not known (`kind_known`: x86_64).
     pub write: bool,
-    /// The access was an instruction fetch (not decoded on Darwin yet).
+    /// The access was an instruction fetch (arm64: an instruction abort).
     pub exec: bool,
+    /// `write` and `exec` were read from the fault's syndrome; false where they are only defaults.
+    pub kind_known: bool,
     pc: u64,
     sp: u64,
     fp: u64,
@@ -667,6 +1200,37 @@ unsafe fn interrupted(_uc: *mut libc::c_void) -> Option<(u64, u64, u64)> {
     None
 }
 
+/// Whether a memory fault was a write or an instruction fetch, from the exception syndrome in the signal's
+/// context (`__darwin_arm_exception_state64`: `__far`, then `__esr`): (write, execute). None where the syndrome is
+/// not a data or instruction abort.
+#[cfg(target_arch = "aarch64")]
+unsafe fn fault_kind(uc: *mut libc::c_void) -> Option<(bool, bool)> {
+    if uc.is_null() {
+        return None;
+    }
+    let mc = *(uc as *const u8).add(48).cast::<*const u64>();
+    if mc.is_null() {
+        return None;
+    }
+    esr_kind(*(mc.add(1) as *const u32))
+}
+
+/// (write, execute) of an arm64 exception syndrome: class 0x24 / 0x25 is a data abort, whose bit 6 (WnR) says
+/// write; class 0x20 / 0x21 an instruction abort.
+#[cfg(any(target_arch = "aarch64", test))]
+fn esr_kind(esr: u32) -> Option<(bool, bool)> {
+    match esr >> 26 {
+        0x24 | 0x25 => Some((esr & 0x40 != 0, false)),
+        0x20 | 0x21 => Some((false, true)),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe fn fault_kind(_uc: *mut libc::c_void) -> Option<(bool, bool)> {
+    None
+}
+
 unsafe extern "C" fn handler(sig: i32, si: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     let errno = *libc::__error();
     let addr = if sig == libc::SIGSEGV || sig == libc::SIGBUS {
@@ -681,11 +1245,17 @@ unsafe extern "C" fn handler(sig: i32, si: *mut libc::siginfo_t, uc: *mut libc::
     let (pc, sp, fp) = interrupted(uc)
         .or_else(|| state_self().map(|s| (s.pc, s.sp, s.fp)))
         .unwrap_or((0, 0, 0));
+    let kind = if sig == libc::SIGSEGV || sig == libc::SIGBUS {
+        fault_kind(uc)
+    } else {
+        None
+    };
     let mut f = Fault {
         sig,
         addr,
-        write: false,
-        exec: false,
+        write: kind.is_some_and(|k| k.0),
+        exec: kind.is_some_and(|k| k.1),
+        kind_known: kind.is_some(),
         pc,
         sp,
         fp,
@@ -1247,6 +1817,484 @@ mod tests {
     fn fixed_reservation_refuses_a_collision() {
         let a = reserve_anywhere(4 * PAGE, false).unwrap();
         assert!(!reserve(a, PAGE, false));
+        release(a);
+    }
+
+    // ---- the write watch. Its mode and counters are the process's: these tests run one at a time.
+    static WATCH_TESTS: Mutex<()> = Mutex::new(());
+
+    fn watch_test(mode: u8) -> std::sync::MutexGuard<'static, ()> {
+        let g = WATCH_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        watch_set(mode);
+        // the plain rules first: no page turns hot unless a test asks for it
+        watch_set_hot(0);
+        g
+    }
+
+    /// A page stored into at three resets in a row turns hot: it is left open (no fault, no protection call) and
+    /// answered as written at each reset, for sixty resets; then it is watched again: a page that went quiet is no
+    /// longer answered and starts over.
+    #[test]
+    fn a_page_written_reset_after_reset_turns_hot_and_cools_again() {
+        let _t = watch_test(4);
+        watch_set_hot(3);
+        let n = 8 * PAGE;
+        let a = reserve_anywhere(n, false).unwrap();
+        assert!(commit(a, n));
+        let _ = written_pages(a, n, true);
+        let (misses, hot) = (W_MISSED.load(Ordering::Relaxed), W_HOT.load(Ordering::Relaxed));
+        let first = host_mates(a, &[0]);
+        for _ in 0..3 {
+            poke(a + 9, 1);
+            assert_eq!(written_pages(a, n, true).unwrap(), first);
+        }
+        assert_eq!(W_HOT.load(Ordering::Relaxed), hot + 1, "the third written reset in a row");
+        // hot: answered whether stored into or not, and a store takes no fault
+        let faults = W_FAULTS.load(Ordering::Relaxed);
+        for k in 0..HOT_FOR as u64 {
+            if k % 2 == 0 {
+                poke(a + 9, k as u8);
+            }
+            assert_eq!(written_pages(a, n, true).unwrap(), first, "reset {k} while hot");
+        }
+        assert_eq!(W_FAULTS.load(Ordering::Relaxed), faults);
+        // its count has run out: the next reset answers it once more and watches it again
+        assert_eq!(written_pages(a, n, true).unwrap(), first);
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new(), "quiet: watched, not answered");
+        // it went quiet, so it starts over: written at three resets in a row again, hot again
+        poke(a + 9, 7);
+        assert_eq!(written_pages(a, n, true).unwrap(), first);
+        poke(a + 9, 8);
+        assert_eq!(written_pages(a, n, true).unwrap(), first);
+        poke(a + 9, 9);
+        assert_eq!(written_pages(a, n, true).unwrap(), first);
+        assert_eq!(W_HOT.load(Ordering::Relaxed), hot + 2);
+        // the other host page was never hot, and the byte compare found nothing missed on either
+        poke(a + 5 * PAGE, 1);
+        let got = written_pages(a, n, true).unwrap();
+        assert_eq!(got, (0..8).map(|p| a + p * PAGE).collect::<Vec<_>>());
+        assert_eq!(W_MISSED.load(Ordering::Relaxed), misses);
+        release(a);
+        watch_set_hot(0);
+        watch_set(2);
+    }
+
+    fn poke(a: u64, v: u8) {
+        // SAFETY: a committed page of the test's own reservation
+        unsafe { (a as *mut u8).write_volatile(v) }
+    }
+
+    /// The guest pages of the host pages holding `pages` (a store opens its whole 16 KiB host page).
+    fn host_mates(a: u64, pages: &[u64]) -> Vec<u64> {
+        let mut v: Vec<u64> = pages
+            .iter()
+            .flat_map(|p| {
+                let h = (a + p * PAGE) & !(HOST_PAGE - 1);
+                (0..HOST_PAGE / PAGE).map(move |k| h + k * PAGE)
+            })
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn the_watch_is_off_without_its_switch() {
+        let _t = watch_test(1);
+        let a = reserve_anywhere(16 * PAGE, false).unwrap();
+        assert!(commit(a, 16 * PAGE));
+        assert_eq!(written_pages(a, 16 * PAGE, true), None);
+        assert!(!watched(a));
+        release(a);
+    }
+
+    /// Hazard 4 and the plain case: a page never asked about reads as written; after a reset only the host pages
+    /// stored into are answered, a read is no write, a look without reset changes nothing.
+    #[test]
+    fn the_watch_answers_the_written_host_pages_and_a_never_asked_page_as_written() {
+        let _t = watch_test(2);
+        let n = 64 * PAGE;
+        let a = reserve_anywhere(n, false).unwrap();
+        assert_eq!(a % HOST_PAGE, 0);
+        assert!(commit(a, n));
+        assert!(watched(a));
+        let all: Vec<u64> = (0..64).map(|p| a + p * PAGE).collect();
+        assert_eq!(written_pages(a, n, false).unwrap(), all, "never asked: written");
+        assert_eq!(written_pages(a, n, true).unwrap(), all, "the first reset answers them once more");
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        for p in [3u64, 7, 8, 40] {
+            poke(a + p * PAGE + 123, 1);
+        }
+        // SAFETY: a committed page
+        let _ = unsafe { ((a + 20 * PAGE) as *const u8).read_volatile() }; // a read is no write
+        let want = host_mates(a, &[3, 7, 8, 40]);
+        assert_eq!(written_pages(a, n, false).unwrap(), want, "a look");
+        assert_eq!(written_pages(a, n, true).unwrap(), want);
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new(), "reset");
+        // the pages are protected again: the next store is seen too, and its bytes are there
+        poke(a + 3 * PAGE + 123, 2);
+        assert_eq!(written_pages(a, n, true).unwrap(), host_mates(a, &[3]));
+        // SAFETY: a committed page
+        assert_eq!(unsafe { ((a + 3 * PAGE + 123) as *const u8).read_volatile() }, 2);
+        release(a);
+    }
+
+    /// Hazard 2, the page sizes: two ranges that share a 16 KiB host page each keep their own marks (a reset of
+    /// one does not take the other's), and a host page with a neighbour that is not read-write is never armed.
+    #[test]
+    fn guest_pages_of_one_host_page_keep_their_own_marks() {
+        let _t = watch_test(2);
+        let a = reserve_anywhere(8 * PAGE, false).unwrap();
+        assert!(commit(a, 8 * PAGE));
+        // "pool" x is guest pages 0 and 1, "pool" y pages 2 and 3: one host page
+        let (x, y) = (a, a + 2 * PAGE);
+        let _ = written_pages(x, 2 * PAGE, true);
+        let _ = written_pages(y, 2 * PAGE, true);
+        assert_eq!(written_pages(x, 2 * PAGE, true).unwrap(), Vec::<u64>::new());
+        assert_eq!(written_pages(y, 2 * PAGE, true).unwrap(), Vec::<u64>::new());
+        poke(y + PAGE, 5); // a store into y's memory
+        assert_eq!(written_pages(x, 2 * PAGE, true).unwrap(), vec![x, x + PAGE], "x is told too (one host page)");
+        assert_eq!(written_pages(y, 2 * PAGE, true).unwrap(), vec![y, y + PAGE], "x's reset left y's marks");
+        assert_eq!(written_pages(y, 2 * PAGE, true).unwrap(), Vec::<u64>::new());
+        // x's reset protected the host page again: y's next store is seen
+        poke(x, 6);
+        let _ = written_pages(x, 2 * PAGE, true);
+        poke(y, 7);
+        assert_eq!(written_pages(y, 2 * PAGE, true).unwrap(), vec![y, y + PAGE]);
+        // the second host page has a read-only guest page: it cannot be armed, and reads as written every time
+        let z = a + 4 * PAGE;
+        assert!(protect(z + PAGE, PAGE, 1));
+        assert!(protect(z, PAGE, 2)); // (the host page is read-write again, as the last change says)
+        for _ in 0..3 {
+            assert_eq!(written_pages(z, PAGE, true).unwrap(), vec![z]);
+        }
+        poke(z, 1);
+        release(a);
+    }
+
+    /// Hazard 3: a change of protection or commitment takes the watch off the host pages it touches; they read as
+    /// written, and a store made after the change (which no longer faults) is not lost.
+    #[test]
+    fn a_protection_or_commitment_change_marks_its_pages_written() {
+        let _t = watch_test(2);
+        let n = 16 * PAGE;
+        let a = reserve_anywhere(n, false).unwrap();
+        assert!(commit(a, n));
+        let _ = written_pages(a, n, true);
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        // protect: read-only and back (what `vk/lazy.rs` and `os/wwatch.rs` do)
+        assert!(protect(a + PAGE, PAGE, 1));
+        assert!(protect(a + PAGE, PAGE, 2));
+        poke(a + PAGE, 1);
+        assert_eq!(written_pages(a, n, true).unwrap(), host_mates(a, &[1]));
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        // commit again over armed pages (the heap's `prepare` before a host write)
+        assert!(commit(a + 5 * PAGE, PAGE));
+        poke(a + 5 * PAGE, 1);
+        assert_eq!(written_pages(a, n, true).unwrap(), host_mates(a, &[5]));
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        // decommit and commit: the bytes are gone, and the watch says the pages changed
+        poke(a + 8 * PAGE, 9);
+        let _ = written_pages(a, n, true);
+        assert!(decommit(a + 8 * PAGE, 4 * PAGE));
+        assert!(commit(a + 8 * PAGE, 4 * PAGE));
+        assert_eq!(written_pages(a, n, true).unwrap(), host_mates(a, &[8]));
+        release(a);
+        // a released range answers for nothing armed: its states are free
+        assert!(!armed(pstate(), a));
+    }
+
+    /// Pages nothing can store into as they stand (not committed, or read-only, a whole host page alike) are not
+    /// answered frame after frame: only after a change of their state, which is how their bytes change (a module
+    /// patched: read-write, the store, read-only again). A pool with untouched lazy-heap pages was otherwise
+    /// uploaded whole at every sync (3,670 pages a frame in NSMBU).
+    #[test]
+    fn pages_that_cannot_be_written_are_answered_only_after_a_change_of_state() {
+        let _t = watch_test(2);
+        let n = 12 * PAGE;
+        let a = reserve_anywhere(n, false).unwrap();
+        let all: Vec<u64> = (0..12).map(|p| a + p * PAGE).collect();
+        // reserved, never committed: answered once (the reservation is a change), then not
+        assert_eq!(written_pages(a, n, true).unwrap(), all);
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        // the first host page committed and made read-only: once, then not
+        assert!(commit(a, HOST_PAGE));
+        poke(a + 5, 1);
+        assert!(protect(a, HOST_PAGE, 1));
+        assert_eq!(written_pages(a, n, true).unwrap(), all[..4]);
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        // patched: read-write, a store, read-only again, between two resets
+        assert!(protect(a + PAGE, PAGE, 2));
+        poke(a + PAGE + 5, 2);
+        assert!(protect(a + PAGE, PAGE, 1));
+        assert_eq!(written_pages(a, n, true).unwrap(), all[..4], "the change is the mark");
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        // one page of the second host page committed: its host page is of mixed states and read-write for real,
+        // so all of it is answered every time
+        assert!(commit(a + 4 * PAGE, PAGE));
+        for _ in 0..3 {
+            assert_eq!(written_pages(a, n, true).unwrap(), all[4..8]);
+        }
+        release(a);
+    }
+
+    fn pipe_with(bytes: &[u8]) -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        // SAFETY: a pipe of the test's own
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            assert_eq!(libc::write(fds[1], bytes.as_ptr() as *const _, bytes.len()), bytes.len() as isize);
+        }
+        (fds[0], fds[1])
+    }
+
+    /// Hazard 1: a system call's store into a protected page fails with EFAULT instead of faulting; after
+    /// `watch_open` it lands, and the watch answers the page as written.
+    #[test]
+    fn a_system_call_into_a_watched_page_fails_until_the_range_is_opened() {
+        let _t = watch_test(2);
+        let n = 8 * PAGE;
+        let a = reserve_anywhere(n, false).unwrap();
+        assert!(commit(a, n));
+        let _ = written_pages(a, n, true);
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        let (r, w) = pipe_with(b"watched");
+        // SAFETY: a read into the test's own page
+        let got = unsafe { libc::read(r, (a + 5 * PAGE) as *mut _, 7) };
+        let e = unsafe { *libc::__error() };
+        assert_eq!((got, e), (-1, libc::EFAULT), "the kernel does not fault for its own store");
+        assert_eq!(written_pages(a, n, false).unwrap(), Vec::<u64>::new(), "and nothing was marked");
+        watch_open(a + 5 * PAGE, 7);
+        // SAFETY: as above
+        let got = unsafe { libc::read(r, (a + 5 * PAGE) as *mut _, 7) };
+        assert_eq!(got, 7, "the pipe still holds the bytes, and the opened page takes them");
+        // SAFETY: a committed page
+        assert_eq!(unsafe { core::slice::from_raw_parts((a + 5 * PAGE) as *const u8, 7) }, b"watched");
+        assert_eq!(written_pages(a, n, true).unwrap(), host_mates(a, &[5]));
+        // SAFETY: the test's pipe
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+        release(a);
+    }
+
+    /// The guest's memory in files (iOS, `guestfile.rs`): a shared file mapping is protected, faults and opens as
+    /// anonymous memory does, a system call into it fails the same way, and its bytes are kept.
+    #[test]
+    fn the_watch_works_over_a_window_in_files() {
+        let _t = watch_test(2);
+        let size = 2u64 << 20;
+        let a = reserve_anywhere(size, false).unwrap();
+        let dir = std::env::temp_dir();
+        let fds = crate::guestfile::map_files(a, size, dir.to_str().unwrap(), 1 << 20, 2, 0).unwrap();
+        let n = 32 * PAGE;
+        // across the two files' border
+        let at = a + (1 << 20) - 16 * PAGE;
+        assert!(commit(at, n));
+        let _ = written_pages(at, n, true);
+        assert_eq!(written_pages(at, n, true).unwrap(), Vec::<u64>::new());
+        poke(at + 15 * PAGE + 9, 0xa5);
+        poke(at + 16 * PAGE + 9, 0x5a);
+        assert_eq!(written_pages(at, n, true).unwrap(), host_mates(at, &[15, 16]));
+        assert_eq!(written_pages(at, n, true).unwrap(), Vec::<u64>::new());
+        // SAFETY: committed pages
+        unsafe {
+            assert_eq!(((at + 15 * PAGE + 9) as *const u8).read_volatile(), 0xa5);
+            assert_eq!(((at + 16 * PAGE + 9) as *const u8).read_volatile(), 0x5a);
+        }
+        let (r, w) = pipe_with(b"in files");
+        // SAFETY: a read into the test's own page
+        let got = unsafe { libc::read(r, (at + 2 * PAGE) as *mut _, 8) };
+        assert_eq!((got, unsafe { *libc::__error() }), (-1, libc::EFAULT));
+        watch_open(at + 2 * PAGE, 8);
+        // SAFETY: as above
+        assert_eq!(unsafe { libc::read(r, (at + 2 * PAGE) as *mut _, 8) }, 8);
+        assert_eq!(written_pages(at, n, true).unwrap(), host_mates(at, &[2]));
+        // SAFETY: the test's pipe and files
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+            for fd in fds {
+                libc::close(fd);
+            }
+        }
+        release(a);
+    }
+
+    /// The comparison mode: a page changed behind the watch's back (here by lifting the protection with a raw call,
+    /// as a forgotten path would) is counted as a missed write; ordinary stores are not.
+    #[test]
+    fn the_comparison_mode_counts_a_store_the_watch_did_not_see() {
+        let _t = watch_test(4);
+        let n = 8 * PAGE;
+        let a = reserve_anywhere(n, false).unwrap();
+        assert!(commit(a, n));
+        let _ = written_pages(a, n, true);
+        let before = W_MISSED.load(Ordering::Relaxed);
+        poke(a + PAGE, 1);
+        let _ = written_pages(a, n, true);
+        poke(a + 6 * PAGE, 2);
+        let _ = written_pages(a, n, true);
+        assert_eq!(W_MISSED.load(Ordering::Relaxed), before, "stores through the watch are not misses");
+        // SAFETY: the test's own pages; the raw calls bypass the watch on purpose
+        unsafe {
+            assert_eq!(libc::mprotect(a as *mut _, HOST_PAGE as usize, libc::PROT_READ | libc::PROT_WRITE), 0);
+            poke(a + 2 * PAGE + 77, 3);
+            assert_eq!(libc::mprotect(a as *mut _, HOST_PAGE as usize, libc::PROT_READ), 0);
+        }
+        assert_eq!(written_pages(a, n, true).unwrap(), Vec::<u64>::new());
+        assert_eq!(W_MISSED.load(Ordering::Relaxed), before + 1, "the hidden store is one missed page");
+        release(a);
+        watch_set(2);
+    }
+
+    /// Stores from one thread while another resets, with the comparison running: no store is missed, whatever the
+    /// order of the fault handler and the reset.
+    #[test]
+    fn stores_racing_resets_are_never_missed() {
+        let _t = watch_test(4);
+        let n = 64 * PAGE;
+        let a = reserve_anywhere(n, false).unwrap();
+        assert!(commit(a, n));
+        let _ = written_pages(a, n, true);
+        let before = W_MISSED.load(Ordering::Relaxed);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..3u64)
+            .map(|t| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ t;
+                    let mut k = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        k += 1;
+                        poke(a + (x % n), k as u8 | 1);
+                    }
+                    k
+                })
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        let mut takes = 0u64;
+        while t0.elapsed() < std::time::Duration::from_millis(300) {
+            // sometimes the whole range, sometimes a part that splits host pages
+            let (lo, len) = if takes % 3 == 0 { (a, n) } else { (a + (takes % 13) * PAGE, 9 * PAGE) };
+            let _ = written_pages(lo, len, true);
+            takes += 1;
+        }
+        stop.store(true, Ordering::Relaxed);
+        let stores: u64 = writers.into_iter().map(|w| w.join().unwrap()).sum();
+        assert!(stores > 1000 && takes > 10, "{stores} stores, {takes} resets");
+        assert_eq!(W_MISSED.load(Ordering::Relaxed), before, "{stores} stores against {takes} resets");
+        release(a);
+        watch_set(2);
+    }
+
+    /// (a measurement: `--ignored --nocapture`) what the watch costs on this host: one store into a protected
+    /// host page (the fault, the handler's protection call) and one reset of written pages (a protection call a
+    /// run of pages).
+    #[test]
+    #[ignore]
+    fn measure_a_watched_store_and_a_reset() {
+        let _t = watch_test(2);
+        let pages = 1024u64;
+        let n = pages * HOST_PAGE;
+        let a = reserve_anywhere(n, false).unwrap();
+        assert!(commit(a, n));
+        let _ = written_pages(a, n, true);
+        let (mut store, mut reset_all, mut reset_alt) = (0u128, 0u128, 0u128);
+        let rounds = 20;
+        for r in 0..rounds {
+            // every host page, then every other one (runs of one page: a protection call each)
+            let step = if r % 2 == 0 { 1 } else { 2 };
+            let t = std::time::Instant::now();
+            let mut k = 0;
+            while k < pages {
+                poke(a + k * HOST_PAGE + 5, r as u8);
+                k += step;
+            }
+            store += t.elapsed().as_nanos() * step as u128;
+            let t = std::time::Instant::now();
+            let got = written_pages(a, n, true).unwrap();
+            if step == 1 {
+                reset_all += t.elapsed().as_nanos();
+            } else {
+                reset_alt += t.elapsed().as_nanos();
+            }
+            assert_eq!(got.len() as u64, pages * 4 / step);
+        }
+        let per = |ns: u128, k: u64| ns as f64 / (rounds as f64 / 2.0) / k as f64;
+        println!(
+            "a store into a watched host page: {:.0} ns; a reset: {:.0} ns a written page in one run of {pages}, \
+             {:.0} ns a written page when every other page was written ({} runs)",
+            store as f64 / rounds as f64 / pages as f64,
+            per(reset_all, pages),
+            per(reset_alt, pages / 2),
+            pages / 2
+        );
+        release(a);
+    }
+
+    #[test]
+    fn the_syndrome_says_write_or_execute() {
+        // a data abort from a lower level, translation fault level 3: read, then the same with WnR
+        assert_eq!(esr_kind(0x9200_0007), Some((false, false)));
+        assert_eq!(esr_kind(0x9200_0047), Some((true, false)));
+        // a permission fault on a write (what a watched page raises)
+        assert_eq!(esr_kind(0x9200_004f), Some((true, false)));
+        // an instruction abort
+        assert_eq!(esr_kind(0x8200_0007), Some((false, true)));
+        // a breakpoint is neither
+        assert_eq!(esr_kind(0xf200_0000), None);
+    }
+
+    static KIND_AT: AtomicU64 = AtomicU64::new(0);
+    static KIND_SEEN: AtomicU64 = AtomicU64::new(0);
+
+    unsafe fn kind_hook(f: &mut Fault) -> bool {
+        let at = KIND_AT.load(Ordering::Relaxed);
+        if at == 0 || f.addr & !(HOST_PAGE - 1) != at {
+            return false;
+        }
+        KIND_SEEN.store(
+            1 | (f.write as u64) << 1 | (f.exec as u64) << 2 | (f.kind_known as u64) << 3 | (f.sig as u64) << 8,
+            Ordering::Relaxed,
+        );
+        libc::mprotect(at as *mut _, HOST_PAGE as usize, libc::PROT_READ | libc::PROT_WRITE);
+        true
+    }
+
+    /// The fault a hook sees says whether the access was a write (the ledger's item: it never did on Darwin), and
+    /// arm64 Darwin raises SIGBUS for a protection fault, not SIGSEGV.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_fault_reports_its_write_flag_and_comes_as_sigbus() {
+        let _t = watch_test(2);
+        let a = reserve_anywhere(HOST_PAGE, false).unwrap();
+        assert!(commit(a, HOST_PAGE));
+        add_fault_hook(kind_hook);
+        KIND_AT.store(a, Ordering::Relaxed);
+        // SAFETY: the test's own page, made inaccessible by a raw call so only the hook above answers for it
+        unsafe {
+            libc::mprotect(a as *mut _, HOST_PAGE as usize, libc::PROT_NONE);
+            let _ = (a as *const u8).read_volatile();
+        }
+        let read = KIND_SEEN.swap(0, Ordering::Relaxed);
+        assert_eq!(read & 0xf, 1 | 8, "a read: known, not a write, not an execute");
+        assert_eq!((read >> 8) as i32, libc::SIGBUS);
+        // SAFETY: as above
+        unsafe {
+            libc::mprotect(a as *mut _, HOST_PAGE as usize, libc::PROT_READ);
+            poke(a + 5, 1);
+        }
+        let write = KIND_SEEN.swap(0, Ordering::Relaxed);
+        assert_eq!(write & 0xf, 1 | 2 | 8, "a write: known and flagged");
+        assert_eq!((write >> 8) as i32, libc::SIGBUS);
+        KIND_AT.store(0, Ordering::Relaxed);
         release(a);
     }
 }
