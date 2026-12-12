@@ -617,7 +617,54 @@ at 18 s, just past frame 600: `Lost VkDevice after MTLCommandBuffer … executio
   device; the contract has the `--sign` refusal; `env_switches.tsv` has the new switches by hand (the table's own
   `--check` fails with 81 problems at the base, not touched).
 
+## 8j. Frame rate and memory on the iPad, measured (2026-12-12, a third agent)
+
+**Order changed by the owner mid-wave:** he played `afefd19` on the iPad, levels load, "the frame rate makes it
+unplayable". Frame rate first, memory second. The lead's script signs with the owner's personal identity, installs
+and runs (`…/scratchpad/device-run.sh <label> <seconds> [env line]…`); a relaunch-only copy without signing or
+install is `…/scratchpad/t3/device-rerun.sh`. Runs are in `…/scratchpad/ipad-docs/perf1` … (`run.log`, `captures/`).
+
+**Tools added for a device, all in the log** (a device returns nothing else):
+
+| Line | Switch | What it says |
+|---|---|---|
+| `threads:` every 5 s | always on iOS; `NXRS_MEMORY_LINE=1` on macOS | each thread's CPU a second, its share on performance cores (`proc_pidinfo` per-thread counters, a private flavor: "unknown" where refused), its priority |
+| `memory …; footprint …` every 10 s | the same | the footprint and the kernel's parts of it: anonymous in memory, compressed, the rest (what the GPU's driver holds), file pages outside it |
+| `hostsample:` every 10 s | `NXRS_SAMPLE=1` or thread-name prefixes | where a thread's time goes by module and function, on a core and waiting (`runtime/src/hostsample.rs`). The CPU profiler (`profile=1`) cannot say this for a 32-bit title: its code is in module libraries and every sample reads as the last SVC |
+| | `NXRS_OPTIONS="key=value …"` | ini options for one run from the environment (`Documents/env.txt`) |
+| | `NXRS_KEYS=…` (existed) | timed input: the route a device run plays. `15:L+R,21:A*9/4,60:A*10/8,150:Right~2*30/8,153:A*30/8,155:Right+A~0.8*30/8,157:Right+A~0.8*30/8` is the harness's route (A only until the world map) |
+
+**The first account (perf1, before any change; route reached Acorn Plains-1 at about 255 s, pictures read).**
+Frames a second: title 58-60, file select 52-54, the opening 32-42, the flight 33-36, the course 25-35 (p95 38 ms).
+In the course: the guest's main thread 700-850 ms of CPU a second, 97% on performance cores, priority 31: about 24 ms
+a frame, where the same thread on this Mac (M5) needs 6.8 ms. The replay thread 280-340 ms/s; GPU 23 ms a frame in
+two submissions. **Not the cause:** core type or priority (every busy thread but the five translate lanes ran on
+performance cores), heat (nominal), tracing.
+
+**Cause 1: the 32-bit run loop** (`runtime/src/a32/run.rs`). Every entry into generated code asked three
+`HashMap`s and the code table with the standard keyed hash and read the clock for the stall watch. The sampler on the
+iPad (perf2): of the main thread's 91% on a core, `mach_absolute_time` 27%, hashing 18%, the loop itself 13%, the
+game's own code (`main.dylib`) 16%. On the Mac the same shape (clock 18 of 49). **Correction:** one table by
+address with a multiplicative hash (`a32::code::AddrMap`), asked once per entry; the stall watch reads the clock
+once in 64 entries (`STALL_EVERY`), SVCs and host calls only mark themselves. Behaviour is the same on every host;
+32-bit titles get faster on all of them. Mac, same course, same seconds: the main thread 395 → 246 ms/s, on a core
+49% → 27% (`build/play/…-samp2` and `…-fix1`, both on route). iPad: the title a steady 60.00 with p95 18.4 ms
+(perf3), the main thread in the opening 400-540 ms/s where it was 730-890 (perf4).
+
+**A freeze the owner saw (perf3), and what it is.** The blind route of perf1 pressed Right and A; with the menus
+now faster it chose a two-player mode, whose controller prompt iOS cannot show (`hid: controller applet: 2 players
+wanted … prompt: no dialog shown on this display`): the game waits for ever. Not the run loop. It is the P5 item
+"dialogs on iOS", not built, now with a known failure.
+
+**Memory is the second limit, and it ended perf4.** Room to the limit in perf1's course: 255-315 MB. perf4 (the
+A-only route) had 268 MB left at 110 s and was ended by the system at 158 s, at the load of the world map (no line,
+`alive: 0`: docs/47 C2.3's memory kill). The footprint's parts on the device at 150 s: 2586 MB = anonymous in memory
+230 + compressed 1285 + the rest 1070 (graphics tag 1143). So the guest's touched pages, compressed, are half of
+it.
+
 ## 8f. Handover (2026-12-12): what is built, what is next, what the plan does not say
+
+
 
 **State (rewritten by the second agent at the end of §8i; §8g, §8h and §8i are the story since the first
 handover).** The NSMBU device output under `nxrs-ios/` is built from the last commit (ad-hoc signed; the lead

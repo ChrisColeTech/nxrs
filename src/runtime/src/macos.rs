@@ -965,36 +965,6 @@ pub fn process_memory() -> (u64, u64) {
     }
 }
 
-/// The quality-of-service classes a thread of the game can ask for (`<sys/qos.h>`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Qos {
-    /// Work the picture waits for: the scheduler's highest ordinary class, performance cores first.
-    UserInteractive = 0x21,
-    /// Work the player started and waits for.
-    UserInitiated = 0x19,
-    /// Work nobody waits for: efficiency cores first.
-    Utility = 0x11,
-}
-
-extern "C" {
-    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
-    fn qos_class_self() -> u32;
-}
-
-/// Puts the calling thread in a quality-of-service class. A thread made without one has none ("unspecified"):
-/// the scheduler then treats it as ordinary work and may run it on an efficiency core while a performance core
-/// is free. True when the class was taken.
-pub fn set_qos(q: Qos) -> bool {
-    // SAFETY: a call on the calling thread only
-    unsafe { pthread_set_qos_class_self_np(q as u32, 0) == 0 }
-}
-
-/// The calling thread's quality-of-service class as the system numbers it (0: none).
-pub fn qos() -> u32 {
-    // SAFETY: a plain query
-    unsafe { qos_class_self() }
-}
-
 /// One thread of this process for the thread account: its CPU time so far and where it ran.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadUse {
