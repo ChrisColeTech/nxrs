@@ -5149,6 +5149,10 @@ pub(crate) fn note_gpu_write_version(
     if n == 0 {
         return;
     }
+    // what a copy of a uniform block made before this recording's main commands would lack (`exec::ub_scratch`)
+    if super::exec::ub_inpass() {
+        sub.gpu_wr.push((a, n));
+    }
     {
         static W: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         if let Some(w) = *W.get_or_init(|| {

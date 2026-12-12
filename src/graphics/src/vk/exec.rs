@@ -304,19 +304,166 @@ struct InPassUpdate {
     pool: (vk::Buffer, u64),
 }
 
-/// Inline uniform updates inside a pass keep it open (`NXGFX_UB_INPASS=1`; off by default). Each pass ended and
-/// begun again costs a tile-based GPU a store and a load of every attachment (15 passes a frame in NSMBU's course,
-/// about 0.1 ms each on an A14). Off, an update ends the pass and copies at once, as before.
+/// Inline uniform updates inside a pass keep it open (`NXGFX_UB_INPASS`: `1` on, `0` off; on by default on iOS, off
+/// elsewhere). Each pass ended and begun again costs a tile-based GPU a store and a load of every attachment (15
+/// passes a frame in NSMBU's course, about 0.1 ms each on an A14). Off, an update ends the pass and copies at once.
 ///
-/// Off by default because it is half of what NSMBU needs: this rule binds an update's staged bytes where a
-/// uniform binding lies wholly inside the update. NSMBU binds a whole 64 KiB buffer and updates 0x40 bytes of it
-/// before each draw, so the binding is never inside the update and every such pass still ends, one record later
-/// (`inpass_conflict` says so in the log). What it needs is the whole block's bytes at each draw: a copy of the
-/// pool's range with the submission's updates laid over it, made before the pass begins
-/// (docs/waves/IOS-IPA.md §8l).
-fn ub_inpass() -> bool {
+/// Two cases. A uniform binding that lies wholly inside the update binds the update's staged bytes. A binding the
+/// update lies inside, or that straddles it, binds a copy of the block made for that draw (`ub_scratch`): NSMBU
+/// binds a whole 64 KiB buffer and updates 0x40 bytes of it before each of 15 draws a frame
+/// (docs/waves/IOS-IPA.md §8l, §8m).
+pub(super) fn ub_inpass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NXGFX_UB_INPASS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| match std::env::var("NXGFX_UB_INPASS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => UB_INPASS_DEFAULT,
+    })
+}
+
+/// `ub_inpass` where `NXGFX_UB_INPASS` is not set.
+const UB_INPASS_DEFAULT: bool = cfg!(target_os = "ios");
+
+/// How a uniform binding of `n` bytes at `a`, bound as `range` bytes (`ub_bound`), is given to a draw while inline
+/// updates are kept in the open pass.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum UbHow {
+    /// no kept update meets it: the pool's buffer
+    Pool,
+    /// it lies wholly inside the kept update that last met it: that update's staged bytes (`inpass_staged`)
+    Staged,
+    /// a kept update covers part of it: a copy of the block with the updates over it (`ub_scratch`)
+    Scratch,
+}
+
+fn ub_how(kept: &[InPassUpdate], a: u64, n: u64, range: u64) -> UbHow {
+    if !inpass_meets(kept, a, range.max(n)) {
+        return UbHow::Pool;
+    }
+    let whole = kept.iter().rposition(|u| a >= u.dst && a + n <= u.dst + u.n);
+    let last = kept.iter().rposition(|u| a < u.dst + u.n && u.dst < a + range.max(n));
+    if whole.is_some() && whole == last {
+        UbHow::Staged
+    } else {
+        UbHow::Scratch
+    }
+}
+
+/// Why no copy can stand for the block [a, a + range) at a draw (`ub_scratch`), None when one can. The copy is the
+/// pool's buffer as it is before this recording's main commands, with the recording's inline updates laid over it:
+/// it lacks whatever else the recording's main commands wrote there on the GPU (`other`: a buffer copy, a clear,
+/// transform feedback, a compute store, a counter), and a block that is not one range of one pool's buffer cannot be
+/// copied as one. `room`: the bytes from `a` to the end of its pool; `aliased`: the address is a sparse virtual
+/// pool's, or the recording binds raw global memory, where a write may come by another address.
+fn ub_scratch_refused(a: u64, range: u64, room: u64, aliased: bool, other: &[(u64, u64)]) -> Option<&'static str> {
+    if range == 0 || room < range {
+        return Some("it is not one range of one pool");
+    }
+    if aliased {
+        return Some("its memory can be written by another address");
+    }
+    if other.iter().any(|&(w, m)| w < a + range && a < w.saturating_add(m)) {
+        return Some("the GPU wrote there earlier in this recording, not by an inline update");
+    }
+    None
+}
+
+/// The parts of the inline updates `upd` ((guest address, bytes), in the order they were made) that show in the
+/// block [a, a + len) once all are applied: (update, offset in the update, offset in the block, bytes). A later
+/// update hides what an earlier one wrote at the same bytes, so the parts do not overlap and can be copied in any
+/// order.
+fn overlay_plan(a: u64, len: u64, upd: &[(u64, u64)]) -> Vec<(usize, u64, u64, u64)> {
+    let mut covered: Vec<(u64, u64)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, &(d, n)) in upd.iter().enumerate().rev() {
+        let (lo, hi) = (d.max(a), d.saturating_add(n).min(a + len));
+        if lo >= hi {
+            continue;
+        }
+        let mut parts = vec![(lo, hi)];
+        for &(cl, ch) in &covered {
+            let mut next = Vec::with_capacity(parts.len() + 1);
+            for (pl, ph) in parts {
+                if ch <= pl || ph <= cl {
+                    next.push((pl, ph));
+                    continue;
+                }
+                if pl < cl {
+                    next.push((pl, cl));
+                }
+                if ch < ph {
+                    next.push((ch, ph));
+                }
+            }
+            parts = next;
+        }
+        for (pl, ph) in parts {
+            out.push((i, pl - d, pl - a, ph - pl));
+            covered.push((pl, ph));
+        }
+    }
+    out
+}
+
+/// A copy of the uniform block [a, a + len) as a draw in the open pass must see it, in staging memory: (buffer,
+/// offset). The pool's buffer holds the block without the updates kept in the pass (their copies are made when
+/// the pass ends), and no buffer copy can be recorded inside a pass, so the copy is recorded into the commands
+/// that run right before this recording's main ones (`Sub::mid`): the pool's range as every earlier command left
+/// it, then the parts of this recording's inline updates that show (`overlay_plan`: those kept in the pass, and
+/// those made earlier whose copies into the pool are in the main commands and so come later). The caller has
+/// asked `ub_scratch_refused`. One copy per block, length and number of updates so far.
+fn ub_scratch(g: &Gpu, sub: &mut Sub, a: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+    let key = (a, len, sub.inl_upd.len());
+    if let Some(&r) = sub.memo_scratch.get(&key) {
+        return Some(r);
+    }
+    let (pb, po, _) = resolve_cached(g, sub, a, len)?;
+    let (chunk, off) = sub.stage_alloc(g, len);
+    let buf = sub.stage_ptr(chunk).1;
+    let ranges: Vec<(u64, u64)> = sub.inl_upd.iter().map(|u| (u.0, u.1)).collect();
+    let plan = overlay_plan(a, len, &ranges);
+    let cb = sub.mid_cb(g);
+    unsafe {
+        g.dev().cmd_copy_buffer(
+            cb,
+            pb,
+            buf,
+            &[vk::BufferCopy {
+                src_offset: po,
+                dst_offset: off,
+                size: len,
+            }],
+        )
+    };
+    super::queue::full_barrier(g, cb);
+    for &(i, from, to, n) in &plan {
+        let (_, _, sb, so) = sub.inl_upd[i];
+        unsafe {
+            g.dev().cmd_copy_buffer(
+                cb,
+                sb,
+                buf,
+                &[vk::BufferCopy {
+                    src_offset: so + from,
+                    dst_offset: off + to,
+                    size: n,
+                }],
+            )
+        };
+    }
+    super::queue::full_barrier(g, cb);
+    super::perf::inc(super::perf::C::UbScratch);
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        crate::vklog!(
+            "inline uniform update: a draw in its pass binds a copy of the block at {a:#x}, {len:#x} bytes, with \
+             {} parts of {} updates over it (NXGFX_UB_INPASS)",
+            plan.len(),
+            ranges.len()
+        );
+    }
+    sub.memo_scratch.insert(key, (buf, off));
+    Some((buf, off))
 }
 
 /// The staged bytes that stand for the pool's [a, a + n) while its update is kept (`QState::inpass`): the last
@@ -339,29 +486,40 @@ fn inpass_meets(kept: &[InPassUpdate], a: u64, n: u64) -> bool {
 /// uniform binding that straddles a kept range, a storage buffer or a vertex buffer over one, or an index buffer
 /// there (`index`: its address and the most bytes the draw reads of it, (0, 0) for none) reads the pool's buffer,
 /// which does not hold the update yet.
+#[cfg(test)]
 fn inpass_draw_ok(qs: &QState, index: (u64, u64)) -> bool {
-    inpass_conflict(qs, index).is_none()
+    inpass_conflict(qs, index, &ScratchCtx { max_ubo: 65536, raw: false, other: &[] }).is_none()
+}
+
+/// What `inpass_conflict` asks about a block that would need a copy (`ub_scratch_refused`): the device's largest
+/// uniform range, whether the recording binds raw global memory, and what its main commands wrote on the GPU.
+struct ScratchCtx<'a> {
+    max_ubo: u64,
+    raw: bool,
+    other: &'a [(u64, u64)],
 }
 
 /// `inpass_draw_ok`'s reason for a draw that may not go on: what reads which kept range through the pool.
-fn inpass_conflict(qs: &QState, index: (u64, u64)) -> Option<String> {
+fn inpass_conflict(qs: &QState, index: (u64, u64), sc: &ScratchCtx) -> Option<String> {
     let kept = &qs.inpass;
     if qs.tf_on || qs.tf_active != 0 {
         return Some("transform feedback is on".into());
     }
     for st in 0..7 {
         for (k, &(a, n)) in qs.ubo[st].iter().enumerate() {
-            // a later kept update over part of a binding that an earlier one held whole: the pool's buffer has
-            // neither, the earlier staged copy lacks the later bytes
-            if inpass_meets(kept, a, n) {
-                let whole = kept.iter().rposition(|u| a >= u.dst && a + n <= u.dst + u.n);
-                let last = kept.iter().rposition(|u| a < u.dst + u.n && u.dst < a + n);
-                if whole.is_none() || whole != last {
-                    let u = &kept[last.unwrap_or(0)];
+            if a == 0 || n == 0 {
+                continue;
+            }
+            // a kept update over part of the binding (or a later one over part of a binding an earlier one held
+            // whole): the pool's buffer lacks it and no staged copy holds the block; a copy of the block is made
+            // for the draw (`ubo_info`), unless one cannot stand for it
+            let room = room_cached(a);
+            let range = ub_bound(n, room, sc.max_ubo);
+            if ub_how(kept, a, n, range) == UbHow::Scratch {
+                let aliased = sc.raw || crate::nvn::vpool::is_sparse(a);
+                if let Some(why) = ub_scratch_refused(a, range, room, aliased, sc.other) {
                     return Some(format!(
-                        "stage {st}'s uniform binding {k} at {a:#x}+{n:#x} is not wholly inside the update at \
-                         {:#x}+{:#x}",
-                        u.dst, u.n
+                        "stage {st}'s uniform binding {k} at {a:#x}+{n:#x} holds an update and cannot be copied: {why}"
                     ));
                 }
             }
@@ -377,6 +535,14 @@ fn inpass_conflict(qs: &QState, index: (u64, u64)) -> Option<String> {
     }
     inpass_meets(kept, index.0, index.1)
         .then(|| format!("the index buffer at {:#x}+{:#x} is over an update", index.0, index.1))
+}
+
+/// `mem::note_gpu_write` for an inline uniform update's copy into its pool: not one of the writes a block's copy
+/// lacks (`Sub::gpu_wr`), since the copy has the update's bytes laid over it (`Sub::inl_upd`).
+fn note_inline_write(g: &Gpu, sub: &mut Sub, a: u64, n: u64) {
+    let k = sub.gpu_wr.len();
+    super::mem::note_gpu_write(g, sub, a, n);
+    sub.gpu_wr.truncate(k);
 }
 
 /// The kept updates' copies into the pool's buffers, in the order they were made; the pass has just ended.
@@ -397,7 +563,7 @@ fn flush_inpass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
                 }],
             )
         };
-        super::mem::note_gpu_write(g, sub, u.dst, u.n);
+        note_inline_write(g, sub, u.dst, u.n);
     }
     qs.inl = 0;
     barrier(g, sub);
@@ -889,10 +1055,27 @@ pub(super) struct Facts {
     tex_cacheable: bool,
     /// it binds raw global memory (`gmem::CB_SLOT`)
     raw: bool,
+    /// the bytes it can read of uniform bank c(3 + k) (`shader::cbuf_used`); `u64::MAX`: no bound known
+    ub_used: [u64; 16],
+}
+
+/// `Facts::ub_used` from a module's words and bindings.
+fn ub_used(m: &Module) -> [u64; 16] {
+    let mut out = [u64::MAX; 16];
+    let used = super::shader::cbuf_used(&m.words);
+    for (binding, r) in &m.res {
+        if let Res::Cbuf { bank: k @ 3..=18 } = r {
+            if let Some(&(_, n)) = used.iter().find(|(b, _)| b == binding) {
+                out[(*k - 3) as usize] = n;
+            }
+        }
+    }
+    out
 }
 
 fn facts(m: &Module) -> &Facts {
     m.facts.get_or_init(|| Facts {
+        ub_used: ub_used(m),
         deps: set_deps(m),
         need: bank_needs(m),
         draw: reads_draw_words(m),
@@ -5607,14 +5790,39 @@ fn ubo_info(
     } else {
         0
     };
-    // an inline update kept while its pass is open (`ub_inpass`): its staged bytes stand for the pool's range
+    // inline updates kept while their pass is open (`ub_inpass`): the pool's buffer does not hold them yet
     if range != 0 && !kept.is_empty() {
-        if let Some((buffer, offset, left)) = inpass_staged(kept, a, n) {
-            return vk::DescriptorBufferInfo {
-                buffer,
-                offset,
-                range: range.min(left),
-            };
+        match ub_how(kept, a, n, range) {
+            UbHow::Pool => {}
+            // the update's staged bytes stand for the pool's range
+            UbHow::Staged => {
+                if let Some((buffer, offset, left)) = inpass_staged(kept, a, n) {
+                    return vk::DescriptorBufferInfo {
+                        buffer,
+                        offset,
+                        range: range.min(left),
+                    };
+                }
+            }
+            // a copy of the block with the updates over it, as long as what this module can read of the block
+            // (`Facts::ub_used`); a module that reads none of the updated bytes binds the pool's buffer
+            UbHow::Scratch => {
+                let used = facts(m).ub_used[(bank - 3) as usize];
+                let len = used.div_ceil(256).saturating_mul(256).min(range);
+                if inpass_meets(kept, a, len) {
+                    if let Some((buffer, offset)) = ub_scratch(g, sub, a, len) {
+                        return vk::DescriptorBufferInfo {
+                            buffer,
+                            offset,
+                            range: len,
+                        };
+                    }
+                    crate::log::red_once(&format!(
+                        "uniform bank c{bank} at {a:#x} (+{n:#x}) holds an inline update kept in the open pass and \
+                         no copy of it could be made: the draw reads it without the update"
+                    ));
+                }
+            }
         }
     }
     let r = if range != 0 {
@@ -12937,6 +13145,11 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
     // that reads none of their ranges through the pool's buffers, goes on in that pass; anything else ends it
     // first (an indirect or multi draw, a draw over a kept range, every other record), which makes the copies
     if !qs.inpass.is_empty() {
+        let sc = ScratchCtx {
+            max_ubo: (g.d.props.limits.max_uniform_buffer_range as u64).min(65536),
+            raw: sub.gmem.is_some(),
+            other: &sub.gpu_wr,
+        };
         let why = match opc {
             op::UPDATE_UB => None,
             op::DRAW => {
@@ -12944,7 +13157,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                 if d.ind != 0 || d.mdi_cnt != 0 {
                     Some("an indirect draw".to_string())
                 } else {
-                    inpass_conflict(qs, (0, 0))
+                    inpass_conflict(qs, (0, 0), &sc)
                 }
             }
             op::DRAW_IDX => {
@@ -12954,7 +13167,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                 if d.ind != 0 || d.mdi_cnt != 0 {
                     Some("an indirect draw".to_string())
                 } else {
-                    inpass_conflict(qs, (d.ibuf, bytes))
+                    inpass_conflict(qs, (d.ibuf, bytes), &sc)
                 }
             }
             // a record that ends the pass anyway, or one this rule does not cover
@@ -13025,6 +13238,7 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                         sub.stage_bytes(g, &padded)
                     };
                     qs.inpass.push(InPassUpdate { dst, n, stage, len, pool: (db, doff) });
+                    sub.inl_upd.push((dst, n, stage.0, stage.1));
                     qs.inl = new_bgen();
                     return true;
                 }
@@ -13053,7 +13267,13 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                         }],
                     )
                 };
-                super::mem::note_gpu_write(g, sub, dst, n);
+                if ub_inpass() {
+                    // a block's copy made later in this recording runs before this copy: it lays the bytes over
+                    sub.inl_upd.push((dst, n, sb, so));
+                    note_inline_write(g, sub, dst, n);
+                } else {
+                    super::mem::note_gpu_write(g, sub, dst, n);
+                }
                 barrier(g, sub);
             }
         }
@@ -13913,6 +14133,82 @@ mod downstream_tests {
         assert!(inpass_draw_ok(&qs, (0, 0)));
         qs.tf_on = true;
         assert!(!inpass_draw_ok(&qs, (0, 0)), "transform feedback writes pool memory in the pass");
+    }
+
+    /// NSMBU's pattern: a 64 KiB block bound whole and 0x40 bytes of it updated before each draw. The binding is
+    /// given a copy, not the staged bytes and not the pool; a binding inside the update still takes the staged
+    /// bytes, one the updates do not meet the pool.
+    #[test]
+    fn a_binding_that_holds_a_kept_update_takes_a_copy() {
+        let k = [kept(0x1010, 0x40, 0x4000)];
+        assert_eq!(ub_how(&k, 0x1000, 0x10000, 0x10000), UbHow::Scratch);
+        assert_eq!(ub_how(&k, 0x1010, 0x40, 0x100), UbHow::Staged);
+        assert_eq!(ub_how(&k, 0x1020, 0x10, 0x100), UbHow::Staged);
+        assert_eq!(ub_how(&k, 0x1040, 0x40, 0x100), UbHow::Scratch, "a binding that straddles the update's end");
+        assert_eq!(ub_how(&k, 0x2000, 0x100, 0x100), UbHow::Pool);
+        assert_eq!(ub_how(&k, 0x1050, 0x100, 0x100), UbHow::Pool, "one that begins where the update ends");
+        // the bytes a binding is rounded up by are read too: an update there needs the copy
+        assert_eq!(ub_how(&k, 0xf80, 0x80, 0x100), UbHow::Scratch);
+        // a later update over part of a binding that an earlier one held whole
+        let k2 = [kept(0x1000, 0x200, 0x4000), kept(0x1100, 0x20, 0x5000)];
+        assert_eq!(ub_how(&k2, 0x1000, 0x200, 0x200), UbHow::Scratch);
+        assert_eq!(ub_how(&[], 0x1000, 0x200, 0x200), UbHow::Pool);
+    }
+
+    /// The copy is refused where it would lack bytes: the block not one range of one pool, memory that has
+    /// another address, a GPU write of this recording that is no inline update.
+    #[test]
+    fn a_copy_is_refused_where_it_would_lack_a_write() {
+        assert_eq!(ub_scratch_refused(0x1000, 0x10000, 0x20000, false, &[]), None);
+        assert!(ub_scratch_refused(0x1000, 0x10000, 0x8000, false, &[]).is_some(), "the pool ends in the block");
+        assert!(ub_scratch_refused(0x1000, 0, 0x8000, false, &[]).is_some());
+        assert!(ub_scratch_refused(0x1000, 0x10000, 0x20000, true, &[]).is_some());
+        let wrote = [(0x800, 0x800), (0x11000, 0x40)];
+        assert_eq!(ub_scratch_refused(0x1000, 0x10000, 0x20000, false, &wrote), None, "writes at both edges");
+        assert!(ub_scratch_refused(0x1000, 0x10000, 0x20000, false, &[(0x800, 0x801)]).is_some());
+        assert!(ub_scratch_refused(0x1000, 0x10000, 0x20000, false, &[(0x10fff, 1)]).is_some());
+    }
+
+    /// What `ub_scratch` copies over the pool's bytes, checked against the updates applied one by one to a block
+    /// of bytes: an update inside the block, at each edge, across each edge, outside, two of one range, one made
+    /// outside a pass between two made inside (the list holds them all in order).
+    #[test]
+    fn the_copy_holds_the_updates_in_order() {
+        let (a, len) = (0x1000u64, 0x100u64);
+        let cases: [&[(u64, u64)]; 6] = [
+            &[(0x1010, 0x40)],
+            &[(0x1000, 0x10), (0x10f0, 0x10)],
+            &[(0xff0, 0x20), (0x10f8, 0x20), (0x900, 0x100), (0x1100, 0x40)],
+            &[(0x1010, 0x40), (0x1010, 0x40), (0x1010, 0x40)],
+            &[(0x1010, 0x40), (0x1030, 0x40), (0x1020, 0x8), (0x1000, 0x100), (0x1040, 0x10)],
+            &[],
+        ];
+        for upd in cases {
+            // each update's bytes are its number + 1; the pool's are 0
+            let mut want = vec![0u8; len as usize];
+            for (i, &(d, n)) in upd.iter().enumerate() {
+                for x in d.max(a)..(d + n).min(a + len) {
+                    want[(x - a) as usize] = i as u8 + 1;
+                }
+            }
+            let plan = overlay_plan(a, len, upd);
+            let mut got = vec![0u8; len as usize];
+            let mut seen = vec![false; len as usize];
+            for &(i, from, to, n) in &plan {
+                let (d, un) = upd[i];
+                assert!(from + n <= un && to + n <= len, "{upd:x?}: a part outside its update or the block");
+                assert_eq!(d + from, a + to, "{upd:x?}: a part moved");
+                for x in to..to + n {
+                    assert!(!seen[x as usize], "{upd:x?}: two parts over one byte");
+                    seen[x as usize] = true;
+                    got[x as usize] = i as u8 + 1;
+                }
+            }
+            assert_eq!(got, want, "{upd:x?}");
+        }
+        // 15 updates of one range, as NSMBU makes them: one part, the last update's
+        let same = [(0x1010u64, 0x40u64); 15];
+        assert_eq!(overlay_plan(a, 0x10000, &same), vec![(14, 0, 0x10, 0x40)]);
     }
 
     /// A set made while an update is kept is not the set of the same bindings made before or after: the key holds
