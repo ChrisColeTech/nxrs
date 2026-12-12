@@ -29,6 +29,123 @@ struct Rt {
     view: Option<view_t>,
 }
 
+impl Rt {
+    /// The same texture object through the same view (or none in both).
+    fn same(&self, o: &Rt) -> bool {
+        match (self.tex, o.tex) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.serial == b.serial && self.view == o.view,
+            _ => false,
+        }
+    }
+}
+
+/// A clear asked for while no pass was open, kept until the pass begins (`clear_load`): the colour slot (8: the
+/// depth / stencil target), the aspects, the value and the scissor of that moment.
+#[derive(Clone, Copy)]
+struct PendClear {
+    slot: usize,
+    aspects: vk::ImageAspectFlags,
+    value: vk::ClearValue,
+    scissor: Option<[i32; 4]>,
+}
+
+/// The render targets a state names: the colour slots, how many, the depth / stencil target.
+type Targets = ([Rt; 8], usize, Rt);
+
+/// What kept clears come to when their pass begins (`resolve_clears`): per colour slot and for depth and stencil the
+/// value the attachment is cleared to as it is loaded, and the clears still to be drawn into the open pass, in order.
+#[derive(Default)]
+struct ClearPlan {
+    color: [Option<vk::ClearValue>; 8],
+    depth: Option<vk::ClearValue>,
+    stencil: Option<vk::ClearValue>,
+    after: Vec<(vk::ClearAttachment, vk::ClearRect)>,
+}
+
+impl ClearPlan {
+    /// The colour slot has a clear of either kind.
+    fn touches_color(&self, i: usize) -> bool {
+        self.color[i].is_some()
+            || self.after.iter().any(|(a, _)| {
+                a.aspect_mask == vk::ImageAspectFlags::COLOR && a.color_attachment as usize == i
+            })
+    }
+    /// The depth / stencil target has a clear of either kind.
+    fn touches_ds(&self) -> bool {
+        self.depth.is_some()
+            || self.stencil.is_some()
+            || self.after.iter().any(|(a, _)| a.aspect_mask != vk::ImageAspectFlags::COLOR)
+    }
+}
+
+/// Kept clears into a plan for a pass of `extent` (`scale`: its targets' resolution scale): a clear that covers the
+/// whole pass becomes the attachment's load value and replaces what was kept for that attachment before it; one a
+/// scissor cuts short stays a clear drawn after the pass has begun, as does every clear of a layered pass (`one_layer`
+/// false: a drawn clear reaches layer 0 alone, a load value every layer).
+fn resolve_clears(pend: &[PendClear], extent: vk::Extent2D, scale: f32, one_layer: bool) -> ClearPlan {
+    let mut plan = ClearPlan::default();
+    let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+    for p in pend {
+        let r = clear_rect_of(extent, scale, p.scissor);
+        if r.rect.extent.width == 0 || r.rect.extent.height == 0 || p.aspects.is_empty() {
+            continue;
+        }
+        let whole = one_layer && r.rect.offset == vk::Offset2D::default() && r.rect.extent == extent;
+        let color = p.aspects == vk::ImageAspectFlags::COLOR;
+        if whole {
+            // what was kept for these aspects before is overwritten by this clear
+            plan.after.retain_mut(|(a, _)| {
+                if color {
+                    !(a.aspect_mask == vk::ImageAspectFlags::COLOR && a.color_attachment as usize == p.slot)
+                } else if a.aspect_mask.intersects(ds) {
+                    a.aspect_mask &= !p.aspects;
+                    !a.aspect_mask.is_empty()
+                } else {
+                    true
+                }
+            });
+            if color {
+                plan.color[p.slot] = Some(p.value);
+            } else {
+                if p.aspects.contains(vk::ImageAspectFlags::DEPTH) {
+                    plan.depth = Some(p.value);
+                }
+                if p.aspects.contains(vk::ImageAspectFlags::STENCIL) {
+                    plan.stencil = Some(p.value);
+                }
+            }
+        } else {
+            plan.after.push((
+                vk::ClearAttachment {
+                    aspect_mask: p.aspects,
+                    color_attachment: if color { p.slot as u32 } else { 0 },
+                    clear_value: p.value,
+                },
+                r,
+            ));
+        }
+    }
+    plan
+}
+
+/// `NXGFX_CLEAR_LOAD` (`1` on, `0` off; on by default on iOS, off elsewhere): a clear asked for while no pass is open
+/// is kept until the pass begins and becomes the load value of its attachment, instead of a pass begun at once that
+/// loads every attachment and draws the clear into it. A tile-based GPU (every iOS device) pays for a drawn clear
+/// with a load and a store of every tile of every attachment: New Super Mario Bros. U Deluxe clears five or six times
+/// a frame in passes of their own, each about a millisecond of an A14's GPU at 1920x1080 (docs/waves/IOS-IPA.md §8k).
+/// Kept clears whose targets are set again by the time a draw comes go into that draw's pass; any other record that
+/// would have ended the pass, or other targets at the next draw, makes them a pass of their own holding the cleared
+/// attachments alone (nothing loaded, nothing else stored).
+fn clear_load() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("NXGFX_CLEAR_LOAD").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg!(target_os = "ios"),
+    })
+}
+
 pub struct QState {
     pub origin_ll: bool,
     prog: [Option<Arc<Module>>; 6],
@@ -80,6 +197,9 @@ pub struct QState {
     occl_q: Option<u32>,
     /// the size of the last pass with colour targets (shadows=0 tells shadow-map passes by a depth-only size of their own)
     last_color: vk::Extent2D,
+    /// clears kept until their pass begins (`clear_load`), and the targets they were asked for
+    pend: Vec<PendClear>,
+    pend_rt: Option<Targets>,
     /// NVN2 push constants: c[24] of the graphics (0) and compute (1) groups
     push: Box<[[u8; 0x800]; 2]>,
     /// conditional render: draws and clears go when true
@@ -1057,6 +1177,8 @@ impl QState {
             vis_on: false,
             occl_q: None,
             last_color: vk::Extent2D::default(),
+            pend: Vec::new(),
+            pend_rt: None,
             missing: Vec::new(),
             push: Box::new([[0; 0x800]; 2]),
             render_on: true,
@@ -1778,10 +1900,80 @@ pub mod passdump {
             })
             .unwrap_or_default();
         crate::vklog!(
-            "pass dump {f}/{p}: extent {}x{}, targets [{}]{ds}",
+            "pass dump {f}/{p}: extent {}x{}, targets [{}]{ds}; ended by {}",
             qs.pass_extent.width,
             qs.pass_extent.height,
-            desc.join(", ")
+            desc.join(", "),
+            pass_ends::current()
+        );
+        // the GPU's clock as the pass leaves it (one line per submission at its completion, `stamps`)
+        if let Some(q) = sub.take_query() {
+            unsafe {
+                g.dev().cmd_write_timestamp2(
+                    sub.main,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    sub.query,
+                    q,
+                )
+            };
+            STAMPS.lock().unwrap().push((vk::Handle::as_raw(sub.query), q, f, p));
+            STAMPED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// (query pool, query, frame, pass) of the dump frames' passes whose submissions have not completed
+    static STAMPS: Mutex<Vec<(u64, u32, u64, u64)>> = Mutex::new(Vec::new());
+    static STAMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// timeline values of the submissions of a dump frame, with whether each carries the frame's present
+    static SUBS: Mutex<Vec<(u64, bool, std::time::Instant)>> = Mutex::new(Vec::new());
+
+    /// A submission handed to the driver: remembered while a frame is being dumped (its game work and its present).
+    pub fn note_submit(value: u64, present: bool) {
+        let f = FRAME.load(Ordering::Relaxed);
+        let n = super::super::present::frames();
+        if f != 0 && (n + 1 == f || n == f) {
+            SUBS.lock().unwrap().push((value, present, std::time::Instant::now()));
+            STAMPED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A submission completed (`ts`: its timestamp queries in ns, 0 its start and 1 its end): for a dump frame's, its
+    /// GPU time against the wall time since it was handed over, and the GPU's clock from pass to pass.
+    pub fn stamps(pool: vk::QueryPool, value: u64, ts: &[u64]) {
+        if !STAMPED.load(Ordering::Relaxed) {
+            return;
+        }
+        let sub = {
+            let mut l = SUBS.lock().unwrap();
+            l.iter().position(|s| s.0 == value).map(|i| l.remove(i))
+        };
+        let mine: Vec<(u32, u64, u64)> = {
+            let mut l = STAMPS.lock().unwrap();
+            let raw = vk::Handle::as_raw(pool);
+            let v = l.iter().filter(|s| s.0 == raw).map(|s| (s.1, s.2, s.3)).collect();
+            l.retain(|s| s.0 != raw);
+            v
+        };
+        let Some((_, present, at)) = sub else { return };
+        let (t0, t1) = (ts.first().copied().unwrap_or(0), ts.get(1).copied().unwrap_or(0));
+        let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1e6;
+        let mut prev = t0;
+        let mut parts = vec![];
+        for (q, _, p) in &mine {
+            let t = ts.get(*q as usize).copied().unwrap_or(0);
+            if t != 0 {
+                parts.push(format!("{p}:{:.2}", ms(prev, t)));
+                prev = t;
+            }
+        }
+        crate::vklog!(
+            "pass dump: submission {value}{}: GPU {:.2} ms by its timestamps, {:.2} ms from the hand-over to the notice of its completion; {} passes, the GPU's clock from each pass's end to the next's (ms): [{}], then {:.2} to the end",
+            if present { " (the present)" } else { "" },
+            ms(t0, t1),
+            at.elapsed().as_secs_f64() * 1e3,
+            mine.len(),
+            parts.join(" "),
+            ms(prev, t1)
         );
     }
 }
@@ -2924,6 +3116,11 @@ pub(super) mod pass_ends {
         CUR.set(opc.min(STREAM_END));
     }
 
+    /// What this thread is emitting now, by name (the pass dump's "ended by").
+    pub fn current() -> String {
+        name(CUR.get())
+    }
+
     /// An open pass was ended.
     pub fn ended() {
         BY[CUR.get() as usize].fetch_add(1, Relaxed);
@@ -2993,7 +3190,48 @@ pub(super) mod pass_ends {
     }
 }
 
+/// Ends the open pass; clears kept for a pass that never began (`clear_load`) are made first, in a pass of their own.
 fn end_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
+    if !qs.in_pass && !qs.pend.is_empty() {
+        flush_clears(g, sub, qs);
+    }
+    end_pass_open(g, sub, qs);
+}
+
+/// The kept clears as a pass of their own over the targets they were asked for: the cleared attachments alone.
+fn flush_clears(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
+    let Some((rt, n, depth)) = qs.pend_rt.take() else {
+        qs.pend.clear();
+        return;
+    };
+    let now: Targets = (qs.rt, qs.rt_n, qs.rt_depth);
+    (qs.rt, qs.rt_n, qs.rt_depth) = (rt, n, depth);
+    if begin_pass_as(g, sub, qs, true) {
+        end_pass_open(g, sub, qs);
+    }
+    qs.pend.clear();
+    (qs.rt, qs.rt_n, qs.rt_depth) = now;
+}
+
+/// Keeps a clear until its pass begins (`clear_load`; no pass is open). Clears kept for other targets are made first.
+fn keep_clear(g: &Gpu, sub: &mut Sub, qs: &mut QState, c: PendClear) {
+    if !qs.pend.is_empty() && !pend_targets_set(qs) {
+        flush_clears(g, sub, qs);
+    }
+    if qs.pend.is_empty() {
+        qs.pend_rt = Some((qs.rt, qs.rt_n, qs.rt_depth));
+    }
+    qs.pend.push(c);
+}
+
+/// Whether the targets set now are those the kept clears were asked for.
+fn pend_targets_set(qs: &QState) -> bool {
+    qs.pend_rt.as_ref().is_some_and(|(rt, n, depth)| {
+        *n == qs.rt_n && (0..*n).all(|i| rt[i].same(&qs.rt[i])) && depth.same(&qs.rt_depth)
+    })
+}
+
+fn end_pass_open(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
     end_query(g, sub, qs);
     if qs.in_pass {
         pass_ends::ended();
@@ -3069,10 +3307,16 @@ fn end_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
 }
 
 pub fn end(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
+    end_part(g, sub, qs);
+    qs.ub_upd.clear();
+}
+
+/// The end of a stream's first part (`kick_on`): the open pass ended as at the stream's end; the stream's inline
+/// uniform updates stay queued, since the rest of the stream reads handles through them too.
+pub fn end_part(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
     flush_ndve(g, sub, qs);
     pass_ends::at(pass_ends::STREAM_END);
     end_pass(g, sub, qs);
-    qs.ub_upd.clear();
 }
 
 /// The image of a texture snapshot for writing (render target, copy destination): made GPU-owned, prepared in the
@@ -3424,6 +3668,18 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
     if qs.in_pass {
         return true;
     }
+    // clears kept for other targets than this pass's are made first, in a pass of their own
+    if !qs.pend.is_empty() && !pend_targets_set(qs) {
+        flush_clears(g, sub, qs);
+    }
+    begin_pass_as(g, sub, qs, false)
+}
+
+/// Begins the pass over the targets set, with the clears kept for it (`clear_load`). `clears_only`: a pass for those
+/// clears alone, holding only the attachments they touch (false when there is nothing to clear).
+fn begin_pass_as(g: &Gpu, sub: &mut Sub, qs: &mut QState, clears_only: bool) -> bool {
+    let pend = std::mem::take(&mut qs.pend);
+    qs.pend_rt = None;
     let mut colors = Vec::new();
     let mut formats = [0i32; 8];
     let mut extent = vk::Extent2D {
@@ -3516,12 +3772,35 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
             }
         }
     }
-    let da = depth.map(|(v, _)| {
-        vk::RenderingAttachmentInfo::default()
+    let layer_count = layers.clamp(1, g.d.props.limits.max_framebuffer_layers);
+    // the clears kept for this pass: load values where they cover it, clears drawn after it has begun where not
+    let plan = resolve_clears(&pend, extent, qs.pass_scale, layer_count == 1);
+    for (i, c) in colors.iter_mut().enumerate() {
+        if clears_only && !plan.touches_color(i) {
+            // a pass for the clears alone leaves the other attachments out: nothing of them is loaded or stored
+            *c = vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null());
+        } else if let Some(v) = plan.color[i] {
+            *c = c.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(v);
+        }
+    }
+    let ds_used = !clears_only || plan.touches_ds();
+    if clears_only
+        && !ds_used
+        && colors.iter().all(|c| c.image_view == vk::ImageView::null())
+    {
+        return false;
+    }
+    let da = depth.filter(|_| ds_used).map(|(v, _)| {
+        let base = vk::RenderingAttachmentInfo::default()
             .image_view(v)
             .image_layout(vk::ImageLayout::GENERAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let with = |c: Option<vk::ClearValue>| match c {
+            Some(v) => base.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(v),
+            None => base,
+        };
+        [with(plan.depth), with(plan.stencil)]
     });
     let mut ri = vk::RenderingInfo::default()
         .render_area(vk::Rect2D {
@@ -3529,16 +3808,16 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
             extent,
         })
         // a layered pass: as many layers as every attachment's view has (the shaders choose one per primitive)
-        .layer_count(layers.clamp(1, g.d.props.limits.max_framebuffer_layers))
+        .layer_count(layer_count)
         .color_attachments(&colors);
     let da_arr;
     if let (Some(d), Some((_, kind))) = (da, depth) {
-        da_arr = [d];
+        da_arr = d;
         if kind != Kind::Stencil {
             ri = ri.depth_attachment(&da_arr[0]);
         }
         if matches!(kind, Kind::DepthStencil | Kind::Stencil) {
-            ri = ri.stencil_attachment(&da_arr[0]);
+            ri = ri.stencil_attachment(&da_arr[1]);
         }
     }
     // NXGFX_CHECKPOINTS=all: the pass's targets (texture serial, address, view)
@@ -3625,6 +3904,20 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
         qs.chain_views[8] = depth.map(|(view, _)| view).unwrap_or_default();
     }
     unsafe { g.dev().cmd_begin_rendering(sub.main, &ri) };
+    for (a, r) in &plan.after {
+        unsafe { g.dev().cmd_clear_attachments(sub.main, &[*a], &[*r]) };
+    }
+    if !pend.is_empty() {
+        super::perf::add(
+            super::perf::C::ClearsLoaded,
+            plan.color.iter().flatten().count() as u64
+                + plan.depth.is_some() as u64
+                + plan.stencil.is_some() as u64,
+        );
+        if clears_only {
+            super::perf::inc(super::perf::C::ClearPasses);
+        }
+    }
     super::perf::inc(super::perf::C::Passes);
     super::perf::render_size(extent.width, extent.height, depth.is_some());
     qs.in_pass = true;
@@ -10126,12 +10419,16 @@ mod first_store_groups_tests {
 }
 
 fn clear_rect(qs: &QState) -> vk::ClearRect {
+    clear_rect_of(qs.pass_extent, qs.pass_scale, qs.scissor)
+}
+
+/// The rectangle a clear covers in a pass of `pass_extent` whose targets are scaled by `ps`, under `scissor`.
+fn clear_rect_of(pass_extent: vk::Extent2D, ps: f32, scissor: Option<[i32; 4]>) -> vk::ClearRect {
     let full = vk::Rect2D {
         offset: vk::Offset2D::default(),
-        extent: qs.pass_extent,
+        extent: pass_extent,
     };
-    let ps = qs.pass_scale;
-    let sc = qs.scissor.map(|[x, y, w, h]| {
+    let sc = scissor.map(|[x, y, w, h]| {
         if ps == 1.0 {
             [x, y, w, h]
         } else {
@@ -10148,8 +10445,8 @@ fn clear_rect(qs: &QState) -> vk::ClearRect {
         Some([x, y, w, h]) => {
             let x0 = x.max(0) as u32;
             let y0 = y.max(0) as u32;
-            let x1 = ((x + w).max(0) as u32).min(qs.pass_extent.width);
-            let y1 = ((y + h).max(0) as u32).min(qs.pass_extent.height);
+            let x1 = ((x + w).max(0) as u32).min(pass_extent.width);
+            let y1 = ((y + h).max(0) as u32).min(pass_extent.height);
             vk::Rect2D {
                 offset: vk::Offset2D {
                     x: x0 as i32,
@@ -10431,6 +10728,113 @@ pub fn run(g: &Gpu, sub: &mut Sub, qs: &mut QState, stream: &[u8]) -> Option<usi
         p += sz;
     }
     None
+}
+
+/// `NXGFX_KICK` (`1` on, `0` off; on by default on iOS, off elsewhere): a frame's stream is handed to the GPU in two
+/// submissions, the first once the records up to `kick_cut` are translated, so the GPU works on the frame's first
+/// part while the rest is translated and encoded. In one submission the GPU got nothing until all of it was ready:
+/// on an iPad (A14) 5 ms after the pool sync, of a frame whose length is that wait plus the GPU's 16 ms
+/// (docs/waves/IOS-IPA.md §8k). `NXGFX_KICK_AT=<percent>` (33): the share of the stream's draws before the cut.
+pub fn kick_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("NXGFX_KICK").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg!(target_os = "ios"),
+    })
+}
+
+pub fn kick_percent() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_usize("NXGFX_KICK_AT", 33).clamp(1, 99))
+}
+
+/// The fewest draws a stream has for a hand-over in two parts (a smaller one is translated in less time than a
+/// second submission costs).
+const KICK_MIN_DRAWS: usize = 64;
+
+/// Where a stream is cut for `kick_on`: the offset of the first SetRenderTargets record with at least `percent` of
+/// the stream's draws before it and at least a quarter of them after it. None: a stream with fewer than
+/// `KICK_MIN_DRAWS` draws, with no such record, with a wait in it (it may park: one piece, as before) or malformed.
+pub fn kick_cut(stream: &[u8], percent: usize) -> Option<usize> {
+    let mut p = 0usize;
+    let mut draws = 0usize;
+    // (offset, draws before it) of every SetRenderTargets record
+    let mut sets: Vec<(usize, usize)> = Vec::new();
+    while p + 8 <= stream.len() {
+        let h = unsafe { rd::<op_hdr>(stream.as_ptr().add(p)) };
+        let sz = h.size as usize;
+        if sz < 8 || p + sz > stream.len() {
+            return None;
+        }
+        match h.op {
+            op::WAIT_EVENT | op::WAIT_SYNC => return None,
+            op::SET_RT => sets.push((p, draws)),
+            o if is_draw(o) => draws += 1,
+            _ => {}
+        }
+        p += sz;
+    }
+    if draws < KICK_MIN_DRAWS {
+        return None;
+    }
+    let want = (draws * percent).div_ceil(100).max(1);
+    sets.iter()
+        .find(|(_, before)| *before >= want)
+        .filter(|(_, before)| draws - before >= draws / 4)
+        .map(|(at, _)| *at)
+}
+
+#[cfg(test)]
+mod kick_tests {
+    use super::*;
+
+    fn rec(opc: u32, payload: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&opc.to_le_bytes());
+        v.extend_from_slice(&((8 + payload) as u32).to_le_bytes());
+        v.resize(8 + payload, 0);
+        v
+    }
+    /// `passes` passes of `each` draws: a SetRenderTargets record, then the draws.
+    fn frame(passes: usize, each: usize) -> (Vec<u8>, Vec<usize>) {
+        let (mut s, mut at) = (Vec::new(), Vec::new());
+        for _ in 0..passes {
+            at.push(s.len());
+            s.extend(rec(op::SET_RT, 16));
+            for _ in 0..each {
+                s.extend(rec(op::DRAW, 24));
+            }
+        }
+        (s, at)
+    }
+
+    /// The cut is at the first SetRenderTargets record with the asked share of the draws before it.
+    #[test]
+    fn the_cut_is_at_a_target_change_after_the_asked_share() {
+        let (s, at) = frame(10, 10);
+        assert_eq!(kick_cut(&s, 33), Some(at[4]), "34 of 100 draws wanted: 40 are before the fifth pass");
+        assert_eq!(kick_cut(&s, 50), Some(at[5]));
+        assert_eq!(kick_cut(&s, 1), Some(at[1]), "never before the first draw");
+    }
+
+    /// No cut: too few draws, too little left after it, a wait in the stream, or a record that does not fit.
+    #[test]
+    fn small_parking_and_broken_streams_stay_in_one_piece() {
+        let (s, _) = frame(6, 10);
+        assert_eq!(kick_cut(&s, 33), None, "60 draws");
+        let (s, _) = frame(10, 10);
+        assert_eq!(kick_cut(&s, 90), None, "less than a quarter of the draws would be left");
+        let (mut w, _) = frame(10, 10);
+        w.extend(rec(op::WAIT_EVENT, 16));
+        assert_eq!(kick_cut(&w, 33), None);
+        let mut b = s.clone();
+        b.extend_from_slice(&[1, 0, 0, 0, 0xff, 0xff, 0, 0]);
+        assert_eq!(kick_cut(&b, 33), None);
+        // one pass holding every draw has no target change to cut at
+        let (s, _) = frame(1, 100);
+        assert_eq!(kick_cut(&s, 33), None);
+    }
 }
 
 // ---------- segmented translation (MKW-RECORD steps 3-4) ----------
@@ -11742,6 +12146,109 @@ fn same_targets(qs: &QState, rec: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+mod clear_load_tests {
+    use super::*;
+
+    fn color(slot: usize, v: f32, scissor: Option<[i32; 4]>) -> PendClear {
+        PendClear {
+            slot,
+            aspects: vk::ImageAspectFlags::COLOR,
+            value: vk::ClearValue { color: vk::ClearColorValue { float32: [v; 4] } },
+            scissor,
+        }
+    }
+    fn ds(aspects: vk::ImageAspectFlags, depth: f32, scissor: Option<[i32; 4]>) -> PendClear {
+        PendClear {
+            slot: 8,
+            aspects,
+            value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 7 } },
+            scissor,
+        }
+    }
+    const E: vk::Extent2D = vk::Extent2D { width: 1920, height: 1080 };
+    fn red(v: Option<vk::ClearValue>) -> Option<f32> {
+        v.map(|v| unsafe { v.color.float32[0] })
+    }
+
+    /// A kept clear that covers the pass is its attachment's load value (no scissor, or one at least as large as
+    /// the pass); one a scissor cuts short is drawn after the pass begins, with the rectangle a drawn clear has.
+    #[test]
+    fn whole_clears_load_and_cut_ones_are_drawn() {
+        let p = resolve_clears(
+            &[color(0, 0.5, None), color(1, 0.25, Some([0, 0, 2048, 2048])), color(2, 1.0, Some([0, 0, 1920, 512]))],
+            E,
+            1.0,
+            true,
+        );
+        assert_eq!(red(p.color[0]), Some(0.5));
+        assert_eq!(red(p.color[1]), Some(0.25));
+        assert!(p.color[2].is_none());
+        assert_eq!(p.after.len(), 1);
+        assert_eq!(p.after[0].0.color_attachment, 2);
+        assert_eq!(p.after[0].1.rect.extent, vk::Extent2D { width: 1920, height: 512 });
+        assert!(p.touches_color(0) && p.touches_color(2) && !p.touches_color(3) && !p.touches_ds());
+    }
+
+    /// Order is kept: a whole clear replaces what was kept for its attachment before it, a cut one after a whole one
+    /// is drawn over the load value, and the last whole clear's value is the one loaded.
+    #[test]
+    fn later_clears_win_as_when_drawn_in_order() {
+        let cut = Some([10, 10, 100, 100]);
+        let p = resolve_clears(&[color(0, 0.1, cut), color(0, 0.2, None), color(0, 0.3, None)], E, 1.0, true);
+        assert_eq!(red(p.color[0]), Some(0.3));
+        assert!(p.after.is_empty(), "the cut clear before the whole ones is overwritten by them");
+        let p = resolve_clears(&[color(0, 0.2, None), color(0, 0.1, cut), color(1, 0.4, cut)], E, 1.0, true);
+        assert_eq!(red(p.color[0]), Some(0.2));
+        assert_eq!(p.after.len(), 2);
+        assert_eq!(unsafe { p.after[0].0.clear_value.color.float32[0] }, 0.1);
+    }
+
+    /// Depth and stencil are loaded apart: a clear of one aspect leaves the other loaded from the image, and a whole
+    /// clear of one aspect takes only that aspect out of a cut clear of both kept before it.
+    #[test]
+    fn depth_and_stencil_are_planned_by_aspect() {
+        let (d, s) = (vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL);
+        let p = resolve_clears(&[ds(d, 1.0, None)], E, 1.0, true);
+        assert!(p.depth.is_some() && p.stencil.is_none() && p.touches_ds());
+        assert_eq!(unsafe { p.depth.unwrap().depth_stencil.depth }, 1.0);
+        let p = resolve_clears(&[ds(d | s, 0.5, Some([0, 0, 8, 8])), ds(d, 1.0, None)], E, 1.0, true);
+        assert!(p.depth.is_some() && p.stencil.is_none());
+        assert_eq!(p.after.len(), 1);
+        assert_eq!(p.after[0].0.aspect_mask, s);
+        let p = resolve_clears(&[ds(d | s, 0.0, None)], E, 1.0, true);
+        assert!(p.depth.is_some() && p.stencil.is_some() && p.after.is_empty());
+        // nothing to clear: no aspects, or a scissor outside the pass
+        let p = resolve_clears(&[ds(vk::ImageAspectFlags::empty(), 0.0, None), color(0, 1.0, Some([4000, 0, 8, 8]))], E, 1.0, true);
+        assert!(!p.touches_ds() && !p.touches_color(0));
+    }
+
+    /// A layered pass draws its clears as before (a drawn clear reaches layer 0 alone, a load value every layer).
+    #[test]
+    fn a_layered_pass_keeps_its_clears_drawn() {
+        let p = resolve_clears(&[color(0, 0.5, None)], E, 1.0, false);
+        assert!(p.color[0].is_none());
+        assert_eq!(p.after.len(), 1);
+        assert_eq!(p.after[0].1.rect.extent, E);
+        assert_eq!((p.after[0].1.base_array_layer, p.after[0].1.layer_count), (0, 1));
+    }
+
+    /// Kept clears go into the next pass only when the targets set then are the ones they were asked for.
+    #[test]
+    fn kept_clears_belong_to_their_targets() {
+        let mut qs = QState::new(false);
+        assert!(!pend_targets_set(&qs), "nothing kept");
+        qs.rt_n = 1;
+        qs.pend_rt = Some((qs.rt, qs.rt_n, qs.rt_depth));
+        assert!(pend_targets_set(&qs));
+        qs.rt_n = 2;
+        assert!(!pend_targets_set(&qs), "another count of colour targets");
+        qs.rt_n = 1;
+        qs.rt[0].view = Some(view_t { min_layer: 1, ..Default::default() });
+        assert!(pend_targets_set(&qs), "no texture in the slot either way: the view alone is nothing");
+    }
+}
+
+#[cfg(test)]
 mod same_targets_tests {
     use super::*;
 
@@ -11926,8 +12433,17 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
             if qs.in_pass && same_targets(qs, rec) {
                 pass_ends::SAME_RT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            end_pass(g, sub, qs);
+            // (clears kept for a pass that has not begun stay kept: their targets may be set again before a draw)
+            end_pass_open(g, sub, qs);
             set_rt_state(qs, rec);
+            if passdump::active() {
+                crate::vklog!(
+                    "pass dump {}: render targets set: colour {:?}, depth {:?}",
+                    passdump::pass_no(),
+                    qs.rt[..qs.rt_n].iter().map(|r| r.tex.map_or(0, |t| t.serial)).collect::<Vec<_>>(),
+                    qs.rt_depth.tex.map(|t| t.serial)
+                );
+            }
         }
         op::CLEAR_COLOR => {
             // conditional rendering covers clears too (agl's clear-once records)
@@ -11937,7 +12453,7 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
             super::perf::inc(super::perf::C::Clears);
             let c: p_clear_color = rd_payload(rec);
             let i = c.index.clamp(0, 7) as usize;
-            if i >= qs.rt_n || qs.rt[i].tex.is_none() || !begin_pass(g, sub, qs) {
+            if i >= qs.rt_n || qs.rt[i].tex.is_none() {
                 return true;
             }
             if c.mask & 0xf != 0xf {
@@ -11957,6 +12473,28 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
                 },
                 _ => vk::ClearColorValue { float32: c.rgba },
             };
+            if !qs.in_pass && clear_load() {
+                // kept until the pass begins: the attachment's load value where it covers the pass
+                if passdump::active() {
+                    crate::vklog!(
+                        "pass dump {}: clear colour {i} of ser{} kept for its pass (scissor {:?})",
+                        passdump::pass_no(),
+                        qs.rt[i].tex.map_or(0, |t| t.serial),
+                        qs.scissor
+                    );
+                }
+                let c = PendClear {
+                    slot: i,
+                    aspects: vk::ImageAspectFlags::COLOR,
+                    value: vk::ClearValue { color: v },
+                    scissor: qs.scissor,
+                };
+                keep_clear(g, sub, qs, c);
+                return true;
+            }
+            if !begin_pass(g, sub, qs) {
+                return true;
+            }
             let a = [vk::ClearAttachment {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 color_attachment: i as u32,
@@ -11984,9 +12522,6 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
             let Some(t) = qs.rt_depth.tex else {
                 return true;
             };
-            if !begin_pass(g, sub, qs) {
-                return true;
-            }
             let kind = format::tex_format(t.d.format)
                 .map(|f| f.kind)
                 .unwrap_or(Kind::Depth);
@@ -11996,6 +12531,26 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
             }
             if c.stencil_mask != 0 && matches!(kind, Kind::DepthStencil | Kind::Stencil) {
                 asp |= vk::ImageAspectFlags::STENCIL;
+            }
+            if !qs.in_pass && clear_load() {
+                // kept until the pass begins: the attachment's load value where it covers the pass. A stencil
+                // clear under a partial write mask clears every bit when drawn too (vkCmdClearAttachments)
+                let c = PendClear {
+                    slot: 8,
+                    aspects: asp,
+                    value: vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: c.depth.clamp(0.0, 1.0),
+                            stencil: c.stencil as u32,
+                        },
+                    },
+                    scissor: qs.scissor,
+                };
+                keep_clear(g, sub, qs, c);
+                return true;
+            }
+            if !begin_pass(g, sub, qs) {
+                return true;
             }
             if !asp.is_empty() {
                 let a = [vk::ClearAttachment {

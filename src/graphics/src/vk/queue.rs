@@ -1211,6 +1211,7 @@ pub fn submit_raw(g: &Gpu, si: &[vk::SubmitInfo2], fence: vk::Fence) {
 /// Ends and submits a recorded submission; returns its timeline value.
 fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
     wait_diag::phase("submit: writebacks");
+    chain_trace::note("sub_in", s.serial, s.children.len() as u64);
     let q = &g.q;
     // segments in child submissions (`exec::run_segmented`): the last child's buffers are the submission's last, so
     // what is recorded below at the end of `pre` (sparse fills, write-back baselines) and of `main` (write-back copies,
@@ -1353,6 +1354,7 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
             .cmd_pipeline_barrier2(s.main, &vk::DependencyInfo::default().memory_barriers(&mb))
     };
     wait_diag::phase("submit: sparse fills/end command buffers");
+    chain_trace::note("sub_end", s.serial, 0);
     super::sparse::fills(g, s.pre);
     barrier_all(g, s.pre);
     unsafe {
@@ -1429,6 +1431,7 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
         .signal_semaphore_infos(&sig)
         .wait_semaphore_infos(&wait)];
     wait_diag::phase("submit: vkQueueSubmit2");
+    chain_trace::note("sub_q", s.serial, value);
     super::newndve::trace::link(s.serial, value, false);
     // Optional bounded pre-fault export through the existing logger. Never entered
     // from fatal72; snapshot releases its try-lock before the sink is called.
@@ -1445,6 +1448,7 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
     });
     q.last.store(value, Ordering::Release);
     chain_trace::note("vk_submit", value, s.present.len() as u64);
+    super::exec::passdump::note_submit(value, !s.present.is_empty());
     super::lost::ring::note_submit(s.serial, value);
     for c in &s.children {
         super::lost::ring::note_submit(c.serial, value);
@@ -1753,6 +1757,7 @@ fn completion_loop(g: &'static Gpu) {
             v.iter().map(|&t| (t as f64 * period) as u64).collect()
         };
         let (t0, t1) = (ts[0], ts[1]);
+        super::exec::passdump::stamps(sub.query, item.value, &ts);
         if t1 >= t0 && t1 > 0 {
             // the submission's own GPU time (chain trace: gpu_done less vk_submit = queueing + this + the wake)
             chain_trace::note("gpu_ts", item.value, t1 - t0);
@@ -2765,10 +2770,30 @@ fn run_stream_due(
         .remove(&qserial)
         .unwrap_or_else(|| QState::new(origin_ll));
     let segs0 = exec::seg_stats::SEGMENTS.load(Ordering::Relaxed);
+    // (`exec::kick_on`) the stream's first part goes to the GPU before the rest is translated
+    let cut = (exec::kick_on() && receipts.is_empty())
+        .then(|| exec::kick_cut(&stream, exec::kick_percent()))
+        .flatten();
     let rest = super::perf::timed(super::perf::C::ReplayNs, || {
+        let mut from = 0;
+        if let Some(c) = cut {
+            let r = exec::run_segmented(g, &mut sub, &mut qs, &stream[..c], &mut || new_sub(g, st))
+                .unwrap_or_else(|| exec::run(g, &mut sub, &mut qs, &stream[..c]));
+            if r.is_some() {
+                // (a part without waits does not park; if it does, the stream parks there as ever)
+                return r;
+            }
+            exec::end_part(g, &mut sub, &mut qs);
+            chain_trace::note("kick", c as u64, stream.len() as u64);
+            super::perf::inc(super::perf::C::Kicks);
+            let first = std::mem::replace(&mut sub, chained_sub(g, st));
+            submit_sub(g, first);
+            from = c;
+        }
         // a long stream in segments (`NXGFX_TRANSLATE_THREADS`), each in a child submission of this one
-        exec::run_segmented(g, &mut sub, &mut qs, &stream, &mut || new_sub(g, st))
-            .unwrap_or_else(|| exec::run(g, &mut sub, &mut qs, &stream))
+        exec::run_segmented(g, &mut sub, &mut qs, &stream[from..], &mut || new_sub(g, st))
+            .unwrap_or_else(|| exec::run(g, &mut sub, &mut qs, &stream[from..]))
+            .map(|off| from + off)
     });
     wait_diag::phase("end replay/pass");
     exec::end(g, &mut sub, &mut qs);

@@ -80,6 +80,12 @@ pub enum C {
     /// inline uniform buffer updates (UPDATE_UB), and those that ended an open render pass
     UbUpdates,
     UbPassEnds,
+    /// (`NXGFX_CLEAR_LOAD`) clears that became the load value of their attachment, and the passes begun for kept
+    /// clears alone
+    ClearsLoaded,
+    ClearPasses,
+    /// (`NXGFX_KICK`) streams handed to the GPU in two submissions
+    Kicks,
     /// written storage buffers bound with no size (a pushed plain address): noted as GPU-written over their whole
     /// binding (up to `NXGFX_SBUF0_MB`) at every submission
     SbufSize0Written,
@@ -175,6 +181,9 @@ const NAMES: [&str; C::N as usize] = [
     "sets_patched",
     "uniform_updates",
     "uniform_update_pass_ends",
+    "clears_loaded",
+    "clear_passes",
+    "kicks",
     "sbuf_size0_written",
     "dyn_skipped",
     "wait_room_ns",
@@ -674,6 +683,20 @@ pub fn frame(frame: u64) {
             cur[C::CompareMisses as usize],
             cur[C::ProcMisses as usize],
             cur[C::DescAmbiguous as usize]
+        );
+    }
+    if cur[C::ClearsLoaded as usize] != 0 || cur[C::ClearPasses as usize] != 0 {
+        crate::vklog!(
+            "clears up to frame {frame}, per frame: {:.1} asked, {:.1} of them the load value of their attachment, in {:.1} passes of their own that hold the cleared attachments alone (NXGFX_CLEAR_LOAD)",
+            d(C::Clears, &p) as f64 / df,
+            d(C::ClearsLoaded, &p) as f64 / df,
+            d(C::ClearPasses, &p) as f64 / df
+        );
+    }
+    if cur[C::Kicks as usize] != 0 {
+        crate::vklog!(
+            "early hand-over up to frame {frame}: {:.2} streams a frame went to the GPU in two submissions, the first before the rest was translated (NXGFX_KICK)",
+            d(C::Kicks, &p) as f64 / df
         );
     }
     st.prev = cur;

@@ -258,8 +258,14 @@ fn register() {
             crate::menu_macos::command,
         );
     }
-    register("shot", "[path]: the window as shown, now (PNG)", |a| {
+    register("shot", "[path]: the window as shown, now (PNG); a bare file name goes into the captures folder", |a| {
         let p = match a.first() {
+            // a name alone (a scripted route on a device, which knows no folder): beside the other captures
+            Some(p) if std::path::Path::new(p).components().count() == 1 => {
+                let dir = crate::capture::captures_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join(p)
+            }
             Some(p) => std::path::PathBuf::from(p),
             None => {
                 crate::capture::captures_dir().join(format!("ctl_{}.png", nxos::nvn::presents()))

@@ -447,6 +447,18 @@ looked for where Xcode keeps them (`~/Library/Developer/Xcode/UserData/Provision
 a wildcard), not expired, naming the certificate. `nxrs-build ios-probe --target ios|ios-sim [--outdir]` builds the
 probe app (`com.nxrs.probe`) the same way, without a title.
 
+**`--bundle-prefix <prefix>`** (with `--target ios` or `ios-sim`; added 2026-12-12, IOS-IPA; `ios::bundle_prefix`).
+The app's bundle id is `<prefix>.t<title id, 16 hex digits, lower case>`; the prefix is `com.nxrs` unless this
+option, or the environment's `NXRS_IOS_BUNDLE_PREFIX` when the option is absent, names another. A prefix is labels
+of letters, digits and hyphens joined by dots, at most 100 characters; an empty one is the default; anything else is
+a usage error before anything is built (exit code 2, `--bundle-prefix <prefix>: a bundle id's prefix is labels of
+letters, digits and hyphens joined by dots (as com.nxrs)`). `build.json`'s `bundle_id` is the id that was written.
+A signed build needs a provisioning profile that covers the resulting id (an exact app id, or the team's wildcard),
+so a prefix the chosen identity has no profile for fails the build as a missing profile does. An installed app is
+known to the device by its bundle id: the same title built under another prefix installs beside the first, with
+its own `Documents` (saves, settings), not over it. The probe's id (`com.nxrs.probe`) does not follow the prefix.
+The launcher does not pass the option yet (it builds under the default).
+
 ### Release layout (`scripts/package-release.py --nxrs-engine <engine checkout>`)
 
 ```
