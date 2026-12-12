@@ -532,7 +532,6 @@ nothing is copied, and the folder stays in `<iosDir>`), under a `.part` name ren
 entry's background as `background.jpg`, leaving no dot files; a drive that cannot be reached leaves the built
 folder where it is and says so. **Sign again** (Settings > iOS) runs `ios-resign` with the chosen identity on
 every `*.nxrsgame` of the Games drive folder, and stops at the first one the engine refuses, with what it said.
-A headless `--build-ios` with no form chosen builds the app, as before.
 
 ### Release layout (`scripts/package-release.py --nxrs-engine <engine checkout>`)
 
