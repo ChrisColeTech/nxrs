@@ -196,6 +196,11 @@ pub fn ns_view() -> usize {
     *METAL_VIEW.get().unwrap_or(&0)
 }
 
+/// The window's `CAMetalLayer` (what graphics presents to); 0 until the window exists.
+pub fn metal_layer() -> usize {
+    *METAL_LAYER.get().unwrap_or(&0)
+}
+
 /// From the front-end loop: player 1's keyboard and mouse, and the focus.
 pub fn poll_input() {
     static MOUSE: Mutex<keys::Mouse> = Mutex::new(keys::Mouse::new());

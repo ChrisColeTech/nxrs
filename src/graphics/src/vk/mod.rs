@@ -14,6 +14,9 @@
 //! | `present` | the host window's swap chain and the pacing log |
 
 pub mod arena;
+// the probe app's own present, for a GPU the engine's device does not come up on (docs/47 M0)
+#[cfg(target_vendor = "apple")]
+pub mod bare;
 pub mod capture;
 pub mod census;
 pub mod clampwin;

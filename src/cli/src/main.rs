@@ -31,6 +31,9 @@ mod carry;
 mod cc;
 mod cheats;
 mod fpsfind;
+// iOS outputs are made on a Mac (Xcode's clang, codesign): docs/47 P6
+#[cfg(target_os = "macos")]
+mod ios;
 mod mods;
 mod out;
 mod pipeline;
@@ -294,6 +297,18 @@ fn fail(e: &anyhow::Error) -> i32 {
     1
 }
 
+/// `ios-probe` (docs/47 M0): the probe app for a device or the simulator; the paths written.
+#[cfg(target_os = "macos")]
+fn ios_probe(target: &str, outdir: &Path) -> Result<Vec<PathBuf>> {
+    let t = ios::Target::parse(target).ok_or_else(|| anyhow!("--target {target}: ios or ios-sim"))?;
+    ios::probe(t, outdir)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ios_probe(_target: &str, _outdir: &Path) -> Result<Vec<PathBuf>> {
+    Err(anyhow!("ios-probe: an iOS app is built on a Mac with Xcode's iOS platform"))
+}
+
 /// The other programs of a multi-program application, built beside program 0 so oe::ExecuteProgram finds them:
 /// (index, `<name>_p<index>`) for every index but 0. Nothing when a program was named (`--program`).
 pub fn other_programs(indices: &[u64], name: &str, chosen: bool) -> Vec<(u64, String)> {
@@ -544,6 +559,17 @@ enum Cmd {
     /// Drive the pads' rumble and lights for a web page (stdin: `pad <active> <low> <high> x4` lines from the
     /// launcher's server) with the engine's native input layer; quiet and exit at the end of stdin.
     PadBridge,
+    /// Build the iOS probe app: the front end without a game, which shows a test picture and writes the device's
+    /// address space, memory limit and GPU into its Documents/run.log (docs/47). On a Mac with Xcode's iOS platform.
+    IosProbe {
+        /// `ios`: a device build, packed as the unsigned <outdir>/nxrs-probe.ipa; `ios-sim`: <outdir>/NxrsProbe.app
+        /// for the simulator on this Mac
+        #[arg(long, value_parser = ["ios", "ios-sim"])]
+        target: String,
+        /// where the app goes (default: nxrs-ios/probe-<target> in the current folder)
+        #[arg(long)]
+        outdir: Option<PathBuf>,
+    },
     /// (development) A 32-bit (AArch32) program's modules: Elf32 symbols and relocations, the functions
     /// discovery finds from them and how much of the text they reach (A32-W1; nothing is written).
     A32Info {
@@ -630,6 +656,7 @@ const SUBCOMMANDS: &[&str] = &[
     "icon",
     "shader-xlate",
     "pad-bridge",
+    "ios-probe",
     "a32-info",
     "a32-build",
     "translate",
@@ -777,6 +804,19 @@ fn run_v2(args: Vec<String>) -> i32 {
             Err(e) => fail(&e),
         },
         Cmd::PadBridge => pad_bridge(),
+        Cmd::IosProbe { target, outdir } => {
+            let outdir =
+                outdir.unwrap_or_else(|| PathBuf::from("nxrs-ios").join(format!("probe-{target}")));
+            match ios_probe(&target, &outdir) {
+                Ok(written) => {
+                    for p in written {
+                        out::line(&p.display().to_string());
+                    }
+                    0
+                }
+                Err(e) => fail(&e),
+            }
+        }
         Cmd::A32Info { input, pkg, find, gen } => {
             let update = update_choice(&pkg.update, pkg.no_update);
             match pipeline::a32_info(&input, &update, pkg.keys, &find, gen.as_deref()) {

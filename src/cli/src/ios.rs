@@ -1,0 +1,846 @@
+//! iOS outputs (docs/47 P6): an app for a device, packed as an unsigned `.ipa`, or for the simulator on this Mac.
+//!
+//! An iOS app is one executable: the engine's static library for the target (`libnxfront.a`, MoltenVK and the codecs
+//! inside it) and a small `main`, linked by Xcode's clang for `arm64-apple-ios<IOS_MIN>` (or `-simulator`). There is
+//! no loader and no code library beside it as on macOS: an app runs only code inside its signed bundle, and one
+//! executable is the simplest form of that (nxnative's, `dm/ios/tools/gen_embed.py`).
+//!
+//! The bundle is flat (`<Name>.app/<executable>`, `Info.plist`, `legal/`). Nothing is signed with an identity. A
+//! device executable gets an ad-hoc signature that carries the entitlements, so the tool that signs the app for the
+//! player's device finds them (an unsigned executable has none to carry over; nxnative, `dm/ios/tools/build_ipa.sh`).
+//! A simulator app is ad-hoc signed whole, which is all the simulator asks. The `.ipa` is a zip of `Payload/<Name>.app`
+//! with Unix modes (the executable bit) and zip64 where a size needs it.
+//!
+//! `ios-probe` builds the probe app (the front end without a game, `front::probe`): the first thing to run on a new
+//! device, and this module's packaging without a title.
+
+use anyhow::{anyhow, bail, Context, Result};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The minimum iOS of everything linked: the engine's shims (`src/front/build.rs`) and codec archives
+/// (`scripts/build/ios-deps.sh`) are built for it; MoltenVK's objects ask for 15.0.
+pub const IOS_MIN: &str = "17.0";
+/// The entitlement an unsigned device build asks for (nxnative's one: the bigger titles pass the default limit).
+pub const ENTITLEMENT_MEMORY: &str = "com.apple.developer.kernel.increased-memory-limit";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// `--target ios`: a device (`aarch64-apple-ios`).
+    Device,
+    /// `--target ios-sim`: the simulator on an Apple-silicon Mac (`aarch64-apple-ios-sim`).
+    Sim,
+}
+
+impl Target {
+    pub fn parse(s: &str) -> Option<Target> {
+        match s {
+            "ios" => Some(Target::Device),
+            "ios-sim" => Some(Target::Sim),
+            _ => None,
+        }
+    }
+    /// The clang target.
+    pub fn triple(self) -> String {
+        match self {
+            Target::Device => format!("arm64-apple-ios{IOS_MIN}"),
+            Target::Sim => format!("arm64-apple-ios{IOS_MIN}-simulator"),
+        }
+    }
+    /// The Rust target the engine library is built for.
+    pub fn rust(self) -> &'static str {
+        match self {
+            Target::Device => "aarch64-apple-ios",
+            Target::Sim => "aarch64-apple-ios-sim",
+        }
+    }
+    pub fn sdk(self) -> &'static str {
+        match self {
+            Target::Device => "iphoneos",
+            Target::Sim => "iphonesimulator",
+        }
+    }
+    /// The folder of this target's engine library beside nxrs-build.
+    pub fn folder(self) -> &'static str {
+        match self {
+            Target::Device => "ios",
+            Target::Sim => "ios-sim",
+        }
+    }
+    /// `DTPlatformName` and `CFBundleSupportedPlatforms`.
+    fn platform(self) -> (&'static str, &'static str) {
+        match self {
+            Target::Device => ("iphoneos", "iPhoneOS"),
+            Target::Sim => ("iphonesimulator", "iPhoneSimulator"),
+        }
+    }
+}
+
+/// What the engine's static library needs from the system on iOS (`otool -L` of a linked probe): libc++ for
+/// MoltenVK, the Objective-C runtime, the resolver and iconv of the Rust standard library, and the frameworks of the
+/// window (UIKit, QuartzCore, CoreGraphics), the renderer (Metal, IOSurface), sound (AudioToolbox, AVFoundation) and
+/// movies (VideoToolbox, CoreVideo, CoreMedia).
+pub const LIBS: &[&str] = &["-lc++", "-lobjc", "-liconv", "-lresolv"];
+pub const FRAMEWORKS: &[&str] = &[
+    "UIKit",
+    "Metal",
+    "QuartzCore",
+    "Foundation",
+    "CoreFoundation",
+    "CoreGraphics",
+    "IOSurface",
+    "AudioToolbox",
+    "AVFoundation",
+    "VideoToolbox",
+    "CoreVideo",
+    "CoreMedia",
+];
+
+/// The app's `main`: where an iOS app keeps what it writes, then the engine's entry (`NXRS_ENTRY`).
+///
+/// The bundle is read-only on a device, so nothing is written beside the executable: the log goes to
+/// `Documents/run.log` (the previous run's kept as `run.prev.log`), the settings file to `Documents/<name>.ini`, and
+/// the working folder is `Documents`, which the Files app shows (`UIFileSharingEnabled`). A sideloaded app can be
+/// given no environment from outside, so `Documents/env.txt` holds switches, one `KEY=VALUE` a line (`#` comments):
+/// nxnative's convention (`dm/ios/Sources/main.m`). The data folder is the bundle's `<name>_data`.
+pub const STUB_C: &str = r#"#include <limits.h>
+#include <mach-o/dyld.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int NXRS_ENTRY(int argc, char **argv);
+
+static void env_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    char line[2048];
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line, *eq, *end;
+        while (*s == ' ' || *s == '\t') s++;
+        end = s + strlen(s);
+        while (end > s && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        eq = strchr(s, '=');
+        if (*s == '#' || !eq || eq == s) continue;
+        *eq = 0;
+        if (!getenv(s)) {
+            setenv(s, eq + 1, 0);
+            fprintf(stderr, "boot: env %s=%s (Documents/env.txt)\n", s, eq + 1);
+        }
+    }
+    fclose(f);
+}
+
+int main(int argc, char **argv) {
+    char self[PATH_MAX], doc[PATH_MAX], a[PATH_MAX + 64], b[PATH_MAX + 64];
+    uint32_t size = sizeof self;
+    const char *home = getenv("HOME"), *name;
+    if (_NSGetExecutablePath(self, &size) != 0) return 1;
+    name = strrchr(self, '/');
+    name = name ? name + 1 : self;
+    snprintf(doc, sizeof doc, "%s/Documents", home ? home : ".");
+    mkdir(doc, 0755);
+    if (!getenv("NXRS_IOS_STDERR")) {
+        snprintf(a, sizeof a, "%s/run.log", doc);
+        snprintf(b, sizeof b, "%s/run.prev.log", doc);
+        rename(a, b);
+        if (freopen(a, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+    }
+    snprintf(a, sizeof a, "%s/env.txt", doc);
+    env_file(a);
+    setenv("NXRS_NAME", name, 0);
+    snprintf(a, sizeof a, "%s/%s.ini", doc, name);
+    setenv("NXRS_INI", a, 0);
+    snprintf(a, sizeof a, "%s_data", self);
+    setenv("NXRS_DATA", a, 0);
+    snprintf(a, sizeof a, "%s_data/exefs", self);
+    setenv("NXRT_EXEFS", a, 0);
+    chdir(doc);
+    return NXRS_ENTRY(argc, argv);
+}
+"#;
+
+fn run(cmd: &mut Command, what: &str) -> Result<String> {
+    let out = cmd.output().with_context(|| format!("running {what}"))?;
+    if !out.status.success() {
+        bail!(
+            "{what} failed ({}):\n{}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Xcode's clang and the SDK of a target (`xcrun`): an iOS build needs Xcode with the iOS platform.
+pub fn toolchain(t: Target) -> Result<(PathBuf, PathBuf)> {
+    let find = |args: &[&str]| -> Result<PathBuf> {
+        run(
+            Command::new("xcrun").args(["--sdk", t.sdk()]).args(args),
+            "xcrun",
+        )
+        .map(PathBuf::from)
+        .with_context(|| {
+            format!(
+                "an iOS build needs Xcode with the iOS platform (xcrun --sdk {} {})",
+                t.sdk(),
+                args.join(" ")
+            )
+        })
+    };
+    Ok((find(&["--find", "clang"])?, find(&["--show-sdk-path"])?))
+}
+
+/// The engine library for a target: `NXRS_ENGINE_IOS_LIB`, else `<target folder>/libnxfront.a` beside nxrs-build
+/// (a release), else the development tree's `target/<rust target>/release/libnxfront.a` (nxrs-build runs from
+/// `target/release`).
+pub fn find_engine(t: Target) -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("NXRS_ENGINE_IOS_LIB") {
+        let p = PathBuf::from(p);
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(anyhow!(
+                "NXRS_ENGINE_IOS_LIB={} does not exist",
+                p.display()
+            ))
+        };
+    }
+    let here = std::env::current_exe()?.parent().unwrap().to_path_buf();
+    let mut tried = vec![here.join(t.folder()).join("libnxfront.a")];
+    if let Some(target_dir) = here.parent() {
+        tried.push(
+            target_dir
+                .join(t.rust())
+                .join("release")
+                .join("libnxfront.a"),
+        );
+    }
+    tried.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
+        anyhow!(
+            "the engine library for {} is missing (cargo build --release -p front --target {}, or set NXRS_ENGINE_IOS_LIB); tried {}",
+            t.folder(),
+            t.rust(),
+            tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
+/// Links the app's one executable: the stub `main` entering `entry`, `objects` and libraries given first (a game's
+/// code), then the engine library, the system's libraries and frameworks.
+pub fn link_exe(
+    t: Target,
+    entry: &str,
+    objects: &[PathBuf],
+    work: &Path,
+    exe: &Path,
+) -> Result<()> {
+    let (clang, sdk) = toolchain(t)?;
+    let engine = find_engine(t)?;
+    std::fs::create_dir_all(work)?;
+    let stub = work.join("nxrs_ios_main.c");
+    crate::write_if_changed(&stub, STUB_C.as_bytes())?;
+    let mut cmd = Command::new(&clang);
+    cmd.arg("-target")
+        .arg(t.triple())
+        .arg("-isysroot")
+        .arg(&sdk)
+        .arg(format!("-mcpu={}", "apple-m1"))
+        .arg("-O1")
+        .arg(format!("-DNXRS_ENTRY={entry}"))
+        .arg(&stub)
+        .args(objects)
+        .arg(&engine)
+        .args(LIBS);
+    for f in FRAMEWORKS {
+        cmd.arg("-framework").arg(f);
+    }
+    cmd.arg("-o").arg(exe);
+    run(&mut cmd, "the iOS link")?;
+    Ok(())
+}
+
+/// What an app's `Info.plist` says about it.
+pub struct AppInfo<'a> {
+    /// The executable's name in the bundle.
+    pub exe: &'a str,
+    pub bundle_id: &'a str,
+    /// The name under the icon.
+    pub display: &'a str,
+    pub version: &'a str,
+}
+
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// `Info.plist` (docs/47 P6; the keys of nxnative's `dm/ios/project.yml`, less its own): both device families, no
+/// storyboard (`UILaunchScreen` empty), `Documents` shown in the Files app, landscape on a phone and every
+/// orientation on an iPad, no status bar, a game for Game Mode, physical controllers.
+pub fn info_plist(t: Target, a: &AppInfo) -> String {
+    let (platform, supported) = t.platform();
+    let land = "<string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationLandscapeLeft</string>";
+    let caps = if t == Target::Device {
+        "<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>\n"
+    } else {
+        ""
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\
+         <key>CFBundleExecutable</key><string>{exe}</string>\n\
+         <key>CFBundleIdentifier</key><string>{id}</string>\n\
+         <key>CFBundleName</key><string>{name}</string>\n\
+         <key>CFBundleDisplayName</key><string>{name}</string>\n\
+         <key>CFBundlePackageType</key><string>APPL</string>\n\
+         <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n\
+         <key>CFBundleShortVersionString</key><string>{version}</string>\n\
+         <key>CFBundleVersion</key><string>{version}</string>\n\
+         <key>CFBundleSupportedPlatforms</key><array><string>{supported}</string></array>\n\
+         <key>DTPlatformName</key><string>{platform}</string>\n\
+         <key>MinimumOSVersion</key><string>{IOS_MIN}</string>\n\
+         <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n\
+         {caps}\
+         <key>UILaunchScreen</key><dict/>\n\
+         <key>UIFileSharingEnabled</key><true/>\n\
+         <key>LSSupportsOpeningDocumentsInPlace</key><true/>\n\
+         <key>UISupportedInterfaceOrientations</key><array>{land}</array>\n\
+         <key>UISupportedInterfaceOrientations~ipad</key><array>\
+         <string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string>{land}</array>\n\
+         <key>UIStatusBarHidden</key><true/>\n\
+         <key>UIViewControllerBasedStatusBarAppearance</key><false/>\n\
+         <key>LSApplicationCategoryType</key><string>public.app-category.games</string>\n\
+         <key>LSSupportsGameMode</key><true/>\n\
+         <key>GCSupportsControllerUserInteraction</key><true/>\n\
+         <key>CADisableMinimumFrameDurationOnPhone</key><true/>\n\
+         </dict>\n</plist>\n",
+        exe = xml(a.exe),
+        id = xml(a.bundle_id),
+        name = xml(a.display),
+        version = xml(a.version),
+    )
+}
+
+/// The entitlements file of an unsigned device build.
+pub fn entitlements_plist(keys: &[&str]) -> String {
+    let rows: String = keys
+        .iter()
+        .map(|k| format!("<key>{}</key><true/>", xml(k)))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>{rows}</dict></plist>\n"
+    )
+}
+
+/// The third parties' notices a shipped app carries (docs/47 C2.4), as a release's `legal/` does: `legal` beside
+/// nxrs-build or one folder up (a release), else the development tree's `LICENSE` and `LICENSES/`.
+fn legal_sources() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return vec![];
+    };
+    let here = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
+    for dir in [here.join("legal"), here.join("..").join("legal")] {
+        if dir.is_dir() {
+            return files_of(&dir);
+        }
+    }
+    for root in here.ancestors() {
+        if root.join("LICENSES").is_dir() && root.join("LICENSE").is_file() {
+            let mut v = vec![root.join("LICENSE")];
+            v.extend(files_of(&root.join("LICENSES")));
+            return v;
+        }
+    }
+    vec![]
+}
+
+fn files_of(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The notices of what is linked into every iOS executable; a bundle without one of them is refused.
+pub const LEGAL_REQUIRED: &[&str] = &["MoltenVK.txt", "libopus.txt", "libvpx.txt", "dav1d.txt"];
+
+/// Finishes `<app>` around an executable already in it: `Info.plist`, `PkgInfo`, `legal/`, then the signature
+/// (ad-hoc only): a device build's executable alone, carrying `entitlements`; a simulator app whole.
+pub fn finish_app(t: Target, app: &Path, info: &AppInfo, entitlements: &[&str]) -> Result<()> {
+    std::fs::write(app.join("Info.plist"), info_plist(t, info))?;
+    std::fs::write(app.join("PkgInfo"), b"APPL????")?;
+    let legal = app.join("legal");
+    std::fs::create_dir_all(&legal)?;
+    let sources = legal_sources();
+    for src in &sources {
+        let name = src.file_name().unwrap();
+        let name = if name == "LICENSE" {
+            "nxrs.txt".into()
+        } else {
+            name.to_os_string()
+        };
+        std::fs::copy(src, legal.join(name))?;
+    }
+    for need in LEGAL_REQUIRED {
+        if !legal.join(need).is_file() {
+            bail!("the licence notice {need} was not found (legal/ beside nxrs-build, or the tree's LICENSES/): an app that links it cannot be packed without it");
+        }
+    }
+    let exe = app.join(info.exe);
+    // codesign refuses a file with Finder information or a quarantine attribute
+    let _ = Command::new("xattr").arg("-cr").arg(app).status();
+    match t {
+        Target::Device => {
+            let mut cmd = Command::new("codesign");
+            cmd.args(["--force", "--sign", "-"]);
+            let ent = app.with_extension("entitlements.plist");
+            if !entitlements.is_empty() {
+                std::fs::write(&ent, entitlements_plist(entitlements))?;
+                cmd.arg("--entitlements").arg(&ent);
+            }
+            run(cmd.arg(&exe), "codesign (ad-hoc, the executable)")?;
+            let _ = std::fs::remove_file(&ent);
+            // signing a bundle's main executable also seals the bundle (`_CodeSignature/`); that seal is not wanted:
+            // data is added after this, and the installing tool replaces it. The entitlements are in the executable
+            let _ = std::fs::remove_dir_all(app.join("_CodeSignature"));
+        }
+        Target::Sim => {
+            run(
+                Command::new("codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(app),
+                "codesign (ad-hoc, the simulator app)",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- the .ipa (a zip)
+
+const ZIP64_AT: u64 = 0xffff_ffff;
+
+struct Entry {
+    name: String,
+    mode: u32,
+    method: u16,
+    crc: u32,
+    csize: u64,
+    usize: u64,
+    offset: u64,
+}
+
+fn dos_time() -> (u16, u16) {
+    // 1980-01-01 00:00: an archive of the same files is the same bytes
+    (0, 0x21)
+}
+
+fn zip64_extra(e: &Entry, with_offset: bool) -> Vec<u8> {
+    let mut x = Vec::new();
+    let mut body = Vec::new();
+    body.extend_from_slice(&e.usize.to_le_bytes());
+    body.extend_from_slice(&e.csize.to_le_bytes());
+    if with_offset {
+        body.extend_from_slice(&e.offset.to_le_bytes());
+    }
+    x.extend_from_slice(&1u16.to_le_bytes());
+    x.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    x.extend_from_slice(&body);
+    x
+}
+
+fn local_header(e: &Entry) -> Vec<u8> {
+    let (time, date) = dos_time();
+    let big = e.usize >= ZIP64_AT || e.csize >= ZIP64_AT;
+    let extra = if big { zip64_extra(e, false) } else { vec![] };
+    let mut h = Vec::new();
+    h.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    h.extend_from_slice(&(if big { 45u16 } else { 20 }).to_le_bytes());
+    h.extend_from_slice(&0x0800u16.to_le_bytes()); // names are UTF-8
+    h.extend_from_slice(&e.method.to_le_bytes());
+    h.extend_from_slice(&time.to_le_bytes());
+    h.extend_from_slice(&date.to_le_bytes());
+    h.extend_from_slice(&e.crc.to_le_bytes());
+    h.extend_from_slice(&(if big { u32::MAX } else { e.csize as u32 }).to_le_bytes());
+    h.extend_from_slice(&(if big { u32::MAX } else { e.usize as u32 }).to_le_bytes());
+    h.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+    h.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    h.extend_from_slice(e.name.as_bytes());
+    h.extend_from_slice(&extra);
+    h
+}
+
+fn central_header(e: &Entry) -> Vec<u8> {
+    let (time, date) = dos_time();
+    let big = e.usize >= ZIP64_AT || e.csize >= ZIP64_AT || e.offset >= ZIP64_AT;
+    let extra = if big { zip64_extra(e, true) } else { vec![] };
+    let mut h = Vec::new();
+    h.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    h.extend_from_slice(&((3u16 << 8) | 45).to_le_bytes()); // made on Unix: the mode is in the external attributes
+    h.extend_from_slice(&(if big { 45u16 } else { 20 }).to_le_bytes());
+    h.extend_from_slice(&0x0800u16.to_le_bytes());
+    h.extend_from_slice(&e.method.to_le_bytes());
+    h.extend_from_slice(&time.to_le_bytes());
+    h.extend_from_slice(&date.to_le_bytes());
+    h.extend_from_slice(&e.crc.to_le_bytes());
+    h.extend_from_slice(&(if big { u32::MAX } else { e.csize as u32 }).to_le_bytes());
+    h.extend_from_slice(&(if big { u32::MAX } else { e.usize as u32 }).to_le_bytes());
+    h.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+    h.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    h.extend_from_slice(&[0u8; 6]); // comment length, disk, internal attributes (2 bytes each)
+    h.extend_from_slice(&(e.mode << 16).to_le_bytes());
+    h.extend_from_slice(&(if big { u32::MAX } else { e.offset as u32 }).to_le_bytes());
+    h.extend_from_slice(e.name.as_bytes());
+    h.extend_from_slice(&extra);
+    h
+}
+
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let name = format!("{prefix}{}", e.file_name().to_string_lossy());
+        let path = e.path();
+        if path.is_dir() {
+            out.push((format!("{name}/"), path.clone(), true));
+            walk(&path, &format!("{name}/"), out)?;
+        } else {
+            out.push((name, path, false));
+        }
+    }
+    Ok(())
+}
+
+/// Writes `<ipa>`: `Payload/<app folder's name>/...`, every file deflated (or stored when that is not smaller, for
+/// files read whole), folders as entries, Unix modes kept, zip64 where a size or an offset needs it.
+pub fn write_ipa(app: &Path, ipa: &Path) -> Result<u64> {
+    use std::os::unix::fs::PermissionsExt;
+    let app_name = app
+        .file_name()
+        .ok_or_else(|| anyhow!("{}: not an app folder", app.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let mut files = vec![
+        ("Payload/".to_string(), app.to_path_buf(), true),
+        (format!("Payload/{app_name}/"), app.to_path_buf(), true),
+    ];
+    walk(app, &format!("Payload/{app_name}/"), &mut files)?;
+    let part = ipa.with_extension("ipa.part");
+    let mut out =
+        std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+    let mut entries = Vec::new();
+    for (name, path, is_dir) in files {
+        let offset = out.stream_position()?;
+        if is_dir {
+            let e = Entry {
+                name,
+                mode: 0o040755,
+                method: 0,
+                crc: 0,
+                csize: 0,
+                usize: 0,
+                offset,
+            };
+            out.write_all(&local_header(&e))?;
+            entries.push(e);
+            continue;
+        }
+        let meta = std::fs::metadata(&path)?;
+        let mode = 0o100000 | (meta.permissions().mode() & 0o777);
+        let mut e = Entry {
+            name,
+            mode,
+            method: 8,
+            crc: 0,
+            csize: 0,
+            usize: meta.len(),
+            offset,
+        };
+        // the header first with the sizes it will have (zip64 or not is decided by the file's own size; a deflate
+        // stream is never much larger than its input), then the data, then the header again with the CRC
+        out.write_all(&local_header(&e))?;
+        let data_at = out.stream_position()?;
+        let mut src =
+            std::fs::File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+        let mut crc = flate2::Crc::new();
+        let mut enc = flate2::write::DeflateEncoder::new(&mut out, flate2::Compression::new(6));
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            crc.update(&buf[..n]);
+            enc.write_all(&buf[..n])?;
+        }
+        enc.finish()?;
+        let end = out.stream_position()?;
+        e.crc = crc.sum();
+        e.csize = end - data_at;
+        if e.csize >= ZIP64_AT && e.usize < ZIP64_AT {
+            bail!(
+                "{}: its compressed size passed 4 GiB while its own size did not",
+                e.name
+            );
+        }
+        out.seek(SeekFrom::Start(offset))?;
+        out.write_all(&local_header(&e))?;
+        out.seek(SeekFrom::Start(end))?;
+        entries.push(e);
+    }
+    let cd_at = out.stream_position()?;
+    for e in &entries {
+        out.write_all(&central_header(e))?;
+    }
+    let cd_size = out.stream_position()? - cd_at;
+    let n = entries.len() as u64;
+    if n >= 0xffff || cd_at >= ZIP64_AT || cd_size >= ZIP64_AT {
+        let z64_at = out.stream_position()?;
+        let mut r = Vec::new();
+        r.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        r.extend_from_slice(&44u64.to_le_bytes());
+        r.extend_from_slice(&((3u16 << 8) | 45).to_le_bytes());
+        r.extend_from_slice(&45u16.to_le_bytes());
+        r.extend_from_slice(&[0u8; 8]);
+        r.extend_from_slice(&n.to_le_bytes());
+        r.extend_from_slice(&n.to_le_bytes());
+        r.extend_from_slice(&cd_size.to_le_bytes());
+        r.extend_from_slice(&cd_at.to_le_bytes());
+        r.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes());
+        r.extend_from_slice(&z64_at.to_le_bytes());
+        r.extend_from_slice(&1u32.to_le_bytes());
+        out.write_all(&r)?;
+    }
+    let mut end = Vec::new();
+    end.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    end.extend_from_slice(&[0u8; 4]);
+    end.extend_from_slice(&(n.min(0xffff) as u16).to_le_bytes());
+    end.extend_from_slice(&(n.min(0xffff) as u16).to_le_bytes());
+    end.extend_from_slice(&(cd_size.min(ZIP64_AT) as u32).to_le_bytes());
+    end.extend_from_slice(&(cd_at.min(ZIP64_AT) as u32).to_le_bytes());
+    end.extend_from_slice(&0u16.to_le_bytes());
+    out.write_all(&end)?;
+    let size = out.stream_position()?;
+    drop(out);
+    std::fs::rename(&part, ipa)
+        .with_context(|| format!("{} -> {}", part.display(), ipa.display()))?;
+    Ok(size)
+}
+
+// ---------------------------------------------------------------- the probe app
+
+/// `nxrs-build ios-probe`: the probe app into `outdir`: `NxrsProbe.app` (a simulator build: install it with
+/// `xcrun simctl install`), and for a device also `nxrs-probe.ipa`, unsigned. Returns what was written.
+pub fn probe(t: Target, outdir: &Path) -> Result<Vec<PathBuf>> {
+    let app = match t {
+        Target::Device => outdir.join("Payload").join("NxrsProbe.app"),
+        Target::Sim => outdir.join("NxrsProbe.app"),
+    };
+    let _ = std::fs::remove_dir_all(&app);
+    std::fs::create_dir_all(&app).with_context(|| format!("creating {}", app.display()))?;
+    let info = AppInfo {
+        exe: "nxrsprobe",
+        bundle_id: "com.nxrs.probe",
+        display: "nxrs probe",
+        version: env!("CARGO_PKG_VERSION"),
+    };
+    link_exe(
+        t,
+        "nxfront_probe_main",
+        &[],
+        &outdir.join("obj"),
+        &app.join(info.exe),
+    )?;
+    finish_app(t, &app, &info, &[ENTITLEMENT_MEMORY])?;
+    let mut written = vec![app.clone()];
+    if t == Target::Device {
+        let ipa = outdir.join("nxrs-probe.ipa");
+        write_ipa(&app, &ipa)?;
+        written.push(ipa);
+    }
+    Ok(written)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn tool(cmd: &mut Command) -> String {
+        let out = cmd.output().expect("the tool runs");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    /// A stand-in app: an executable (a host program, as the signing step needs a Mach-O), a data file, a folder.
+    fn stand_in(dir: &Path) -> PathBuf {
+        let app = dir.join("Payload").join("Stand In.app");
+        std::fs::create_dir_all(app.join("standin_data").join("romfs")).unwrap();
+        std::fs::write(dir.join("m.c"), "int main(void) { return 0; }\n").unwrap();
+        let ok = Command::new("cc")
+            .arg(dir.join("m.c"))
+            .arg("-o")
+            .arg(app.join("standin"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "the stand-in executable compiles");
+        std::fs::write(
+            app.join("standin_data").join("romfs").join("a.bin"),
+            vec![7u8; 300_000],
+        )
+        .unwrap();
+        app
+    }
+
+    #[test]
+    fn ios_device_bundle_has_the_plist_the_notices_and_the_entitlement_in_an_ad_hoc_signature() {
+        let dir = std::env::temp_dir().join(format!("nxrs-ios-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = stand_in(&dir);
+        let info = AppInfo {
+            exe: "standin",
+            bundle_id: "com.nxrs.standin",
+            display: "Stand <In>",
+            version: "1.2",
+        };
+        finish_app(Target::Device, &app, &info, &[ENTITLEMENT_MEMORY]).unwrap();
+        let plist = tool(
+            Command::new("plutil")
+                .args(["-p"])
+                .arg(app.join("Info.plist")),
+        );
+        for want in [
+            "\"CFBundleExecutable\" => \"standin\"",
+            "\"CFBundleIdentifier\" => \"com.nxrs.standin\"",
+            "\"CFBundleDisplayName\" => \"Stand <In>\"",
+            "\"MinimumOSVersion\" => \"17.0\"",
+            "\"UIFileSharingEnabled\" => true",
+            "\"LSSupportsOpeningDocumentsInPlace\" => true",
+            "\"UILaunchScreen\"",
+            "\"UIRequiredDeviceCapabilities\"",
+            "\"DTPlatformName\" => \"iphoneos\"",
+        ] {
+            assert!(plist.contains(want), "Info.plist lacks {want}:\n{plist}");
+        }
+        for need in LEGAL_REQUIRED {
+            assert!(app.join("legal").join(need).is_file(), "legal/{need}");
+        }
+        let signed = tool(
+            Command::new("codesign")
+                .args(["-d", "--entitlements", "-", "-vv"])
+                .arg(app.join("standin")),
+        );
+        assert!(
+            signed.contains(ENTITLEMENT_MEMORY),
+            "the entitlement is in the signature:\n{signed}"
+        );
+        assert!(
+            signed.contains("Signature=adhoc"),
+            "an ad-hoc signature, no identity:\n{signed}"
+        );
+        assert!(
+            !app.join("_CodeSignature").exists(),
+            "no bundle seal is packed"
+        );
+        // no entitlement asked: none carried
+        finish_app(Target::Device, &app, &info, &[]).unwrap();
+        let signed = tool(
+            Command::new("codesign")
+                .args(["-d", "--entitlements", "-"])
+                .arg(app.join("standin")),
+        );
+        assert!(!signed.contains(ENTITLEMENT_MEMORY));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_ipa_is_a_zip_of_payload_with_modes_that_unzip_reads_back() {
+        let dir = std::env::temp_dir().join(format!("nxrs-ipa-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = stand_in(&dir);
+        std::fs::write(app.join("Info.plist"), "x").unwrap();
+        let ipa = dir.join("out.ipa");
+        write_ipa(&app, &ipa).unwrap();
+        assert!(tool(Command::new("unzip").arg("-tq").arg(&ipa)).contains("No errors detected"));
+        let list = tool(Command::new("zipinfo").arg(&ipa));
+        let line = |name: &str| {
+            list.lines()
+                .find(|l| l.ends_with(name))
+                .unwrap_or_else(|| panic!("{name} is not in the archive:\n{list}"))
+                .to_string()
+        };
+        assert!(
+            line("Payload/Stand In.app/standin").starts_with("-rwxr-xr-x"),
+            "the executable keeps its x bit"
+        );
+        assert!(line("Payload/Stand In.app/Info.plist").starts_with("-rw-"));
+        assert!(line("Payload/Stand In.app/standin_data/romfs/").starts_with("drwxr-xr-x"));
+        let a = line("Payload/Stand In.app/standin_data/romfs/a.bin");
+        assert!(
+            a.contains("300000") && a.contains("defN"),
+            "deflated, its size kept: {a}"
+        );
+        // the bytes come back
+        let back = dir.join("back");
+        assert!(Command::new("unzip")
+            .arg("-q")
+            .arg(&ipa)
+            .arg("-d")
+            .arg(&back)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read(back.join("Payload/Stand In.app/standin_data/romfs/a.bin")).unwrap(),
+            vec![7u8; 300_000]
+        );
+        assert_eq!(
+            std::fs::read(back.join("Payload/Stand In.app/standin")).unwrap(),
+            std::fs::read(app.join("standin")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_targets_name_their_triples_and_sdks() {
+        assert_eq!(Target::parse("ios"), Some(Target::Device));
+        assert_eq!(Target::parse("ios-sim"), Some(Target::Sim));
+        assert_eq!(Target::parse("web"), None);
+        assert_eq!(Target::Device.triple(), "arm64-apple-ios17.0");
+        assert_eq!(Target::Sim.triple(), "arm64-apple-ios17.0-simulator");
+        assert_eq!(
+            (Target::Sim.sdk(), Target::Sim.rust()),
+            ("iphonesimulator", "aarch64-apple-ios-sim")
+        );
+        let sim = info_plist(
+            Target::Sim,
+            &AppInfo {
+                exe: "e",
+                bundle_id: "b",
+                display: "d",
+                version: "1",
+            },
+        );
+        assert!(sim.contains("iPhoneSimulator") && !sim.contains("UIRequiredDeviceCapabilities"));
+    }
+}

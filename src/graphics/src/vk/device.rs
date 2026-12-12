@@ -216,7 +216,7 @@ fn robustness_policy(
 /// that has neither — measured: the main game loaded the loader from /usr/local/lib while its spawned
 /// successor's search listed only /usr/lib. `NXGFX_VULKAN_LIB` names it outright.
 #[cfg(not(any(target_os = "emscripten", target_os = "ios")))]
-fn vulkan_entry() -> Result<ash::Entry, String> {
+pub(crate) fn vulkan_entry() -> Result<ash::Entry, String> {
     if let Ok(p) = std::env::var("NXGFX_VULKAN_LIB") {
         if !p.trim().is_empty() {
             // SAFETY: the loader is kept for the process's lifetime; every handle made is released before exit
@@ -241,7 +241,7 @@ fn vulkan_entry() -> Result<ash::Entry, String> {
 /// executable (the static archives of `third_party/moltenvk`, graphics/build.rs) and its `vkGetInstanceProcAddr` is
 /// the entry (docs/47 P3).
 #[cfg(target_os = "ios")]
-fn vulkan_entry() -> Result<ash::Entry, String> {
+pub(crate) fn vulkan_entry() -> Result<ash::Entry, String> {
     extern "system" {
         fn vkGetInstanceProcAddr(
             instance: vk::Instance,
@@ -754,7 +754,10 @@ impl Device {
             .shader_draw_parameters(f11.shader_draw_parameters != 0);
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
-            .descriptor_indexing(true)
+            // the umbrella bit only where the device reports it: it says the whole VK_EXT_descriptor_indexing set is
+            // there, which a device with the four features this engine needs (checked above) may still not have
+            // (MoltenVK on the iOS simulator's GPU: vkCreateDevice refused "the 10th flag", docs/waves/IOS-IPA.md)
+            .descriptor_indexing(f12.descriptor_indexing != 0)
             .descriptor_binding_partially_bound(true)
             .descriptor_binding_sampled_image_update_after_bind(true)
             .descriptor_binding_storage_image_update_after_bind(true)

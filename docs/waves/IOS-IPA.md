@@ -100,8 +100,82 @@ ends by `exit` (done); it has no `UIScene` support, so no second scene for an ex
 the scene life cycle is something later iOS versions may warn about or refuse (not measured). The fallback stays an
 own shell shaped like nxnative's `main.m:246-273`. The answer is proven only when the probe app shows a frame (§7).
 
-## 7. Next step
+## 7. M0: the probe app, and what the simulator cannot do
 
-P6's packaging half and the probe app (M0): `--target ios` / `ios-sim` in `src/cli` (the iOS clang target, the
-static link with `-lc++` and the UIKit frameworks, `package_ios`, the zip, the ad-hoc signature with the
-entitlement, `legal/`), then `nxrs-build ios-probe`, run in the simulator, `simctl io screenshot`.
+Built: `src/front/src/probe.rs` (`nxfront_probe_main`: the window as a game's entry opens it, the address-space
+and memory report, the engine's device, a test picture), `src/graphics/src/vk/bare.rs` (a present of its own, see
+below), `src/cli/src/ios.rs` (the targets, the app's `main`, the static link, `Info.plist`, `legal/`, the ad-hoc
+signature, the `.ipa` writer, `ios-probe`) and the `ios-probe` subcommand in `main.rs`.
+
+**Coordination (lead, 2026-12-11):** wave IOS-SIGN-UX owns the identity listing, `--sign <sha1>|none` and its
+contract text. Nothing here signs with an identity or adds a signing flag; unsigned is the only output (what
+`--sign none` will mean). This wave's `main.rs` change is one module line, one subcommand and one helper.
+
+**Finding 1: the umbrella feature bit.** `vkCreateDevice` was refused on the simulator's GPU ("the 10th flag in
+VkPhysicalDeviceVulkan12Features"): the engine asked for `descriptorIndexing` unconditionally, the bit that says the
+whole extension is there, while it needs (and checks) four of its features. Corrected in `vk/device.rs`: the bit is
+asked for only where the device reports it. A device that reports it (every one so far) is asked as before.
+
+**Finding 2: the engine's renderer cannot come up on the simulator's GPU. This redefines M1.** With the device made,
+`Layout::new` refuses it by name:
+
+```text
+the shared pipeline layout (6 stage sets of 176 bindings, a pool set of 256 textures / 64 samplers) exceeds this
+device's descriptor limits: maxPerStageDescriptorUpdateAfterBindSamplers: needs 384, the device allows 16;
+...UniformBuffers: needs 160, allows 31; ...SampledImages: needs 912, allows 31; ...StorageImages: needs 672,
+allows 31; maxPerStageUpdateAfterBindResources: needs 1912, allows 62; maxDescriptorSet...SampledImages: needs 992,
+allows 155 (and five more)
+```
+
+The simulator's Metal device is "Apple iOS simulator GPU", GPU family Apple 2 (MoltenVK's own start-up lines):
+MoltenVK reports plain Metal limits there, where on the Mac's GPU it reports 500000 / 1000000 (docs/43 R16). The
+layout's 176 bindings a stage set are its structure, not a size to turn down. So no NVN title can draw in the
+simulator, NSMBU included: not BC textures, the descriptor limits, and before the first frame. This is the brief's
+"what would disprove the plan" case in a stronger form than it named: there is no "first present with stand-ins"
+either, because the device object the whole renderer hangs from is refused.
+
+What the simulator still proves, and M0 shows: the UIKit app starts, winit's loop runs, the Metal-layer view inside
+winit's view is presented to, the statically linked MoltenVK makes an instance, a device and a swapchain, the app
+writes only into its container. For that the probe falls back to `vk::bare` when the engine's device is refused: a
+swapchain of its own and a picture drawn with clears, labelled in the log as no part of the renderer.
+
+**M0 acceptance (2026-12-11):**
+
+| Acceptance | Proved by |
+|---|---|
+| Static libraries for both triples | §3's builds; the probe links from each (`otool -l`: platform 2 `minos 17.0` for the device executable, platform 7 for the simulator's) |
+| Other platforms unharmed | after the last change: Linux and Windows `cargo check --workspace --all-targets` finish; macOS tests config 5, front 18, graphics 398, os 228, runtime 72, nxrs-cli 65 (62 at the base + 3 new), none failed; the host build finishes |
+| A UIKit app shows a MoltenVK frame in the simulator | `target/release/nxrs-build ios-probe --target ios-sim --outdir build/ios/probe/sim`; `xcrun simctl install`, `launch com.nxrs.probe`, `xcrun simctl io <sim> screenshot build/ios/probe/m0.png`: eight colour bars inside a grey frame and the white block (read; two earlier shots a second apart, `build/ios-probe/m0/m0-sim-1.png` and `-2.png`, have the block in different places). **Through `vk::bare`, not the engine's present** (finding 2). Log: `build/ios/probe/m0-run.log` |
+| The same link for a device, an unsigned `.ipa` | `nxrs-build ios-probe --target ios --outdir build/ios/probe/dev`: `nxrs-probe.ipa`, 39.0 MB, 26 entries; `unzip -Z`: `Payload/NxrsProbe.app/nxrsprobe` `-rwxr-xr-x` 67.5 MB, `Info.plist`, `PkgInfo`, `legal/` (19 notices, MoltenVK, libopus, libvpx, dav1d among them), no `_CodeSignature`; `codesign -d --entitlements -`: `Signature=adhoc`, `TeamIdentifier=not set`, `com.apple.developer.kernel.increased-memory-limit`; `plutil -p`: `com.nxrs.probe`, `MinimumOSVersion 17.0`, `UIFileSharingEnabled`, `DTPlatformName iphoneos`, `UIRequiredDeviceCapabilities` |
+| A test reads the same back | `cargo test --release -p nxrs-cli ios`: 3 passed (the bundle's plist, notices and entitlement in an ad-hoc signature with a stand-in executable; the `.ipa` read back by `unzip` and `zipinfo` with modes and bytes; the targets' triples) |
+| winit or own shell | §6: winit; the probe ran on it (`window: resumed`, `make_window`, `2250x1146 client`: the safe area of a 2622x1206 screen) |
+
+Simulator log facts: page 16384; every size up to 76 GiB reserved anywhere; the macOS layout's fixed regions all
+reserved; a 5 GiB window fixed at 8, 16 or 32 GiB refused (the same on macOS: that range is the system's);
+`os_proc_available_memory()` answers 0 in the simulator; the app wrote `run.log` and `nxrsprobe.ini` into its
+container's `Documents` and nothing else.
+
+Not done in M0: the probe's deliberate fault (docs/47 C2.3); the periodic memory line in a game (C2.5; the probe
+has it); the icon; pads, audio session, touch overlay (P5 proper).
+
+## 8. Next step (waits for the lead's answer to the M0 report)
+
+M1 as written cannot be met in the simulator (finding 2). The choices, for the lead:
+
+1. **A Mac Catalyst build as the test vehicle** (`aarch64-apple-ios-macabi`): the same UIKit front end and iOS file
+   layout, running on this Mac's real GPU, where MoltenVK has the limits the renderer needs; ad-hoc signed, driven by
+   `play.py`. Needs: the Rust target (`rustup target add`), a third set of codec archives, and a MoltenVK for
+   Catalyst, which the 1.4.2 release does not ship (slices: iOS, iOS simulator, macOS, tvOS, visionOS), so a source
+   build. About two days; proves the whole iOS code path with NSMBU's real picture, but not a device's address space.
+2. **The device binary run on this Mac as an "iOS app on Mac"**: the exact `--target ios` output on the real GPU. It
+   needs a development signature and a profile that names this Mac, so the personal team and the lead's word.
+3. **Straight to M2** (the unsigned NSMBU `.ipa`, built and inspected but not run) and the owner's device.
+
+Recommendation: 3 now (it is what the owner asked for and needs no new vehicle), with `--target ios-sim` kept for
+the front end, files and packaging; then 2 as soon as signing is allowed, because it runs the very file the device
+gets. 1 only if a signed run stays out of reach.
+
+For M2 the remaining work is P6 for a title: `--target ios|ios-sim` on `build` for a 32-bit title (the entry file
+and engine as the static executable, the `code32` module libraries compiled for the iOS triple and signed ad-hoc
+inside the bundle, the data folder with `--shaders-from`), P7's writers audit (`astc_bc7.pack`, `pipeline-*.bin`,
+captures and the save must leave the data folder), then the checks of docs/47 §F M2.

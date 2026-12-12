@@ -18,6 +18,9 @@ pub mod lsfg;
 #[cfg(target_os = "macos")]
 pub mod menu_macos;
 pub mod metrics;
+// the front end without a game (docs/47 M0): built where the window owns the main thread
+#[cfg(target_vendor = "apple")]
+pub mod probe;
 pub mod rec;
 #[cfg(windows)]
 pub mod screen_window;
