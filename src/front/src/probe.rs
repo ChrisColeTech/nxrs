@@ -118,10 +118,31 @@ pub fn memory_line(when: &str) {
     #[cfg(not(target_os = "ios"))]
     let room = String::new();
     crate::flog!(
-        "memory {when}: resident {} MB of {} MB in the machine{room}",
+        "memory {when}: resident {} MB of {} MB in the machine{room}{}",
         rss >> 20,
-        nxrt::sys::total_memory() >> 20
+        nxrt::sys::total_memory() >> 20,
+        nxrt::sys::footprint().map(footprint_words).unwrap_or_default()
     );
+}
+
+/// The footprint's parts for the memory line: the figure the system ends an app at and what the kernel says it is
+/// made of. "other" is what the kernel names no part for (page tables, memory the GPU's driver maps for us).
+pub fn footprint_words(f: nxrt::sys::Footprint) -> String {
+    let mb = |v: u64| v >> 20;
+    let named = f.internal + f.compressed + f.purgeable;
+    format!(
+        "; footprint {} MB (peak {}): anonymous in memory {}, compressed {}, purgeable not volatile {} (graphics \
+         tagged {}), other {}; outside the footprint: file pages {} MB, reusable {} MB",
+        mb(f.footprint),
+        mb(f.peak),
+        mb(f.internal),
+        mb(f.compressed),
+        mb(f.purgeable),
+        mb(f.graphics),
+        mb(f.footprint.saturating_sub(named)),
+        mb(f.external),
+        mb(f.reusable)
+    )
 }
 
 /// The worker: the report, the device, then the picture at about 30 frames a second until the app ends.

@@ -350,6 +350,13 @@ fn cap_state(cap: u32, limit: u32) -> String {
     }
 }
 
+/// Whether the front loop writes the memory line every 10 s: always on iOS (docs/47 C2.5), on macOS when asked.
+#[cfg(target_vendor = "apple")]
+fn memory_line_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_os = "ios") || std::env::var("NXRS_MEMORY_LINE").as_deref() == Ok("1"))
+}
+
 /// The 60 Hz front-end loop: input focus, the mouse stick, the ini (once a second), recordings, metrics, timed exits.
 fn front_loop() {
     let period = std::time::Duration::from_nanos(16_666_667);
@@ -368,8 +375,9 @@ fn front_loop() {
         window::poll_input();
         rec::tick();
         // iOS: the memory line every 10 s (what is left when the system ends the app for memory, docs/47 C2.5)
-        #[cfg(target_os = "ios")]
-        if tick % 600 == 0 {
+        // macOS: the same line under `NXRS_MEMORY_LINE=1` (the footprint's parts of a device's configuration, seen here)
+        #[cfg(target_vendor = "apple")]
+        if tick % 600 == 0 && memory_line_wanted() {
             probe::memory_line("while the game runs");
         }
         // iOS: `NXRS_SHOTS=10,30,60` (Documents/env.txt): the presented picture into Documents/captures at those

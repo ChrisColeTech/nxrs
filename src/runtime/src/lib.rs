@@ -11,6 +11,8 @@ pub mod dispatch;
 pub mod fault;
 pub mod fiber;
 pub mod hostfn;
+#[cfg(target_vendor = "apple")]
+pub mod guestfile;
 pub mod hostprof;
 pub mod interp;
 pub mod kernel;

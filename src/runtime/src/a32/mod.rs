@@ -115,6 +115,11 @@ pub fn space() -> Result<Space, String> {
         if off < 1 << 32 {
             return Err(format!("memory: the 32-bit space's backing window landed at {off:#x}, below 4 GiB"));
         }
+        // Apple: the window in files where its pages would not fit the app's memory limit (docs/47 A3, P11); the
+        // most the guest may touch is its heap region and what is in use beside it, the rest of the window is
+        // address space
+        #[cfg(target_vendor = "apple")]
+        crate::guestfile::init(off, regions::SPACE_END, HEAP_END - HEAP_BASE + (CODE_END - CODE_BASE).min(64 << 20));
         BACKING.store(off, std::sync::atomic::Ordering::Relaxed);
         eprintln!(
             "[a32] the guest map is backed at {off:#x} (a 32-bit guest address is guest + {off:#x}){}",

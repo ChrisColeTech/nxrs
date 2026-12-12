@@ -340,6 +340,9 @@ pub fn commit(addr: u64, n: u64) -> bool {
     let ok = set_prot(addr, n, VM_PROT_READ | VM_PROT_WRITE);
     if ok {
         ps_set(addr, n, PS_RW);
+        if guest {
+            crate::guestfile::committed(addr, n);
+        }
     }
     ok
 }
@@ -360,6 +363,10 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     let ok = set_prot(addr, n, VM_PROT_NONE);
     if ok {
         ps_set(addr, n, PS_RESERVED);
+        if guest {
+            // in files: what the game gives back leaves the files too (anonymous: it stays, as it always has)
+            crate::guestfile::decommitted(addr, n);
+        }
     }
     ok
 }
@@ -955,6 +962,101 @@ pub fn process_memory() -> (u64, u64) {
         } else {
             (0, 0)
         }
+    }
+}
+
+/// `task_vm_info` through its fourth revision (`<mach/task_info.h>`, packed to 4 bytes there; every field here is
+/// 8 bytes wide but the two counts, which sit together, so the plain C layout is the same).
+#[repr(C)]
+#[derive(Default)]
+struct TaskVmInfo {
+    virtual_size: u64,
+    region_count: i32,
+    page_size: i32,
+    resident_size: u64,
+    resident_size_peak: u64,
+    device: u64,
+    device_peak: u64,
+    internal: u64,
+    internal_peak: u64,
+    external: u64,
+    external_peak: u64,
+    reusable: u64,
+    reusable_peak: u64,
+    purgeable_volatile_pmap: u64,
+    purgeable_volatile_resident: u64,
+    purgeable_volatile_virtual: u64,
+    compressed: u64,
+    compressed_peak: u64,
+    compressed_lifetime: u64,
+    phys_footprint: u64,
+    min_address: u64,
+    max_address: u64,
+    ledger_phys_footprint_peak: i64,
+    ledger_purgeable_nonvolatile: i64,
+    ledger_purgeable_nonvolatile_compressed: i64,
+    ledger_purgeable_volatile: i64,
+    ledger_purgeable_volatile_compressed: i64,
+    ledger_tag_network: [i64; 4],
+    ledger_tag_media: [i64; 4],
+    ledger_tag_graphics_footprint: i64,
+    ledger_tag_graphics_footprint_compressed: i64,
+    ledger_tag_graphics_nofootprint: i64,
+    ledger_tag_graphics_nofootprint_compressed: i64,
+    ledger_tag_neural: [i64; 4],
+    limit_bytes_remaining: u64,
+}
+
+const TASK_VM_INFO: i32 = 22;
+
+/// What the system charges this process for, in bytes: the figure iOS ends an app at and the parts the kernel
+/// gives of it.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Footprint {
+    /// `phys_footprint`: every anonymous page touched (in memory or compressed), memory the GPU holds for the
+    /// process, page tables. Pages of a file mapped shared are not in it.
+    pub footprint: u64,
+    /// Its highest value so far.
+    pub peak: u64,
+    /// Anonymous pages in memory.
+    pub internal: u64,
+    /// Anonymous pages in the compressor, at their uncompressed size.
+    pub compressed: u64,
+    /// Pages of mapped files in memory (not in the footprint).
+    pub external: u64,
+    /// Memory tagged as graphics that is in the footprint (textures and buffers the GPU's driver made for us).
+    pub graphics: u64,
+    /// Purgeable memory that is not volatile (in the footprint): where Metal's own allocations are counted.
+    pub purgeable: u64,
+    /// Pages freed with `MADV_FREE_REUSABLE` and not taken back by the kernel yet (not in the footprint).
+    pub reusable: u64,
+}
+
+/// This process's footprint and its parts (`task_info(TASK_VM_INFO)`); `None` when the kernel refuses.
+pub fn footprint() -> Option<Footprint> {
+    // SAFETY: `info` is task_vm_info's layout through revision 4 and `count` says how much of it there is; an
+    // older kernel fills less and leaves the rest zero
+    unsafe {
+        let mut info = TaskVmInfo::default();
+        let mut count = (core::mem::size_of::<TaskVmInfo>() / 4) as u32;
+        let r = task_info(
+            mach_task_self_,
+            TASK_VM_INFO,
+            &mut info as *mut _ as *mut i32,
+            &mut count,
+        );
+        (r == KERN_SUCCESS).then(|| Footprint {
+            footprint: info.phys_footprint,
+            peak: info.ledger_phys_footprint_peak.max(0) as u64,
+            internal: info.internal,
+            compressed: info.compressed,
+            external: info.external,
+            graphics: (info.ledger_tag_graphics_footprint + info.ledger_tag_graphics_footprint_compressed).max(0)
+                as u64,
+            purgeable: (info.ledger_purgeable_nonvolatile + info.ledger_purgeable_nonvolatile_compressed).max(0)
+                as u64,
+            reusable: info.reusable,
+        })
     }
 }
 
