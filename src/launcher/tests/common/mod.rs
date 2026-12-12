@@ -2,6 +2,8 @@
 //! nxrs-build is the fake engine.
 #![allow(dead_code)]
 
+pub mod ios;
+
 use nxrs_launcher::flows::App;
 use nxrs_launcher::model::game::Game;
 use nxrs_launcher::model::path_text::from_native;

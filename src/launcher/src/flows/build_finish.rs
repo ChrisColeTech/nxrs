@@ -1,7 +1,7 @@
 //! A build's end (`BuildManager` finished, `Window` finished): its outcome, the library entry, the DLC
 //! sync of a fresh build; and cancelling.
 
-use super::runs::BuildRun;
+use super::runs::{BuildRun, Target};
 use super::{App, DlcReason, Outcome};
 use crate::constants::{engine as e, timing, words_build as w, words_library as l};
 use crate::model::dates;
@@ -59,8 +59,10 @@ impl App {
     }
 
     fn finish_build(&mut self, run: BuildRun, code: Option<i32>) {
-        if run.web {
-            return self.finish_web_build(run, code);
+        match run.target {
+            Target::Web => return self.finish_web_build(run, code),
+            Target::Ios => return self.finish_ios_build(run, code),
+            Target::Native => {}
         }
         if run.relink {
             return self.finish_relink(run, code);

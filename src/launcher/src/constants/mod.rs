@@ -1,6 +1,7 @@
 //! Every size, interval, name and sentence the launcher shows or uses, in one place by area.
 pub mod child_window;
 pub mod engine;
+pub mod ios;
 pub mod layout;
 pub mod menus;
 pub mod panes;
@@ -13,6 +14,7 @@ pub mod words_contexts;
 pub mod words_dlc;
 pub mod words_gpu;
 pub mod words_import;
+pub mod words_ios;
 pub mod words_library;
 pub mod words_play;
 pub mod words_relink;

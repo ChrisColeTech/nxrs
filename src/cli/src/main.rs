@@ -29,6 +29,9 @@ mod cardnx;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod carry;
 mod cc;
+// `ios-identities`: the keychain is read on a Mac only; its parsers are tested everywhere
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod iosident;
 mod cheats;
 mod fpsfind;
 mod mods;
@@ -521,6 +524,9 @@ enum Cmd {
     Doctor,
     /// Print the contract version.
     Contract,
+    /// Print this Mac's code-signing identities as JSON (SHA-1, team, name, dates, whether valid now) and whether
+    /// this nxrs-build builds for iOS, for the launcher's Settings > iOS. Reads the keychain; signs nothing.
+    IosIdentities,
     /// Write a 3DS dump's SMDH (its icons and titles, the ExeFS `icon`) to --out, decrypting an
     /// encrypted dump with the built-in keys as a build does; prints `SMDH\t<out>`.
     Smdh {
@@ -626,6 +632,7 @@ const SUBCOMMANDS: &[&str] = &[
     "profile",
     "doctor",
     "contract",
+    "ios-identities",
     "smdh",
     "icon",
     "shader-xlate",
@@ -649,6 +656,7 @@ fn run_v2(args: Vec<String>) -> i32 {
             out::line(CONTRACT);
             0
         }
+        Cmd::IosIdentities => iosident::command(&<V2 as clap::CommandFactory>::command()),
         Cmd::Smdh { input, out } => match card3ds::smdh(&input, &out) {
             Ok(()) => 0,
             Err(e) => {

@@ -62,6 +62,8 @@ pub fn windows(app: &mut App, o: &Options) {
         Some("remove") => Some(Action::RemoveGame),
         Some("about") => Some(Action::About),
         Some("build-settings") => Some(Action::Settings(1)),
+        Some("ios-settings") => Some(Action::Settings(crate::constants::ios::SETTINGS_TAB)),
+        Some("build-ios") => Some(Action::BuildIos),
         Some("tool") => Some(Action::ToolPopup),
         Some("close-build") => {
             app.ask_close();
