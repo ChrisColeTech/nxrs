@@ -119,7 +119,7 @@ def host_args(bundle, folder, env):
     """A host's launch arguments for one game folder. The reference host (`<prefix>.host`) is told the folder and
     the game's switches (the NX* variables, and the log on stderr so it comes back on simctl's output); the
     mobile launcher is told the folder's parent as its games folder and the game to play, and the same switches."""
-    folder = Path(folder)
+    folder = Path(folder).absolute()  # a host takes a path that is not absolute from its own Documents
     switches = ';'.join('%s=%s' % kv for kv in sorted(env.items()) if kv[0].startswith('NX') and ';' not in kv[1])
     switches = ';'.join(s for s in (switches, 'NXRS_IOS_STDERR=1') if s)
     if bundle.endswith('.host'):
