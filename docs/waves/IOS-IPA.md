@@ -378,6 +378,122 @@ has ASTC and ETC only) and 230 zero stand-ins for the textures that then had no 
   Reinstalling under the same id and team keeps `Documents`; the save's place inside it
   (`Documents/games/<title id>/save`) does not depend on the bundle id, so a copied `Documents` works under any id.
 
+## 8e. Controls (2026-12-12): the on-screen pad and controllers, first form
+
+Owner, through the lead: the iPad build had no on-screen pad and no controller support; finish the plan.
+
+- **Built** (`src/front/adapter/ios_pad.m`, `window_macos.rs`, `build.rs`; `GameController` in the link):
+  - *The on-screen pad*: a view over winit's view with a left stick, A B X Y in the Switch's places, L, ZL, ZR, R,
+    minus and plus, laid out inside the safe area from the short side of the screen. It takes only the touches that
+    land on a control (`pointInside`); every other touch still reaches winit's view and is the game's touch
+    screen. Multi-touch: each finger holds the control it began on.
+  - *Controllers*: every `GCController` with an extended gamepad, by position as a Switch pad (the right face
+    button is A, the bottom one B), both sticks, shoulders, triggers, the D-pad, menu as plus and options as minus.
+    The on-screen pad hides while one is connected (`NXRS_IOS_PAD=1` in `Documents/env.txt` keeps it, `=0` never
+    shows it).
+  - *How it reaches the game*: the window module reads the state each tick (`nxrs_ios_pad_state`) and gives it to
+    the input layer as player 1's buttons and sticks beside the keyboard's (`nxos::input::set_keyboard`). So it is
+    one player, as the keyboard is. The screen is kept awake (`idleTimerDisabled`). `resumed` gives the focus back
+    after a suspend (nothing else did, so keys and pad would have stayed dead after the first trip to the home
+    screen).
+- **Proved here:** in the simulator, the probe app with `NXRS_IOS_PAD=1`: `build/ios/pad.png` (read: the stick
+  bottom left, the four face buttons bottom right, L ZL top left, ZR R top right, minus and plus top centre, over
+  the test picture); the log's `controls: 1 controller(s) connected; the on-screen pad is shown` (the simulator
+  counts a controller of the Mac's, which is how the hiding was seen to work without the switch).
+  **Not proved:** a touch pressing a button in a game, a real controller's buttons, the stick's feel: the lead's
+  device run.
+- **Departures from docs/47 P5, said plainly:** this is not the `gc_apple.rs` backend of the plan. It is a shim
+  in the front end feeding the keyboard's path: one player, no rumble, no motion, no per-controller slots, and
+  macOS gets nothing from it (macOS still has no pad backend). No gear and no menu (Frame Rate, FPS counter, Quit
+  stay in the `.ini`); no right stick or D-pad on screen; no audio-session set-up (cpal's default session played
+  sound on the iPad, per the lead's log); no thermal state.
+
+## 8f. Handover (2026-12-12): what is built, what is next, what the plan does not say
+
+**State at this commit.** The NSMBU device output under `nxrs-ios/` is built from it (ad-hoc signed; the lead
+signs and installs). Last device facts are the lead's (§8c, §8d): the title runs on an A14 iPad for over a
+minute, landscape, with sound, about 38 frames a second; only the background drew, which the BC decoding in this
+commit is meant to cure and no run has yet shown.
+
+**Next, in order.**
+
+1. The lead's run of this build: are the BC textures there (`BC textures are decoded on the CPU into RGBA8` in the
+   log; pictures from `NXRS_SHOTS=10,30,60`), what do the memory lines say with them, does the pad press buttons.
+   If textures are still black, look first at how this title uploads them: `vk/image.rs` `decode_parts_of`
+   (storage) and `vk/exec.rs` `COPY_B2T` are the two places converted; `[RED] … is not converted` names a third.
+2. The proper controller backend (`src/os/src/input/gc_apple.rs`, docs/47 P5): slots for several players, rumble,
+   motion, shared with macOS. The shim of §8e stays as the on-screen pad's own path.
+3. The gear menu (Frame Rate, FPS counter, pad on/off, Quit) on the pad view; the audio session
+   (`AVAudioSession` Playback, 5 ms buffer, interruptions: nxnative `front_ios.m:503-529`); suspend handling that
+   stops presenting and freezes the guest clock (today `suspended` only drops held keys; submitting GPU work in the
+   background gets an app killed, nxnative `front_ios.m:535`).
+4. Tests for the title build path and the icon keys; `play.py`'s simulator mode; the macOS CI job (dispatch only);
+   refusing `--sign <sha1>` without `--target ios` (today ignored on a native build).
+5. The owner's decision on the bundle id (§8d's table), then the launcher's part of it.
+
+**What the plan does not say, learned on the way.**
+
+- The simulator cannot hold the renderer (descriptor limits, docs/47 C2.6): it is for everything before
+  `nvnDeviceInitialize`, the probe, the pad's look, packaging. A picture needs a device or the "iPad app on Mac"
+  wrapper (§8c).
+- A 32-bit title's code is module libraries, not one image: they live in `<app>/Frameworks`, signed one by one
+  before the app.
+- An iOS process has about 6 GiB of address space without the extended-addressing entitlement, and the 32-bit
+  map takes 4 of it: every large reservation counts (the host stacks did, §8c). The A14 iPad ran without either
+  memory or addressing entitlement.
+- The device floor is lower than nxnative's: an A14 runs the renderer through MoltenVK; what it lacks is BC, which
+  is now decoded on the CPU.
+- The Darwin fault handler took its pc from the wrong place; host faults were unreported on macOS too until §8b.
+- GPU tests (`--features gpu-tests`) do not build on macOS as a whole (`tests/common` has no macOS guest-memory
+  helper); `tests/bcdec.rs` avoids that module and runs.
+- Two test files are timing-sensitive under a loaded machine and pass alone: the launcher's `ui_ios`
+  (`never_use_hides_an_identity_until_use_again`) and the os crate's rumble settings tests (three failed once
+  while a title build ran).
+- macOS regression: nothing here changes what a macOS game does except the fault handler's pc source and, only
+  under `NXGFX_BC=decode`, the BC path. The native NSMBU build links its own engine, so the `nsmbu` harness
+  scenario proves nothing about this branch until the title is relinked from it, which this wave may not do: the
+  lead's to schedule, with Sonic.
+
+**docs/47, item by item** (built = in this branch; proven = where):
+
+| Item | State | Proven where / why not |
+|---|---|---|
+| P0 toolchain | built | both Rust targets installed; every build since |
+| P1 engine compiles for iOS | built | both triples build; macOS tests at base counts; Linux and Windows `cargo check`; CI green on Linux at `152a65a` (Windows was still running when last read) |
+| P2 layout: simulator and 32-bit device | built | simulator: the macOS layout; device: the backed map at `0x300000000` on the iPad (the lead's log) |
+| P2 probe | built | simulator; in the title's app by `NXRS_IOS_PROBE`; the deliberate fault's report in `run.log`. Not run on a device |
+| P2 64-bit device layout (`IOS_FIRST_BASE`, compact map) | not built | needs the probe's address-space lines from a device to pick a base (docs/47 §B2 options 1-3); a 64-bit title is refused by name until then |
+| P3 MoltenVK | built | simulator (instance, device, swapchain); the Mac as an iPad app and the iPad (the lead's runs: frames, 147 draws) |
+| P4 codecs | built | archives reproducible, linked; no movie has been played on iOS |
+| P5 window, lifecycle | built in part | winit; landscape; `suspended`/`resumed` keep focus only. Not built: stop presenting and freeze the clock in the background |
+| P5 touch pad | built, first form | §8e; simulator picture. Not built: right stick, D-pad, layouts |
+| P5 controllers | built, first form | §8e; not the shared `gc_apple.rs` backend; one player; unproven on hardware |
+| P5 settings (gear menu) | not built | next step 3 |
+| P5 audio session | not built | sound played on the iPad with cpal's default; the session set-up and interruptions are next step 3 |
+| P5 dialogs, text prompt | not built | `desk_ios.rs` answers "no dialog" by name; needs UIKit alerts on the main thread |
+| P5 ExecuteProgram | not built | no process can be spawned on iOS; P11 |
+| P6 `--target ios`, `ios-sim` | built (32-bit titles) | NSMBU for both; inspected `.ipa`; the lead's installs |
+| P6 `--sign` | built | every refusal tested; the success path not run by this agent (the lead signs by hand today) |
+| P6 `relink` for iOS | not built | corrected in the plan: a full build reuses every object (19 s) |
+| P6 icon | built | files and plist keys in the bundle; that the home screen shows it is not confirmed |
+| P7 files | built | simulator: bundle untouched by a run; log, settings, save, trace in `Documents`, caches in `Library/Caches`. Backup exclusion of large folders: not built |
+| P8 harness | not built | the control socket works for an installed simulator app (seen); `play.py` has no simulator mode; a device has no route but `NXRS_SHOTS` and `run.log` |
+| P9 CI | not built | next step 4 |
+| P10 docs | built in part | contract, DECISIONS §12, README, env switches, this document. docs/47's own text is not re-edited section by section: this table is its status |
+| C2.1 textures | superseded and built | BC decoded on the CPU (§8d); native ASTC pass-through not built (ASTC still decodes to RGBA8, then BC7 where the device has it) |
+| C2.2 shaders | as measured | `--shaders-from` imported the two run-time shaders; a shader first met on iOS has no translator |
+| C2.3 diagnosing a device failure | built | fault report fixed and seen in the simulator; memory line every 10 s (seen in the iPad log); `.ips` route seen in the simulator |
+| C2.4 licences | built | `legal/` in every bundle, tested |
+| C2.5 memory lines | built | iPad log: `room to the app's memory limit 2845 MB` |
+| C2.6 simulator limit | documented | |
+| §D1 signing | superseded | the lead signs; no identity in the documents |
+| P11 64-bit titles | not built | as P2 above; the translator-level alternative is weeks |
+| P11 second program (Sonic) | not built | needs record-exit-reopen or an in-process restart |
+| P11 RomFS outside the `.ipa` | not built | the 2.47 GB `.ipa` installed on the iPad as it is (I8's first measurement) |
+| P11 guest memory in files | not built | no memory kill seen yet |
+| P11 launcher Build > iOS | built by wave IOS-SIGN-UX | its tab shows with this engine (`build/ios/launcher-ios-settings.png`); the Build > iOS window itself not captured against the real engine |
+| P11 pre-game settings, layouts, motion, haptics, TV-out, cloud saves | not built | after correctness |
+
 ## 8a. Option 2, as first prepared (superseded: see §8c and §8d)
 
 **State.** Written before any signed run. The lead then signed and ran the app himself (§8c); the commands are

@@ -35,6 +35,13 @@ mod shim {
         /// bring up the modal restore prompt on the main thread (docs/43 R19).
         #[cfg(target_os = "macos")]
         pub fn nxrs_secure_restorable_state();
+        /// iOS (adapter/ios_pad.m): the on-screen pad over the view and the GameController watch; then the state
+        /// of both each tick (buttons as `keys::HELD`'s low 16 bits, sticks -32767..32767, up positive); returns
+        /// the number of controllers connected.
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_install(view: *mut c_void);
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_state(buttons: *mut u64, axes: *mut i32) -> i32;
     }
 }
 
@@ -232,6 +239,25 @@ pub fn poll_input() {
         None
     };
     let (b, a) = keys::state(held, m);
+    // iOS: the on-screen pad and the controllers (GameController) are player 1's buttons and sticks beside a
+    // hardware keyboard's; a stick the pad deflects replaces the keys' (docs/47 P5)
+    #[cfg(target_os = "ios")]
+    let (b, a) = {
+        let (mut pb, mut pa) = (0u64, [0i32; 4]);
+        // SAFETY: two out-parameters of the shim's own sizes
+        unsafe { shim::nxrs_ios_pad_state(&mut pb, pa.as_mut_ptr()) };
+        if !f {
+            pb = 0;
+            pa = [0; 4];
+        }
+        let mut a = a;
+        for i in 0..4 {
+            if pa[i] != 0 {
+                a[i] = pa[i];
+            }
+        }
+        (b | (pb & 0xffff), a)
+    };
     nxos::input::set_keyboard(b | crate::script_now(), a);
     home_quit();
     cheat_combo();
@@ -574,6 +600,20 @@ impl App {
                     let _ = METAL_VIEW.set(view as usize);
                     let _ = METAL_LAYER.set(layer as usize);
                     nxgfx::set_window(layer as isize, 0);
+                    // iOS: the on-screen pad above the picture, and the controllers
+                    #[cfg(target_os = "ios")]
+                    {
+                        let (mut b, mut a) = (0u64, [0i32; 4]);
+                        // SAFETY: winit's view, on the main thread; two out-parameters of the shim's sizes
+                        let pads = unsafe {
+                            shim::nxrs_ios_pad_install(view);
+                            shim::nxrs_ios_pad_state(&mut b, a.as_mut_ptr())
+                        };
+                        crate::flog!(
+                            "controls: the on-screen pad is {}; {pads} controller(s) connected",
+                            if pads > 0 { "hidden (a controller is connected)" } else { "shown" }
+                        );
+                    }
                 }
             }
             Err(other) => {
@@ -610,6 +650,9 @@ impl ApplicationHandler<Task> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         crate::flog!("window: resumed");
         self.make_window(el);
+        // iOS: the app is in front again (`suspended` took the focus away; UIKit sends no other word of it)
+        #[cfg(target_os = "ios")]
+        FOCUSED.store(true, Ordering::Release);
         // the Frame Rate menu, for a Switch title (the application has finished launching: winit's own menu is in
         // place). A 3DS title has none of the rate machinery, and a menu that does nothing is not shown
         // (the menu bar is macOS's; iOS's settings surface is the pad's menu, docs/47 P5)

@@ -29,13 +29,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             "ios" => {
                 let sim = std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim");
                 (
-                    &["ios_view"],
+                    &["ios_view", "ios_pad"],
                     if sim { "iphonesimulator" } else { "iphoneos" },
                     Some(format!(
                         "arm64-apple-ios{IOS_MIN}{}",
                         if sim { "-simulator" } else { "" }
                     )),
-                    &["UIKit", "Metal", "QuartzCore", "Foundation"],
+                    &["UIKit", "Metal", "QuartzCore", "Foundation", "GameController"],
                 )
             }
             _ => return Ok(()),
