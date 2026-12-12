@@ -14,6 +14,8 @@ pub mod hostfn;
 #[cfg(target_vendor = "apple")]
 pub mod guestfile;
 pub mod hostprof;
+#[cfg(target_vendor = "apple")]
+pub mod hostsample;
 pub mod interp;
 pub mod kernel;
 #[cfg(target_os = "linux")]

@@ -371,6 +371,9 @@ fn front_loop() {
         .or_else(|| nxconfig::string("seconds").parse().ok())
         .filter(|s| *s > 0.0);
     let t0 = std::time::Instant::now();
+    // Apple: where the game's threads spend their time, in the log (`NXRS_SAMPLE`)
+    #[cfg(target_vendor = "apple")]
+    nxrt::hostsample::start();
     loop {
         window::poll_input();
         rec::tick();
@@ -548,6 +551,15 @@ pub fn setup(args: &[String]) -> Vec<String> {
         // -v: everything logged for this run, as log=2
         if a == "-v" && nxconfig::apply_arg("log=2") {
             flog!("settings: -v: log=2 for this run");
+        }
+    }
+    // `NXRS_OPTIONS="key=value key=value"`: the same for a run that has no command line (a device's app: a line of
+    // `Documents/env.txt`); the file is not written with them
+    if let Ok(list) = std::env::var("NXRS_OPTIONS") {
+        for a in list.split_whitespace() {
+            if a.contains('=') && nxconfig::apply_arg(a) {
+                flog!("settings: {a} for this run (NXRS_OPTIONS)");
+            }
         }
     }
     hidden_keys_log();

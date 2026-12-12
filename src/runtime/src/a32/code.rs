@@ -6,10 +6,36 @@ use super::abi::{Code, Entry, Origins, NO_START, RECOMP_ABI};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// The hash of a guest address for the tables the run loop asks at every entry into generated code (`AddrMap`).
+/// The standard hasher (SipHash, keyed against hostile input) cost more there than the game's own code: with the
+/// clock read beside it, two thirds of the main guest thread's CPU time in a course of New Super Mario Bros. U
+/// Deluxe (docs/waves/IOS-IPA.md §8j). An address is not hostile input: one multiplication spreads it, and the
+/// fold brings the high bits down to where the table takes its bucket from (code addresses are multiples of 2 or
+/// 4, so the product's low bits alone would crowd a quarter of the buckets).
+#[derive(Default, Clone, Copy)]
+pub struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// A table by guest address.
+pub type AddrMap<V> = HashMap<u32, V, std::hash::BuildHasherDefault<AddrHasher>>;
+
 /// Every entry of the loaded libraries, by address (bit 0 for Thumb).
 #[derive(Default)]
 pub struct CodeMap {
-    entries: HashMap<u32, Code>,
+    entries: AddrMap<Code>,
     /// (module name, entries) per library, for the log.
     pub libraries: Vec<(String, usize)>,
     /// each library's origins (its functions' stale flags and starts)
@@ -105,6 +131,33 @@ impl CodeMap {
 mod tests {
     use super::*;
     use crate::a32::abi::Origin;
+
+    /// The address hash spreads code addresses (multiples of 4, or odd for Thumb) over the low bits a table takes
+    /// its bucket from and the high bits it tags entries with, and a table under it answers as any other.
+    #[test]
+    fn the_address_hash_spreads_code_addresses_and_the_table_answers() {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        let h = BuildHasherDefault::<AddrHasher>::default();
+        let addrs: Vec<u32> = (0..65536u32).map(|i| 0x0020_0000 + i * 4 + (i & 1)).collect();
+        for (shift, what) in [(0u32, "low"), (57, "high")] {
+            let buckets = if shift == 0 { 4096usize } else { 128 };
+            let mut n = vec![0u32; buckets];
+            for a in &addrs {
+                n[((h.hash_one(*a) >> shift) as usize) & (buckets - 1)] += 1;
+            }
+            let mean = addrs.len() as u32 / buckets as u32;
+            let worst = *n.iter().max().unwrap();
+            assert!(worst <= mean * 3, "{what} bits: a bucket of {worst}, the mean {mean}");
+            assert!(n.iter().filter(|c| **c == 0).count() < buckets / 8, "{what} bits: empty buckets");
+        }
+        let mut m: AddrMap<u32> = AddrMap::default();
+        for a in &addrs {
+            m.insert(*a, !*a);
+        }
+        assert_eq!(m.len(), addrs.len());
+        assert!(addrs.iter().all(|a| m.get(a) == Some(&!*a)));
+        assert_eq!(m.get(&0x0020_0002), None);
+    }
 
     /// take_over sets a function's start to NO_START and its flag; set_original undoes it and does it again (a host
     /// function wrapping the guest's own definition runs the original meanwhile).

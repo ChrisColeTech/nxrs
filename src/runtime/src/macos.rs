@@ -965,6 +965,36 @@ pub fn process_memory() -> (u64, u64) {
     }
 }
 
+/// The quality-of-service classes a thread of the game can ask for (`<sys/qos.h>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qos {
+    /// Work the picture waits for: the scheduler's highest ordinary class, performance cores first.
+    UserInteractive = 0x21,
+    /// Work the player started and waits for.
+    UserInitiated = 0x19,
+    /// Work nobody waits for: efficiency cores first.
+    Utility = 0x11,
+}
+
+extern "C" {
+    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    fn qos_class_self() -> u32;
+}
+
+/// Puts the calling thread in a quality-of-service class. A thread made without one has none ("unspecified"):
+/// the scheduler then treats it as ordinary work and may run it on an efficiency core while a performance core
+/// is free. True when the class was taken.
+pub fn set_qos(q: Qos) -> bool {
+    // SAFETY: a call on the calling thread only
+    unsafe { pthread_set_qos_class_self_np(q as u32, 0) == 0 }
+}
+
+/// The calling thread's quality-of-service class as the system numbers it (0: none).
+pub fn qos() -> u32 {
+    // SAFETY: a plain query
+    unsafe { qos_class_self() }
+}
+
 /// One thread of this process for the thread account: its CPU time so far and where it ran.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadUse {
@@ -1048,6 +1078,60 @@ pub fn threads() -> Vec<ThreadUse> {
         mach_vm_deallocate(mach_task_self_, list as u64, n as u64 * 4);
     }
     out
+}
+
+/// One reading of where the threads whose names start with one of `prefixes` are (`hostsample`): for each its
+/// name, whether it is on a core now, its pc and its return address. A thread is not stopped: the kernel gives
+/// its registers as they are.
+pub fn sample_threads(prefixes: &[String]) -> Vec<(String, bool, u64, u64)> {
+    let mut out = Vec::new();
+    // SAFETY: Mach queries of our own task; every port and the list are given back
+    unsafe {
+        let (mut list, mut n) = (core::ptr::null_mut::<mach_port_t>(), 0u32);
+        if task_threads(mach_task_self_, &mut list, &mut n) != KERN_SUCCESS {
+            return out;
+        }
+        for &port in core::slice::from_raw_parts(list, n as usize) {
+            let mut ext: ThreadExtendedInfo = core::mem::zeroed();
+            let mut ecount = (core::mem::size_of::<ThreadExtendedInfo>() / 4) as u32;
+            if thread_info(port, THREAD_EXTENDED_INFO as _, &mut ext as *mut _ as *mut i32, &mut ecount)
+                == KERN_SUCCESS
+            {
+                let end = ext.name.iter().position(|b| *b == 0).unwrap_or(64);
+                let name = core::str::from_utf8(&ext.name[..end]).unwrap_or("");
+                if prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+                    if let Some(s) = state_of(port) {
+                        // TH_STATE_RUNNING = 1
+                        out.push((name.to_string(), ext.run_state == 1, s.pc, s.lr));
+                    }
+                }
+            }
+            mach_port_deallocate(mach_task_self_, port);
+        }
+        mach_vm_deallocate(mach_task_self_, list as u64, n as u64 * 4);
+    }
+    out
+}
+
+/// The module an address is in and the nearest symbol at or below it (`dladdr`): ("main.dylib", "sub_1234").
+/// The symbol is empty where the loader knows none.
+pub fn symbol_of(a: u64) -> Option<(String, String)> {
+    let mut di: libc::Dl_info = unsafe { core::mem::zeroed() };
+    // SAFETY: dladdr only reads the loader's tables
+    if unsafe { libc::dladdr(a as *const _, &mut di) } == 0 || di.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: C strings of the loader's
+    unsafe {
+        let name = std::ffi::CStr::from_ptr(di.dli_fname).to_string_lossy();
+        let name = name.rsplit('/').next().unwrap_or(&name).to_string();
+        let sym = if di.dli_sname.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(di.dli_sname).to_string_lossy().into_owned()
+        };
+        Some((name, sym))
+    }
 }
 
 /// `task_vm_info` through its fourth revision (`<mach/task_info.h>`, packed to 4 bytes there; every field here is

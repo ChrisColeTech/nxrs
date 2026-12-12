@@ -13,7 +13,7 @@
 //!   written to the trace; an SVC with no row stops the thread as unknown.
 
 use super::abi::*;
-use super::code::CodeMap;
+use super::code::{AddrMap, CodeMap};
 use super::regions::{HOSTFN_BASE, HOSTFN_END};
 use crate::cpu::Cpu;
 use std::collections::HashMap;
@@ -203,11 +203,14 @@ pub struct Process32 {
     read_pages: Box<[usize]>,
     write_pages: Box<[usize]>,
     boot: Boot,
-    watch: HashMap<u32, String>,
-    returns: HashMap<u32, String>,
-    hosts: HashMap<u32, HostEntry>,
+    watch: AddrMap<String>,
+    returns: AddrMap<String>,
+    hosts: AddrMap<HostEntry>,
+    /// every address `watch`, `returns` or `hosts` holds: the run loop asks this one table at each entry into
+    /// generated code, and the three only where it answers yes
+    special: AddrMap<()>,
     /// calls per host entry address (the first is traced)
-    host_calls: Mutex<HashMap<u32, u64>>,
+    host_calls: Mutex<AddrMap<u64>>,
 }
 
 static PROCESS: OnceLock<Process32> = OnceLock::new();
@@ -246,9 +249,9 @@ pub fn install(
     hosts: Vec<HostEntry>,
 ) -> Vec<String> {
     let (read_pages, write_pages) = page_tables(readable, writable);
-    let watch = boot.watch.iter().map(|(n, a)| (*a, n.clone())).collect();
+    let watch: AddrMap<String> = boot.watch.iter().map(|(n, a)| (*a, n.clone())).collect();
     let mut missed = vec![];
-    let mut returns = HashMap::new();
+    let mut returns = AddrMap::default();
     for (name, a) in &boot.returns {
         if code.take_over(*a) {
             returns.insert(*a, name.clone());
@@ -256,7 +259,7 @@ pub fn install(
             missed.push(name.clone());
         }
     }
-    let mut by_address = HashMap::new();
+    let mut by_address = AddrMap::default();
     for h in hosts {
         let in_window = (HOSTFN_BASE..HOSTFN_END).contains(&(h.address as u64));
         if in_window || code.take_over(h.address) {
@@ -265,7 +268,9 @@ pub fn install(
             missed.push(h.name);
         }
     }
+    let special = watch.keys().chain(returns.keys()).chain(by_address.keys()).map(|a| (*a, ())).collect();
     let process = Process32 {
+        special,
         code,
         read_pages,
         write_pages,
@@ -273,7 +278,7 @@ pub fn install(
         watch,
         returns,
         hosts: by_address,
-        host_calls: Mutex::new(HashMap::new()),
+        host_calls: Mutex::new(AddrMap::default()),
     };
     if PROCESS.set(process).is_err() {
         crate::rt::fatal("a32: the process is installed twice");
@@ -379,7 +384,15 @@ pub struct Thread32 {
     last_event: u64,
     /// wall-ms the stall was last dumped at (one line a second at most)
     stall_dump: u64,
+    /// an SVC or a host call ran since the stall watch last read the clock: `last_event` is that reading
+    eventful: bool,
+    /// entries into generated code since the stall watch last read the clock (`STALL_EVERY`)
+    entries: u32,
 }
+
+/// The stall watch reads the clock once in this many entries into generated code: the read at every entry was a
+/// fifth of the main guest thread's CPU time (docs/waves/IOS-IPA.md §8j), and the watch counts seconds.
+const STALL_EVERY: u32 = 64;
 
 /// Wall-ms since the process started (the stall watch's clock).
 fn guest_ms() -> u64 {
@@ -414,7 +427,16 @@ static HOST32: Switch32Host = Switch32Host { svc: host_svc, counter: host_counte
 
 /// Names a thread's guest-only stretch in the trace (the spin's pc and lr, once a second at most).
 fn stall_watch(t: &mut Thread32) {
+    t.entries += 1;
+    if t.entries < STALL_EVERY {
+        return;
+    }
+    t.entries = 0;
     let now = guest_ms();
+    if t.eventful {
+        t.eventful = false;
+        t.last_event = now;
+    }
     if now.saturating_sub(t.last_event) > STALL_MS && now.saturating_sub(t.stall_dump) > 1000 {
         t.stall_dump = now;
         let (pc, lr, sp) = (t.s.ctx.r[15] & !1, t.s.ctx.r[14], t.s.ctx.r[13]);
@@ -446,6 +468,8 @@ impl Thread32 {
             original: 0,
             last_event: 0,
             stall_dump: 0,
+            eventful: true,
+            entries: 0,
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -525,13 +549,15 @@ impl Thread32 {
                 // the host's call of the original: its code, once (a later entry is the host's again)
                 self.original = 0;
             }
-            if let Some(name) = p.returns.get(&pc).filter(|_| !own) {
+            // the three tables of addresses that are not plain code, asked only where one of them holds this one
+            let special = p.special.contains_key(&pc);
+            if let Some(name) = p.returns.get(&pc).filter(|_| special && !own) {
                 // a function the host took over: it unwound to here at its start, with lr its caller's
                 note(&format!("[t{:x}] takeover {name} ({pc:#010x}): returns at once", self.handle));
                 return_to_lr(ctx);
                 continue;
             }
-            if let Some(h) = p.hosts.get(&pc).filter(|_| !own) {
+            if let Some(h) = p.hosts.get(&pc).filter(|_| special && !own) {
                 self.host_call(p, h);
                 continue;
             }
@@ -565,7 +591,7 @@ impl Thread32 {
     fn host_call(&mut self, p: &Process32, h: &HostEntry) {
         let pc = h.address;
         let lr = self.s.ctx.r[14];
-        self.last_event = guest_ms();
+        self.eventful = true;
         let first = {
             let mut calls = p.host_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let n = calls.entry(pc).or_insert(0);
@@ -896,7 +922,7 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
     // the TLS for the 64-bit handlers (the IPC layer reads the command buffer through it): its host address where
     // the map is backed (docs/43 R19); the context's own TLS stays the guest value (TPIDRURO)
     let tls = super::host_of(t.s.ctx.tls as u64);
-    t.last_event = guest_ms();
+    t.eventful = true;
     let row = super::svc::dispatch(number, &mut t.s.ctx.r, &mut |x| {
         // SAFETY: this thread's own kernel state, only it uses it
         let c = &mut *cpu;
