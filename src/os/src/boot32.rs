@@ -425,6 +425,7 @@ pub fn start(space: nxrt::mem::Space, l: &Layout, execution: Execution) -> Resul
         None => crate::log!("title: no version (no control.nacp in {})", l.data.display()),
     }
     crate::boot::set_process(crate::boot::Process {
+        apple: None,
         data_dir: l.data.clone(),
         save_dir: l.save.clone(),
         display_version: version.unwrap_or_else(|| "1.0.0".into()),

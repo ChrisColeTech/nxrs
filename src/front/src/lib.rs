@@ -537,7 +537,6 @@ pub fn setup(args: &[String]) -> Vec<String> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "game".into())
     });
-    log_to_file_when_detached(&exe_dir, &name);
     let mut rest = vec![args.first().cloned().unwrap_or_default()];
     let mut data: Option<PathBuf> = None;
     for a in args.iter().skip(1) {
@@ -553,6 +552,22 @@ pub fn setup(args: &[String]) -> Vec<String> {
         .or_else(|| std::env::var("NXOS_DATA").ok().map(PathBuf::from))
         .or_else(|| std::env::var("NXRS_DATA").ok().map(PathBuf::from))
         .unwrap_or_else(|| exe_dir.join(format!("{name}_data")));
+    let paths = nxos::savehome::program_paths(&data).unwrap_or_else(|e| {
+        eprintln!("Cannot open program {}: {e}", data.display());
+        nxrt::process::exit(2)
+    });
+    let exe_dir = if let Some(p) = &paths {
+        if let Err(e) = std::fs::create_dir_all(&p.state)
+            .and_then(|_| std::fs::create_dir_all(&p.cache))
+        {
+            eprintln!("Cannot open writable program home {}: {e}", p.state.display());
+            nxrt::process::exit(2);
+        }
+        p.state.clone()
+    } else {
+        exe_dir
+    };
+    log_to_file_when_detached(&exe_dir, &name);
     if rest.len() == 1 {
         rest.push(data.display().to_string());
     }
@@ -586,11 +601,11 @@ pub fn setup(args: &[String]) -> Vec<String> {
     // threads.txt, the 32-bit trace) goes to the app's Documents folder, where the Files app shows it (docs/47 P7)
     // (the hosted start names the folder itself: `NXRS_FILES_DIR`, docs/48 §4.3)
     #[cfg(target_os = "ios")]
-    let exe_dir = hosted::files_dir(
+    let exe_dir = if paths.is_some() { exe_dir } else { hosted::files_dir(
         std::env::var("NXRS_FILES_DIR").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
         &exe_dir,
-    );
+    ) };
     let _ = GAME.set(Game {
         exe_dir,
         name,

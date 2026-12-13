@@ -93,6 +93,9 @@ fn move_folder(from: &str, to: &str) -> Result<(), String> {
 /// Moves the player's folders out of the build into `<saves root>\<title id>` (an older kept folder of
 /// the same game is moved aside, never merged). The kept folder, or None when there was nothing to keep.
 pub fn keep(game: &Game, saves_root: &str) -> Result<Option<String>, String> {
+    if super::programs::protected(game) {
+        return Err(format!("{}{}", e::PROGRAM_PROTECTED, game.build_dir));
+    }
     let found = player_folders(game);
     if found.is_empty() {
         return Ok(None);
@@ -113,6 +116,9 @@ pub fn keep(game: &Game, saves_root: &str) -> Result<Option<String>, String> {
 /// its own (a folder the new build already has is left, and so is the kept one). The kept folder, when
 /// something was put back.
 pub fn restore(game: &Game, saves_root: &str) -> Result<Option<String>, String> {
+    if super::programs::protected(game) {
+        return Ok(None);
+    }
     let key = title_id(&game.data_dir()).unwrap_or_else(|| game.output_name.clone());
     let kept = join(saves_root, &key);
     if !is_dir(&kept) {
@@ -160,6 +166,9 @@ fn put_back(from: &str, to: &str) -> Result<bool, String> {
 /// Deletes the game's build folder, only it: refused when it holds the source, has no build of this
 /// game in it, or is a drive's root. An `nxrs` folder left empty above it goes too.
 pub fn delete_build(game: &Game) -> Result<(), String> {
+    if super::programs::protected(game) {
+        return Err(format!("{}{}", e::PROGRAM_PROTECTED, game.build_dir));
+    }
     let dir = absolute(&game.build_dir);
     let source = absolute(&game.source);
     let holds_source = !game.source.is_empty()

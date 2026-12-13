@@ -26,6 +26,7 @@ pub mod names;
 pub mod output_lines;
 pub mod path_text;
 pub mod play;
+pub mod programs;
 pub mod qtjson;
 pub mod shader_xlate;
 pub mod update_text;

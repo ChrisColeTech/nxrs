@@ -171,6 +171,41 @@ fn pc_of(h: HANDLE) -> Option<u64> {
     }
 }
 
+thread_local! {
+    static OUTPUT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only the synchronous boot thread chooses paths, before either sampler is
+/// spawned. Workers own the resulting paths; signal handlers never consult TLS.
+pub fn with_output_dir<T>(dir: Option<&std::path::Path>, start: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::path::PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OUTPUT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(OUTPUT.replace(dir.map(std::path::Path::to_owned)));
+    start()
+}
+
+pub(crate) fn output_path(name: &str) -> Option<std::path::PathBuf> {
+    OUTPUT.with_borrow(|out| out.as_ref().map(|dir| dir.join(name)))
+}
+
+#[test]
+fn output_is_scoped_to_each_boot_even_on_failure() {
+    for home in ["p0", "p1", "p0"] {
+        let dir = std::path::Path::new(home);
+        let result = with_output_dir(Some(dir), || {
+            assert_eq!(output_path("profile.txt"), Some(dir.join("profile.txt")));
+            assert!(std::thread::spawn(|| output_path("hostprof.txt")).join().unwrap().is_none());
+            Err::<(), _>("boot failed")
+        });
+        assert!(result.is_err());
+        assert!(output_path("profile.txt").is_none());
+    }
+}
+
 /// Starts the profiler when `on` (once).
 pub fn start(on: bool) {
     if ON.set(on).is_err() || !on {
@@ -185,6 +220,7 @@ pub fn start(on: bool) {
     let out = std::env::var_os("HOME")
         .map(|h| std::path::PathBuf::from(h).join("Documents/profile.txt"))
         .unwrap_or(out);
+    let out = output_path("profile.txt").unwrap_or(out);
     // a page cannot stop or read another thread's registers: no sampling profiler on the web
     #[cfg(target_os = "emscripten")]
     {

@@ -42,6 +42,7 @@ impl App {
             return (false, fill(w::FAILED, &[&code.unwrap_or(-1).to_string()]));
         }
         let mut game = run.game.clone();
+        crate::services::programs::refresh(&mut game);
         (game.built_source, game.built_update, game.build_incomplete) =
             (game.source.clone(), game.update_token(), false);
         if !build_facts::has_build(&game) {
@@ -76,6 +77,7 @@ impl App {
         {
             // a package with the game and its DLC: the first build from it lists it as DLC too
             let before = g.built_source.clone();
+            crate::services::programs::refresh(g);
             if run.holds_dlc && markers::adopt_package_dlc(g, &before) {
                 note = Some(fill(w::PACKAGE_DLC, &[&file_name(&g.source)]));
             }

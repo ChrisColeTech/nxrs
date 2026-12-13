@@ -48,6 +48,11 @@ mod out;
 mod pipeline;
 mod priority;
 mod profile;
+mod programs;
+#[cfg(target_os = "macos")]
+mod program_state;
+#[cfg(target_os = "macos")]
+mod mac_publish;
 mod relink;
 mod shaderimport;
 mod shaderxlate;
@@ -302,7 +307,7 @@ fn run_v1(args: Vec<String>) -> i32 {
         ios_layout: ios_folder::Layout::App,
         portable_dlc: vec![],
     };
-    build(&o, &b)
+    build(&o, &b, None)
 }
 
 fn fail(e: &anyhow::Error) -> i32 {
@@ -352,8 +357,8 @@ pub fn other_programs(indices: &[u64], name: &str, chosen: bool) -> Vec<(u64, St
         .collect()
 }
 
-fn build(o: &Out, b: &pipeline::BuildArgs) -> i32 {
-    match pipeline::build(b, o) {
+fn build(o: &Out, b: &pipeline::BuildArgs, chosen: Option<u32>) -> i32 {
+    match programs::build(b, chosen, o) {
         Ok(built) => {
             let t: Vec<String> = built
                 .timings
@@ -365,37 +370,6 @@ fn build(o: &Out, b: &pipeline::BuildArgs) -> i32 {
                 o.say(&format!("Done (C and data only): {}", built.data.display()));
             } else {
                 o.say(&format!("Done: {}", built.exe.display()));
-            }
-            // a multi-program application (the profile's `programs`, the package's Program NCAs): every program,
-            // each `<name>_p<N>` in the same folder (nxnative builds them all into one app)
-            let chosen = std::env::var("NXRS_PROGRAM_INDEX").is_ok_and(|v| !v.trim().is_empty());
-            let indices =
-                package::program_indices(&b.input, b.keys.as_deref()).unwrap_or_else(|_| vec![0]);
-            let name = built
-                .exe
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            for (i, pname) in other_programs(&indices, &name, chosen) {
-                o.say(&format!(
-                    "Program {i} of {} (started by the game with oe::ExecuteProgram): {pname}",
-                    indices.len()
-                ));
-                std::env::set_var("NXRS_PROGRAM_INDEX", i.to_string());
-                let pb = pipeline::BuildArgs {
-                    name: Some(pname),
-                    outdir: built.exe.parent().map(Path::to_path_buf),
-                    ..b.clone()
-                };
-                let r = pipeline::build(&pb, o);
-                std::env::remove_var("NXRS_PROGRAM_INDEX");
-                if let Err(e) = r {
-                    o.result(
-                        false,
-                        &format!("program {i}: {e:#}").replace(['\r', '\n'], " "),
-                    );
-                    return fail(&e);
-                }
             }
             o.result(true, &built.exe.display().to_string());
             0
@@ -826,9 +800,6 @@ fn run_v2(args: Vec<String>) -> i32 {
                     Err(e) => return usage_error(&e),
                 }
             }
-            if let Some(n) = pkg.program {
-                std::env::set_var("NXRS_PROGRAM_INDEX", n.to_string());
-            }
             let o = Out::new(quiet, machine);
             let b = pipeline::BuildArgs {
                 input,
@@ -852,7 +823,7 @@ fn run_v2(args: Vec<String>) -> i32 {
                 ios_layout,
                 portable_dlc,
             };
-            build(&o, &b)
+            build(&o, &b, pkg.program)
         }
         Cmd::Relink { outdir, out, cc, quiet, machine } => {
             relink(&Out::new(quiet, machine), outdir, out, cc)

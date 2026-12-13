@@ -173,7 +173,7 @@ pub fn game_from_executable(path: &str) -> Result<Game, String> {
     if let Some(loader) = super::build_paths::loader_in_app(path) {
         return game_from_executable(&loader);
     }
-    if !is_file(path) {
+    if !is_file(path) || !super::build_paths::public_loader(path) {
         return Err(w::NO_EXECUTABLE.into());
     }
     let mut title = file_name(path);
@@ -187,6 +187,7 @@ pub fn game_from_executable(path: &str) -> Result<Game, String> {
         build_dir: super::build_paths::build_dir_of(path),
         ..Game::default()
     };
+    super::programs::refresh(&mut g);
     if !super::build_facts::has_build(&g) {
         return Err(w::INCOMPLETE_BUILD.into());
     }

@@ -137,3 +137,9 @@ pub const ROMFS_SOURCE: &str = "romfs.source";
 /// The in-place markers of builds made before the build carried its data (read from the package).
 pub const ROMFS_NUP: &str = "romfs.nup";
 pub const ROMFS_NSP: &str = "romfs.nsp";
+pub const PROGRAM_STORE: &str = ".nxrs";
+pub const PROGRAM_MANIFEST: &str = "programs.json";
+pub const PROGRAM_RESOURCES: &str = "Contents/Resources";
+pub const PROGRAM_CONTENT: &str = "content";
+pub const PROGRAM_PROTECTED: &str =
+    "This build holds multiple programs or recovery data. Keep the entire folder: ";

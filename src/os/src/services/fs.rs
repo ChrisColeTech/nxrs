@@ -977,6 +977,9 @@ impl translator::package::storage::Storage for ImageFile {
 /// The data folder of program `index` of the same application, beside this program's: `<name>_data` is program 0,
 /// `<name>_p<N>_data` program N (what `nxrs-build` writes for every program of a package).
 pub fn program_data_dir(data: &Path, index: u32) -> Option<PathBuf> {
+    if data.parent()?.join("programs.json").try_exists().ok()? {
+        return translator::package::apple::sibling(data, index).ok().map(|(_, path)| path);
+    }
     let file = data.file_name()?.to_str()?;
     let stem = file.strip_suffix("_data")?;
     let base = match stem.rsplit_once("_p") {
@@ -1075,14 +1078,29 @@ pub fn romfs_work_size(fs: &RomFs) -> u64 {
 
 // ---- add-on content
 
+pub fn application_id() -> u64 {
+    crate::boot::try_process().and_then(|p| p.apple.as_ref())
+        .map_or_else(|| crate::profile::get().program_id, |p| p.application)
+}
+
+pub fn save_owner() -> u64 {
+    crate::boot::try_process().and_then(|p| p.apple.as_ref())
+        .map_or_else(|| crate::profile::get().program_id, |p| p.owner)
+}
+
+fn content_dir() -> PathBuf {
+    crate::boot::try_process().and_then(|p| p.apple.as_ref())
+        .map_or_else(data_dir, |p| p.dlc.clone())
+}
+
 fn aoc_romfs(index: u32) -> Option<Arc<RomFs>> {
     static CACHE: Mutex<Vec<(u32, Arc<RomFs>)>> = Mutex::new(Vec::new());
     if let Some((_, r)) = CACHE.lock().unwrap().iter().find(|(i, _)| *i == index) {
         return Some(r.clone());
     }
-    let base = crate::profile::get().program_id + 0x1000;
+    let base = application_id() + 0x1000;
     let id = base + index as u64;
-    match translator::package::dlc::title_romfs(&data_dir(), id, None) {
+    match translator::package::dlc::title_romfs(&content_dir(), id, None) {
         Ok(r) => {
             let r = Arc::new(r);
             crate::log!("fs: add-on content {index} ({id:016X}) from {}", r.source);
@@ -1106,10 +1124,10 @@ fn aoc_romfs(index: u32) -> Option<Arc<RomFs>> {
 pub fn aoc_indices() -> Vec<u32> {
     static V: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     V.get_or_init(|| {
-        let base = crate::profile::get().program_id + 0x1000;
+        let base = application_id() + 0x1000;
         aoc_offered(
             base,
-            &translator::package::dlc::read_manifest(&data_dir()),
+            &translator::package::dlc::read_manifest(&content_dir()),
             |i| aoc_romfs(i).is_some(),
         )
     })
@@ -1183,7 +1201,12 @@ fsfn!(mount_rom_index, |a| {
         crate::log!("fs: {name}: -> the RomFS of program {idx}");
         return mount(&name, Backing::Rom(r));
     }
-    if idx != 0 {
+    if let Some(paths) = crate::boot::try_process().and_then(|p| p.apple.as_ref()) {
+        if i64::from(idx) != (paths.program - paths.application) as i64 {
+            crate::log!("[RED] fs: MountRom({name}): unavailable program {idx}");
+            return RES_FAIL;
+        }
+    } else if idx != 0 {
         crate::log!("[RED] fs: MountRom({name}, program index {idx}): no romfs_programs/{idx}.img beside the game's data: this program's own");
     }
     match romfs() {
@@ -1372,7 +1395,7 @@ fn adopt_single_user_save(root: &Path, dir: &Path) {
 }
 fsfn!(mount_save_ro, |a| {
     let (name, app) = (cstr(a.x(0), 32), a.x(1));
-    if app != crate::profile::get().program_id {
+    if app != save_owner() && app != crate::profile::get().program_id {
         crate::log!(
             "[RED] fs: read-only mount {name} of another program's save data ({app:016x}): none"
         );
@@ -1399,7 +1422,7 @@ fsfn!(save_size, |a| {
 });
 fsfn!(ok_fn, |a| { RES_OK });
 fsfn!(save_existing_app, |a| {
-    (a.x(0) == crate::profile::get().program_id
+    ((a.x(0) == save_owner() || a.x(0) == crate::profile::get().program_id)
         && crate::services::account::user_of(a.x(1)).is_some()) as u64
 });
 fsfn!(save_existing, |a| { 1 });

@@ -103,6 +103,7 @@ fn plan_report(dir: &Path) -> Result<String, String> {
     }
     let l = layout(dir);
     nxos::boot::set_process(nxos::boot::Process {
+        apple: None,
         data_dir: l.data.clone(),
         save_dir: l.save.clone(),
         display_version: "1.0.0".into(),

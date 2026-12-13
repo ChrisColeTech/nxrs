@@ -9,6 +9,37 @@ use crate::model::path_text::parent;
 #[cfg(target_os = "macos")]
 use crate::model::path_text::{ends_with_ci, file_name, join};
 
+/// A nested legacy helper and any displaced or in-progress generation must
+/// never be imported as independent games, even when explicitly selected.
+pub fn public_loader(path: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(loader) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let mut apps = 0;
+        for part in loader.ancestors().skip(1).filter_map(|p| p.file_name()) {
+            let name = part.to_string_lossy();
+            if name.eq_ignore_ascii_case(e::PROGRAM_STORE) {
+                return false;
+            }
+            if ends_with_ci(&name, e::BUNDLE_SUFFIX) {
+                apps += 1;
+                if apps > 1 {
+                    return false;
+                }
+                let stem = &name[..name.len() - e::BUNDLE_SUFFIX.len()];
+                if loader.file_name().and_then(|n| n.to_str()) != Some(stem) {
+                    return false;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+    true
+}
+
 /// The loader inside a `.app` bundle, when `path` is one (macOS).
 #[cfg(target_os = "macos")]
 pub fn loader_in_app(path: &str) -> Option<String> {

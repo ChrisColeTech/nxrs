@@ -42,19 +42,19 @@ pub fn valid_package(path: &str) -> Result<(), String> {
 }
 
 pub fn up_to_date(game: &Game) -> bool {
-    dlc_title::up_to_date(&game.dlc, &installed(&game.data_dir()))
+    dlc_title::up_to_date(&game.dlc, &installed(&game.content_dir()))
 }
 
 /// Installed but unlisted packages join the list (installed from the command line, or by a launcher
 /// whose library file was overwritten since). True when it changed.
 pub fn adopt_installed(game: &mut Game) -> bool {
-    let titles = installed(&game.data_dir());
+    let titles = installed(&game.content_dir());
     dlc_title::adopt(&mut game.dlc, &titles)
 }
 
 /// The list rows: (description, the package's native path).
 pub fn rows(game: &Game, packages: &[String], built: bool) -> Vec<(String, String)> {
-    let titles = installed(&game.data_dir());
+    let titles = installed(&game.content_dir());
     packages
         .iter()
         .map(|p| {

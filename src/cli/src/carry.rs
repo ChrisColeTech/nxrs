@@ -82,12 +82,46 @@ pub fn carry(old: &Path, new: &Path, name: &str) -> Result<Vec<String>> {
     Ok(carried)
 }
 
+/// A single-program carry cannot inventory a nested successor's writable files.
+/// Check even interrupted swaps before deleting staging or moving either bundle.
+pub fn require_single(bundle: &Path) -> Result<()> {
+    use std::fs;
+    let present = |path: &Path| -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(m) => {
+                anyhow::ensure!(!m.is_symlink(), "refusing linked bundle path {}", path.display());
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    if !present(bundle)? || !present(&bundle.join("Contents"))? {
+        return Ok(());
+    }
+    let resources = bundle.join("Contents/Resources");
+    let mac = bundle.join("Contents/MacOS");
+    let mut multiple = present(&resources)? && present(&resources.join("programs.json"))?;
+    if present(&mac)? {
+        for entry in fs::read_dir(mac)? {
+            let name = entry?.file_name().to_string_lossy().to_ascii_lowercase();
+            multiple |= name.ends_with(".app") || name.ends_with(".app.old")
+                || name.ends_with(".app.tmp") || name == "programs.json";
+        }
+    }
+    anyhow::ensure!(!multiple, "single-program writer cannot replace {}; preserve all programs", bundle.display());
+    Ok(())
+}
+
 /// The swap of a rebuilt bundle: `bundle` (the previous build, when there is one) steps aside as `previous`,
 /// `staging` (whole and signed) becomes `bundle`, the player's files are carried from `previous` into it, and only
 /// then `previous` is removed: what is removed holds build output alone. Killed at any point, the player's files
 /// are in `bundle` or in `previous`, and the next build's `finish_interrupted` goes on from there. Returns what
 /// was carried.
 pub fn swap_in(staging: &Path, bundle: &Path, previous: &Path, name: &str) -> Result<Vec<String>> {
+    require_single(staging)?;
+    require_single(bundle)?;
+    require_single(previous)?;
     let mut carried = finish_interrupted(bundle, previous, name)?;
     if bundle.exists() {
         std::fs::rename(bundle, previous)
@@ -162,6 +196,32 @@ mod tests {
 
     /// The save, a save moved out earlier with its note, the SD card, the cheats and the settings go into the new
     /// bundle with their bytes; the build's own output (RomFS, caches, the loader) is not carried.
+    #[test]
+    fn legacy_swap_cannot_discard_a_second_program() {
+        let root = tmp("protected-programs");
+        let active = root.join("Kart.app");
+        let prior = root.join("Kart.app.old");
+        let staging = root.join("Kart.app.tmp");
+        bundle(&active, true);
+        bundle(&staging, false);
+        let nested = active.join("Contents/MacOS/Kart_p1.app/Contents/MacOS");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("Kart_p1.ini"), "personal").unwrap();
+        assert!(swap_in(&staging, &active, &prior, "Kart").is_err());
+        assert_eq!(fs::read(nested.join("Kart_p1.ini")).unwrap(), b"personal");
+        fs::rename(&active, &prior).unwrap();
+        bundle(&active, false);
+        assert!(swap_in(&staging, &active, &prior, "Kart").is_err());
+        assert!(prior.exists() && staging.exists());
+        let resources = active.join("Contents/Resources");
+        fs::create_dir(&resources).unwrap();
+        fs::write(resources.join("programs.json"), "{}").unwrap();
+        assert!(require_single(&active).is_err());
+        fs::create_dir(staging.join("Contents/MacOS/Kart_p1.app.tmp")).unwrap();
+        assert!(require_single(&staging).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn the_players_files_go_into_the_new_bundle() {
         let d = tmp("all");

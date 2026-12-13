@@ -343,6 +343,14 @@ pub fn program_indices(path: &Path, keys: &Keys) -> Result<Vec<u64>> {
 impl Package {
     /// nca.py `Package(path, keys, update, embedded)`.
     pub fn open(path: &Path, keys: &Keys, choice: &UpdateChoice) -> Result<Package> {
+        let index = std::env::var("NXRS_PROGRAM_INDEX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        Self::open_program(path, keys, choice, index)
+    }
+
+    pub fn open_program(path: &Path, keys: &Keys, choice: &UpdateChoice, index: u64) -> Result<Package> {
         let path = abspath(path);
         let p = path.display().to_string();
         let blob = Arc::new(Blob::open(&path)?);
@@ -357,13 +365,9 @@ impl Package {
                 "{p}: no decryptable Program NCA; check the installed keys"
             ));
         }
-        // a multi-program application (programs at title id + index, started by oe::ExecuteProgram): program 0
-        // unless `NXRS_PROGRAM_INDEX` (the cli's `--program`) names another
-        let index = std::env::var("NXRS_PROGRAM_INDEX")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        let title_id = programs.iter().map(|n| n.title_id).min().unwrap() + index;
+        let Some(title_id) = programs.iter().map(|n| n.title_id).min().and_then(|id| id.checked_add(index)) else {
+            return fmt(format!("{p}: program index {index} is out of range"));
+        };
         if !programs.iter().any(|n| n.title_id == title_id) {
             return fmt(format!(
                 "{p}: no program {index} (title {title_id:016x}) in the package"
