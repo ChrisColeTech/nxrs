@@ -2,6 +2,7 @@ use super::{arm, Error, Program};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
+    Extended,
     Mov,
     Add,
     AddReg,
@@ -23,6 +24,7 @@ pub(super) enum Kind {
     Counter,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Op {
     pub kind: Kind,
     pub cond: u8,
@@ -71,7 +73,7 @@ impl Program {
     }
 }
 
-fn lower(pc: u32, word: u32) -> Option<Op> {
+pub(super) fn lower(pc: u32, word: u32) -> Option<Op> {
     use Kind::*;
     let bits = word & 0x0fff_ffff;
     let cond = (word >> 28) as u8;

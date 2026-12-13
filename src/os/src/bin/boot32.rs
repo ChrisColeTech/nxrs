@@ -2,6 +2,7 @@
 //!
 //!     nxrs-build a32-build <game.nsp> --out <dir>      the Switch32 C compiled into <dir>\<module>.dll
 //!     nxos-boot32 <dir> [--seconds 30]                 the boot, with the SVC trace in <dir>\trace.log
+//!     nxos-boot32 --portable <folder.nxrsgame>        NSOs only; logs and scratch save under build/play
 //!
 //! The boot is the os layer's (`nxos::boot32`) without the graphics layer: it ends at `nvnBootstrapLoader`. The tool
 //! waits for the main thread to end or for the time limit, then writes `boot32.log` (milestones, stops, SVC counts)
@@ -14,10 +15,12 @@ use std::path::{Path, PathBuf};
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut dir, mut seconds, mut plan_only) = (None, 30u64, false);
+    let mut portable = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--seconds" => seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(seconds),
             "--plan" => plan_only = true,
+            "--portable" => portable = true,
             _ if dir.is_none() => dir = Some(PathBuf::from(a)),
             other => {
                 eprintln!("unknown argument {other}");
@@ -26,10 +29,12 @@ fn main() {
         }
     }
     let Some(dir) = dir else {
-        eprintln!("usage: nxos-boot32 <dir from nxrs-build a32-build> [--seconds n] [--plan]");
+        eprintln!("usage: nxos-boot32 <dir from nxrs-build a32-build> [--seconds n] [--plan]\n       nxos-boot32 --portable <folder.nxrsgame> [--seconds n]");
         std::process::exit(2);
     };
-    let r = if plan_only {
+    let r = if portable {
+        portable_boot(&dir, seconds)
+    } else if plan_only {
         plan_report(&dir).map(|text| print!("{text}"))
     } else {
         boot(&dir, seconds)
@@ -53,8 +58,31 @@ fn layout(dir: &Path) -> boot32::Layout {
 }
 
 fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
-    let space = nxrt::a32::space()?;
-    boot32::boot(space, &layout(dir))?;
+    run(dir, seconds, layout(dir), boot32::Execution::Native)
+}
+
+fn portable_boot(root: &Path, seconds: u64) -> Result<(), String> {
+    let dir = PathBuf::from(format!("build/play/usb-boot-{}", std::process::id()));
+    std::fs::create_dir_all("build/play").map_err(|e| e.to_string())?;
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let mut l = layout(&dir);
+    l.save = dir.join("save");
+    l.data = root.join("data");
+    l.exefs = l.data.join("exefs");
+    let mode = if root.join("program").exists() {
+        l.table = root.join("program/a32.tsv");
+        boot32::Execution::Portable
+    } else {
+        l.table = root.join("code/a32.tsv");
+        boot32::Execution::PortableLegacyTable
+    };
+    eprintln!("portable boot: diagnostics and scratch save: {}", dir.display());
+    run(&dir, seconds, l, mode)
+}
+
+fn run(dir: &Path, seconds: u64, l: boot32::Layout, mode: boot32::Execution) -> Result<(), String> {
+    let space = mode.space()?;
+    boot32::start(space, &l, mode)?;
     let began = std::time::Instant::now();
     let ended = nxrt::a32::run::wait_done(std::time::Duration::from_secs(seconds));
     let log = boot32::summary(&format!("nxos-boot32 {}", dir.display()), ended.as_deref(), began.elapsed().as_secs_f64());

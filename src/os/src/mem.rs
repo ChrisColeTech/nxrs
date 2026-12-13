@@ -276,9 +276,11 @@ impl Memory {
             {
                 return Err(R_INVALID_STATE);
             }
+            nxrt::a32::run::portable_heap(size);
             rmem::decommit(b + size, st.heap_size - size);
         }
         if size > st.heap_size {
+            nxrt::a32::run::portable_heap(size);
             crate::log!(
                 "heap {:.2} GB (lazily committed; region {:.2} GB)",
                 size as f64 / 1e9,
@@ -376,6 +378,7 @@ impl Memory {
             )
         };
         st.maps.push(Mapping { dst, src, size });
+        nxrt::a32::run::portable_permission(src, size, None, true);
         0
     }
 
@@ -399,6 +402,7 @@ impl Memory {
         };
         rmem::decommit(dst, size);
         st.maps.remove(i);
+        nxrt::a32::run::portable_permission(src, size, None, false);
         0
     }
 
@@ -542,6 +546,9 @@ impl Memory {
         out.retain(|m| m.size > 0 && (m.perm.is_some() || m.attr_mask != 0));
         out.sort_by_key(|m| m.base);
         st.marks = out;
+        if perm.is_some() {
+            nxrt::a32::run::portable_permission(a, n, perm, false);
+        }
     }
 
     /// svcSetMemoryPermission: the permission is recorded (the host's protection stays read-write).

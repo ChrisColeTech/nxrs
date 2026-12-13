@@ -32,7 +32,11 @@ impl Service for Fsp {
         match ctx.cmd() {
             1 => 0,
             18 => {
-                let root = crate::services::fs::data_dir().join("sdmc");
+                let root = if crate::boot32::read_only_data() {
+                    crate::services::fs::save_dir()
+                } else {
+                    crate::services::fs::data_dir()
+                }.join("sdmc");
                 if let Err(e) = fs::create_dir_all(&root) {
                     crate::log!("[RED] fsp-srv: the SD card folder {}: {e}", root.display());
                     return R_NOT_FOUND;

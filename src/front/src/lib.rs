@@ -756,10 +756,6 @@ pub unsafe extern "C" fn nxfront_main(
 /// the Switch32 lane needs cannot exist there and a 32-bit title stops at once with that message.
 #[no_mangle]
 pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
-    let space = match nxrt::a32::space() {
-        Ok(s) => s,
-        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space: {e}")),
-    };
     let args: Vec<String> = (0..argc as usize)
         .map(|i| {
             std::ffi::CStr::from_ptr(*argv.add(i))
@@ -767,6 +763,32 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
                 .into_owned()
         })
         .collect();
+    start32(args, nxos::boot32::Execution::Native)
+}
+
+/// Developer entry for play.py. The harness supplies an isolated save per run.
+pub fn portable_game(root: &Path, mut args: Vec<String>) -> i32 {
+    if std::env::var_os("NXOS_SAVE").is_none_or(|s| s.is_empty()) {
+        eprintln!("portable game requires NXOS_SAVE for a scratch save");
+        return 2;
+    }
+    args.insert(1, root.join("data").display().to_string());
+    let mode = if root.join("program").exists() {
+        std::env::set_var("NXRS_CODE_DIR", root.join("program"));
+        nxos::boot32::Execution::Portable
+    } else {
+        std::env::set_var("NXRS_CODE_DIR", root.join("code"));
+        nxos::boot32::Execution::PortableLegacyTable
+    };
+    std::env::remove_var("NXGFX_CACHE");
+    start32(args, mode)
+}
+
+fn start32(args: Vec<String>, mode: nxos::boot32::Execution) -> i32 {
+    let space = match mode.space() {
+        Ok(s) => s,
+        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space: {e}")),
+    };
     setup(&args);
     // macOS runs the boot on a worker beside the AppKit event loop, as the 64-bit `nxfront_main` does: `run_main`
     // owns the main thread and signals the worker once the window is up (docs/43 §7); the guest map is backed there
@@ -781,7 +803,7 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
             .spawn(move || {
                 let _ = ready_rx.recv();
                 start_workers();
-                boot32_game(space);
+                boot32_game(space, mode);
                 std::thread::park();
             })
             .expect("the a32 boot worker");
@@ -792,26 +814,48 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
     #[cfg(not(target_vendor = "apple"))]
     {
         start();
-        boot32_game(space);
+        boot32_game(space, mode);
         0
     }
 }
 
 /// The 32-bit boot from the game's data folder (nxos::boot32), and the watcher that reports the main thread's end.
-fn boot32_game(space: nxrt::mem::Space) {
+fn boot32_game(space: nxrt::mem::Space, mode: nxos::boot32::Execution) {
     let data = game().data.clone();
+    let portable = mode != nxos::boot32::Execution::Native;
     // the module table: in the data folder; a game folder's hosted start names the code's own folder (docs/48 §4.2)
     #[cfg(target_os = "ios")]
     let table = hosted::table_path(&data, std::env::var("NXRS_CODE_DIR").ok().as_deref());
     #[cfg(not(target_os = "ios"))]
-    let table = data.join("a32.tsv");
+    let table = if portable {
+        PathBuf::from(std::env::var_os("NXRS_CODE_DIR").unwrap_or_default()).join("a32.tsv")
+    } else {
+        data.join("a32.tsv")
+    };
+    let save = if portable {
+        std::env::var_os("NXOS_SAVE")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let root = PathBuf::from(std::env::var_os("NXRS_DATA_DIR")?);
+                Some(nxos::savehome::home_save(
+                    &root,
+                    nxos::savehome::program_id(&data)?,
+                ))
+            })
+            .unwrap_or_else(|| {
+                nxrt::rt::fatal("portable boot needs a local save root and program id")
+            })
+    } else {
+        nxos::savehome::resolve(&data)
+    };
     let layout = nxos::boot32::Layout {
         table,
         exefs: data.join("exefs"),
         // NXOS_SAVE, else <data>/save; on macOS the per-user save folder (nxos::savehome), as the 64-bit boot
-        save: nxos::savehome::resolve(&data),
+        save,
         // (beside the data on a desktop; an iOS app's data is in its read-only bundle)
-        trace: if cfg!(target_os = "ios") {
+        trace: if portable || cfg!(target_os = "ios") {
             game().exe_dir.join("trace32.log")
         } else {
             data.join("trace32.log")
@@ -819,19 +863,22 @@ fn boot32_game(space: nxrt::mem::Space) {
         data,
         graphics: true,
     };
-    if let Err(e) = nxos::boot32::boot(space, &layout) {
+    if let Err(e) = nxos::boot32::start(space, &layout, mode) {
         nxrt::rt::fatal(&format!("the 32-bit boot: {e}"));
     }
-    // the main thread's end (nn::init::Start returned, or a stop) in the log, with what the boot reached
+    // A portable worker fault must also end the run, or the main thread may wait forever.
     let _ = std::thread::Builder::new()
         .name("a32 main".into())
-        .spawn(|| {
+        .spawn(move || {
             let t0 = std::time::Instant::now();
             let why = loop {
                 if let Some(w) = nxrt::a32::run::wait_done(std::time::Duration::from_secs(3600)) {
                     break w;
                 }
             };
+            if portable {
+                quit(&format!("portable thread ended: {why}"));
+            }
             flog!("[RED] the 32-bit main thread ended: {why}");
             let s = nxos::boot32::summary("32-bit boot", Some(&why), t0.elapsed().as_secs_f64());
             for l in s.lines() {

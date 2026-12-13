@@ -5,6 +5,14 @@ use super::Error;
 pub trait Memory {
     fn read<const N: usize>(&self, address: u32) -> Option<[u8; N]>;
     fn write<const N: usize>(&mut self, address: u32, bytes: [u8; N]) -> Option<()>;
+    /// The default is for an unshared Window. Shared mappings override with a host CAS.
+    fn exchange<const N: usize>(&mut self, a: u32, old: [u8; N], new: [u8; N]) -> Option<bool> {
+        if self.read::<N>(a)? != old {
+            return Some(false);
+        }
+        self.write(a, new)?;
+        Some(true)
+    }
 }
 
 /// One borrowed read/write mapping, useful for executing an isolated function.
@@ -36,9 +44,13 @@ impl Memory for Window<'_> {
 }
 
 pub(super) fn load<const N: usize>(mem: &impl Memory, address: u32) -> Result<[u8; N], Error> {
-    address.checked_add(N as u32 - 1)
+    address
+        .checked_add(N as u32 - 1)
         .and_then(|_| mem.read(address))
-        .ok_or(Error::Memory { address, write: false })
+        .ok_or(Error::Memory {
+            address,
+            write: false,
+        })
 }
 
 pub(super) fn store<const N: usize>(
@@ -46,7 +58,11 @@ pub(super) fn store<const N: usize>(
     address: u32,
     bytes: [u8; N],
 ) -> Result<(), Error> {
-    address.checked_add(N as u32 - 1)
+    address
+        .checked_add(N as u32 - 1)
         .and_then(|_| mem.write(address, bytes))
-        .ok_or(Error::Memory { address, write: true })
+        .ok_or(Error::Memory {
+            address,
+            write: true,
+        })
 }

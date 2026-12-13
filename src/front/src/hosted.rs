@@ -1,4 +1,6 @@
-//! The hosted start (docs/48 §4.3): the engine as a guest in a process whose application another program owns.
+//! The hosted start (docs/48 §4.3 and 48A): the engine inside a host application.
+//! A standalone player links nxfront_hosted_start directly (kind 33), points
+//! code_dir at program/ and reads original NSOs from data/exefs.
 //!
 //! A game folder for the mobile launcher carries its engine as `code/engine.dylib`. The launcher (a SwiftUI app)
 //! loads it and calls three functions, all on the main thread: `nxrs_mobile_interface`, `nxrs_mobile_start` with a
@@ -22,6 +24,15 @@ pub const INTERFACE: u32 = 1;
 /// What the entry file says the library holds.
 pub const KIND_PROBE: i32 = 0;
 pub const KIND_A32: i32 = 32;
+pub const KIND_PORTABLE: i32 = 33;
+
+fn execution(kind: i32) -> Option<nxos::boot32::Execution> {
+    match kind {
+        KIND_A32 => Some(nxos::boot32::Execution::Native),
+        KIND_PORTABLE => Some(nxos::boot32::Execution::Portable),
+        _ => None,
+    }
+}
 
 /// Why a start was refused: `nxrs_mobile_start`'s answer (0 is "started").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,18 +371,26 @@ mod entry {
             std::env::set_var(&k, &v);
             eprintln!("boot: {k}={v} (the host)");
         }
+        if kind == KIND_PORTABLE {
+            // The host owns the data and save roots. Desktop overrides cannot
+            // redirect them or attach an on-disk pipeline cache.
+            for key in ["NXOS_DATA", "NXOS_SAVE", "NXGFX_CACHE"] {
+                std::env::remove_var(key);
+            }
+        }
         let _ = std::env::set_current_dir(&paths.files);
         CONTEXT.store(h.context as usize, Ordering::Release);
         ENDED_FN.store(ended_fn as usize, Ordering::Release);
         nxrt::process::set_ender(ender);
         let name = name_of(&paths.settings);
-        let probe = kind == KIND_PROBE || std::env::var_os("NXRS_IOS_PROBE").is_some();
+        let probe = kind == KIND_PROBE
+            || (kind == KIND_A32 && std::env::var_os("NXRS_IOS_PROBE").is_some());
         // the 32-bit program's address space first, before the window and the GPU driver take any
         let space = if probe {
             None
-        } else if kind == KIND_A32 {
-            match nxrt::a32::space() {
-                Ok(s) => Some(s),
+        } else if let Some(mode) = execution(kind) {
+            match mode.space() {
+                Ok(s) => Some((s, mode)),
                 Err(e) => {
                     eprintln!("[RED] hosted: the 32-bit program's address space: {e}");
                     return Refusal::Engine as i32;
@@ -399,9 +418,9 @@ mod entry {
             .name(if probe { "probe" } else { "a32 main" }.into())
             .stack_size(16 << 20)
             .spawn(move || match space {
-                Some(space) => {
+                Some((space, mode)) => {
                     crate::start_workers();
-                    crate::boot32_game(space);
+                    crate::boot32_game(space, mode);
                 }
                 None => crate::probe::run_hosted(),
             });
@@ -433,6 +452,24 @@ pub use entry::{active, ended, set_reason};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kind_33_uses_interface_one_and_only_the_portable_table() {
+        assert_eq!(check(HOST_SIZE_V1, 1), Ok(()));
+        assert!(matches!(
+            execution(33),
+            Some(nxos::boot32::Execution::Portable)
+        ));
+        assert!(matches!(
+            execution(32),
+            Some(nxos::boot32::Execution::Native)
+        ));
+        assert!(execution(34).is_none());
+        assert_eq!(
+            table_path(Path::new("/g/data"), Some("/g/program")),
+            Path::new("/g/program/a32.tsv")
+        );
+    }
 
     fn paths() -> Paths {
         Paths {

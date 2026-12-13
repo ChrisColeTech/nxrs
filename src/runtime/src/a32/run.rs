@@ -89,6 +89,7 @@ pub fn mapped(a: u32, n: u32, write: bool) -> bool {
     }
     let Some(last) = a.checked_add(n - 1) else { return false };
     (a >> 12..=last >> 12).all(|pg| pages[pg as usize] != 0)
+        && p.code.portable.as_ref().is_none_or(|m| m.allowed(a as u64, n as u64, write))
 }
 
 /// A host function the guest reaches: a taken-over function's start or a host slot.
@@ -137,6 +138,11 @@ pub fn call_current(addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     };
     match ended {
         Ended::Returned => Some((t.s.ctx.r[0], t.s.ctx.r[1])),
+        Ended::Stopped(why) if p.code.portable.is_some() => {
+            // Stack validation can fail before the nested run loop starts.
+            t.stop_with(why);
+            None
+        }
         _ => None,
     }
 }
@@ -214,6 +220,20 @@ pub struct Process32 {
 }
 
 static PROCESS: OnceLock<Process32> = OnceLock::new();
+
+/// Mirror the OS memory table while its writer holds the map lock. A guest
+/// load need not enter the kernel or lock against another core's loads.
+pub fn portable_heap(size: u64) {
+    if let Some(m) = PROCESS.get().and_then(|p| p.code.portable.as_ref()) {
+        m.resize(size);
+    }
+}
+
+pub fn portable_permission(a: u64, n: u64, perm: Option<u32>, lent: bool) {
+    if let Some(m) = PROCESS.get().and_then(|p| p.code.portable.as_ref()) {
+        m.mark(a, n, perm, lent);
+    }
+}
 
 fn process() -> &'static Process32 {
     PROCESS.get().unwrap_or_else(|| crate::rt::fatal("a32: the process is not installed"))
@@ -388,6 +408,8 @@ pub struct Thread32 {
     eventful: bool,
     /// entries into generated code since the stall watch last read the clock (`STALL_EVERY`)
     entries: u32,
+    reservation: Option<(u32, usize, u64)>,
+    decoded: super::portable::Cache,
 }
 
 /// The stall watch reads the clock once in this many entries into generated code: the read at every entry was a
@@ -470,6 +492,8 @@ impl Thread32 {
             stall_dump: 0,
             eventful: true,
             entries: 0,
+            reservation: None,
+            decoded: Default::default(),
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -507,7 +531,16 @@ impl Thread32 {
         let (saved, flags) = (ctx.r, [ctx.n, ctx.z, ctx.c, ctx.v, ctx.q, ctx.thumb, ctx.ge]);
         let mut sp = ctx.r[13];
         if args.len() > 4 {
-            sp = (sp - 4 * (args.len() as u32 - 4)) & !7;
+            let Some(bytes) = u32::try_from(args.len() - 4).ok().and_then(|n| n.checked_mul(4)) else {
+                return Ended::Stopped("callback argument span overflow".into());
+            };
+            let Some(base) = sp.checked_sub(bytes) else {
+                return Ended::Stopped("callback stack underflow".into());
+            };
+            sp = base & !7;
+            if !mapped(sp, bytes, true) || !crate::mem::readable(sp as u64, bytes as u64) {
+                return Ended::Stopped(format!("unmapped callback stack {sp:#x}"));
+            }
             for (i, a) in args[4..].iter().enumerate() {
                 // SAFETY: the thread's own stack, mapped in the write table (the host address via `host_of`, R19).
                 unsafe { (super::host_of((sp + 4 * i as u32) as u64) as *mut u32).write_unaligned(*a) };
@@ -565,7 +598,15 @@ impl Thread32 {
                 self.host64(at);
                 continue;
             }
-            let Some(code) = lookup(p, pc) else {
+            let code = lookup(p, pc);
+            if let Some(mem) = &p.code.portable {
+                if code.is_none() {
+                    self.portable_slice(p, mem, pc);
+                    stall_watch(self);
+                    continue;
+                }
+            }
+            let Some(code) = code else {
                 let lr = ctx.r[14];
                 self.stop_with(format!("no code at {} (lr {})", named(pc), named(lr)));
                 continue;
@@ -585,6 +626,46 @@ impl Thread32 {
 }
 
 impl Thread32 {
+    fn portable_slice(&mut self, p: &Process32, mem: &super::portable::Mapped, pc: u32) {
+        use super::portable::State;
+        let c = &self.s.ctx;
+        let mut state = State {
+            r: c.r,
+            n: c.n != 0,
+            z: c.z != 0,
+            c: c.c != 0,
+            v: c.v != 0,
+            saturated: c.q != 0,
+            q: std::array::from_fn(|i| std::array::from_fn(|j| self.vfp[4 * i + j])),
+            tls: c.tls,
+            tpidrurw: self.s.tpidrurw,
+            fpscr: self.fpscr,
+            exclusive: self.reservation,
+        };
+        state.r[15] = pc;
+        let stop = self.decoded.run(&mut state, mem, |at| {
+            at >= HOSTFN_BASE as u32 || p.special.contains_key(&at)
+        });
+        let c = &mut self.s.ctx;
+        c.r = state.r;
+        c.q = state.saturated as u8;
+        [c.n, c.z, c.c, c.v] = [state.n as u8, state.z as u8, state.c as u8, state.v as u8];
+        self.vfp.copy_from_slice(state.q.as_flattened());
+        self.s.tpidrurw = state.tpidrurw;
+        self.fpscr = state.fpscr;
+        self.reservation = state.exclusive;
+        match stop {
+            Ok(None) => {}
+            // SAFETY: this is the same live Thread32 context as the native SVC callback.
+            Ok(Some(id)) => unsafe { host_svc(c, id) },
+            Err(e) => {
+                let at = state.r[15];
+                self.stop_with(format!("portable {e:?} at {} word {:08x?} lr {} regs {:08x?}",
+                    named(at), mem.fetch(at), named(state.r[14]), state.r));
+            }
+        }
+    }
+
     /// Runs a host call where the guest entered it (lr = its caller), as `nxrt_host_invoke` runs a 64-bit host
     /// function (panic guard, the scheduler's host section), then returns to lr unless a guest call it made ended
     /// the thread.
@@ -649,10 +730,10 @@ impl Thread32 {
         for i in 0..8 {
             c.x[i] = if i < 4 {
                 r[i] as u64
-            } else if mapped(sp + 4 * (i as u32 - 4), 4, false) {
+            } else if let Some(a) = sp.checked_add(4 * (i as u32 - 4)).filter(|&a| mapped(a, 4, false)) {
                 // SAFETY: a mapped page of the read table (the host address via its entry, R19)
                 unsafe {
-                    ((process().read_pages[(sp >> 12) as usize] + (sp & 0xFFF) as usize)
+                    ((process().read_pages[(a >> 12) as usize] + (a & 0xFFF) as usize)
                         as *const u32)
                         .read_unaligned() as u64
                 }
@@ -783,7 +864,7 @@ pub fn run_thread(cpu: &mut Cpu, entry: u64, main: bool) {
         eprintln!("[a32] thread {:#x} ends: {why}", t.handle);
     }
     CURRENT.set(core::ptr::null_mut());
-    if main {
+    if main || (p.code.portable.is_some() && matches!(ended, Ended::Stopped(_))) {
         finish(why);
     }
 }
@@ -888,6 +969,12 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
     let t = Thread32::of(ctx);
     let pc = t.s.ctx.r[15].wrapping_sub(if t.s.ctx.thumb != 0 { 2 } else { 4 });
     let before = t.s.ctx.r;
+    if number == 0x27 && process().code.portable.is_some()
+        && (before[0] == 0 || !mapped(before[0], before[1], false))
+    {
+        t.stop_with(format!("invalid OutputDebugString span {:#x}+{:#x} at {}", before[0], before[1], named(pc)));
+        return;
+    }
     *trace().counts.entry(number).or_insert(0) += 1;
     let name = super::svc::row(number).map_or("UNKNOWN", |r| r.name);
     let args = format!("r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x} r4 {:#x}", before[0], before[1], before[2], before[3], before[4]);
