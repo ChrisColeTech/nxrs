@@ -289,6 +289,21 @@ class Steps(unittest.TestCase):
 
 
 class Device(unittest.TestCase):
+    def test_only_whole_playback_periods_count_and_missing_period_invalidates(self):
+        def row(n):
+            return (f'[os {n * 2.5}] audren cadence: present {n * 100} appended {n * 400} '
+                    f'(last 400: FIFO 0, empty {n}), source {n * 96000} taken {n * 95000} '
+                    f'queued {n * 1000} played {n * 120000} slowed 0 dry 0 callbacks 10 '
+                    f'device_us {n * 2500000} callback_us 500 over_budget 0 late_arrivals 0 timestamp_gaps 0\n')
+        a = play_device.audio(''.join(row(n) for n in range(5)), 99, 399)
+        self.assertEqual(a['blocks_per_second'], 160)
+        self.assertEqual(a['taken_per_second'], 38000)
+        self.assertEqual(a['queued'], [1000, 3000])
+        self.assertEqual(a['empty'], 5)
+        self.assertEqual(a['delta']['played'], 240000)
+        self.assertIn('error', play_device.audio(row(1) + row(3), 0, 400))
+        self.assertIsNone(play_device.audio(row(1), 0, 400))
+
     def test_present_boundaries_exclude_prior_interval_and_reject_gaps(self):
         data = [dict({'#present': p}, guest_s=t, frame_ms=dt, gpu_ms=3, replay_ms=1,
                      prep_ms=1, descriptor_ms=1, acquire_wait_ms=0, draws=30, draws_skipped=0)

@@ -25,6 +25,41 @@ def summary(samples):
                 **{'p%d' % q: v[math.ceil(q * len(v) / 100) - 1] for q in (50, 95, 99)})
 
 
+def audio(log, lo, hi):
+    """Only whole 400-append periods between in-course snapshots.
+
+    Source, queue and device are independent clocks. A producer can be
+    starving while callbacks are perfectly regular and dry stays zero.
+    """
+    snapshots = []
+    for line in log.splitlines():
+        match = re.match(r'\[os\s+([\d.]+)\] audren cadence: present (\d+) appended (\d+) ', line)
+        if not match or not lo <= int(match[2]) <= hi:
+            continue
+        fields = {k: int(v) for k, v in re.findall(r'\b(\w+) (\d+)\b(?!\.)', line)}
+        snapshots.append((float(match[1]), fields))
+    if len(snapshots) < 2:
+        return None
+    start, first = snapshots[0]
+    end, last = snapshots[-1]
+    elapsed = end - start
+    if elapsed <= 0 or any(b['appended'] - a['appended'] != 400
+                           for (_, a), (_, b) in zip(snapshots, snapshots[1:])):
+        return dict(error='discontinuous playback periods')
+    counters = ('appended', 'source', 'taken', 'played', 'slowed', 'dry', 'callbacks',
+                'device_us', 'callback_us', 'over_budget', 'late_arrivals', 'timestamp_gaps')
+    delta = {key: last[key] - first[key] for key in counters}
+    queued = last['queued'] - first['queued']
+    if any(n < 0 for n in delta.values()) or delta['source'] - delta['taken'] != queued:
+        return dict(error='inconsistent source/queue counters')
+    return dict(seconds=[start, end], presents=[first['present'], last['present']],
+                blocks_per_second=round(delta['appended'] / elapsed, 3),
+                source_per_second=round(delta['source'] / elapsed, 2),
+                taken_per_second=round(delta['taken'] / elapsed, 2),
+                queued=[first['queued'], last['queued']],
+                empty=sum(v['empty'] for _, v in snapshots[1:]), delta=delta)
+
+
 def window(rows, lo, hi):
     # The first shot marks the start; its preceding interval is outside.
     data = [r for r in rows if lo <= int(r['#present']) <= hi]
@@ -73,6 +108,7 @@ def report(folder, name, scenario):
         try:
             with (folder / frames[0]).open(newline='', encoding='utf-8') as f:
                 result['window'] = window(csv.DictReader(f), *bounds)
+            result['audio'] = audio(log, *bounds)
         except (OSError, KeyError, ValueError) as e:
             errors.append(str(e))
     result['errors'] = errors
@@ -93,3 +129,4 @@ if __name__ == '__main__':
     if result['errors']:
         raise SystemExit('INVALID: ' + '; '.join(result['errors']))
     print('Inspect device-sheet.png before accepting:', result['window'])
+    print('Playback periods:', result['audio'])
