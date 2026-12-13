@@ -203,6 +203,12 @@ mod tests {
             let ex = &p.game.exefs;
             assert_eq!(ex.title_id, Some(0x01005ea01c0fc000 + p.index));
             assert_eq!(ex.version, Some(0));
+            assert_eq!(
+                package::apple::save_owner(
+                    &ex.files["main.npdm"], &p.game.control["control.nacp"], ex.title_id.unwrap()
+                ).unwrap(),
+                0x01005ea01c0fc000
+            );
             assert_eq!(pipeline::npdm_is_32bit(&ex.files["main.npdm"]), Some(false));
             let id: String = ex.main_build_id().unwrap().iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(id, expected);

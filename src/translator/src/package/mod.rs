@@ -16,6 +16,7 @@
 //! | [`open_exefs`], [`list`] | the ExeFS alone (the translator's input), a debugging listing |
 
 mod app;
+pub mod apple;
 mod bktr;
 mod cnmt;
 mod compressed;
