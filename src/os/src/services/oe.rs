@@ -512,6 +512,22 @@ pub fn register_switch2(r: &mut Registry) {
     }
 }
 
+/// SDK 3's recording client dereferences am::GetApplicationFunctions, which is
+/// absent when the host owns oe::Initialize. iOS has no Switch clip recorder:
+/// report that capability, and never take ownership of a transfer buffer for
+/// a void enable request (some games issue it without querying support).
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn ios_recording(r: &mut Registry) {
+    const WHY: &str = "iOS has no system gameplay clip recorder";
+    unsafe fn unavailable(_: *mut Cpu) {
+        crate::log_once!("oe-recording", "oe: gameplay recording unavailable on iOS");
+    }
+    r.force("_ZN2nn2oe28IsGamePlayRecordingSupportedEv", WHY, zero_fn);
+    r.force("_ZN2nn2oe23EnableGamePlayRecordingEPvm", WHY, unavailable);
+    r.force("_ZN2nn2oe22PauseGamePlayRecordingEv", WHY, unavailable);
+    r.force("_ZN2nn2oe24RestartGamePlayRecordingEv", WHY, unavailable);
+}
+
 pub fn register(r: &mut Registry) {
     register_switch2(r);
     // am tells an application it has the focus as it starts (FocusStateChanged pushed at boot; ChangeIntoForeground
@@ -585,6 +601,25 @@ pub fn register(r: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ios_clip_recording_reports_unavailable_and_does_not_take_the_buffer() {
+        let mut r = super::Registry::default();
+        super::ios_recording(&mut r);
+        let mut cpu = super::Cpu::new_boxed();
+        let mut buffer = [42u8; 16];
+        for (name, f, kind) in r.entries() {
+            assert_eq!(kind, crate::hle::Kind::Force);
+            cpu.x[0] = buffer.as_mut_ptr() as u64;
+            cpu.x[1] = buffer.len() as u64;
+            // SAFETY: a live CPU and buffer for the duration of the host call.
+            unsafe { f(&mut *cpu) };
+            if name.contains("Supported") {
+                assert_eq!(cpu.x[0], 0);
+            }
+            assert_eq!(buffer, [42; 16]);
+        }
+    }
+
     use super::*;
 
     /// The launch parameter file is read once and removed (each ExecuteProgram left one in the temp folder).

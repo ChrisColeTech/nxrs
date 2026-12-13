@@ -425,8 +425,11 @@ the message says which; no other identity is used. The same rule is checked agai
 Not in this version: installing on a device, a device list, re-signing a built `.ipa`, a signing choice per game,
 `--target ios-sim` in the launcher, a headless `--build-ios`.
 
-**What the engine writes for `--target ios`** (IOS-IPA, 2026-12-12; docs/47 P6, `src/cli/src/ios.rs`). Only a
-32-bit (AArch32) title so far; a 64-bit one fails with `Cannot build … for iOS yet` (docs/47 §B2).
+**What the engine writes for `--target ios`** (docs/47 P6, `src/cli/src/ios.rs`). Native apps accept
+AArch32 and AArch64 SDK titles. AArch64 links the translated code directly into the executable
+(`code_libraries: []`, no `a32.tsv`). The device and simulator use different fixed guest addresses;
+the modules must fit in 256 MiB, and the application pool in 3328 MiB. A collision fails at startup.
+See `docs/waves/IOS-A64.md` for device verification status. Folder and portable layouts remain AArch32.
 
 ```
 <iosDir>/<outputName>.ipa             the zip of Payload/ (unsigned, or signed with --sign <sha1>)

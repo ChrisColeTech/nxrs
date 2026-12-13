@@ -317,6 +317,9 @@ impl Clang {
         if macos {
             v.push(MARCH_MACOS.into());
             v.push("-fPIC".into());
+            if let Some((_, sdk)) = &self.ios {
+                v.extend(["-isysroot".into(), sdk.display().to_string()]);
+            }
         } else if linux {
             v.push("-fPIC".into());
         }
@@ -1830,6 +1833,18 @@ mod tests {
             gnu: false,
             web: None,
             ios: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ios_a64_objects_use_the_selected_sdk_and_triple() {
+        let mut clang = fake_clang();
+        assert!(!clang.gen_flags().iter().any(|s| s == "-isysroot"));
+        for t in [crate::ios::Target::Device, crate::ios::Target::Sim] {
+            clang.ios = Some((t, PathBuf::from("SDK with spaces")));
+            assert_eq!(clang.target(), t.triple());
+            assert!(clang.gen_flags().windows(2).any(|w| w == ["-isysroot", "SDK with spaces"]));
         }
     }
 

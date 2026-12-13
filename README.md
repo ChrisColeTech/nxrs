@@ -69,11 +69,12 @@ This builds the app into `dist/nxrs` and starts it.
 ### An iOS build (experimental)
 
 **One title has run on one device, and its picture there is not yet confirmed right.** What exists (docs/47,
-docs/waves/IOS-IPA.md): on an Apple-silicon Mac with Xcode and its iOS platform, a 32-bit title builds as an iOS
+docs/waves/IOS-IPA.md): on an Apple-silicon Mac with Xcode and its iOS platform, a 32-bit or 64-bit title builds as an iOS
 app, packed as an `.ipa`. New Super Mario Bros. U Deluxe starts and runs with sound on an iPad (10th generation,
 A14, 4 GB); the runs so far showed missing textures, then models gone black as the app ran out of memory, and the
 corrections for both have not been seen on the device yet. In the iOS simulator a title starts and stops where the
-renderer needs a real GPU. 64-bit titles are not built for iOS.
+renderer needs a real GPU. The experimental 64-bit app uses a fixed guest address range. Super Mario Odyssey
+reached graphics initialization in the simulator; device startup is unverified (docs/waves/IOS-A64.md).
 
 The app has an on-screen pad (both sticks, the D-pad, every button; its gear is the menu: Frame Rate, the pad's
 size and opacity, Quit) and takes controllers through Apple's GameController framework, as the macOS build now
