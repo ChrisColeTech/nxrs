@@ -749,15 +749,15 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   Even at fixture 4.63×, reducing the prior late 7.72 ms DSP mean to
   5 ms alone needs ≥44.9% of **time** in that path; not established.
   Re-rank after device measurement; defer larger IR and SDK substitution.
-* [ ] Inspect present and file trigger spread from archived runs, preserve
+* [x] Inspect present and file trigger spread from archived runs, preserve
   all five checks, temporary saves, course inputs and duration. Assess
   bounded calibration if no safe trigger is evidenced. CPU tests and iOS
   cross-build only; no device, game, GPU or drive activity.
-* [ ] `NXRS_A32_SAMPLE=1` top twelve **sites** hide frequently repeated
+* [x] `NXRS_A32_SAMPLE=1` top twelve **sites** hide frequently repeated
   forms across PCs. Reuse collected data at report time to rank remaining
   extended words independent of PC and quantify omitted long tail. No
   new per-op probe. Keep matched runs unsampled.
-* [ ] `original/native/run{,.prev}.log`: model opened at 33.139/37.145 s;
+* [x] `original/native/run{,.prev}.log`: model opened at 33.139/37.145 s;
   only previous log shows `content:/Course/1-1.sarc` at 70.225 s.
   All portable reports lack file-open markers. Present 850 spans 35.7–68.9 s
   and 1240 spans 43.3–93.0 s on original routes; `batch-hh` 3240 at
@@ -765,6 +765,20 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   capped successful-open markers under existing FS diagnostic only. Measure
   against fixed `device_menu` captures before considering a trigger. No
   automatic inputs, retries, alternate shots or acceptance changes.
+  Calibration only after release:
+  `NXOS_FS_TRACE=mark:content:/Model/MarioOffsetDataW1.bin,content:/Course/1-1.sarc`.
+  Compare first and repeated hits (up to four per path) to visible map,
+  course and pad boundaries per mode. Reject absent, ambiguous or premature
+  signals. All 14 course-relative events through +460 identical across
+  device, device_load and device_menu (parsed TOML comparison).
+* `rt45-suite.log`: 258 OS, 123 runtime pass, 1 ignored. Includes ordered
+  catch-up, six-channel reference, cross-page state, capped markers and
+  repeated extended words below site cutoff. Harness 33 pass.
+  `rt45-cross.log`: aarch64-apple-ios release front archive, both markers
+  confirmed, SHA-256 `edc8cc4544794c3974710351f6092da420cbc0e2fbc7a0f65b9bcddb435cc38e`.
+  Both app products need relink and verification before physical use.
+  No new device evidence. Matched routes, time attribution, DSP p95,
+  callback drift, listening and separate USB/native proof remain gated.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

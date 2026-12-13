@@ -72,6 +72,9 @@ Save transactions are described in [game-state.md](game-state.md#saves). Handles
 shifted left by 4 (games mask low bits). `fsp-srv` over IPC (`fsp.rs`) serves the SD card as `<data>\sdmc`, the
 save-data info readers (what exists), the device operator and detection notifiers that never fire.
 `NXOS_FS_TRACE=1` logs every file open with its result (`=miss` only the failures).
+`NXOS_FS_TRACE=mark:rom:/one,rom:/two` logs the present count at the first
+four successful opens per exact guest path (up to eight paths, 256 bytes each).
+This measures open timing only; it does not schedule inputs or establish readiness.
 
 ## Add-on content
 
