@@ -339,6 +339,16 @@ class Device(unittest.TestCase):
         self.assertIn('error', play_device.audio(start + resumed, 0, 400))
         short = end.replace('source 192000', 'source 191999').replace('taken 189900', 'taken 189899')
         self.assertIn('error', play_device.audio(start + short, 0, 400))
+        def device_row(row, frames, callbacks):
+            return (row.replace('callbacks 10', f'callbacks {callbacks}').rstrip() +
+                    f' device_frames {frames} route_starts 1 device_hz 44100\n')
+        first = device_row(phases, 110250, 200)
+        last = device_row(resumed, 220500, 401)
+        self.assertEqual(play_device.audio(first + last, 0, 400)['device_hz'], 44100)
+        for bad in (last.replace('route_starts 1', 'route_starts 2'),
+                    last.replace('44100', '48000'), last.replace('220500', '220499'),
+                    last.replace('callbacks 401', 'callbacks 200'), resumed):
+            self.assertIn('error', play_device.audio(first + bad, 0, 400))
         self.assertIn('error', play_device.audio(start + end.replace('189900', '190000'), 0, 400))
         self.assertIn('error', play_device.audio(start + row(2), 0, 400))
         self.assertIn('error', play_device.audio(row(1) + row(3), 0, 400))

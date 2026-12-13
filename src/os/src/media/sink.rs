@@ -181,12 +181,14 @@ impl Stream {
              st.rate, st.prime_frames, st.dry_frames, st.recovery_frames)
         };
         let device = sink();
+        let Some([callbacks, ns, work, over, late, gaps, max_gap, frames, routes, hz]) =
+            callback_snapshot(device)
+        else {
+            return format!("source {appended} unstable callback snapshot");
+        };
         format!(
-            "source {appended} taken {taken} queued {queued} discarded {discarded} played {played} slowed {slowed} dry {dry} rate {rate:.5} prime_frames {prime} dry_frames {starved} recovery_frames {recovery} mix {} callbacks {} device_us {} callback_us {} over_budget {} late_arrivals {} timestamp_gaps {} max_gap_us {}",
-            device.frames.load(Ordering::Relaxed), device.callbacks.load(Ordering::Relaxed),
-            DEVICE_NS.load(Ordering::Relaxed) / 1000, CALLBACK_NS.load(Ordering::Relaxed) / 1000,
-            LATE.load(Ordering::Relaxed), LATE_START.load(Ordering::Relaxed),
-            STAMP_GAPS.load(Ordering::Relaxed), MAX_GAP_NS.load(Ordering::Relaxed) / 1000
+            "source {appended} taken {taken} queued {queued} discarded {discarded} played {played} slowed {slowed} dry {dry} rate {rate:.5} prime_frames {prime} dry_frames {starved} recovery_frames {recovery} mix {} callbacks {callbacks} device_us {} callback_us {} over_budget {over} late_arrivals {late} timestamp_gaps {gaps} max_gap_us {} device_frames {frames} route_starts {routes} device_hz {hz}",
+            device.frames.load(Ordering::Relaxed), ns / 1000, work / 1000, max_gap / 1000
         )
     }
     /// Blocks queued and not released yet.
@@ -1083,11 +1085,56 @@ fn pick_device(names: &[String], want: &str) -> Option<usize> {
 // The mixer's fixed chunks can run ahead of the device. Count the frames
 // actually requested at its negotiated rate separately from mixed frames.
 static DEVICE_NS: AtomicU64 = AtomicU64::new(0);
+static DEVICE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static DEVICE_HZ: AtomicU64 = AtomicU64::new(0);
+static ROUTE_STARTS: AtomicU64 = AtomicU64::new(0);
 static CALLBACK_NS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static LATE_START: AtomicU64 = AtomicU64::new(0);
 static STAMP_GAPS: AtomicU64 = AtomicU64::new(0);
 static MAX_GAP_NS: AtomicU64 = AtomicU64::new(0);
+static CALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// Single output stream. Publish only the completed callback's counters
+// together, never hold a lock across the mixer. A preempted writer must
+// not stall the producer or turn a half-read request into evidence.
+fn callback_snapshot(device: &Sink) -> Option<[u64; 10]> {
+    for _ in 0..32 {
+        let seq = CALLBACK_SEQ.load(Ordering::Acquire);
+        if seq & 1 == 0 {
+            let values = [
+                &device.callbacks, &DEVICE_NS, &CALLBACK_NS, &LATE, &LATE_START,
+                &STAMP_GAPS, &MAX_GAP_NS, &DEVICE_FRAMES, &ROUTE_STARTS, &DEVICE_HZ,
+            ].map(|v| v.load(Ordering::Relaxed));
+            std::sync::atomic::fence(Ordering::Acquire);
+            if CALLBACK_SEQ.load(Ordering::Relaxed) == seq {
+                return Some(values);
+            }
+        }
+        std::hint::spin_loop();
+    }
+    None
+}
+
+#[derive(Default)]
+struct CallbackClock {
+    remainder: u64,
+    previous_ns: Option<u64>,
+}
+
+impl CallbackClock {
+    // A route owns its clock. A callback's arrival is measured against
+    // the *previous* buffer, but its work budget uses the current one.
+    fn advance(&mut self, frames: u64, hz: u64, wall_ns: u64, stamp_ns: u64) -> (u64, bool, bool) {
+        let numerator = frames * 1_000_000_000 + self.remainder;
+        let period = numerator / hz;
+        self.remainder = numerator % hz;
+        let Some(prev) = self.previous_ns.replace(period) else {
+            return (period, false, false);
+        };
+        (period, wall_ns > prev + prev / 2, stamp_ns.abs_diff(prev) > 1_000_000_000 / hz)
+    }
+}
 
 fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -1129,7 +1176,8 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
     let metrics = nxconfig::metrics::enabled();
     // Stream-local: opening a new route resets both origins. CoreAudio's
     // host stamp describes the buffer timeline, not our actual entry time.
-    let mut previous: Option<(Instant, cpal::StreamInstant, u64)> = None;
+    let mut previous: Option<(Instant, cpal::StreamInstant)> = None;
+    let mut clock = CallbackClock::default();
     let mut rs = Resampler::new(config.sample_rate);
     let l2 = lost.clone();
     let err = move |e: cpal::Error| {
@@ -1142,7 +1190,6 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
                 config.clone(),
                 move |data: &mut [$t], info: &cpal::OutputCallbackInfo| {
                     let start = metrics.then(Instant::now);
-                    sink().callbacks.fetch_add(1, Ordering::Relaxed);
                     for f in data.chunks_mut(ch) {
                         let s = rs.frame();
                         for (i, o) in f.iter_mut().enumerate() {
@@ -1159,27 +1206,38 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
                         }
                     }
                     if let Some(start) = start {
-                        let budget = (data.len() / ch) as u64 * 1_000_000_000 / rate;
+                        let frames = (data.len() / ch) as u64;
                         let elapsed = start.elapsed().as_nanos() as u64;
                         let stamp = info.timestamp().callback;
-                        if let Some((wall, host, period)) = previous.replace((start, stamp, budget)) {
-                            let gap = start.duration_since(wall).as_nanos() as u64;
-                            MAX_GAP_NS.fetch_max(gap, Ordering::Relaxed);
-                            // Arrival jitter > half the preceding buffer is a
-                            // warning signal, not itself evidence of lost PCM.
-                            if gap > period + period / 2 {
-                                LATE_START.fetch_add(1, Ordering::Relaxed);
+                        CALLBACK_SEQ.fetch_add(1, Ordering::AcqRel);
+                        let (gap, delta) = match previous.replace((start, stamp)) {
+                            Some((wall, host)) => (start.duration_since(wall).as_nanos() as u64,
+                                                   stamp.duration_since(host).as_nanos() as u64),
+                            None => {
+                                DEVICE_HZ.store(rate, Ordering::Relaxed);
+                                ROUTE_STARTS.fetch_add(1, Ordering::Relaxed);
+                                (0, 0)
                             }
-                            let delta = stamp.duration_since(host).as_nanos() as u64;
-                            if delta.abs_diff(period) > 1_000_000_000 / rate {
-                                STAMP_GAPS.fetch_add(1, Ordering::Relaxed);
-                            }
+                        };
+                        let (budget, late, discontinuity) = clock.advance(frames, rate, gap, delta);
+                        MAX_GAP_NS.fetch_max(gap, Ordering::Relaxed);
+                        // Arrival jitter alone is not evidence of lost PCM.
+                        if late {
+                            LATE_START.fetch_add(1, Ordering::Relaxed);
                         }
+                        if discontinuity {
+                            STAMP_GAPS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DEVICE_FRAMES.fetch_add(frames, Ordering::Relaxed);
                         DEVICE_NS.fetch_add(budget, Ordering::Relaxed);
                         CALLBACK_NS.fetch_add(elapsed, Ordering::Relaxed);
                         if elapsed > budget {
                             LATE.fetch_add(1, Ordering::Relaxed);
                         }
+                        sink().callbacks.fetch_add(1, Ordering::Relaxed);
+                        CALLBACK_SEQ.fetch_add(1, Ordering::Release);
+                    } else {
+                        sink().callbacks.fetch_add(1, Ordering::Relaxed);
                     }
                 },
                 err,
@@ -1203,6 +1261,22 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_clock_tracks_bursts_discontinuities_and_route_reset() {
+        let mut clock = CallbackClock::default();
+        assert_eq!(clock.advance(256, 48000, 0, 0), (5_333_333, false, false));
+        assert_eq!(clock.advance(512, 48000, 9_000_000, 5_333_333), (10_666_667, true, false));
+        assert_eq!(clock.advance(256, 48000, 10_666_667, 0), (5_333_333, false, true));
+        let mut reopened = CallbackClock::default();
+        let mut ns = 0;
+        for _ in 0..10000 {
+            let (budget, late, gap) = reopened.advance(256, 44100, 5_804_989, 5_804_989);
+            assert!(!late && !gap);
+            ns += budget;
+        }
+        assert_eq!(ns, 256 * 10000 * 1_000_000_000u64 / 44100);
+    }
 
     /// F7's timeline: a block ends where it arrives, follows its stream's last one
     /// when that is within 10 ms, real gaps stay; two streams mix; frames come out LAG behind, gaps silent.

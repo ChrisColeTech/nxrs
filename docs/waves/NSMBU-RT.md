@@ -691,6 +691,23 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   lags and one 41 ms extra stall each: no dry, nominal zero slowed, delayed
   cases slowed as expected. Report rejects partial phase telemetry and short
   240-frame block totals. 33 harness tests pass. No change to buffer sizes.
+* [x] RT8 callback accounting: measure complete output requests separately
+  from 240-frame mixer chunks. Carry fractional nanoseconds per stream;
+  record route starts and exact frame counts, detect mixed routes in the
+  report. Classify wall jitter and timestamp continuity with changing
+  buffer sizes; no new callback allocation or lock. Test 44.1/48 kHz.
+  `cpu-tranche.log`: 257 OS, 120 runtime (1 ignored), 30 front pass.
+  Synthetic 256→512→256 alternation distinguishes arrival delay from a
+  repeated host stamp. 10000 × 256 at 44.1 kHz after clock reset agrees
+  with integer duration to 1 ns. Producer takes a bounded sequence-checked
+  sample of completed requests. Harness (33 pass) rejects absent callbacks,
+  rate or route changes and even one frame of duration mismatch. Old
+  `batch-intro` still reports 39413.36 source/s without guessing device Hz.
+* [ ] RT3/5 differential: exercise the cached integer DSP forms with
+  independent operands, mixed half selection, all 15 predicates × all
+  NZCV combinations and aliased destinations, crossing a decode page.
+  Compare cold and warm dispatch to raw execution including precise fault
+  state. No block fusion or flag liveness assumptions before device samples.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

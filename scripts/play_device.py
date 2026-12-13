@@ -54,17 +54,30 @@ def audio(log, lo, hi):
     phases = ('prime_frames', 'dry_frames', 'recovery_frames')
     if any(key in v for _, v in snapshots for key in phases):
         counters += phases
+    device = ('device_frames', 'route_starts')
+    has_device = any(key in v for _, v in snapshots for key in (*device, 'device_hz'))
+    if has_device:
+        counters += device
     for _, v in snapshots:
         if (any(key not in v for key in (*counters, 'queued', 'empty')) or
                 ('discarded' in v) != independent or
                 v['source'] != v['taken'] + v['queued'] + v.get('discarded', 0)):
             return dict(error='incomplete or inconsistent playback snapshot')
+        if has_device and (not v.get('device_hz') or not v['route_starts'] or
+                           v['route_starts'] != first['route_starts'] or v['device_hz'] != first['device_hz']):
+            return dict(error='missing or changed output route')
     if any(b[k] < a[k] for (_, a), (_, b) in zip(snapshots, snapshots[1:]) for k in counters):
         return dict(error='playback counters reset')
     delta = {key: last[key] - first[key] for key in counters}
     if delta['source'] != 240 * delta['appended'] or delta['slowed'] > delta['played']:
         return dict(error='inconsistent renderer block or playback count')
+    if has_device:
+        hz = first['device_hz']
+        if (not delta['callbacks'] or not delta['device_frames'] or
+                abs(delta['device_us'] * hz - delta['device_frames'] * 1_000_000) > hz):
+            return dict(error='inconsistent output duration or missing callbacks')
     return dict(seconds=[start, end], presents=[first['present'], last['present']],
+                device_hz=first.get('device_hz'),
                 consumption='read cursor' if independent else 'derived from queue',
                 blocks_per_second=round(delta['appended'] / elapsed, 3),
                 source_per_second=round(delta['source'] / elapsed, 2),
