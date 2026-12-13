@@ -33,8 +33,11 @@ The previous native result (~38 fps, docs/48 §1.2) already leaves little room f
 | nxrs engine build → `nxrs-mobile` Xcode target | One signed `NxrsMobile.ipa` containing the Swift UI, hosted engine, renderer, system services and generic instruction handlers | Player updates only; build with no game inputs |
 | `nxrs-build` on the Mac → desktop launcher export | One portable `<title>.nxrsgame/` per title, no Apple identity or provisioning | Add or update a game |
 
-Proposed user command, **not implemented**: `nxrs-build build <source> --target ios --ios-layout portable`.
-Use the configured build folder. Expose **Export for standalone player** only after device proof.
+CLI export ([USB-EXPORT](waves/USB-EXPORT.md), CPU fixtures):
+`nxrs-build build <source> --target ios --ios-layout portable`.
+Use `--outdir` for the configured portable build folder; the default is `nxrs-ios-portable/<name>`
+beside the source. See [the launcher contract](LAUNCHER_CONTRACT.md#standalone-export---target-ios---ios-layout-portable-docs48a).
+Expose **Export for standalone player** only after device proof.
 Keep the existing per-game app build for comparison. Do not reinterpret format 1 as portable.
 
 ```text
