@@ -23,6 +23,57 @@ Rebuild W3 from original NSP only, retain both inventories and rollback,
 >35 GiB free, no W4 publication. Run release suites and both protected M
 routes against frozen checks. Defer foreground activation only until unlocked.
 
+**W3 send-back evidence and layout decision.** `4d41338`, `65a4a70`,
+`799d731`, `8ddaa5a`: verify active signature on resumed exchange before
+retiring journal; reject copied journal and unexpected rollback. Chain
+predecessor inventories including original and migrated homes and older
+rollback. Test protected move, PID reopen, both directory locks in both
+directions. Stage with equality clones. Real launcher `track-before`
+11888→12070, `track-after` 17728→17756 both passed, latter 2033 shown,
+0 underruns through 71.45 s, focus 0. `lsappinfo info` needs `#pid`, not
+`pid=...`; corrected probe in `registration` 18089→18129: primary registered
+`com.nxrs.game-01005ea01c0fc000`, private executable **null bundleID**.
+Stop succeeded after assertion. Apply planned single-entry fallback to
+`cc.rs`, `oe.rs`, signed fixtures and contract. Keep private code pairs,
+select through validated inherited index. Move equality cloning ahead of
+the full extraction peak, with independent original NSP byte checks.
+
+**Audio diagnosis.** `085556` vs `101438` identical harness flags, GPU 0,
+no activation, keep guest focus, 60 Hz limit, docked 1, resolution 1, slow
+on. Both inherit options; managed `oe` strips stale data/INI, sends private
+parameter, loader binds ExeFS/data/mods; logs and hashes confirm separate
+writers and P0 owner. `7a1a6d1` Dec 11 era→`ed9d431`: no AudioOut or
+scheduler change; `d3ec3f9` reserve conditional on `start_renderer`,
+`b2b2b95`/`b38cb9c` audren publication/measurement. P1 actually calls
+`services/audio.rs` AudioOut PCM16 six channels, three 240-frame blocks,
+release-event recycling. No SDK rendering. NSMBU through `0bd2e0a`:
+`19b1e99` renderer serialization, `694ec8c` scheduler lock, `adb4bd3`
+Stop and final sample, `b005757`/`f4cf253` accounting; no playback activity
+correction. Preserve these when integrating; no shared branch merge here.
+
+RunningBoard PID 92011 no CPU suppression at 30 s vs 11070/11256/11350
+`cpu:Y` after 30.43/30.15/30.14 s. At 31.1 s first dry vs 253 s baseline;
+30–45 s sync waits/s 200→107, condition waits 59395→13798 despite process
+CPU 368→363%. Same 274.3 s CoreAudio device clock. Not evidence of new
+decoder cost or package bytes causing starvation. `a7fc572` UserInitiated
+allowing idle sleep alone insufficient: `105722` OFF-ROUTE black title,
+20 gates none near shots, 3795 dry. P1 trace 25→35→40 s priority 31→20,
+2169→877→840 clock ticks/5 s, max 3.034→18.020→18.021 ms vs 15 ms runway,
+queue 4319→173→0. Deterministic 5 s ordered recycle: 18 ms wakes 414
+returns/137 dry/119918 slowed frames; 2 ms 999/0/0. No changed accounting.
+
+`87b610d` macOS playback activity adds LatencyCritical while started,
+ends on last stop, no idle sleep denial. Local 82 s AppKit timer probe
+and `112858` real trace: CPU suppression absent, priority 31, 2170/2226
+ticks at 35/40 s, max 3.041/3.030 ms, 1,680,000→1,920,240 appended, queue
+4559→4799. One dry. `112858` OFF-ROUTE .301 Green Hill, 20 gates none
+near shots. Reject both diagnostic FPS; read both sheets each. `142db5b`
+restores exact frozen Sonic timing. Normal `113839` real 6/6, 30.3/26,
+one dry, 0.5 s slowed; `114813` Shadow 5/5, 25.3/12.9 over full window.
+Repeat final M after entry change. Generations `000000000000000018f0da5812c8d608`
+and `000000000000000018f0dc079d1137c8`, 982.9/980.3 s, 74/70 GiB free,
+inventories `sxsg-w3-fixed` and `sxsg-w3-latency`. No W4 publication.
+
 CPU tranche ≤30 GiB. Lead confirmed S/O/E. No game run, output mutation, device access
 or Mac portable testing. No user library creation/edits. Merge `ed9d431` before code:
 `IOS-FIRST.md` reports two physical Start menus after the shared font fix, not gameplay.
