@@ -214,8 +214,18 @@ def audit_generation(output, manifest, records):
         raise ValueError('unexpected code or nested app')
 
 
+def check_displaced(before, after, bundle, generation):
+    """Only the active app moves. Older rollback and cache paths stay pinned."""
+    for path, value in before.items():
+        parts = Path(path).parts
+        if parts and parts[0] == bundle.name:
+            path = str(Path('.nxrs', generation, 'rollback', *parts[1:]))
+        if after.get(path) != value:
+            raise ValueError(f'displaced inventory mismatch: {path}')
+
+
 def managed_snapshot(pre, home, backup):
-    """Freeze the published inventory and prove the displaced W0 app is intact."""
+    """Freeze a publication against its immediate predecessor, including W0."""
     output = Path(pre['output'])
     bundle = output / (output.name + '.app')
     manifest = json.loads((bundle / 'Contents/Resources/programs.json').read_text())
@@ -228,23 +238,21 @@ def managed_snapshot(pre, home, backup):
     before = pre['records'][str(output)]
     after = inventory(output)
     audit_generation(output, manifest, after)
-    for path, value in before.items():
-        parts = Path(path).parts
-        if parts and parts[0] == bundle.name:
-            path = str(Path('.nxrs', generation, 'rollback', *parts[1:]))
-        if after.get(path) != value:
-            raise ValueError(f'displaced W0 mismatch: {path}')
+    check_displaced(before, after, bundle, generation)
     records = {str(output): after}
+    original_root = pre.get('original', pre['home'])
     for pid in pre['ids']:
-        original = Path(pre['home']) / 'games' / pid
+        original = Path(original_root) / 'games' / pid
         records[str(original)] = inventory(original)
         if records[str(original)] != pre['records'][str(original)]:
             raise ValueError(f'original changed: {original}')
         for part in ['games', 'Caches']:
             source = home / part / pid
             records[str(source)] = inventory(source)
+            if pre.get('managed') and records[str(source)] != pre['records'][str(source)]:
+                raise ValueError(f'migrated state changed: {source}')
     info = dict(output=str(output), home=str(home), ids=pre['ids'], records=records,
-                managed=generation, original=pre['home'])
+                managed=generation, original=original_root)
     backup.mkdir(mode=0o700, parents=True)
     (backup / 'inventory.json').write_text(json.dumps(info, sort_keys=True), encoding='utf-8')
     return info

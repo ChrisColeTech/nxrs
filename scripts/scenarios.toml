@@ -570,7 +570,7 @@ steps = ["wait 165", "shot title", "press R ; 12", "press R ; 3", "press Right ;
          "replay shadow_boost.txt ; 12", "shot run 2", "replay shadow_boost.txt ; 4", "shot ledge",
          "replay shadow_side.txt ; 1", "shot step right", "wait 1.5", "shot road", "replay shadow_rail.txt ; 7", "shot edge",
          "replay shadow_boost.txt ; 1.6", "replay shadow_rail.txt ; 12", "shot restart rail", "replay shadow_boost.txt ; 12",
-         "shot end"]
+         "shot end", "replay shadow_boost.txt ; 12", "shot continued", "replay shadow_boost.txt ; 12", "shot finish"]
 
 # MAC-MOVIES: `shadow-mac` up to New Game, then the intro movie is left to play instead of being skipped (VP9
 # through movie::Decoder: its decoder is made ~22 s after New Game is confirmed), with shots through it and one

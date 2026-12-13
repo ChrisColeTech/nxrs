@@ -31,6 +31,15 @@ class ProgramSaves(unittest.TestCase):
         self.assertEqual((root / 'games/b/save/same').read_text(), 'b')
         self.assertEqual((self.home / 'games/a/save/same').read_text(), 'a')
 
+    def test_displacement_requires_both_rollback_generations_and_old_cache(self):
+        before = {'Game.app/bin': 1, '.nxrs/old/rollback/bin': 2, '.nxrs/old/obj': 3}
+        after = {**before, 'Game.app/bin': 4, '.nxrs/new/rollback/bin': 1}
+        programs.check_displaced(before, after, Path('Game.app'), 'new')
+        for path in after:
+            if path.startswith('.nxrs/'):
+                with self.assertRaisesRegex(ValueError, 'displaced'):
+                    programs.check_displaced(before, {**after, path: 0}, Path('Game.app'), 'new')
+
     def test_no_links_or_overwrites(self):
         dest = self.base / 'copy'
         (self.output / 'file').write_bytes(b'x')
