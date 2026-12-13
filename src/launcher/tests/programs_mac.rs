@@ -41,11 +41,19 @@ fn stop_between_polls() {
     let mut app = App::new("", false, noop());
     app.selected = game.id.clone();
     app.lib.games.push(game.clone());
-    for overlap in [false, true] {
+    for (overlap, reverse) in [(false, false), (true, false), (false, true)] {
         let mut first = spawn(0);
-        let mut next = spawn(first.id() as i32);
+        let group = first.id() as i32;
+        if reverse {
+            let second = spawn(group);
+            first.kill().unwrap();
+            first.wait().unwrap();
+            first = second;
+        }
+        app.poll_games();
+        assert_eq!(app.running.get(&game.id), Some(&first.id()));
+        let mut next = spawn(group);
         let mut unrelated = spawn(0);
-        app.running.insert(game.id.clone(), first.id());
         if !overlap {
             first.kill().unwrap();
             first.wait().unwrap();
@@ -56,7 +64,11 @@ fn stop_between_polls() {
         let other = unrelated.try_wait().unwrap();
         let _ = unrelated.kill();
         unrelated.wait().unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGTERM), "overlap={overlap}");
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "overlap={overlap} reverse={reverse}"
+        );
         assert!(other.is_none(), "different process group: {other:?}");
         if overlap {
             assert_eq!(first_status.signal(), Some(libc::SIGTERM));

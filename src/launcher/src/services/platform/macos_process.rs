@@ -128,25 +128,28 @@ pub fn request_close(pid: u32, executable: &str) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
 }
 
+pub fn process_group(id: u32) -> Option<i32> {
+    if id == 0 || id > i32::MAX as u32 {
+        return None;
+    }
+    // SAFETY: getpgid takes only a numeric process identifier.
+    let group = unsafe { libc::getpgid(id as i32) };
+    (group > 0).then_some(group)
+}
+
 /// The primary and its ExecuteProgram child share a process group. Between
 /// polls the leader may already be gone, or both may still be present. Never
 /// signal the group: recheck each loader's full path immediately before Stop.
-pub fn close_programs(pid: u32, executable: &str) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
+pub fn close_programs(pid: u32, executable: &str, group: i32) -> bool {
+    if group <= 0 || process_group(pid).is_some_and(|current| current != group) {
         return false;
     }
-    let group = |id: u32| {
-        // SAFETY: getpgid takes only a numeric process identifier.
-        unsafe { libc::getpgid(id as i32) }
-    };
-    let pgid = group(pid);
-    let pgid = if pgid < 0 { pid as i32 } else { pgid };
     let mut asked = request_close(pid, executable);
     if !asked && !process_path(pid).is_empty() {
         return false;
     }
     for candidate in pids() {
-        if candidate != pid && group(candidate) == pgid {
+        if candidate != pid && process_group(candidate) == Some(group) {
             asked |= request_close(candidate, executable);
         }
     }

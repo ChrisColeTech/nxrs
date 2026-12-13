@@ -29,6 +29,8 @@ pub struct App {
     pub interactive: bool,
     pub selected: String,
     pub running: BTreeMap<String, u32>,
+    #[cfg(target_os = "macos")]
+    pub(super) game_groups: BTreeMap<u32, i32>,
     pub(super) last_poll: Instant,
     /// what the disk says about each game, refreshed after anything that can change it
     pub facts: HashMap<String, Facts>,
@@ -84,6 +86,8 @@ impl App {
             interactive: true,
             selected: String::new(),
             running: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            game_groups: BTreeMap::new(),
             last_poll: Instant::now(),
             facts: HashMap::new(),
             build: None,

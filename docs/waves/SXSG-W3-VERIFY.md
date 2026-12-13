@@ -58,3 +58,10 @@ scan end before discarding alternate matches. `launcher-green.log`: 170
 passed, 1 ignored. Clippy all targets `-D warnings`, fmt check clean.
 Release CLI 97 + 4 including signed 1→0, lock and interruption fixtures,
 OS 264, harness 40 passed (existing ResourceWarning).
+
+Second handoff: `reverse-red.log` reproduced another stale PID when the
+cached loader was itself the successor (not its group leader). Retain the
+observed group alongside live PIDs on launch, open and polling in
+`flows/{play,start,state,tick}.rs`. Recheck group and executable, never
+signal a group. Extended subprocess fixture green for stale 0→1, overlap
+and stale 1→0. Debug suite and clippy passed (`*-final.log`).
