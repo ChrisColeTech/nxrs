@@ -20,3 +20,24 @@ Keep fixtures and evidence under `build/play/ios-a64-confirm/`.
 3. Read captures and logs around each step, check anomalies, first present
    (historical 4.832 s), frame tails and peak footprint (historical 859 MB).
    Verify restoration. Correct only a demonstrated cause and recheck on hardware.
+
+## Host preparation
+
+Historical `nxrs-ios-launcher` checkout absent; comparisons use the archived
+IOS-FIRST account. Initial shared disk free: 130 GiB. APFS-cloned the entire
+configured `nxrs-ios/SuperMarioOdyssey` output into `original-output` in the
+evidence directory. Recursive byte comparison and strict backup signature
+verification passed. The signing certificate matches an available identity;
+the old Payload entitlements match the personal mobile Odyssey plist.
+
+`baseline.json` uses the native app's Documents working directory
+(`src/cli/src/ios.rs`); first seed a new sibling tmp subdirectory with the
+backed-up INI. Use console stderr, redirect captures, frame CSV, audio and save
+there, and check for `env.txt` overrides before launch. The CSV requires a
+fresh path. The first A at 27 s lasts 450 ms; inspect 25/29/32/35 s before
+interpreting the second A at 37 s. Input and shot clocks start separately;
+use logged guest and capture times. `script::press` sets and clears SCRIPT;
+HID `player_input` merges it with KEYS/PADS. `fill` traces button changes
+after style selection, before writing buttons and direction bits. Axes alone
+do not trigger that trace. Scripted confirmation cannot verify UIKit hit
+testing or physical controller mapping. No Odyssey scenario in `play.py`.
