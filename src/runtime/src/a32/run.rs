@@ -262,13 +262,16 @@ pub fn page_tables(readable: &[(u64, u64)], writable: &[(u64, u64)]) -> (Box<[us
 /// host calls: one at a host slot is reached by address, one at a module's function takes that function over.
 /// Returns the takeovers no generated function starts at (they cannot apply).
 pub fn install(
-    code: CodeMap,
+    mut code: CodeMap,
     readable: &[(u64, u64)],
     writable: &[(u64, u64)],
     boot: Boot,
     hosts: Vec<HostEntry>,
 ) -> Vec<String> {
     let (read_pages, write_pages) = page_tables(readable, writable);
+    if let Some(mem) = &mut code.portable {
+        mem.bind_pages(&read_pages, &write_pages);
+    }
     let watch: AddrMap<String> = boot.watch.iter().map(|(n, a)| (*a, n.clone())).collect();
     let mut missed = vec![];
     let mut returns = AddrMap::default();
