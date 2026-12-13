@@ -926,6 +926,63 @@ Measured (`p5-ub1` to `-ub3`): still 15 updates a frame ending a pass, 75 passes
 update. The rule is in the source, off on every host. The form that fits is the handover's work package.
 
 
+## 8m. The course frame as a table, and three things it ruled out (2026-12-12, a sixth agent)
+
+**The brief:** see the frame once, pass by pass, then fix the largest cause. The owner chose the engine's own log
+over Apple's profiler. **Nothing in this round made the game faster.** What it leaves is the table, the switch that
+writes it, and three causes measured away.
+
+**The switch (kept, every host):** `NXGFX_FRAME_LOG=<s>[,<s>...]` (`vk/framelog.rs`; `docs/env_switches.tsv`). At
+each moment one frame goes to the log as `[vk] frame log <frame>: pass <n> ...` lines: render area, draws (how many
+use depth, vertices times instances), GPU ms, the work and the records (by opcode) since the pass before, what
+ended it, `resumes pass` / `resumed by pass`, and per attachment the texture, format, size, samples, load/store and
+where it is next attached or sampled; then `summary:` lines and the frame's submissions. It is the pass dump of
+§8k without pictures; on Apple hosts it also turns on MoltenVK's statistics. The times are the dump's: one
+timestamp after each pass, which MoltenVK takes with an empty pass of its own, so a pass's floor reads 0.02-0.03 ms.
+Reader for several runs side by side: `…/scratchpad/p7/cmp.py <label>...`.
+
+**The table** (Acorn Plains-1 standing, the build of `a7d8db8` plus the log; docked `p7-r-docked`, handheld
+`p7-a-hh-off`, in `…/scratchpad/ipad-docs/<label>/run.log`; every pass asks load and store of every attachment):
+
+| Group | Passes | Docked 1080p, ms | Handheld 720p, ms | What it is |
+|---|---|---|---|---|
+| Light probes, 48x48, one 3-vertex draw each, one colour target, no depth | 38 (0-37) | 2.8-4.0 | 3.6-4.3 | 34 of them 0.02-0.03 ms; **1.0-1.4 ms on pass 3 and on pass 9**, 0.2 on 0 and 6, sometimes 0.4-0.8 on 15 |
+| Full-screen passes of one draw (3 or 6 vertices) | 9 (39, 40, 45, 48, 50, 51, 52, 53, 57) | 7.0 | 3.65 | post-processing: 0.5-1.35 ms each docked |
+| Clear-only passes (§8k's kept clears whose targets changed before a draw) | 5 (43, 44, 46, 49, 56) | 1.3 | 0.6 | one 1080p colour target cleared and stored 0.26-0.30 ms, depth alone 0.11, two colours and depth 0.56 |
+| Scene geometry | 2 (38: 41 draws, 47: 16-18 draws) | 1.3 | 0.8 | |
+| Shadow 2048x512, 300x150, the HUD's 18 draws | 4 | 0.4 | 0.35 | |
+| All | 58 | 12.9-14.0 | 9.0-9.7 | |
+
+**What the table says.** (1) The full-screen passes follow the pixels: 2.25 times fewer pixels, half the time or
+less (pass 40 0.76 -> 0.29, 50 1.35 -> 0.69, 53 1.07 -> 0.49); pass 57 keeps its 1080p target in handheld and still
+halves (0.72 -> 0.34: the picture drawn into it is 720p), and the three 720p passes on one target are cheaper when
+their source is 720p. Targets add up (the clear passes above): about 0.13 ms per megapixel of colour stored, about
+30 GB a second, which is memory speed. On this work the A14 is not several times a Switch. (2) Nothing large rides
+with the probes: the costly ones are identical to the cheap ones in target, size, shaders (two, no loop, two or three
+samples), vertices, uniforms' kind and the records before them (one set-render-targets, one indexed draw).
+
+**Tried, each one pair on the iPad, each taken out again:**
+
+| Attempt | What | Result |
+|---|---|---|
+| Depth that rides along | a look-ahead over the records to the pass's end; depth not stored where no draw writes it, not loaded either where none reads it (`VK_KHR_load_store_op_none`) | applied to passes 40, 52, 55 (the log said load/none, none/none); those passes the same to 0.02 ms; handheld GPU 9.58 -> 9.59 ms, 58.1 -> 56.8 fps; docked 14.29 -> 13.33 ms, 44.9 -> 50.8 fps, all of it in the probe stalls of those two runs (three later docked runs with it on: 45.2, 45.3, 44.8). Mac picture check on route (`build/play/…-p7-a2`, sheet read). No gain |
+| Colour loaded and then overwritten | as a guess (unblended full-mask first draw, no tests, full viewport): load "don't care" | applied to 45, 48, 51, 52, 53, 57; every pass the same to 0.06 ms (`p7-g-docked`, `p7-g-hh`). No gain: on this GPU the load of a tile that is overwritten costs nothing measurable |
+| GPU waking up | 24 empty 8x8 passes submitted when the replay takes up the frame, 2.6 ms before the real work (MoltenVK counted the fourth command buffer a frame) | probe stalls unchanged at passes 3 and 9 (1.07, 1.35 ms; `p7-w-docked-24`) |
+| The read-back of CPU-readable targets | `NXGFX_RT_READBACK=0` for one run | stalls unchanged (`p7-x-docked-norb`) |
+
+So the avoidable part of the full-screen passes is not load or depth traffic: what they cost is the store and the
+shading and reading of their sources, which the game asks for.
+
+**The probe stalls: 2 to 3 ms a frame, cause unknown.** They sit on the same two passes in every frame of every run,
+docked and handheld, with the early hand-over or (§8k's dumps) without; their size varies from frame to frame
+(0.7-1.5 ms each). Ruled out: the pass's own work, anything the game records between passes, the engine's read-back,
+an idle GPU in the simple form above, the resolution. Not looked at: what the driver and the GPU do between two
+passes (the engine's log ends at the command buffer). In handheld they are the largest single item, and the frame
+there is 17.2-17.8 ms against 16.7: they alone stand between handheld and 60.
+
+**Frame rate now, as before the round** (course stretch, single runs): docked 44.8-45.3 (one run 50.8), handheld
+56.2-58.1.
+
 ## 8f. Handover (2026-12-12): what is built, what is next, what the plan does not say
 
 **State (rewritten by the fifth agent; §8l is the story since the fourth handover).** The NSMBU device output
@@ -941,6 +998,23 @@ scripts (`build.sh`, `mac.sh`, `course20.py`, `save-pull.sh`), `…/scratchpad/p
 at a time, repository files only through the editor tools, and **a Mac run is only valid with the display awake**
 (`caffeinate -d -u -t <seconds> &` around it; `pmset -g log | grep 'Display is turned'` says when it went off: a
 locked, dark Mac runs the test build at 40 frames a second with stalls, whatever the build).
+
+**After the sixth agent (§8m; this paragraph is its handover).** The source at the branch's head is `a7d8db8` plus
+the verbose frame log (`NXGFX_FRAME_LOG`), nothing else: the three attempts of §8m are out of the source. **The
+build on the iPad is an intermediate one of that round**: the frame log, the depth look-ahead on by default (it
+changes no picture: Mac check and the device's `stand.png` read; it gains nothing) and two experiments that are off
+unless their switch is in `env.txt` (`NXGFX_LOAD_GUESS`, `NXGFX_GPU_WAKE`). It plays as `a7d8db8` does (45 docked, 56-58
+handheld in the stretch); the next install from the branch replaces it. Not done: 60 in either mode; no Mac
+harness run after the removals (the last Mac check, `p7-a2`, was of the build with the depth look-ahead on; what
+remains in the source beside `a7d8db8` only logs); the cross-target checks for Linux and Windows finish at the head.
+Scripts of the round: `…/scratchpad/p7/` (`cmp.py`, `pair-a.sh`, `pair-b.sh`, `waitfor.sh`). **Remaining
+candidates, by size:** (1) the probe stalls, 2-3 ms a frame in both modes, cause unknown: the one question that
+needs a look inside the GPU (what runs between probe pass 2 and 3 of the frame's first submission); the owner
+declined Apple's profiler for this round. (2) The five clear-only passes, 1.3 ms docked and 0.6 handheld, about
+two thirds removable: carry a kept clear to the pass that next attaches the texture (passes 43, 44 -> 47), drop the
+clear that is cleared again before any use (46 -> 49) and the depth nothing reads; it needs proof that no draw in
+between samples the texture, which the engine does not have cheaply (textures are bound by handle). (3) Nothing
+further in the full-screen passes without changing what the game asks for.
 
 **The fifth agent's brief and what of it was not done** (the owner's rule: said plainly). Done: the write watch
 for macOS and iOS with its unit tests, its comparison mode and the two `wwatch.rs` corrections; its Mac and iPad

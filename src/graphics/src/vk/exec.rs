@@ -1917,9 +1917,15 @@ pub mod passdump {
                     .unwrap()
                     .extend(v.split(',').filter_map(|x| x.trim().parse::<f64>().ok()));
             }
+            // the verbose frame log's moments are dump frames too
+            REQ.lock().unwrap().extend(super::super::framelog::times());
         });
         if FRAME.load(Ordering::Relaxed) != 0 && FRAME.load(Ordering::Relaxed) + 1 <= n {
+            super::super::framelog::close(FRAME.load(Ordering::Relaxed));
             FRAME.store(0, Ordering::Relaxed);
+        }
+        if super::super::framelog::enabled() {
+            super::super::framelog::report(stamps_left);
         }
         let mut r = REQ.lock().unwrap();
         if let Some(i) = r.iter().position(|&t| t <= secs) {
@@ -2100,6 +2106,8 @@ pub mod passdump {
             // NXGFX_DUMP_PNG=<w>x<h>: pictures of targets of that size only
             match std::env::var("NXGFX_DUMP_PNG").as_deref() {
                 Ok("0") => continue,
+                // the frame log's frames: no pictures unless asked for (a read-back would be in its GPU times)
+                Err(_) if super::super::framelog::enabled() => continue,
                 Ok(sz) if sz.contains('x') && sz != format!("{}x{}", t.d.width, t.d.height) => {
                     continue
                 }
@@ -2216,6 +2224,7 @@ pub mod passdump {
             desc.join(", "),
             pass_ends::current()
         );
+        super::super::framelog::end(p, pass_ends::current());
         // the GPU's clock as the pass leaves it (one line per submission at its completion, `stamps`)
         if let Some(q) = sub.take_query() {
             unsafe {
@@ -2236,6 +2245,11 @@ pub mod passdump {
     static STAMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// timeline values of the submissions of a dump frame, with whether each carries the frame's present
     static SUBS: Mutex<Vec<(u64, bool, std::time::Instant)>> = Mutex::new(Vec::new());
+
+    /// Whether a pass of `frame` still waits for its stamp (its submission has not completed).
+    fn stamps_left(frame: u64) -> bool {
+        STAMPS.lock().unwrap().iter().any(|s| s.2 == frame)
+    }
 
     /// A submission handed to the driver: remembered while a frame is being dumped (its game work and its present).
     pub fn note_submit(value: u64, present: bool) {
@@ -2269,15 +2283,16 @@ pub mod passdump {
         let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1e6;
         let mut prev = t0;
         let mut parts = vec![];
-        for (q, _, p) in &mine {
+        for (q, f, p) in &mine {
             let t = ts.get(*q as usize).copied().unwrap_or(0);
             if t != 0 {
                 parts.push(format!("{p}:{:.2}", ms(prev, t)));
+                super::super::framelog::gpu(*f, *p, ms(prev, t));
                 prev = t;
             }
         }
-        crate::vklog!(
-            "pass dump: submission {value}{}: GPU {:.2} ms by its timestamps, {:.2} ms from the hand-over to the notice of its completion; {} passes, the GPU's clock from each pass's end to the next's (ms): [{}], then {:.2} to the end",
+        let line = format!(
+            "submission {value}{}: GPU {:.2} ms by its timestamps, {:.2} ms from the hand-over to the notice of its completion; {} passes, the GPU's clock from each pass's end to the next's (ms): [{}], then {:.2} to the end",
             if present { " (the present)" } else { "" },
             ms(t0, t1),
             at.elapsed().as_secs_f64() * 1e3,
@@ -2285,6 +2300,11 @@ pub mod passdump {
             parts.join(" "),
             ms(prev, t1)
         );
+        crate::vklog!("pass dump: {line}");
+        if super::super::framelog::enabled() {
+            super::super::framelog::submission(line);
+            super::super::framelog::report(stamps_left);
+        }
     }
 }
 
@@ -4000,6 +4020,21 @@ fn begin_pass_as(g: &Gpu, sub: &mut Sub, qs: &mut QState, clears_only: bool) -> 
     };
     let mut samples = vk::SampleCountFlags::TYPE_1;
     let mut layers = u32::MAX;
+    // the verbose frame log: the attachments as the driver is given them
+    let flog = passdump::active() && super::framelog::enabled();
+    let mut fl_atts: Vec<super::framelog::Att> = Vec::new();
+    let fl_att = |slot: String, serial: u64, fmt: vk::Format, e: vk::Extent2D, s: vk::SampleCountFlags| {
+        super::framelog::Att {
+            slot,
+            serial,
+            format: format!("{fmt:?}"),
+            w: e.width,
+            h: e.height,
+            samples: s.as_raw(),
+            load: "load",
+            store: "store",
+        }
+    };
     for i in 0..qs.rt_n {
         let r = qs.rt[i];
         let a = r
@@ -4007,6 +4042,9 @@ fn begin_pass_as(g: &Gpu, sub: &mut Sub, qs: &mut QState, clears_only: bool) -> 
             .and_then(|t| attach_view_layers(g, sub, qs, &t, r.view.as_ref()));
         match a {
             Some(((view, fmt, e, s, _), nl)) => {
+                if flog {
+                    fl_atts.push(fl_att(format!("c{i}"), r.tex.map_or(0, |t| t.serial), fmt, e, s));
+                }
                 layers = layers.min(nl);
                 colors.push(
                     vk::RenderingAttachmentInfo::default()
@@ -4030,6 +4068,14 @@ fn begin_pass_as(g: &Gpu, sub: &mut Sub, qs: &mut QState, clears_only: bool) -> 
         let dv = qs.rt_depth.view;
         if let Some(((view, fmt, e, s, kind), nl)) = attach_view_layers(g, sub, qs, &t, dv.as_ref())
         {
+            if flog {
+                let slot = match kind {
+                    Kind::Stencil => "stencil",
+                    Kind::DepthStencil => "depth+stencil",
+                    _ => "depth",
+                };
+                fl_atts.push(fl_att(slot.into(), t.serial, fmt, e, s));
+            }
             layers = layers.min(nl);
             depth = Some((view, kind));
             dfmt = fmt.as_raw();
@@ -4214,6 +4260,36 @@ fn begin_pass_as(g: &Gpu, sub: &mut Sub, qs: &mut QState, clears_only: bool) -> 
             qs.chain_views[slot] = attachment.image_view;
         }
         qs.chain_views[8] = depth.map(|(view, _)| view).unwrap_or_default();
+    }
+    if flog {
+        // what the clears kept for this pass made of each attachment: a load value, or left out of a clears-only pass
+        fl_atts.retain_mut(|a| {
+            match a.slot.strip_prefix('c').and_then(|i| i.parse::<usize>().ok()) {
+                Some(i) => {
+                    if colors[i].load_op == vk::AttachmentLoadOp::CLEAR {
+                        a.load = "clear";
+                    }
+                    colors[i].image_view != vk::ImageView::null()
+                }
+                None => {
+                    let cleared = if a.slot == "stencil" { plan.stencil } else { plan.depth };
+                    if cleared.is_some() {
+                        a.load = "clear";
+                    }
+                    ds_used
+                }
+            }
+        });
+        super::framelog::begin(super::framelog::Pass {
+            frame: super::present::frames() + 1,
+            sub: sub.serial,
+            area: (extent.width, extent.height),
+            layers: layer_count,
+            atts: fl_atts,
+            clears_only,
+            drawn_clears: plan.after.len() as u32,
+            ..Default::default()
+        });
     }
     unsafe { g.dev().cmd_begin_rendering(sub.main, &ri) };
     for (a, r) in &plan.after {
@@ -6343,6 +6419,7 @@ fn stage_set(
                             imgs.by_serial.get(&serial).map(|im| {
                                 let d = &im.tex.d;
                                 passdump::want_tex(serial, d.width, d.height);
+                                super::framelog::sampled(serial);
                                 format!(
                                     "ser{serial} fmt{:#x} {}x{}x{} t{} v{:?}",
                                     d.format,
@@ -8721,6 +8798,9 @@ fn draw_setup_ex(
         }
         let dt = ds.get(ds_field::DT) != 0 && raster_mask & 1 == 0;
         let dw = ds.get(ds_field::DW) != 0;
+        if passdump::active() && super::framelog::enabled() {
+            super::framelog::draw(dt || dw || ds.get(ds_field::ST) != 0);
+        }
         let df = super::tables::compare_op(ds.get(ds_field::DF));
         if dyn_new(&mut dy.depth, (dt, dw, df.as_raw()), sk) {
             dev.cmd_set_depth_test_enable(cb, dt);
@@ -9492,6 +9572,9 @@ fn draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_draw) {
             p.source_binding(&vs.key, info, zero);
         }
     }
+    if passdump::active() {
+        super::framelog::verts(d.count as u64, inst as u64, d.ind != 0);
+    }
     let dev = g.dev();
     if d.ind != 0 {
         if let Some((b, o)) = rec {
@@ -9577,6 +9660,9 @@ fn draw_idx(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_draw_idx) {
     };
     if !draw_setup(g, sub, qs, d.prim, d.base_instance as u32) {
         return;
+    }
+    if passdump::active() {
+        super::framelog::verts(d.count as u64, inst as u64, d.ind != 0);
     }
     let dev = g.dev();
     if d.prim == prim::QUADS && d.ind == 0 {
@@ -12390,6 +12476,7 @@ fn record_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> b
             _ => "",
         };
         if !name.is_empty() {
+            super::framelog::op(name);
             let head: Vec<String> = rec
                 .chunks_exact(4)
                 .take(8)
@@ -12780,6 +12867,9 @@ fn global_op(g: &Gpu, opc: u32, rec: &[u8]) {
 fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
     let dev = g.dev();
     pass_ends::at(opc);
+    if passdump::active() && super::framelog::enabled() {
+        super::framelog::record(opc);
+    }
     match opc {
         op::SET_RT => {
             // (counted only: the targets of the open pass set again, where nothing changes and the pass could go on.
