@@ -105,7 +105,7 @@ pub fn npdm_is_32bit(npdm: &[u8]) -> Option<bool> {
 }
 
 /// A folder keeps its whole name ("Game v1.0" keeps ".0"), a file loses its extension.
-fn source_name(input: &Path) -> String {
+pub(crate) fn source_name(input: &Path) -> String {
     let base = if input.is_file() {
         input.file_stem()
     } else {
@@ -563,7 +563,21 @@ pub(crate) fn shaders_step(
     exact_profile_build: bool,
     a: &BuildArgs,
 ) -> Result<()> {
+    prebuild_shaders(out, data, profile, exact_profile_build, a, false)
+}
+
+fn prebuild_shaders(
+    out: &Out,
+    data: &Path,
+    profile: Option<&str>,
+    exact_profile_build: bool,
+    a: &BuildArgs,
+    staged: bool,
+) -> Result<()> {
     if a.no_shaders {
+        if staged && !data.join("shaders/manifest.tsv").is_file() {
+            bail!("--no-shaders requires compatible staged shaders");
+        }
         out.say("shaders: not translated (--no-shaders); a game built so draws only the shaders an earlier build left in its data folder");
         return Ok(());
     }
@@ -615,7 +629,7 @@ pub(crate) fn shaders_step(
                         r.present,
                         r.pairs
                     )),
-                    Err(e) if a.ios_layout == crate::ios_folder::Layout::Portable => return Err(e),
+                    Err(e) if staged || a.ios_layout == crate::ios_folder::Layout::Portable => return Err(e),
                     Err(e) => out.say(&format!("shaders: none imported ({e:#})")),
                 }
             }
@@ -627,13 +641,16 @@ pub(crate) fn shaders_step(
                 Err(e) => out.say(&format!("shaders: profile pairs not reconciled ({e})")),
             }
             let done = rep.translated + rep.reused + rep.in_library;
+            if staged && (rep.failed != 0 || !data.join("shaders/manifest.tsv").is_file()) {
+                bail!("Incomplete shader prebuild in {} ({} failed)", data.display(), rep.failed);
+            }
             out.progress("shaders", done, rep.found);
             out.say(&format!(
                 "shaders: {} found, {} translated, {} reused, {} failed ({:.1}s)",
                 rep.found, rep.translated, rep.reused, rep.failed, rep.total_seconds
             ));
         }
-        Err(e) if a.ios_layout == crate::ios_folder::Layout::Portable => bail!("Shader export: {e}"),
+        Err(e) if staged || a.ios_layout == crate::ios_folder::Layout::Portable => bail!("Shader export: {e}"),
         Err(e) => out.say(&format!(
             "shaders: not translated at build time ({e}); the game translates them while it runs"
         )),
@@ -852,7 +869,7 @@ pub fn default_jobs() -> usize {
 /// A 3DS dump's magic: NCSD at 0x100 (a .3ds cart image), NCCH at 0x100 (a .cxi, or a bare .app
 /// content file), or a CIA header size of 0x2020 at 0. The Switch package reader must not see
 /// these bytes, so this runs before `package::open_game`.
-fn is_3ds(input: &Path) -> Result<bool> {
+pub(crate) fn is_3ds(input: &Path) -> Result<bool> {
     if input.is_dir() {
         return Ok(false);
     }
@@ -2023,7 +2040,14 @@ fn included_headers(src: &Path, gen: &Path) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
-pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
+/// An application assembler needs linked programs before signing or swapping the bundle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Product {
+    Standalone,
+    Stage,
+}
+
+pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product: Product) -> Result<Built> {
     let t_all = Instant::now();
     let mut timings = vec![];
     let portable = a.ios_layout == crate::ios_folder::Layout::Portable;
@@ -2054,14 +2078,20 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         out.say(i);
     }
     out.progress("open", 0, 0);
-    let game = package::open_game(
-        &a.input,
-        &OpenOptions {
-            keys: a.keys.clone(),
-            update: a.update.clone(),
-        },
-    )
-    .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+    let opened;
+    let game = if let Some(game) = selected {
+        game
+    } else {
+        opened = package::open_game(
+            &a.input,
+            &OpenOptions {
+                keys: a.keys.clone(),
+                update: a.update.clone(),
+            },
+        )
+        .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+        &opened
+    };
     if game.exefs.files.is_empty() {
         bail!(
             "Cannot load the game: {} has no ExeFS modules",
@@ -2087,7 +2117,10 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         if a.ios.is_some() && !portable && !cfg!(target_os = "macos") {
             bail!("Cannot build {} for iOS here: an iOS app is built on a Mac with Xcode's iOS platform", a.input.display());
         }
-        return build_a32(a, out, &game, clang.as_ref(), t_all);
+        if product == Product::Stage {
+            bail!("Multi-program Apple staging requires AArch64");
+        }
+        return build_a32(a, out, game, clang.as_ref(), t_all);
     }
     let clang = if let Some(t) = a.ios {
         if a.ios_layout != crate::ios_folder::Layout::App {
@@ -2287,6 +2320,12 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     );
     if !opts.hints.is_empty() {
         key_opts.push_str(&format!("|hints:{:?}", opts.hints));
+    }
+    if product == Product::Stage {
+        key_opts.push_str(&format!(
+            "|a64-program-v1:{:?}:{:?}:{:?}:{:?}",
+            game.exefs.title_id, game.exefs.version, game.applied, clang.as_ref().map(cc::Clang::target)
+        ));
     }
     if a.interp_only {
         key_opts.push_str("|interp-only");
@@ -2623,20 +2662,26 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
                 // the web build translates them too: its GPU turns each module the replay makes from them into WGSL
                 // when it is created (src/graphics/src/web), the page serves them on first use (docs/35 W4)
                 let _ = web;
-                // never fatal, a panic of the prebuild thread included
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaders_step(out, data, profile_id, exact_profile_build, a))).is_err() {
+                let staged = product == Product::Stage;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prebuild_shaders(out, data, profile_id, exact_profile_build, a, staged)
+                })).unwrap_or_else(|_| Err(anyhow!("shader prebuild panicked")));
+                if staged {
+                    result?;
+                } else if result.is_err() {
                     out.say("shaders: not translated at build time (the prebuild stopped); the game translates them while it runs");
                 }
-                t.elapsed().as_secs_f64()
+                Ok(t.elapsed().as_secs_f64())
             })
             .expect("shader prebuild thread");
         let r = compile_link(&mut timings);
         if r.is_ok() && !sh.is_finished() {
             out.say("The game is built; its shaders are still being translated...");
         }
-        (r, sh.join().unwrap_or(0.0))
+        (r, sh.join().unwrap_or_else(|_| Err(anyhow!("shader worker failed"))))
     });
     built?;
+    let shader_secs = shader_secs?;
     if a.web {
         // the shared-font fallback is the engine's built-in OFL font on the web (os services/misc.rs `fallback_ttf`;
         // its license goes beside the page, webhost.rs). Builds before WEB-W6 copied this machine's system font
@@ -2680,6 +2725,12 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         out.say(&crate::webhost::write(&outdir, &data, &name, web_title_id)?);
     }
     timings.push(("shaders", shader_secs));
+    if product == Product::Stage {
+        if !nros.missing.is_empty() {
+            bail!("Cannot stage {name}: unresolved NROs require a capture boot");
+        }
+        return Ok(Built { exe, data, timings });
+    }
     timings.push(("total", t_all.elapsed().as_secs_f64()));
     if let (Some(target), Some(app)) = (a.ios, &ios_app) {
         finish_ios(a, out, target, app, &data, &outdir, &name, &title, web_title_id, &[])?;
@@ -2697,7 +2748,7 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
             out.say(&format!(
                 "NRO modules: {got} captured; building again with them"
             ));
-            return build(a, out);
+            return build(a, out, selected, product);
         }
     }
     #[cfg(target_os = "macos")]

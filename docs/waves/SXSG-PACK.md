@@ -20,9 +20,10 @@ and coordinate integration before W6. Portable A64 work stops at contract guards
 - [x] W0b isolated save-root harness and legacy write protection fixtures. Deny app writes
   for both PIDs during baseline; pre/post hashes incl. signatures and recovery inventory.
 - [ ] W0c **GPU handoff pending**: protected real diagnostic M pair, inspect and checkpoint.
-- [ ] W1a explicit per-index source selection, validated family/update planning, `--program`.
-- [ ] W1b per-program preparation, cache and shader isolation, finalizer boundary and failures.
-- [ ] W1c real NSP identity and fingerprint comparison (after W0c).
+- [x] W1a explicit per-index source selection, validated family/update planning, `--program`.
+- [x] W1b per-program preparation, cache and shader isolation, finalizer boundary and failures
+  (private staging API only; real publication and failure injection W3).
+- [ ] W1c real NSP identity verified read-only; staged fingerprint comparison after W0c.
 - [ ] W2a migration fixtures: conflicts, interrupted copies, hostile paths, empty saves.
 - [ ] W2b writable resolver, runtime and build paths, override tests; real trace due W3.
 - [ ] W3a Mac assembly and OS handoff; reject case/Unicode aliases and mixed generations.
@@ -59,6 +60,18 @@ Baseline reproduces legacy per-ID behavior on copies, without a shared `NXOS_SAV
 For managed builds require matching NACP owner and FS grant within verified family
 before sharing save access. Preserve divergent P1 state; never auto-merge. Verify with
 isolated writes and mount logs at M. All non-save state stays per-program.
+
+**W1 CPU evidence.** `8cb9bb9` explicit open, CLI `programs.rs` preflight and
+`pipeline::Product::Stage`. No environment mutations for program selection. Production
+writer still uses legacy finalization until W3; do not run a real build at this commit.
+Release tests: translator 94 passed, 11 ignored; nxrs-cli 94 passed, 4 ignored. New
+synthetic tests added with code (no prior red): encrypted sparse P0/P2 selection, no
+patch bleed, duplicate/overflow errors, mismatched IDs/version, partial link refusal,
+stale ExeFS, nested/flat shader association. Existing CLI warnings: unused iOS items.
+Opt-in `SXSG_NSP="$S" SXSG_KEYS="$K" cargo test --release -p nxrs-cli --bin nxrs-build
+programs::tests::sxsg_source_programs -- --ignored --exact` passed (0.95s): read-only
+original NSP confirms ordered indices, NCA + NPDM IDs, A64 flags, version 0, both main
+build IDs and 831/2972 RomFS counts. No translation, game build or launch.
 
 ## What the bytes and source say
 
