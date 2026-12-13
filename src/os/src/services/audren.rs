@@ -227,7 +227,40 @@ pub struct Ar {
     out: Mutex<Option<Arc<Stream>>>,
 }
 
+#[derive(Clone, Copy)]
+enum Destination {
+    Playback,
+    CatchUp,
+    Manual,
+}
+
 impl Ar {
+    // Publish before releasing RENDER_MU, so another producer cannot
+    // overtake the block just processed.
+    fn publish(&self, dest: Destination, pcm: Vec<i16>) {
+        match dest {
+            Destination::Playback => {
+                // A catch-up may have finished since render_main found
+                // the FIFO empty. Return its oldest block in this slot.
+                let mut q = self.cq.lock().unwrap();
+                let next = if let Some(first) = q.pop_front() {
+                    q.push_back(pcm);
+                    first
+                } else {
+                    pcm
+                };
+                *self.frame.lock().unwrap() = next;
+            }
+            Destination::CatchUp => {
+                let mut q = self.cq.lock().unwrap();
+                if q.len() < CQ {
+                    q.push_back(pcm);
+                }
+            }
+            Destination::Manual => {}
+        }
+    }
+
     fn new(idx: usize, handle: [u64; 2]) -> Ar {
         Ar {
             idx,
@@ -1105,7 +1138,7 @@ static RENDER_MU: Mutex<()> = Mutex::new(());
 static RENDER_TIME: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 
 /// One frame: commands generated under the update lock, processed on the CPU, the DeviceSink taken.
-unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64) -> Option<(u64, Vec<i16>)> {
+unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Option<u64> {
     let f = fns();
     let (md, dv) = match f.gen20 {
         Some(_) => (r32(sys + 0x4c), r32(sys + 0x48)),
@@ -1115,7 +1148,7 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64) -> Option<(u64, Vec<i16>)> 
         ),
     };
     if md != 1 || dv != 1 {
-        return Some((0x40299, vec![]));
+        return Some(0x40299);
     }
     let _g = without_core(|| RENDER_MU.lock().unwrap());
     let t0 = std::time::Instant::now();
@@ -1138,7 +1171,8 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64) -> Option<(u64, Vec<i16>)> 
     crate::guest::call(c, f.tmax, &[f.proc_obj, 0xffff_ffff])?;
     crate::guest::call(c, f.setup, &[f.proc_obj, cl, n])?;
     crate::guest::call(c, f.process, &[f.proc_obj])?;
-    let pcm = capture(a, cl, n);
+    a.publish(dest, capture(a, cl, n));
+    drop(_g);
     let d = t0.elapsed().as_nanos() as u64;
     let mut t = RENDER_TIME.lock().unwrap();
     t.0 += d;
@@ -1153,7 +1187,7 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64) -> Option<(u64, Vec<i16>)> 
         );
         *t = (0, 0, 0);
     }
-    Some((RES_OK, pcm))
+    Some(RES_OK)
 }
 
 /// Where the AudioRenderSystem sits in AudioRendererImpl, read off the SDK's own ExecuteAudioRendererRendering.
@@ -1212,13 +1246,14 @@ unsafe fn exec_sys(c: *mut Cpu, sys: u64) {
         (*c).x[0] = crate::hle::RES_FAIL;
         return;
     };
-    let Some((r, pcm)) = render_once(c, a, sys) else {
-        return;
+    let dest = if idx == a.idx {
+        Destination::Playback
+    } else {
+        Destination::Manual
     };
-    if idx == a.idx {
-        *a.frame.lock().unwrap() = pcm;
+    if let Some(r) = render_once(c, a, sys, dest) {
+        (*c).x[0] = r;
     }
-    (*c).x[0] = r;
 }
 
 unsafe fn impl_exec(c: *mut Cpu) {
@@ -1255,12 +1290,8 @@ unsafe fn sys_update(c: *mut Cpu) {
                     q = a.cq_cv.wait_timeout(q, deadline - now).unwrap().0;
                 }
             });
-            let Some((_, pcm)) = render_once(c, a, sys) else {
+            if render_once(c, a, sys, Destination::CatchUp).is_none() {
                 return;
-            };
-            let mut q = a.cq.lock().unwrap();
-            if q.len() < CQ {
-                q.push_back(pcm);
             }
         }
         let res = crate::guest::call(c, sdk(SYS_UPDATE), &args);
@@ -1341,6 +1372,23 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catch_up_during_execute_keeps_dsp_order() {
+        let a = ar();
+        // The render loop found no backlog and entered the SDK. Update
+        // won the processor meanwhile, then the render thread got it.
+        assert!(a.cq.lock().unwrap().pop_front().is_none());
+        a.publish(Destination::CatchUp, vec![1, -1]);
+        a.publish(Destination::CatchUp, vec![2, -2]);
+        a.publish(Destination::Playback, vec![3, -3]);
+        assert_eq!(*a.frame.lock().unwrap(), [1, -1]);
+        a.publish(Destination::Manual, vec![4, -4]);
+        let mut q = a.cq.lock().unwrap();
+        assert_eq!(q.pop_front().unwrap(), [2, -2]);
+        assert_eq!(q.pop_front().unwrap(), [3, -3]);
+        assert!(q.is_empty());
+    }
 
     /// Only open renderers count: four open leave no room, one closed makes room again (before, the fifth open of a
     /// run was refused, and silent, however many had closed).
