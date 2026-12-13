@@ -106,13 +106,15 @@ impl Program {
 }
 
 fn lower(pc: u32, word: u32) -> Op {
-    decode::lower(pc, word).unwrap_or(Op {
-        kind: Kind::Extended,
-        cond: 14,
-        d: 0,
-        n: 0,
-        arg: word,
-    })
+    decode::lower(pc, word)
+        .or_else(|| decode::cached_scalar(word))
+        .unwrap_or(Op {
+            kind: Kind::Extended,
+            cond: 14,
+            d: 0,
+            n: 0,
+            arg: word,
+        })
 }
 
 #[cfg(test)]
@@ -174,6 +176,7 @@ impl Cache {
     }
 }
 
+#[inline(always)]
 fn step(
     s: &mut State,
     mem: &mut impl Memory,
@@ -203,11 +206,17 @@ fn step(
             s.r[n] = (ticks >> 32) as u32;
         }
         Kind::Mov => s.r[d] = x,
+        Kind::MovTop => s.r[d] = (s.r[d] & 0xffff) | x,
+        Kind::Lsl => s.r[d] = s.r[(x & 15) as usize] << (x >> 7),
+        Kind::AddLsl => s.r[d] = s.r[n].wrapping_add(s.r[(x & 15) as usize] << (x >> 7)),
         Kind::Add => s.r[d] = s.r[n].wrapping_add(x),
         Kind::AddReg => s.r[d] = s.r[n].wrapping_add(s.r[x as usize]),
+        Kind::EorReg => s.r[d] = s.r[n] ^ s.r[x as usize],
         Kind::Sub => s.r[d] = s.r[n].wrapping_sub(x),
-        Kind::Subs | Kind::Cmp => {
+        Kind::SubReg => s.r[d] = s.r[n].wrapping_sub(s.r[x as usize]),
+        Kind::Subs | Kind::Cmp | Kind::CmpReg => {
             let a = s.r[n];
+            let x = if op.kind == Kind::CmpReg { s.r[x as usize] } else { x };
             let result = a.wrapping_sub(x);
             s.n = (result as i32) < 0;
             s.z = result == 0;
@@ -217,6 +226,8 @@ fn step(
                 s.r[d] = result;
             }
         }
+        Kind::LoadByte => s.r[d] = memory::load::<1>(mem, s.r[n].wrapping_add(x))?[0] as u32,
+        Kind::StoreByte => memory::store(mem, s.r[n].wrapping_add(x), [s.r[d] as u8])?,
         Kind::Load | Kind::Store => {
             let address = s.r[n].wrapping_add(x);
             if op.kind == Kind::Store {

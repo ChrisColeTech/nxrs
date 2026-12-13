@@ -62,6 +62,44 @@ fn cached_scalar_loop_matches_single_steps() {
 }
 
 #[test]
+fn cached_forms_match_scalar_flags_aliases_and_faults() {
+    for word in [
+        0xe30f_1fff, 0xe34f_1abc, 0xe1a0_1002, 0xe1a0_1f81, 0xe081_1f82,
+        0xe041_2002, 0xe021_1002, 0xe151_0002, 0xe5d0_0001, 0xe5c0_1001,
+        0xe550_1001, 0xe540_2001,
+    ] {
+        assert!(decode::cached_scalar(word).is_some());
+        for cond in [0, 1, 14] {
+            let word = word & 0x0fff_ffff | cond << 28;
+            for a in [DATA, DATA + 1, DATA + 2, u32::MAX] {
+                for x in [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+                    let mut cpu = entry();
+                    cpu.r[..3].copy_from_slice(&[a, x, !x]);
+                    cpu.z = x == 0;
+                    cpu.c = true;
+                    cpu.v = true;
+                    let mut reference = cpu.clone();
+                    let mut bytes = [0xaa, 0xbb, 0xcc];
+                    let mut expected = bytes;
+                    let result = execute(&mut cpu, &mut Window::new(DATA, &mut bytes).unwrap(), word);
+                    let slow = scalar::execute(
+                        &mut reference,
+                        &mut Window::new(DATA, &mut expected).unwrap(),
+                        word,
+                    );
+                    assert_eq!(result, slow.map(|_| None), "{word:08x}");
+                    assert_eq!((cpu, bytes), (reference, expected), "{word:08x}");
+                }
+            }
+        }
+    }
+    // Unconditional extension space, PC, flag-setting, register shift and writeback.
+    for word in [0xf301_1001, 0xe1a0_f001, 0xe1a0_100f, 0xe1b0_1001, 0xe081_1213, 0xe5f0_1001] {
+        assert!(decode::cached_scalar(word).is_none());
+    }
+}
+
+#[test]
 fn cached_dispatch_respects_host_takeovers_and_service_boundaries() {
     let mut s = entry();
     let mut mem = Window::new(DATA, &mut []).unwrap();
