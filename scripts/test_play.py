@@ -299,7 +299,8 @@ class Device(unittest.TestCase):
             return [(int(at) - start, action) for step in cfg['route'].split(',')
                     for at, action in [step.split(':', 1)] if int(at) >= start]
 
-        self.assertEqual(course(scenario['device']), course(scenario['device_load']))
+        for variant in ('device_load', 'device_menu'):
+            self.assertEqual(course(scenario['device']), course(scenario[variant]))
 
     def test_only_whole_playback_periods_count_and_missing_period_invalidates(self):
         def row(n):

@@ -518,6 +518,46 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   look consumed and the report tests a tautology. Count completed source
   blocks plus current read cursor independently; expose discarded frames,
   reconcile through repeated Stop and restart, reject discontinuities.
+* `b005757`: 251 os, 30 front, 32 harness tests pass. `cursor-sha.txt`,
+  `cursor-uuid.txt` and `xcode-cursor.log` verify the corrected archive,
+  own search path and Debug dylib UUID 483C1A6D-2905-3B05-90D4-D6019A8D123F.
+  Previous `batch-intro` **title only** 49.124–92.967 s, 7200 blocks,
+  164.222/s; source 39413/s, derived consumption 39416/s, queue 1598→1493.
+  8220 callbacks, 43.840 s device, 170143 µs total callback, no over-budget,
+  late arrivals, timestamp gaps, empty or dry, but 2104320/2104320 played
+  frames slowed. Miss upstream of callback; ~17.9% of producer wall must
+  be recovered for nominal cadence here. Not a fidelity or gameplay pass.
+
+### RT5 interim decisions (revisit with on-course samples)
+
+* **ThinLTO / fewer codegen units**: no default change. `[profile.release]`
+  sets debug level 1 only. Need same iOS link, size, assembly and matched
+  device measurements before accepting a flag. Neither removes the data
+  dependencies through dynamically selected handlers.
+* **Bounded block IR / generic fusions / register and flag liveness /
+  successor links**: candidate after RT3. Measure actual run lengths first.
+  Main startup `slice` 47% includes useful execution, not pure dispatch.
+  Even eliminating that entire fraction gives ≤1.89× for that sample.
+  Renderer startup `slice` 30% would need ≥2.48× inside it alone to
+  recover 17.9% overall if fractions held (not the same run). Prototype
+  only across immutable, verified straight lines with precise side exits;
+  budgeted pressure eviction and concurrency tests required before rollout.
+* **Precompiled threaded handlers**: defer until indirect-call/branch cost
+  measured against the current release loop. **Portable data IR**: prefer
+  in-memory decoding to a second package representation; no stored
+  per-title executable code. No evidence yet for paying verification,
+  memory or cache reconstruction cost on top of the existing shared pages.
+  No generated executable memory or JIT candidate. No RT5 gain claimed.
+
+### Next local route
+
+* `batch-landmarks`: 11850 and 12850 still in the intro, 13851 and
+  13960 black. `device_menu` sets file select at 4500 before first A,
+  repeats A through the character prompt and intro, map 16850, course
+  18720→19160. `--route device_menu` for reporting. Same 440-present
+  relative pad/shot sequence, checked by `scripts.test_play` (32 pass).
+  No substitute landmark or relaxed check. `b005757` engine, iPhoneOS26.0,
+  cursor and integer changes together. Check source/sink independently.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

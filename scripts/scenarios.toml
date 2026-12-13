@@ -772,6 +772,13 @@ route = "850:shot,1600:shot,1950:shot,2000:L+R:9,2600:shot,3240:shot,3270:A:8,35
 checks = { title = 1950, after_start = 3240, map = 13850, course = 15220, hop_1 = 15660 }
 window = ["course", "hop_1"]
 
+[nsmbu.device_menu]
+# The lower-priority I/O worker can still be loading at 3240. Confirm
+# through the character prompt before allowing the full intro and map load.
+route = "850:shot,1600:shot,1950:shot,2000:L+R:9,3240:shot,3900:shot,4500:shot,4600:A:8,4850:A:8,5100:A:8,5350:A:8,5600:A:8,5850:A:8,6100:A:8,6350:A:8,6600:A:8,6850:A:8,7100:A:8,7350:A:8,7600:A:8,7850:A:8,8000:shot,8330:A:8,8810:A:8,9290:A:8,9770:A:8,10250:A:8,10730:A:8,11210:A:8,11690:A:8,12170:A:8,12650:A:8,13130:A:8,13610:A:8,13850:shot,14090:A:8,14570:A:8,15050:A:8,15300:shot,15530:A:8,16010:A:8,16850:shot,16900:Right:45,16960:shot,16990:A:8,17460:shot,17800:shot,18200:shot,18660:shot,18720:shot,18750:Right:30,18778:shot,18786:A:18,18800:shot,18810:Right+A:48,18870:Right+A:48,18930:shot,18931:Right+A:48,18991:Right+A:48,19051:Right+A:48,19111:Right+A:48,19160:shot,19180:end"
+checks = { title = 1950, after_start = 4500, map = 16850, course = 18720, hop_1 = 19160 }
+window = ["course", "hop_1"]
+
 [nsmbu.checks]
 # A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)
 title = "the title screen: the New Super Mario Bros. U Deluxe logo, 'Press L + R to start', Toadette, Toad, Luigi and Mario on the flower field"
