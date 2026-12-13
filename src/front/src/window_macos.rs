@@ -35,6 +35,9 @@ mod shim {
         /// bring up the modal restore prompt on the main thread (docs/43 R19).
         #[cfg(target_os = "macos")]
         pub fn nxrs_secure_restorable_state();
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_set_fps(fps: f64);
+
         /// iOS (adapter/ios_pad.m): the on-screen pad over the view, with its gear menu (the Frame Rate rows and
         /// their setter, `menu_macos`; Quit); then the pad's state each tick (buttons as `keys::HELD`'s low 16
         /// bits, sticks -32767..32767, up positive); returns the number of controllers connected (their own
@@ -119,6 +122,11 @@ pub fn set_state(slot: usize, text: &str) {
 pub fn set_fps(fps: f64) {
     *FPS.lock().unwrap() = format!("{fps:.1} FPS");
     refresh_title();
+    #[cfg(target_os = "ios")]
+    // SAFETY: the shim copies the number and updates its label on the main thread.
+    unsafe {
+        shim::nxrs_ios_pad_set_fps(fps);
+    }
 }
 
 fn title_text() -> String {
