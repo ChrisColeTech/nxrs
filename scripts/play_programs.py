@@ -62,6 +62,38 @@ def copy_checked(src, dest):
         raise ValueError(f'backup differs: {src} -> {dest}')
 
 
+def managed_homes(exe, env, identify):
+    """Derive the homes for ordinary play.py runs without a W0 snapshot."""
+    exe = Path(exe)
+    resources = exe.parent.parent / 'Resources'
+    path = resources / 'programs.json'
+    if not os.path.lexists(path):
+        return None
+    manifest = json.loads(path.read_text(encoding='utf-8'))
+    base = int(manifest['application'], 16)
+    name = manifest['name']
+    if manifest['format'] != 1 or not base or base & 8191 or Path(name).name != name or not name:
+        raise ValueError('invalid managed application')
+    ids, loaders = [], []
+    for row in manifest['programs']:
+        index = row['index']
+        stem = name if index == 0 else f'{name}_p{index}'
+        data = resources / (stem + '_data')
+        pid = f'{base+index:016x}'
+        if not 0 <= index <= 255 or (ids and pid <= ids[-1]) or (not ids and index != 0):
+            raise ValueError('invalid program order')
+        if row['loader'] != stem or row['id'] != pid or identify(data) != pid:
+            raise ValueError('program identity mismatch')
+        if (data / 'generation').read_text() != manifest['generation']:
+            raise ValueError('mixed generations')
+        ids.append(pid)
+        loaders.append(stem)
+    if exe.name not in loaders:
+        raise ValueError('unknown managed loader')
+    home = env.get('NXRS_DATA_DIR') or Path.home() / 'Library/Application Support/nxrs'
+    return dict(home=str(home), ids=ids)
+
+
 def isolated_home(snapshot, run, env):
     """Only copies of each program's own save; preserve absent and empty saves."""
     root = run / 'home'

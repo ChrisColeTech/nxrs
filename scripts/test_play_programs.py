@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,24 @@ class ProgramSaves(unittest.TestCase):
             self.assertEqual((run / name).read_text(), name)
             (run / name).write_text('changed')
             self.assertEqual((self.home / name).read_text(), name)
+
+    def test_ordinary_mac_play_uses_both_npdm_homes_and_rejects_mixed_resources(self):
+        resources = self.output / 'Contents/Resources'
+        loader = self.output / 'Contents/MacOS/Game'
+        rows, ids = [], {}
+        for i, stem in [(0, 'Game'), (2, 'Game_p2')]:
+            data = resources / (stem + '_data')
+            data.mkdir(parents=True)
+            (data / 'generation').write_text('new')
+            ids[data] = f'{0x2000+i:016x}'
+            rows.append(dict(index=i, id=ids[data], loader=stem))
+        manifest = dict(application='2000', generation='new', name='Game', format=1, programs=rows)
+        (resources / 'programs.json').write_text(json.dumps(manifest))
+        info = programs.managed_homes(loader, dict(NXRS_DATA_DIR=str(self.home)), ids.get)
+        self.assertEqual(info, dict(home=str(self.home), ids=list(ids.values())))
+        (resources / 'Game_p2_data/generation').write_text('old')
+        with self.assertRaises(ValueError):
+            programs.managed_homes(loader, {}, ids.get)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS Seatbelt')
     def test_legacy_child_cannot_mutate_home_or_bundle(self):

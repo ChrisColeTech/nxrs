@@ -545,9 +545,13 @@ def start(a, sc, name):
         (folder / 'faults').mkdir()
         env['NXGFX_FAULT_SHOTS'] = str(folder / 'faults')
     program_backup = env.pop('NXRS_TEST_PROGRAM_SAVES', None) if MACOS and not sim else None
+    managed = None
+    if MACOS and not sim and not program_backup and not a.real_save and not sc.get('save'):
+        import play_programs
+        managed = play_programs.managed_homes(exe, env, program_id)
     if sim:
         save_from = 'the simulator container\'s own save (no copy: it is never the Mac\'s)'
-    elif program_backup:
+    elif program_backup or managed:
         if a.real_save or sc.get('save'):
             raise SystemExit('program saves require an isolated run without a scenario save')
     elif not a.real_save:
@@ -558,9 +562,9 @@ def start(a, sc, name):
         env['NXOS_SAVE'] = str(copy_save(real, folder))
         save_from = str(real)
     env.update(dict(kv.split('=', 1) for kv in [*sc.get('env', []), *a.env]))
-    if program_backup:
+    if program_backup or managed:
         import play_programs
-        snapshot = json.loads((Path(program_backup) / 'inventory.json').read_text(encoding='utf-8'))
+        snapshot = managed or json.loads((Path(program_backup) / 'inventory.json').read_text(encoding='utf-8'))
         save_from = str(play_programs.isolated_home(snapshot, folder, env))
     args = ['--fullscreen=0', '--metrics=1'] + ['--' + o for o in [*sc.get('options', []), *a.option]]
     seconds = a.seconds or sc['seconds']
