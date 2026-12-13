@@ -121,3 +121,165 @@ inspect the original `device_load` and prior calibration separately, and
 exercise the actual launch parser and transaction preparation twice with
 an opt-in disposable fixture in `src/front/src/test_route.rs`. Document
 future device commands here. No device, simulator or GPU work.
+
+## Recovered evidence — 13 December, host-only follow-up
+
+Read-only source `../nxrs/build/play/lead-device-20261213-1831/portable/`.
+Only selected evidence under `build/play/course/` below. No save or settings
+copied from the device backup. No provenance for an installed engine SHA in
+these captures. All times are seconds; CSV `guest_s`, graphics and front
+clocks have different origins. Match by present, not equality of timestamps.
+
+* `9854/run.log` equals the lead's `mobile.log` (SHA-256
+  `0f3f8d5246c9323f7cd3e9ff5f810449f1843a8cd897a925716aa9f394159ff6`).
+  Lines 11–13, 219, 285–287: Handheld, internal Portable Test, metrics and frames
+  `1797169629` (08:47:09 local), temporary `nxrs-route-9854/user1`.
+  15,680 contiguous frames; final metrics row 723.0 s at 15,680; route end
+  723.010. All 18 logged captures are 1280×720, present target or +1.
+  File times minus epoch and screenshot time: −0.14…+0.79 s (whole-second
+  dates); logged shot minus CSV guest clock +0.295…+0.434 s.
+* `python3 -B scripts/play_device.py nsmbu build/play/course/9854 --route device_load`
+  correctly returns **INVALID**. Only `device_load` matches all 28 presses
+  and 28 releases; every target exact. Not `device_menu`. Inspected
+  `device-sheet.png` and `device-report.json`: title passes (.151); black
+  file (.913), black map (.971), flyover instead of course (.562) and
+  hop (.690). 171 gate events (give-ups plus retranslations), one startup
+  sampler red; only shot 2600 has nearby events, 74 gates. No skipped draws
+  in the intended window. No gameplay FPS from this run.
+* `9850/run.prev.log` is separate, `1797169390` (08:43:10), scratch PID
+  9850, 4,200 contiguous rows, exit 146.672. `9850/calibration.png`:
+  retained six shots within −0.22…+0.42 s of expected file time. Black
+  1241, title 1901, black 2340, three fresh slots at 3000/3592/4100.
+  Excluded 850/1600/2600 overwritten by 9854. 70 gates, one startup red,
+  12 gates near 1900 only among retained shots. L+R 2000→2009 at
+  74.287→74.691; file visible at 100.58. Same press in 9854 at
+  95.257→95.643, still black at 134.14. Different instrumentation/build
+  history: evidence for variable readiness, not a controlled speed comparison.
+* `9854` lines 222–223, 284–286, 7428: input enabled at .062, Handheld
+  npad 0x20; 16,155 `GetNpadStates` calls, **zero button-change trace
+  records**. No proof which poll saw a particular action. First A
+  3270→3278 (135.475→135.825) is entirely in the 39-draw transition
+  3240–3338. CSV 3339: 2,333.363 ms, 40 new pipelines, 404 draws.
+  Next A 3510 at 147.642. Nine A presses through 5328, still Mario OK
+  at 5592; no further A until 8015 (304.494). Intro at 11850/12851.
+  Right 13900→13945 (545.359→547.674) likewise wholly inside 39-draw
+  13851–13979, bracketed by black shots. CSV 13980: 2,916.304 ms,
+  42 new pipelines, 744 draws; log lines 4919–20 report slow frame
+  13979 and 2,827.1 ms fence wait at 13980. A 13990 at 552.874.
+  Flyover still visible through 15660. These actions were delivered too
+  early for the expected *visible* scenes. Draw counts are not triggers.
+
+### Distinguishing workers and audio
+
+* During file transition `0x1005` had 50% CPU and 501.5 ms/s core wait
+  (3.1 ms max, 130 s report), then 45% and 372 ms/s (2.9 max, 140 s).
+  `0x1011` had 18% CPU, 816.2 ms/s core wait, 41 acquisitions/s, 22.7 ms
+  max at 150 s. Not the historic multi-second FIFO starvation. The 29.49 s
+  condition wait ending in the 140 s report is not runnable time.
+* Flyover only, 690/700/710/720 s reports (6826–7257): main `0x1001`
+  waits 495.1/471.1/474.7/465.8 ms/s on `0x3dfb9c130`, always woken
+  by `0x1013`. That priority-46 core-0 worker spends 693.5/652.3/653.3/661.9
+  ms/s waiting for a core, ~1% CPU. `0x1012` wakes a much shorter
+  31–34 ms/s wait. Metrics 680–720 s: 20.393 s aggregate address waits.
+  `kernel.rs:1017–1035,1341–1345` brackets blocking SVCs outside the
+  core; `sched.rs:413–461` donates to an overdue lower priority waiter.
+  The ~20 ms core waits are consistent with that threshold but do not
+  identify the holder. Join wake→eligible→owner→signal on the **course**
+  before changing priority; the two threads' waits cannot be added.
+* CSV 15220→15660, **flyover**, 440 intervals: frame mean/p50/p95/p99/max
+  100.197/105.944/111.899/187.440/334.812 ms; 337 over 100 ms, 34 pipelines,
+  all five >180 ms intervals had new pipelines. GPU mean 11.460, replay
+  median 3.465 ms. Not a substitute for course measurements.
+* `play_device.audio` on that same invalid stretch: 15239→15657,
+  678.682→720.684, 13 complete 400-append periods. 5,200 appends
+  (143 FIFO, 0 empty), 123.804/s, 29,712.87 source frames/s, queue
+  1410→1392. Derived 29,713.30 taken/s, **not** independent consumption.
+  All 2,016,000 played frames slowed. 7,875 callbacks, 41.999997 device s,
+  156,932 µs callback work, zero reported late/over-budget/gaps/dry.
+  Mean 8.077 ms/append: 8.065 processor including .238 mutex/release,
+  .002 checkpoint and <.001 resume; zero tag waits. Last two full
+  2,000-render periods DSP 7.80/7.72 ms vs 5 ms, processor wait .51/.48.
+  Renderer `0x100b` core 2 at 96–97% CPU and .5–.6 ms/s core waits:
+  prioritize DSP execution over renderer core reacquisition **in this scene**.
+  Not directly timed DSP CPU. Exit: 703.3 s output, 686.8 slowed, 0 underruns.
+  Title-only 49.124→92.967 reproduces 164.222 appends/s and 39,413.36
+  source/s; different mix. Neither proves sound quality.
+* `7175/frames-1797167175.csv` matches the reviewed historical Docked
+  epoch and 10520→10961 (875.6306→903.9749), 441 intervals, 15.559 Hz,
+  p50/95/99/max 56.197/93.910/96.634/185.890 ms, GPU mean 17.067,
+  replay 2.601. No matching run log here. Same-named 10520/10960
+  images are 08:41 Handheld replacements, not 08:06–08:21 evidence.
+  Do not join them or 9854 telemetry to this CSV. Historical 94.06/s
+  is render records only. No new baseline or switch-off comparison.
+
+## Host proof and future seeded command (not run on device)
+
+`18d0f45` shares `prepare_at` between iOS and the release host test.
+`build/play/route-fixture/nxrs-route-seed/` is a disposable copy from
+`build/play/course/restore-1`, not device data. From this worktree:
+
+```sh
+R='seed-user1,1950:shot,2000:L+R:9,3240:shot,3900:shot,4500:shot,4600:A:8,5000:shot,5100:end'
+NXRS_TEST_ROUTE="$R" cargo test --locked --release -p front --lib test_route::restore_local_route_fixture_twice -- --ignored --exact --nocapture
+```
+
+`build/play/course/real-seed.log`: restored 49,780 bytes twice, 10 events
+each. First scratch 60746 changed by test to simulate consumption. Second
+60747 and seed both hash to the master `b1243a2c…`; all eight master
+hashes still pass. Not an in-game resume. `recovered-tests.log` 32 pass,
+one opt-in test passed separately; harness 33 pass. New test not run red.
+`host-verified-{cross,link}.log` supersede prior link: `build/dd-verified/Build/Products/Debug-iphoneos/NxrsMobile.app`,
+same existing mobile profile, strict deep signature passed; `-Wl,-t` resolves
+this tree's release archive SHA-256 `7f4e18fca292bc8ee64fa5b7d5c363fd1d8c88e7266bd748c7e7585a1074c025`.
+Main UUID `2CA83B8F-9DE4-3A8C-B765-6E4267F2565A`, Debug dylib UUID
+`643CF4D2-3957-3C3E-AF38-1C613618B2A4`. Local only.
+
+Future physical slot only: check ownership, process list, verified backups
+and actual installed identity first. Confirm the game ID against the backed-up
+library (`Game.id` = titleId + dot + name). `D` is the newly assigned device
+identifier. Use zsh with `R` above. Inspect `tmp` before copying: stop if
+the seed name exists, except for verified reuse of this wave's own staged
+copy. **Never** use a live save directory. Run one command at a time.
+
+```sh
+B=com.chriscoletech.nxrs.mobile
+G='0100ea80032ea000.New Super Mario Bros U Deluxe 0100EA80032EA000v0'
+S="$PWD/build/play/route-fixture/nxrs-route-seed"
+OUT=$(mktemp -d "$PWD/build/play/course/seed-hh.XXXXXXXX")
+domain=(--device "$D" --domain-type appDataContainer --domain-identifier "$B")
+xcrun devicectl device info files "${domain[@]}" --subdirectory tmp
+xcrun devicectl device copy to "${domain[@]}" --source "$S" --destination tmp/nxrs-route-seed
+xcrun devicectl device copy from "${domain[@]}" --source tmp/nxrs-route-seed --destination "$OUT/readback"
+diff -qr "$S" "$OUT/readback"
+shasum -a 256 "$OUT/readback/rp_savedata.dat"
+```
+
+Only after exact single-file readback and fresh process check, launch using
+the developer environment (not package settings):
+
+```sh
+DEVICECTL_CHILD_NXRS_TEST_ROUTE="$R" DEVICECTL_CHILD_NXRS_OPTIONS=docked=0 \
+DEVICECTL_CHILD_NXRS_METRICS=1 DEVICECTL_CHILD_NXRS_WAIT_ACCT=1 \
+DEVICECTL_CHILD_NXRS_CONTROLLER_TRACE=1 \
+DEVICECTL_CHILD_NXOS_FS_TRACE='mark:content:/Model/MarioOffsetDataW1.bin,content:/Course/1-1.sarc' \
+xcrun devicectl device process launch --device "$D" --console --json-output "$OUT/launch.json" "$B" -- -play "$G"
+T=Documents/games/0100ea80032ea000
+xcrun devicectl device copy from "${domain[@]}" --source "$T" --destination "$OUT/title"
+```
+
+The whole title folder is needed: `run.log`, `captures/` and the
+`frames-*.csv` and `metrics-*.csv` named by the log (the log and captures
+alone give no frame accounting). Docked is `docked=1`. The write watch is
+on by default on iOS (`runtime/src/macos.rs` `WATCH_DEFAULT`); if a run
+crashes or draws corrupt pictures, repeat that run with
+`DEVICECTL_CHILD_NXRS_WRITE_WATCH=0` to attribute it, not as a timing control.
+
+Verify launch PID against scratch path, internal source and mode, timestamps,
+logged frame CSV, HID changes and visible reactions. Compare all originals
+and staging hashes after exit. Initial script checks title, load spread,
+slot 1 balloon then player count; it **stops before selecting a player**.
+Use new scratch launches to calibrate remaining prompts by sight. Only
+after map confirmation translate the unchanged map→course→hop sequence
+from `device_menu` to the observed map anchor. Never score seeded file 1
+against the baseline's three empty slots. Separate full empty-save runs
+use the original unprefixed `device_menu` with its five checks.
