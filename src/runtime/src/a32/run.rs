@@ -416,6 +416,7 @@ pub struct Thread32 {
     /// entries into generated code since the stall watch last read the clock (`STALL_EVERY`)
     entries: u32,
     reservation: Option<(u32, usize, u64)>,
+    sampler: Option<Box<super::portable::Sampler>>,
 }
 
 /// The stall watch reads the clock once in this many entries into generated code: the read at every entry was a
@@ -499,6 +500,7 @@ impl Thread32 {
             eventful: true,
             entries: 0,
             reservation: None,
+            sampler: None,
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -648,9 +650,13 @@ impl Thread32 {
             exclusive: self.reservation,
         };
         state.r[15] = pc;
-        let stop = mem.run(&mut state, |at| {
-            at >= HOSTFN_BASE as u32 || p.special.contains_key(&at)
-        });
+        let special = |at| at >= HOSTFN_BASE as u32 || p.special.contains_key(&at);
+        let stop = if super::portable::Sampler::enabled() {
+            let sampler = self.sampler.get_or_insert_with(|| super::portable::Sampler::new(self.handle));
+            mem.sampled(&mut state, special, sampler)
+        } else {
+            mem.run(&mut state, special)
+        };
         let c = &mut self.s.ctx;
         c.r = state.r;
         c.q = state.saturated as u8;

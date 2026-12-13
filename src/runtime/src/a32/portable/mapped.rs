@@ -46,6 +46,24 @@ impl Mapped {
             .dispatch(s, &mut data, |pc| self.fetch(pc), special)
     }
 
+    pub(crate) fn sampled(
+        &self,
+        s: &mut super::State,
+        special: impl Fn(u32) -> bool,
+        sampler: &mut super::Sampler,
+    ) -> Result<Option<u32>, super::Error> {
+        if !sampler.select() {
+            return self.run(s, special);
+        }
+        let result = self.decoded.slice(
+            s, &mut &*self, |pc| self.fetch(pc), special,
+            || crate::kernel::sched().guest_quantum(),
+            |state, pc, op| sampler.visit(state, pc, op),
+        );
+        sampler.report();
+        result
+    }
+
     pub(crate) fn resize(&self, size: u64) {
         self.heap_end.store(regions::HEAP_BASE + size, Release);
     }

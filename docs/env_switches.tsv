@@ -301,6 +301,7 @@ NXOS_TRACE	diagnostic	`NXOS_TRACE=svc,ipc,hle,nvn,fs` (or `all`).	src/os/src/lib
 NXOS_WWATCH_CHANGED	diagnostic	`NXOS_WWATCH_CHANGED=1`: the write watch (control `wpage` / `wtrace`) logs only writes that change the bytes (MKW-ATLAS)	src/os/src/wwatch.rs
 NXOS_WWATCH_LINES	diagnostic	`NXOS_WWATCH_LINES=<n>`: the most writes a write watch logs (default 600)	src/os/src/wwatch.rs
 NXRS_A32_BACKED	diagnostic	`NXRS_A32_BACKED=1` (Linux and Windows; docs/46 F1): a 32-bit game's address space is backed off-identity by one host window (a guest address is guest + the window's base), as macOS always does, instead of reserved at the guest addresses; default off (the identity map). For telling a cause of the backed map from the rest	src/runtime/src/a32/mod.rs
+NXRS_A32_SAMPLE	diagnostic	1: sample ~1/128 of portable A32 dispatches per guest thread and report instruction mix and top raw sites per million sampled ops	src/runtime/src/a32/portable/sample.rs
 NXRS_BUILD	switch	`NXRS_BUILD`: a development nxrs-build (a file or its folder).	src/launcher/src/constants/engine.rs, src/launcher/tests/common/mod.rs, src/launcher/tests/process.rs
 NXRS_CACHE_DIR	path	The folder for a title's rebuildable files (pipeline keys, shader recipes, the ASTC pack). Set by the hosted start on iOS from the host's `cache_dir` (docs/48 §4.3)	src/front/src/hosted.rs, src/os/src/nvn/mod.rs
 NXRS_CFLAGS	switch`NXRS_CFLAGS`: extra compiler flags for the game code, split on white space (e.g. `-march`	src/cli/src/pipeline.rs

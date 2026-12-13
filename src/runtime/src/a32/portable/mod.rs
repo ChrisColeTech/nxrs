@@ -10,6 +10,8 @@ mod decode;
 mod mapped;
 mod memory;
 mod scalar;
+mod sample;
+pub(crate) use sample::Sampler;
 pub(crate) use mapped::Mapped;
 #[cfg(test)]
 mod tests;
