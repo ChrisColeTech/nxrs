@@ -29,6 +29,7 @@ pub enum Layout {
     #[default]
     App,
     Folder,
+    Portable,
 }
 
 impl Layout {
@@ -36,6 +37,7 @@ impl Layout {
         match s {
             "app" => Some(Layout::App),
             "folder" => Some(Layout::Folder),
+            "portable" => Some(Layout::Portable),
             _ => None,
         }
     }
@@ -53,6 +55,15 @@ pub fn layout_goes_with(
     sign: Option<&str>,
 ) -> Result<(), String> {
     if layout == Layout::App {
+        return Ok(());
+    }
+    if layout == Layout::Portable {
+        if target != Some(Target::Device) {
+            return Err("--ios-layout portable requires --target ios".into());
+        }
+        if sign.is_some_and(|s| !s.eq_ignore_ascii_case("none")) {
+            return Err("--ios-layout portable exports data only; omit --sign <sha1>".into());
+        }
         return Ok(());
     }
     match target {
@@ -169,18 +180,26 @@ pub fn sign_code(lib: &Path, signer: &Signer) -> Result<()> {
 
 /// A file's size and SHA-256 (lower-case hex), read in blocks.
 pub fn digest(path: &Path) -> Result<(u64, String)> {
+    digest_checked(path, |_| Ok(()))
+}
+
+/// Inspect the file prefix during hashing, without opening every RomFS file twice.
+pub fn digest_checked(path: &Path, check: impl FnOnce(&[u8]) -> Result<()>) -> Result<(u64, String)> {
     let mut f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut bytes = 0u64;
+    let mut prefix = Vec::with_capacity(8);
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        prefix.extend_from_slice(&buf[..n.min(8 - prefix.len())]);
         h.update(&buf[..n]);
         bytes += n as u64;
     }
+    check(&prefix)?;
     Ok((bytes, format!("{:x}", h.finalize())))
 }
 
@@ -282,10 +301,19 @@ pub fn game_json(t: Target, folder: &Path, m: &Meta, signer: &Signer) -> Result<
         .iter()
         .map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
         .sum();
+    let mut v = metadata(t, folder, m, data_bytes, data.len());
+    v["format"] = FORMAT.into();
+    v["interface"] = INTERFACE.into();
+    v["entry"] = "code/engine.dylib".into();
+    v["code"] = code_entries(folder)?.into();
+    v["signing"] = signing_json(signer);
+    Ok(serde_json::to_string_pretty(&v)? + "\n")
+}
+
+/// Title and data fields shared by native and standalone game folders.
+pub fn metadata(t: Target, folder: &Path, m: &Meta, bytes: u64, files: usize) -> serde_json::Value {
     let has = |f: &str| folder.join(f).is_file();
-    let v = serde_json::json!({
-        "format": FORMAT,
-        "interface": INTERFACE,
+    serde_json::json!({
         "title": m.title,
         "titleId": format!("{:016x}", m.title_id),
         "version": m.version,
@@ -295,18 +323,14 @@ pub fn game_json(t: Target, folder: &Path, m: &Meta, signer: &Signer) -> Result<
         "minimumOS": ios::IOS_MIN,
         "built": now(),
         "builder": format!("nxrs-build {}", env!("CARGO_PKG_VERSION")),
-        "entry": "code/engine.dylib",
-        "code": code_entries(folder)?,
-        "data": {"path": "data", "bytes": data_bytes, "files": data.len()},
-        "signing": signing_json(signer),
+        "data": {"path": "data", "bytes": bytes, "files": files},
         "update": m.update,
         "dlc": if m.dlc.is_empty() { dlc_of(&folder.join("data")) } else { m.dlc.clone() },
         "artwork": {
             "cover": has("cover.jpg").then_some("cover.jpg"),
             "background": has("background.jpg").then_some("background.jpg"),
         },
-    });
-    Ok(serde_json::to_string_pretty(&v)? + "\n")
+    })
 }
 
 /// The symbols of a library the loader does not need are removed (`strip -x`: local symbols; the exported names
@@ -321,6 +345,14 @@ pub fn strip_local(lib: &Path) -> Result<(u64, u64)> {
     Ok((before, size(lib)))
 }
 
+pub fn cover_and_notices(folder: &Path) -> Result<()> {
+    let icon = folder.join("data").join("icon_AmericanEnglish.dat");
+    if icon.try_exists()? {
+        std::fs::copy(&icon, folder.join("cover.jpg"))?;
+    }
+    ios::copy_legal(&folder.join("legal"))
+}
+
 /// Finishes a folder whose `code/` and `data/` are in place: the cover (the title's own icon), the notices, the
 /// libraries stripped and signed, what a Mac left removed, then `game.json`. `say` gets a line per step.
 pub fn finish(
@@ -330,11 +362,7 @@ pub fn finish(
     signer: &Signer,
     say: &dyn Fn(&str),
 ) -> Result<PathBuf> {
-    let icon = folder.join("data").join("icon_AmericanEnglish.dat");
-    if icon.is_file() {
-        std::fs::copy(&icon, folder.join("cover.jpg"))?;
-    }
-    ios::copy_legal(&folder.join("legal"))?;
+    cover_and_notices(folder)?;
     for (rel, path) in files_under(&folder.join("code"), folder) {
         if path.extension().is_some_and(|x| x == "dylib") {
             let (before, after) = strip_local(&path)?;
@@ -361,7 +389,7 @@ pub fn finish(
 /// the Mac (`shasum -a 256 -c checksums.sha256` in the folder) and by the launcher (Verify game files).
 pub const CHECKSUMS: &str = "checksums.sha256";
 
-fn checksum_line(sha: &str, rel: &str) -> String {
+pub fn checksum_line(sha: &str, rel: &str) -> String {
     format!("{sha}  ./{rel}\n")
 }
 

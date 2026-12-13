@@ -533,6 +533,32 @@ entry's background as `background.jpg`, leaving no dot files; a drive that canno
 folder where it is and says so. **Sign again** (Settings > iOS) runs `ios-resign` with the chosen identity on
 every `*.nxrsgame` of the Games drive folder, and stops at the first one the engine refuses, with what it said.
 
+### Standalone export (`--target ios --ios-layout portable`, docs/48A)
+
+CLI only. `nxrs-build build <source> -o <name> --target ios --ios-layout portable
+[--outdir <dir>] [--update <package>] [--portable-dlc <package>]… [--shaders-from <native data>]`.
+The default destination is `<input folder>/nxrs-ios-portable/<name>`. Use a fresh destination:
+an existing `<name>.nxrsgame` is refused. Only A32 Switch titles with a stable ID are supported.
+No compiler, Apple SDK, identity, provisioning or engine archive is needed. Omit `--sign` or use
+`--sign none`. Other targets, an identity, `--no-build`, `--interp-only` and `--bundle-prefix`
+are usage errors (exit 2). The native forms and `ios-probe` keep their original rules.
+
+Exit 0: `@result` with `--machine` names `<dir>/<name>.nxrsgame`; `<dir>/build.json` records
+`contract`, `target`, `layout: "portable"`, `folder`, `game_json`, `name` and `version`.
+Inside the game folder:
+
+- `game.json`: format-1 title, data and artwork metadata with `format: 2`, `interface: 2`,
+  `platform: "ios"`, `arch: "a32"`, `programVersion: 1`, `entry: "program/a32.tsv"` and
+  `requiredFeatures: ["a32-nso"]`. No `code` or `signing`. `update` identifies an applied
+  update or is null. `dlc` lists installed add-ons, including embedded ones.
+- `program/a32.tsv`: UTF-8, one `<basename><TAB>0x<guest base in hex><LF>` per native-layout
+  module. Read the original NSO at `data/exefs/<basename>`. No library column or `code/`.
+- `data/`: ExeFS, RomFS, control data, prepared shaders and DLC. `cover.jpg` when available,
+  and `legal/` as for format 1.
+- `checksums.sha256`: mandatory nonempty SHA-256 list, sorted by relative path, one
+  `<64 hex>  ./<path>` line per file except itself. Verify from inside with
+  `shasum -a 256 -c checksums.sha256`. A format-1 host cannot launch this folder.
+
 ### Release layout (`scripts/package-release.py --nxrs-engine <engine checkout>`)
 
 ```
