@@ -154,6 +154,10 @@ fn resolve(data: &Path, manifest: &[u8], root: &Path, caches: &Path) -> Result<P
     let name = info["name"].as_str().ok_or_else(bad)?;
     let base = info["application"].as_str().ok_or_else(bad)?;
     let base = u64::from_str_radix(base, 16).map_err(|_| bad())?;
+    let generation = info["generation"].as_str().ok_or_else(bad)?;
+    if generation.len() != 32 || !generation.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
     if info["format"] != 1 || base & 0x1fff != 0 || name.trim().is_empty()
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_ ".contains(&b)) {
         return Err(bad());
@@ -171,6 +175,14 @@ fn resolve(data: &Path, manifest: &[u8], root: &Path, caches: &Path) -> Result<P
             return Err(bad());
         }
         let stem = if i == 0 { name.to_owned() } else { format!("{name}_p{i}") };
+        if row["loader"] != stem || row["code"] != format!("{stem}_code.dylib")
+            || row["data"] != format!("{stem}_data") {
+            return Err(bad());
+        }
+        let sibling = data.with_file_name(format!("{stem}_data"));
+        if !sibling.symlink_metadata()?.is_dir() || read(sibling.join("generation"))? != generation.as_bytes() {
+            return Err(bad());
+        }
         if data.file_name().and_then(|s| s.to_str()) != Some(&format!("{stem}_data")) {
             continue;
         }
@@ -241,14 +253,22 @@ mod tests {
         header[64] = 0xab;
         std::fs::write(data.join("exefs/main"), header).unwrap();
         let info = serde_json::json!({
-            "format": 1, "name": "Game", "application": format!("{BASE:016x}"),
+            "format": 1, "name": "Game", "application": format!("{BASE:016x}"), "generation":"a".repeat(32),
             "programs": [
-                {"id": format!("{BASE:016x}"), "index": 0},
+                {"id": format!("{BASE:016x}"), "index": 0, "loader":"Game","code":"Game_code.dylib","data":"Game_data"},
                 {"id": format!("{:016x}", BASE + 1), "index": 1,
+                 "loader":"Game_p1","code":"Game_p1_code.dylib","data":"Game_p1_data",
                  "main": "ab", "saveOwner": format!("{BASE:016x}")}
             ]
         });
+        std::fs::create_dir(root.join("Game_data")).unwrap();
+        for d in ["Game_data", "Game_p1_data"] {
+            std::fs::write(root.join(d).join("generation"), "a".repeat(32)).unwrap();
+        }
         let check = |m: &serde_json::Value| resolve(&data, &serde_json::to_vec(m).unwrap(), &root, &root);
+        let mut mixed = info.clone();
+        mixed["generation"] = "b".repeat(32).into();
+        assert!(check(&mixed).is_err());
         assert_eq!(check(&info).unwrap().save, root.join(format!("games/{BASE:016x}/save")));
         for (key, value) in [("main", "bb"), ("saveOwner", "00"), ("id", "invalid")] {
             let mut bad = info.clone();

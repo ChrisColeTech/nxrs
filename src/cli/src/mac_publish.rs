@@ -118,6 +118,16 @@ pub struct Publication {
     old: Option<u64>,
 }
 
+impl Drop for Publication {
+    fn drop(&mut self) {
+        // A parallel fork can briefly retain the open description until exec.
+        // Release our build locks explicitly, in reverse acquisition order.
+        for f in self._locks.iter().rev() {
+            let _ = f.unlock();
+        }
+    }
+}
+
 impl Publication {
     pub fn begin(output: &Path, name: &str, home: &Path) -> Result<Self> {
         ensure!(crate::pipeline::output_name(name) == name, "unsafe app name");
@@ -146,6 +156,10 @@ impl Publication {
     }
 
     pub fn publish(&self, verify: impl Fn(&Path) -> Result<()>) -> Result<()> {
+        self.exchange(verify, |_| Ok(()))
+    }
+
+    fn exchange(&self, verify: impl Fn(&Path) -> Result<()>, checkpoint: impl Fn(&str) -> Result<()>) -> Result<()> {
         verify(&self.stage)?;
         idle(&self.active)?;
         ensure!(identity(&self.active)? == self.old, "active app changed during build");
@@ -156,11 +170,14 @@ impl Publication {
         let mut f = File::create_new(self.root.join("transition.json"))?;
         f.write_all(record.to_string().as_bytes())?;
         f.sync_all()?;
+        checkpoint("prepared")?;
         File::open(&self.root)?.sync_all()?;
         fs::hard_link(self.root.join("transition.json"), store.join("publishing"))?;
         File::open(store)?.sync_all()?;
+        checkpoint("journal")?;
         let mode = if self.old.is_some() { libc::RENAME_SWAP } else { libc::RENAME_EXCL };
         rename(&self.stage, &self.active, mode)?;
+        checkpoint("exchanged")?;
         if let Err(err) = verify(&self.active) {
             ensure!(identity(&self.active)? == Some(new) && identity(&self.stage)? == self.old,
                     "publication changed; manual recovery required");
@@ -168,6 +185,7 @@ impl Publication {
             recover(&self.active, store)?;
             return Err(err.context("verification failed; publication reversed"));
         }
+        checkpoint("verified")?;
         recover(&self.active, store)
     }
 }
@@ -262,6 +280,38 @@ int nxrs_game_main(int argc, char **argv) {
         fs::remove_dir_all(root)?;
         Ok(())
     }
+    #[test]
+    fn interruption_on_each_side_of_commit() -> Result<()> {
+        for stop in ["prepared", "journal", "exchanged", "verified"] {
+            let dir = std::env::temp_dir().canonicalize()?.join(format!("sxsg-cut-{stop}-{}", std::process::id()));
+            fs::create_dir(&dir)?;
+            let app = dir.join("Game.app");
+            fs::create_dir(&app)?;
+            fs::write(app.join("player"), "retained")?;
+            let p = Publication::begin(&dir, "Game", &dir.join("home"))?;
+            let res = p.stage.join("Contents/Resources");
+            fs::create_dir_all(&res)?;
+            fs::write(res.join("programs.json"), serde_json::json!({"generation":p.id}).to_string())?;
+            let rollback = p.root.join("rollback");
+            let fail = |phase: &str| {
+                if stop == phase {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+                }
+                Ok(())
+            };
+            assert!(p.exchange(|_| Ok(()), fail).is_err());
+            drop(p);
+            let next = Publication::begin(&dir, "Game", &dir.join("home"))?;
+            let prior = if matches!(stop, "exchanged" | "verified") { &rollback } else { &app };
+            assert_eq!(fs::read(prior.join("player"))?, b"retained");
+            assert!(app.is_dir());
+            assert!(!dir.join(".nxrs/publishing").exists());
+            drop(next);
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn exchange_and_recovery_never_lose_the_last_app() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("nxrs-publish-{}", std::process::id()));

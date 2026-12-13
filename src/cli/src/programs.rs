@@ -5,6 +5,9 @@ use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use translator::package::{self, Applied, Game, OpenOptions};
 
+#[cfg(target_os = "macos")]
+mod mac;
+
 struct Program {
     index: u64,
     game: Game,
@@ -150,6 +153,10 @@ pub fn build(args: &BuildArgs, chosen: Option<u32>, out: &Out) -> Result<Built> 
         return pipeline::build(args, out, Some(&game), Product::Standalone);
     }
     let mut programs = plan(args, &indices)?;
+    #[cfg(target_os = "macos")]
+    if !args.web && args.ios.is_none() && !args.no_build {
+        return mac::build(&programs, out);
+    }
     // Single-program writers retain their layout until the application finalizer is installed.
     let (first, others) = programs.split_first_mut().context("no program 0")?;
     let built = pipeline::build(&first.args, out, Some(&first.game), Product::Standalone)?;
