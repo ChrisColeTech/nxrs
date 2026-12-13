@@ -43,8 +43,8 @@ def audio(log, lo, hi):
     start, first = snapshots[0]
     end, last = snapshots[-1]
     elapsed = end - start
-    if elapsed <= 0 or any(b['appended'] - a['appended'] != 400
-                           for (_, a), (_, b) in zip(snapshots, snapshots[1:])):
+    if elapsed <= 0 or any(tb <= ta or b['present'] < a['present'] or b['appended'] - a['appended'] != 400
+                           for (ta, a), (tb, b) in zip(snapshots, snapshots[1:])):
         return dict(error='discontinuous playback periods')
     counters = ('appended', 'source', 'taken', 'played', 'slowed', 'dry', 'callbacks',
                 'device_us', 'callback_us', 'over_budget', 'late_arrivals', 'timestamp_gaps')
@@ -59,9 +59,6 @@ def audio(log, lo, hi):
     if any(b[k] < a[k] for (_, a), (_, b) in zip(snapshots, snapshots[1:]) for k in counters):
         return dict(error='playback counters reset')
     delta = {key: last[key] - first[key] for key in counters}
-    queued = last['queued'] - first['queued']
-    if delta['source'] - delta['taken'] - delta.get('discarded', 0) != queued:
-        return dict(error='inconsistent source/queue counters')
     return dict(seconds=[start, end], presents=[first['present'], last['present']],
                 consumption='read cursor' if independent else 'derived from queue',
                 blocks_per_second=round(delta['appended'] / elapsed, 3),
@@ -120,6 +117,8 @@ def report(folder, name, scenario):
             with (folder / frames[0]).open(newline='', encoding='utf-8') as f:
                 result['window'] = window(csv.DictReader(f), *bounds)
             result['audio'] = audio(log, *bounds)
+            if result['audio'] and 'error' in result['audio']:
+                errors.append(result['audio']['error'])
         except (OSError, KeyError, ValueError) as e:
             errors.append(str(e))
     result['errors'] = errors

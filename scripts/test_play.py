@@ -324,6 +324,8 @@ class Device(unittest.TestCase):
         self.assertIn('error', play_device.audio(start + end.replace('189900', '190000'), 0, 400))
         self.assertIn('error', play_device.audio(start + row(2), 0, 400))
         self.assertIn('error', play_device.audio(row(1) + row(3), 0, 400))
+        self.assertIn('error', play_device.audio(row(1) + row(2).replace('[os 5.0]', '[os 2.4]') + row(3), 0, 400))
+        self.assertIn('error', play_device.audio(row(1) + row(2).replace('present 200', 'present 99'), 0, 400))
         self.assertIsNone(play_device.audio(row(1), 0, 400))
 
     def test_present_boundaries_exclude_prior_interval_and_reject_gaps(self):

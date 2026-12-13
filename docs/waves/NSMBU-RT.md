@@ -534,6 +534,12 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   sets debug level 1 only. Need same iOS link, size, assembly and matched
   device measurements before accepting a flag. Neither removes the data
   dependencies through dynamically selected handlers.
+  `b005757` cursor dylib arm64 `size -m`: 20,232,320 bytes `__text`;
+  `nm -n` to next text symbol: unsampled mapped slice at 0x11e4070
+  4512 bytes, sampled 4456, scalar execute 2820, vector integer execute
+  3876. `otool -tvV` on unsampled slice shows acquire loads, `br x9`
+  and out-of-line calls to scalar execute and mapped 4-byte read/write.
+  These are code shape observations, not I-cache misses or CPU shares.
 * **Bounded block IR / generic fusions / register and flag liveness /
   successor links**: candidate after RT3. Measure actual run lengths first.
   Main startup `slice` 47% includes useful execution, not pure dispatch.
