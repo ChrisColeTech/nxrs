@@ -1,11 +1,42 @@
 # SXSG-PACK — one application, two programs
 
-**Review draft only · 2026-12-13 · `SXSG-PACK` at `a28637a`.** Ledger
+**Plan approved with corrections · 2026-12-13 · `SXSG-PACK` at `a28637a`.** Ledger
 `docs/32-REMAINING-WORK-PLAN.md:22`. No implementation, game launch, build, device access or
-change to the library in this investigation. Stop for lead review here. Later work stays in
-`/Users/chris/Projects/nxrs-sxsg-pack`, title exclusive, Mac GPU 0 only when released; the iPad
-belongs to IOS-FIRST. Check off and commit each gate with evidence in this file. The work is
+change to the library in the initial investigation (`7ecc3b0`). Work stays in
+`/Users/chris/Projects/nxrs-sxsg-pack`, title exclusive. Mac GPU 0 and iPad reserved
+NSMBU-RT until explicit handoff. Check off and commit each gate with evidence in this file. The work is
 not done at the first smaller bundle, successful link, menu, simulator boot or device install.
+
+### Review disposition and subgates (supersede initial plan below)
+
+CPU tranche ≤30 GiB. Lead confirmed S/O/E. No game run, output mutation, device access
+or Mac portable testing. No user library creation/edits. Merge `ed9d431` before code:
+`IOS-FIRST.md` reports two physical Start menus after the shared font fix, not gameplay.
+General timing harness, scheduler, DSP and pacing belong to NSMBU-RT; isolate save work
+and coordinate integration before W6. Portable A64 work stops at contract guards.
+
+- [ ] W0a read-only inventory, backup and verify both homes, legacy state and signatures;
+  compare FS metadata to save paths, don't merge saves by assumption.
+- [ ] W0b isolated save-root harness and legacy write protection fixtures. Deny app writes
+  for both PIDs during baseline; pre/post hashes incl. signatures and recovery inventory.
+- [ ] W0c **GPU handoff pending**: protected real diagnostic M pair, inspect and checkpoint.
+- [ ] W1a explicit per-index source selection, validated family/update planning, `--program`.
+- [ ] W1b per-program preparation, cache and shader isolation, finalizer boundary and failures.
+- [ ] W1c real NSP identity and fingerprint comparison (after W0c).
+- [ ] W2a migration fixtures: conflicts, interrupted copies, hostile paths, empty saves.
+- [ ] W2b writable resolver, runtime and build paths, override tests; real trace due W3.
+- [ ] W3a Mac assembly and OS handoff; reject case/Unicode aliases and mixed generations.
+- [ ] W3b same-volume atomic exchange, fault/stale journal and concurrent build/play
+  tests including both programs. Retain rollback through verification. After verification
+  allow explicit bounded reclamation only of owned regenerable cache generations outside
+  active/rollback/journal references; never auto-prune existing output or player files.
+- [ ] W3c launcher integration, real signed build, M and measured disk deltas (no RomFS
+  dedup expectation); recheck budget before staging.
+- [ ] W4a relink/update failure matrix; W4b warm builds, real relink and M.
+- [ ] W5a generated symbol and global lifetime inventory; W5b static link and cold boots.
+- [ ] W6a cancellation; W6b memory/service ownership; W6c renderer/media drain;
+  W6d same-process 0→1→0 repeated with bounded footprint, thread/handle and VA counts.
+- [ ] W7a signed install and capture; W7b both real routes, save/restart and soak.
 
 ## What the bytes and source say
 
@@ -137,7 +168,7 @@ not establish when it broke. A clean strict check after actual play is a release
 
 ## Execution card (future, after authorization)
 
-Commands below from this tree, sequential, wait for each PID. Paths match observed output;
+Phase-specific commands, not a script. Wait for each PID. Paths match observed output;
 `scripts/play.py:62-67,524-529` default Mac library JSON was absent at inspection. Recheck
 actual launcher configuration, keys availability, both homes, path ownership and free space
 before writes; resolve any mismatch with lead. Use `--exe` for the real loader. No test game
@@ -155,16 +186,37 @@ I="$G/nxrs-ios/$N"
 T="$G/nxrs-ios-sim/$N"
 export PYTHONDONTWRITEBYTECODE=1
 df -h "$G"
+```
+
+**W0c only after handoff and W0a/b.** Run via the protected baseline wrapper (below are
+the inner commands only). Never build or relink before the baseline.
+
+```sh
+python3 -B scripts/play.py shadow-mac --exe "$E" --env NXGFX_GPU=0 --diag render --label sxsg-base-shadow
+python3 -B scripts/play.py sonic-mac --exe "$E" --env NXGFX_GPU=0 --diag render --label sxsg-base-sonic
+```
+
+**W3 after W0c, W1–2 and staging preflight.**
+
+```sh
 cargo build --release -p nxrs-cli -p front -p runtime
 bash scripts/build/build_macos.sh
 B="$PWD/dist/nxrs/nxrs-engine/nxrs-build"
 "$B" build "$S" --keys "$K" -o "$N" --outdir "$O" --machine
-"$B" relink --outdir "$O" -o "$N" --machine
 codesign --verify --deep --strict --verbose=2 "$A"
-python3 -B scripts/play.py shadow-mac --exe "$E" --env NXGFX_GPU=0 --diag render --label sxsg-base-shadow
-python3 -B scripts/play.py sonic-mac --exe "$E" --env NXGFX_GPU=0 --diag render --label sxsg-base-sonic
 python3 -B scripts/play.py shadow-mac --exe "$E" --env NXGFX_GPU=0 --label sxsg-after-shadow
 python3 -B scripts/play.py sonic-mac --exe "$E" --env NXGFX_GPU=0 --label sxsg-after-sonic
+```
+
+**W4 only after signed W3 acceptance.**
+
+```sh
+"$B" relink --outdir "$O" -o "$N" --machine
+```
+
+**W5–6 simulator and unsigned device build.**
+
+```sh
 cargo build --release -p front --target aarch64-apple-ios --target aarch64-apple-ios-sim
 B="$PWD/target/release/nxrs-build"
 "$B" build "$S" --keys "$K" -o "$N" --target ios-sim --outdir "$T" --machine
@@ -172,6 +224,11 @@ python3 -B scripts/play.py smoke --ios-sim "$SIM" --exe "$T/$N.app" --env NXGFX_
 "$B" build "$S" --keys "$K" -o "$N" --target ios --sign none --outdir "$I" --machine
 unzip -tq "$I/$N.ipa"
 xcrun vtool -show-build "$I/Payload/$N.app/$N"
+```
+
+**W7 only on device transfer.**
+
+```sh
 "$B" build "$S" --keys "$K" -o "$N" --target ios --sign "$SHA1" --outdir "$I" --machine
 codesign --verify --deep --strict "$I/Payload/$N.app"
 codesign -d --entitlements - "$I/Payload/$N.app"
