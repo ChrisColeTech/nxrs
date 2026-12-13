@@ -351,6 +351,11 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
 * Mac route: add `--present-waits --shot-window course hop_1` to the command
   below. Check actual captures before using that window. No fallback to
   intro rows if a named window has no metrics.
+* RT3 diagnostic design: random whole-slice sampling per guest thread,
+  separate monomorphization so ordinary dispatch has no per-op probe.
+  Report instruction mix, not CPU share; avoid timing across a checkpoint.
+  Count skipped predicates and raw Extended words separately. Compare with
+  host samples before deciding what to specialize.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
