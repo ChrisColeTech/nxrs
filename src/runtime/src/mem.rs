@@ -384,6 +384,19 @@ pub fn written_pages(addr: u64, n: u64, reset: bool) -> Option<Vec<u64>> {
     crate::sys::written_pages(addr, n, reset)
 }
 
+/// Before host code hands guest [addr, addr+n) to a system call that stores into it. Apple's write watch is page
+/// protection, and the kernel fails a call whose own store meets a protected page (EFAULT) instead of faulting:
+/// the watched pages of the range are marked written and opened first (`macos::watch_open`). Nothing to do on the
+/// other hosts, whose watches see the kernel's stores.
+#[cfg(target_vendor = "apple")]
+pub fn open_for_write(addr: u64, n: u64) {
+    if n != 0 {
+        crate::sys::watch_open(crate::a32::host_of(addr), n);
+    }
+}
+#[cfg(not(target_vendor = "apple"))]
+pub fn open_for_write(_addr: u64, _n: u64) {}
+
 // The same layer on the web (`web.rs`: the one linear memory, a page table for commit and protection, no write watch).
 #[cfg(target_os = "emscripten")]
 pub fn reserve(addr: u64, n: u64, watch: bool) -> bool {
@@ -1629,15 +1642,7 @@ mod tests {
         release(a);
     }
 
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn write_watch_has_no_push_model_yet() {
-        let n = 16 * PAGE;
-        let a = reserve_anywhere(n, true).unwrap();
-        assert!(commit(a, n));
-        assert_eq!(written_pages(a, n, true), None);
-        release(a);
-    }
+    // (Apple's write watch is page protection: its tests are in `macos.rs`.)
 
     #[cfg(not(target_vendor = "apple"))]
     #[test]

@@ -31,12 +31,12 @@ document are right.
 | P2 memory layout, probe | done for 32-bit titles and the simulator; the 64-bit device layout is not built (needs a device's probe lines; a 64-bit title is refused by name) |
 | P3 MoltenVK | done; runs on an A14 iPad |
 | P4 codecs | done (linked; no movie played on iOS yet) |
-| P5 front end | built: winit window, landscape, on-screen pad (both sticks, D-pad, gear menu with Frame Rate, pad settings, Quit), controllers through `gc_apple` (macOS too), audio session, hold in the background, thermal state in the log, idle timer. Not built: system alerts and the text prompt (`desk_ios`), an FPS counter (the engine has none), motion, TV-out |
+| P5 front end | built: winit window, landscape, on-screen pad (both sticks, D-pad, gear menu with Frame Rate, pad settings, Quit), controllers through `gc_apple` (macOS too), audio session, hold in the background, thermal state in the log, idle timer; since wave doc §8k: alerts and the text prompt (`desk_ios`: the controller prompt shown and answered on the iPad), the gear menu's FPS Counter row, controller motion through GameController (unproven without a pad). Not built: the device's own motion for the on-screen pad, TV-out |
 | P6 `--target ios` / `ios-sim`, `--sign` | done for 32-bit titles; `relink` for iOS not built (a full build reuses every object, 19 s) |
-| P7 files | done; the backup exclusion of large folders is not built |
-| P8 harness | simulator mode built (`play.py --ios-sim`, `scripts/play_sim.py`); a device has no route but `NXRS_SHOTS` and `Documents/run.log` |
+| P7 files | done; logs and captures are kept out of backups (wave doc §8k) |
+| P8 harness | simulator mode built (`play.py --ios-sim`, `scripts/play_sim.py`); a device run is steered by `NXRS_KEYS` in `Documents/env.txt`, since §8k keyed on the files the game opens (`on:<text>`) and with control commands (`seconds:!command`: shots, `uishot`, `alert`), and read from `Documents/run.log` |
 | P9 CI | job `apple` in `ci.yml`, on request only; not yet run on a hosted runner |
-| P10 docs | done except the DROP rows of `docs/PORT_PLAN.md` |
+| P10 docs | done (the DROP rows of `docs/PORT_PLAN.md` revised 2026-12-12) |
 | P11 | guest memory in files: built for 32-bit titles and proven on the iPad (wave doc §8j). Not started: 64-bit titles, a second program, RomFS outside the `.ipa` |
 | The mobile launcher (docs/48, wave IOS-LAUNCHER) | built and run in the simulator, nothing yet on a device: the game folder form (`--ios-layout folder`, `ios-resign`, `checksums.sha256`), the hosted start (the engine inside a host's view, no winit), the reference host (`ios-host`), the desktop launcher's Build > iOS form and Games drive, `play.py --ios-sim --host --folder`; the app itself is the separate repository `nxrs-mobile`. State and the device steps owed: `docs/waves/IOS-LAUNCHER.md` |
 | C2.1 textures | superseded: BC is decoded on the CPU where the device lacks it (§8d, §8g, §8h); ASTC pass-through not built |

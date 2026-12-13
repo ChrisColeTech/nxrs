@@ -311,7 +311,7 @@ fn class_ok(_fd: i32) -> Result<(), String> {
 
 /// The window in files of `chunk` bytes: the open files, mapped. On an error every file is closed and the whole
 /// window is anonymous and no-access again, as reserved.
-fn map_files(base: u64, size: u64, dir: &str, chunk: u64, n: u64, min_free: u64) -> Result<Vec<i32>, String> {
+pub(crate) fn map_files(base: u64, size: u64, dir: &str, chunk: u64, n: u64, min_free: u64) -> Result<Vec<i32>, String> {
     let mut fds: Vec<i32> = Vec::new();
     let made = (|| {
         let sep = if dir.ends_with('/') { "" } else { "/" };

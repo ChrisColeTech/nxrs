@@ -29,6 +29,123 @@ struct Rt {
     view: Option<view_t>,
 }
 
+impl Rt {
+    /// The same texture object through the same view (or none in both).
+    fn same(&self, o: &Rt) -> bool {
+        match (self.tex, o.tex) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.serial == b.serial && self.view == o.view,
+            _ => false,
+        }
+    }
+}
+
+/// A clear asked for while no pass was open, kept until the pass begins (`clear_load`): the colour slot (8: the
+/// depth / stencil target), the aspects, the value and the scissor of that moment.
+#[derive(Clone, Copy)]
+struct PendClear {
+    slot: usize,
+    aspects: vk::ImageAspectFlags,
+    value: vk::ClearValue,
+    scissor: Option<[i32; 4]>,
+}
+
+/// The render targets a state names: the colour slots, how many, the depth / stencil target.
+type Targets = ([Rt; 8], usize, Rt);
+
+/// What kept clears come to when their pass begins (`resolve_clears`): per colour slot and for depth and stencil the
+/// value the attachment is cleared to as it is loaded, and the clears still to be drawn into the open pass, in order.
+#[derive(Default)]
+struct ClearPlan {
+    color: [Option<vk::ClearValue>; 8],
+    depth: Option<vk::ClearValue>,
+    stencil: Option<vk::ClearValue>,
+    after: Vec<(vk::ClearAttachment, vk::ClearRect)>,
+}
+
+impl ClearPlan {
+    /// The colour slot has a clear of either kind.
+    fn touches_color(&self, i: usize) -> bool {
+        self.color[i].is_some()
+            || self.after.iter().any(|(a, _)| {
+                a.aspect_mask == vk::ImageAspectFlags::COLOR && a.color_attachment as usize == i
+            })
+    }
+    /// The depth / stencil target has a clear of either kind.
+    fn touches_ds(&self) -> bool {
+        self.depth.is_some()
+            || self.stencil.is_some()
+            || self.after.iter().any(|(a, _)| a.aspect_mask != vk::ImageAspectFlags::COLOR)
+    }
+}
+
+/// Kept clears into a plan for a pass of `extent` (`scale`: its targets' resolution scale): a clear that covers the
+/// whole pass becomes the attachment's load value and replaces what was kept for that attachment before it; one a
+/// scissor cuts short stays a clear drawn after the pass has begun, as does every clear of a layered pass (`one_layer`
+/// false: a drawn clear reaches layer 0 alone, a load value every layer).
+fn resolve_clears(pend: &[PendClear], extent: vk::Extent2D, scale: f32, one_layer: bool) -> ClearPlan {
+    let mut plan = ClearPlan::default();
+    let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+    for p in pend {
+        let r = clear_rect_of(extent, scale, p.scissor);
+        if r.rect.extent.width == 0 || r.rect.extent.height == 0 || p.aspects.is_empty() {
+            continue;
+        }
+        let whole = one_layer && r.rect.offset == vk::Offset2D::default() && r.rect.extent == extent;
+        let color = p.aspects == vk::ImageAspectFlags::COLOR;
+        if whole {
+            // what was kept for these aspects before is overwritten by this clear
+            plan.after.retain_mut(|(a, _)| {
+                if color {
+                    !(a.aspect_mask == vk::ImageAspectFlags::COLOR && a.color_attachment as usize == p.slot)
+                } else if a.aspect_mask.intersects(ds) {
+                    a.aspect_mask &= !p.aspects;
+                    !a.aspect_mask.is_empty()
+                } else {
+                    true
+                }
+            });
+            if color {
+                plan.color[p.slot] = Some(p.value);
+            } else {
+                if p.aspects.contains(vk::ImageAspectFlags::DEPTH) {
+                    plan.depth = Some(p.value);
+                }
+                if p.aspects.contains(vk::ImageAspectFlags::STENCIL) {
+                    plan.stencil = Some(p.value);
+                }
+            }
+        } else {
+            plan.after.push((
+                vk::ClearAttachment {
+                    aspect_mask: p.aspects,
+                    color_attachment: if color { p.slot as u32 } else { 0 },
+                    clear_value: p.value,
+                },
+                r,
+            ));
+        }
+    }
+    plan
+}
+
+/// `NXGFX_CLEAR_LOAD` (`1` on, `0` off; on by default on iOS, off elsewhere): a clear asked for while no pass is open
+/// is kept until the pass begins and becomes the load value of its attachment, instead of a pass begun at once that
+/// loads every attachment and draws the clear into it. A tile-based GPU (every iOS device) pays for a drawn clear
+/// with a load and a store of every tile of every attachment: New Super Mario Bros. U Deluxe clears five or six times
+/// a frame in passes of their own, each about a millisecond of an A14's GPU at 1920x1080 (docs/waves/IOS-IPA.md §8k).
+/// Kept clears whose targets are set again by the time a draw comes go into that draw's pass; any other record that
+/// would have ended the pass, or other targets at the next draw, makes them a pass of their own holding the cleared
+/// attachments alone (nothing loaded, nothing else stored).
+fn clear_load() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("NXGFX_CLEAR_LOAD").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg!(target_os = "ios"),
+    })
+}
+
 pub struct QState {
     pub origin_ll: bool,
     prog: [Option<Arc<Module>>; 6],
@@ -80,6 +197,9 @@ pub struct QState {
     occl_q: Option<u32>,
     /// the size of the last pass with colour targets (shadows=0 tells shadow-map passes by a depth-only size of their own)
     last_color: vk::Extent2D,
+    /// clears kept until their pass begins (`clear_load`), and the targets they were asked for
+    pend: Vec<PendClear>,
+    pend_rt: Option<Targets>,
     /// NVN2 push constants: c[24] of the graphics (0) and compute (1) groups
     push: Box<[[u8; 0x800]; 2]>,
     /// conditional render: draws and clears go when true
@@ -165,6 +285,288 @@ pub struct QState {
     /// uniform banks on the CPU see them, as the GPU will (nxnative `ubo_read`). A segment starts with the updates of
     /// the stream before it (the pre-pass queues them; `fork_state` carries them).
     ub_upd: UbUpdates,
+    /// inline uniform updates made while a pass is open and kept until it ends (`ub_inpass`): the draws after one
+    /// bind its staged bytes in place of the pool's range, and the copies into the pool are made when the pass ends
+    /// (`flush_inpass`). Empty outside a pass; a segment starts and ends with none (it ends its pass).
+    inpass: Vec<InPassUpdate>,
+    /// their generation in the set keys (`SetKey::inl`): new at every kept update, 0 while none is kept
+    inl: u64,
+}
+
+/// One inline uniform update kept until its pass ends: guest [dst, dst + n), its bytes staged at `stage` (`len`
+/// bytes: `n` rounded up to 256, zeros after the update's), and where the pool's buffer holds the range.
+#[derive(Clone, Copy)]
+struct InPassUpdate {
+    dst: u64,
+    n: u64,
+    stage: (vk::Buffer, u64),
+    len: u64,
+    pool: (vk::Buffer, u64),
+}
+
+/// Inline uniform updates inside a pass keep it open (`NXGFX_UB_INPASS`: `1` on, `0` off; on by default on iOS, off
+/// elsewhere). Each pass ended and begun again costs a tile-based GPU a store and a load of every attachment (15
+/// passes a frame in NSMBU's course, about 0.1 ms each on an A14). Off, an update ends the pass and copies at once.
+///
+/// Two cases. A uniform binding that lies wholly inside the update binds the update's staged bytes. A binding the
+/// update lies inside, or that straddles it, binds a copy of the block made for that draw (`ub_scratch`): NSMBU
+/// binds a whole 64 KiB buffer and updates 0x40 bytes of it before each of 15 draws a frame
+/// (docs/waves/IOS-IPA.md §8l, §8m).
+pub(super) fn ub_inpass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("NXGFX_UB_INPASS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => UB_INPASS_DEFAULT,
+    })
+}
+
+/// `ub_inpass` where `NXGFX_UB_INPASS` is not set.
+const UB_INPASS_DEFAULT: bool = cfg!(target_os = "ios");
+
+/// How a uniform binding of `n` bytes at `a`, bound as `range` bytes (`ub_bound`), is given to a draw while inline
+/// updates are kept in the open pass.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum UbHow {
+    /// no kept update meets it: the pool's buffer
+    Pool,
+    /// it lies wholly inside the kept update that last met it: that update's staged bytes (`inpass_staged`)
+    Staged,
+    /// a kept update covers part of it: a copy of the block with the updates over it (`ub_scratch`)
+    Scratch,
+}
+
+fn ub_how(kept: &[InPassUpdate], a: u64, n: u64, range: u64) -> UbHow {
+    if !inpass_meets(kept, a, range.max(n)) {
+        return UbHow::Pool;
+    }
+    let whole = kept.iter().rposition(|u| a >= u.dst && a + n <= u.dst + u.n);
+    let last = kept.iter().rposition(|u| a < u.dst + u.n && u.dst < a + range.max(n));
+    if whole.is_some() && whole == last {
+        UbHow::Staged
+    } else {
+        UbHow::Scratch
+    }
+}
+
+/// Why no copy can stand for the block [a, a + range) at a draw (`ub_scratch`), None when one can. The copy is the
+/// pool's buffer as it is before this recording's main commands, with the recording's inline updates laid over it:
+/// it lacks whatever else the recording's main commands wrote there on the GPU (`other`: a buffer copy, a clear,
+/// transform feedback, a compute store, a counter), and a block that is not one range of one pool's buffer cannot be
+/// copied as one. `room`: the bytes from `a` to the end of its pool; `aliased`: the address is a sparse virtual
+/// pool's, or the recording binds raw global memory, where a write may come by another address.
+fn ub_scratch_refused(a: u64, range: u64, room: u64, aliased: bool, other: &[(u64, u64)]) -> Option<&'static str> {
+    if range == 0 || room < range {
+        return Some("it is not one range of one pool");
+    }
+    if aliased {
+        return Some("its memory can be written by another address");
+    }
+    if other.iter().any(|&(w, m)| w < a + range && a < w.saturating_add(m)) {
+        return Some("the GPU wrote there earlier in this recording, not by an inline update");
+    }
+    None
+}
+
+/// The parts of the inline updates `upd` ((guest address, bytes), in the order they were made) that show in the
+/// block [a, a + len) once all are applied: (update, offset in the update, offset in the block, bytes). A later
+/// update hides what an earlier one wrote at the same bytes, so the parts do not overlap and can be copied in any
+/// order.
+fn overlay_plan(a: u64, len: u64, upd: &[(u64, u64)]) -> Vec<(usize, u64, u64, u64)> {
+    let mut covered: Vec<(u64, u64)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, &(d, n)) in upd.iter().enumerate().rev() {
+        let (lo, hi) = (d.max(a), d.saturating_add(n).min(a + len));
+        if lo >= hi {
+            continue;
+        }
+        let mut parts = vec![(lo, hi)];
+        for &(cl, ch) in &covered {
+            let mut next = Vec::with_capacity(parts.len() + 1);
+            for (pl, ph) in parts {
+                if ch <= pl || ph <= cl {
+                    next.push((pl, ph));
+                    continue;
+                }
+                if pl < cl {
+                    next.push((pl, cl));
+                }
+                if ch < ph {
+                    next.push((ch, ph));
+                }
+            }
+            parts = next;
+        }
+        for (pl, ph) in parts {
+            out.push((i, pl - d, pl - a, ph - pl));
+            covered.push((pl, ph));
+        }
+    }
+    out
+}
+
+/// A copy of the uniform block [a, a + len) as a draw in the open pass must see it, in staging memory: (buffer,
+/// offset). The pool's buffer holds the block without the updates kept in the pass (their copies are made when
+/// the pass ends), and no buffer copy can be recorded inside a pass, so the copy is recorded into the commands
+/// that run right before this recording's main ones (`Sub::mid`): the pool's range as every earlier command left
+/// it, then the parts of this recording's inline updates that show (`overlay_plan`: those kept in the pass, and
+/// those made earlier whose copies into the pool are in the main commands and so come later). The caller has
+/// asked `ub_scratch_refused`. One copy per block, length and number of updates so far.
+fn ub_scratch(g: &Gpu, sub: &mut Sub, a: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+    let key = (a, len, sub.inl_upd.len());
+    if let Some(&r) = sub.memo_scratch.get(&key) {
+        return Some(r);
+    }
+    let (pb, po, _) = resolve_cached(g, sub, a, len)?;
+    let (chunk, off) = sub.stage_alloc(g, len);
+    let buf = sub.stage_ptr(chunk).1;
+    let ranges: Vec<(u64, u64)> = sub.inl_upd.iter().map(|u| (u.0, u.1)).collect();
+    let plan = overlay_plan(a, len, &ranges);
+    let cb = sub.mid_cb(g);
+    unsafe {
+        g.dev().cmd_copy_buffer(
+            cb,
+            pb,
+            buf,
+            &[vk::BufferCopy {
+                src_offset: po,
+                dst_offset: off,
+                size: len,
+            }],
+        )
+    };
+    super::queue::full_barrier(g, cb);
+    for &(i, from, to, n) in &plan {
+        let (_, _, sb, so) = sub.inl_upd[i];
+        unsafe {
+            g.dev().cmd_copy_buffer(
+                cb,
+                sb,
+                buf,
+                &[vk::BufferCopy {
+                    src_offset: so + from,
+                    dst_offset: off + to,
+                    size: n,
+                }],
+            )
+        };
+    }
+    super::queue::full_barrier(g, cb);
+    super::perf::inc(super::perf::C::UbScratch);
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        crate::vklog!(
+            "inline uniform update: a draw in its pass binds a copy of the block at {a:#x}, {len:#x} bytes, with \
+             {} parts of {} updates over it (NXGFX_UB_INPASS)",
+            plan.len(),
+            ranges.len()
+        );
+    }
+    sub.memo_scratch.insert(key, (buf, off));
+    Some((buf, off))
+}
+
+/// The staged bytes that stand for the pool's [a, a + n) while its update is kept (`QState::inpass`): the last
+/// kept update that holds the whole range, as (buffer, offset, bytes left in its staged copy).
+fn inpass_staged(kept: &[InPassUpdate], a: u64, n: u64) -> Option<(vk::Buffer, u64, u64)> {
+    kept.iter()
+        .rev()
+        .find(|u| a >= u.dst && a + n <= u.dst + u.n)
+        .map(|u| (u.stage.0, u.stage.1 + (a - u.dst), u.len - (a - u.dst)))
+}
+
+/// Whether guest [a, a + n) meets a kept update's range.
+fn inpass_meets(kept: &[InPassUpdate], a: u64, n: u64) -> bool {
+    a != 0 && n != 0 && kept.iter().any(|u| a < u.dst + u.n && u.dst < a.saturating_add(n))
+}
+
+/// Whether a plain draw may go on in the open pass while updates are kept: nothing it can read of the pool's
+/// buffers meets a kept range, except uniform bindings that lie wholly inside the update that last covered them
+/// (those bind the staged bytes, `ubo_info`). Asked of everything bound, used by the draw's shaders or not: a
+/// uniform binding that straddles a kept range, a storage buffer or a vertex buffer over one, or an index buffer
+/// there (`index`: its address and the most bytes the draw reads of it, (0, 0) for none) reads the pool's buffer,
+/// which does not hold the update yet.
+#[cfg(test)]
+fn inpass_draw_ok(qs: &QState, index: (u64, u64)) -> bool {
+    inpass_conflict(qs, index, &ScratchCtx { max_ubo: 65536, raw: false, other: &[] }).is_none()
+}
+
+/// What `inpass_conflict` asks about a block that would need a copy (`ub_scratch_refused`): the device's largest
+/// uniform range, whether the recording binds raw global memory, and what its main commands wrote on the GPU.
+struct ScratchCtx<'a> {
+    max_ubo: u64,
+    raw: bool,
+    other: &'a [(u64, u64)],
+}
+
+/// `inpass_draw_ok`'s reason for a draw that may not go on: what reads which kept range through the pool.
+fn inpass_conflict(qs: &QState, index: (u64, u64), sc: &ScratchCtx) -> Option<String> {
+    let kept = &qs.inpass;
+    if qs.tf_on || qs.tf_active != 0 {
+        return Some("transform feedback is on".into());
+    }
+    for st in 0..7 {
+        for (k, &(a, n)) in qs.ubo[st].iter().enumerate() {
+            if a == 0 || n == 0 {
+                continue;
+            }
+            // a kept update over part of the binding (or a later one over part of a binding an earlier one held
+            // whole): the pool's buffer lacks it and no staged copy holds the block; a copy of the block is made
+            // for the draw (`ubo_info`), unless one cannot stand for it
+            let room = room_cached(a);
+            let range = ub_bound(n, room, sc.max_ubo);
+            if ub_how(kept, a, n, range) == UbHow::Scratch {
+                let aliased = sc.raw || crate::nvn::vpool::is_sparse(a);
+                if let Some(why) = ub_scratch_refused(a, range, room, aliased, sc.other) {
+                    return Some(format!(
+                        "stage {st}'s uniform binding {k} at {a:#x}+{n:#x} holds an update and cannot be copied: {why}"
+                    ));
+                }
+            }
+        }
+        for (k, &(a, n)) in qs.ssbo[st].iter().enumerate() {
+            if inpass_meets(kept, a, n) {
+                return Some(format!("stage {st}'s storage binding {k} at {a:#x}+{n:#x} is over an update"));
+            }
+        }
+    }
+    if let Some((k, &(a, n))) = qs.vbuf.iter().enumerate().find(|(_, &(a, n))| inpass_meets(kept, a, n)) {
+        return Some(format!("vertex buffer {k} at {a:#x}+{n:#x} is over an update"));
+    }
+    inpass_meets(kept, index.0, index.1)
+        .then(|| format!("the index buffer at {:#x}+{:#x} is over an update", index.0, index.1))
+}
+
+/// `mem::note_gpu_write` for an inline uniform update's copy into its pool: not one of the writes a block's copy
+/// lacks (`Sub::gpu_wr`), since the copy has the update's bytes laid over it (`Sub::inl_upd`).
+fn note_inline_write(g: &Gpu, sub: &mut Sub, a: u64, n: u64) {
+    let k = sub.gpu_wr.len();
+    super::mem::note_gpu_write(g, sub, a, n);
+    sub.gpu_wr.truncate(k);
+}
+
+/// The kept updates' copies into the pool's buffers, in the order they were made; the pass has just ended.
+fn flush_inpass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
+    if qs.inpass.is_empty() {
+        return;
+    }
+    for u in std::mem::take(&mut qs.inpass) {
+        unsafe {
+            g.dev().cmd_copy_buffer(
+                sub.main,
+                u.stage.0,
+                u.pool.0,
+                &[vk::BufferCopy {
+                    src_offset: u.stage.1,
+                    dst_offset: u.pool.1,
+                    size: u.n,
+                }],
+            )
+        };
+        note_inline_write(g, sub, u.dst, u.n);
+    }
+    qs.inl = 0;
+    barrier(g, sub);
 }
 
 /// Inline uniform updates queued in one submission: (guest address, offset into `bytes`, length), and the span of
@@ -256,6 +658,9 @@ struct SetKey {
     /// (the inline-update generation, the uniform buffers whose memory the set reads a storage address from, by bit
     /// (bank - 3)): (0, 0) for a set that reads none
     ugen: (u64, u16),
+    /// the generation of the inline uniform updates kept in the open pass (`QState::inl`; 0 with none): a set
+    /// made while one is kept may bind its staged bytes in place of the pool's range
+    inl: u64,
     extent: (u32, u32),
     pools: (i32, i32),
     dispatch: [u32; 3],
@@ -427,6 +832,11 @@ fn patch_classes_x(old: &SetKey, new: &SetKey, cross: bool) -> Option<u32> {
     if old.ugen.0 != new.ugen.0 {
         c |= new.ugen.1 as u32;
     }
+    // a uniform binding may name a kept update's staged bytes in one and the pool's buffer in the other: every
+    // uniform slot again
+    if old.inl != new.inl {
+        c |= 0xffff;
+    }
     if old.bgen[0] != new.bgen[0] || old.base_instance != new.base_instance || old.dispatch != new.dispatch {
         c |= CL_C0;
     }
@@ -580,6 +990,7 @@ fn set_key(
         ubo: masked_ubos(&qs.ubo[st], d.ubo),
         pgen: if d.push { qs.pgen } else { 0 },
         ugen: ub_read_key(qs, &d),
+        inl: if d.ubo != 0 { qs.inl } else { 0 },
         extent: if d.support {
             (qs.pass_extent.width, qs.pass_extent.height)
         } else {
@@ -644,10 +1055,27 @@ pub(super) struct Facts {
     tex_cacheable: bool,
     /// it binds raw global memory (`gmem::CB_SLOT`)
     raw: bool,
+    /// the bytes it can read of uniform bank c(3 + k) (`shader::cbuf_used`); `u64::MAX`: no bound known
+    ub_used: [u64; 16],
+}
+
+/// `Facts::ub_used` from a module's words and bindings.
+fn ub_used(m: &Module) -> [u64; 16] {
+    let mut out = [u64::MAX; 16];
+    let used = super::shader::cbuf_used(&m.words);
+    for (binding, r) in &m.res {
+        if let Res::Cbuf { bank: k @ 3..=18 } = r {
+            if let Some(&(_, n)) = used.iter().find(|(b, _)| b == binding) {
+                out[(*k - 3) as usize] = n;
+            }
+        }
+    }
+    out
 }
 
 fn facts(m: &Module) -> &Facts {
     m.facts.get_or_init(|| Facts {
+        ub_used: ub_used(m),
         deps: set_deps(m),
         need: bank_needs(m),
         draw: reads_draw_words(m),
@@ -1054,9 +1482,13 @@ impl QState {
             scache: Default::default(),
             ndve: Default::default(),
             ub_upd: Default::default(),
+            inpass: Vec::new(),
+            inl: 0,
             vis_on: false,
             occl_q: None,
             last_color: vk::Extent2D::default(),
+            pend: Vec::new(),
+            pend_rt: None,
             missing: Vec::new(),
             push: Box::new([[0; 0x800]; 2]),
             render_on: true,
@@ -1485,9 +1917,15 @@ pub mod passdump {
                     .unwrap()
                     .extend(v.split(',').filter_map(|x| x.trim().parse::<f64>().ok()));
             }
+            // the verbose frame log's moments are dump frames too
+            REQ.lock().unwrap().extend(super::super::framelog::times());
         });
         if FRAME.load(Ordering::Relaxed) != 0 && FRAME.load(Ordering::Relaxed) + 1 <= n {
+            super::super::framelog::close(FRAME.load(Ordering::Relaxed));
             FRAME.store(0, Ordering::Relaxed);
+        }
+        if super::super::framelog::enabled() {
+            super::super::framelog::report(stamps_left);
         }
         let mut r = REQ.lock().unwrap();
         if let Some(i) = r.iter().position(|&t| t <= secs) {
@@ -1668,6 +2106,8 @@ pub mod passdump {
             // NXGFX_DUMP_PNG=<w>x<h>: pictures of targets of that size only
             match std::env::var("NXGFX_DUMP_PNG").as_deref() {
                 Ok("0") => continue,
+                // the frame log's frames: no pictures unless asked for (a read-back would be in its GPU times)
+                Err(_) if super::super::framelog::enabled() => continue,
                 Ok(sz) if sz.contains('x') && sz != format!("{}x{}", t.d.width, t.d.height) => {
                     continue
                 }
@@ -1778,11 +2218,93 @@ pub mod passdump {
             })
             .unwrap_or_default();
         crate::vklog!(
-            "pass dump {f}/{p}: extent {}x{}, targets [{}]{ds}",
+            "pass dump {f}/{p}: extent {}x{}, targets [{}]{ds}; ended by {}",
             qs.pass_extent.width,
             qs.pass_extent.height,
-            desc.join(", ")
+            desc.join(", "),
+            pass_ends::current()
         );
+        super::super::framelog::end(p, pass_ends::current());
+        // the GPU's clock as the pass leaves it (one line per submission at its completion, `stamps`)
+        if let Some(q) = sub.take_query() {
+            unsafe {
+                g.dev().cmd_write_timestamp2(
+                    sub.main,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    sub.query,
+                    q,
+                )
+            };
+            STAMPS.lock().unwrap().push((vk::Handle::as_raw(sub.query), q, f, p));
+            STAMPED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// (query pool, query, frame, pass) of the dump frames' passes whose submissions have not completed
+    static STAMPS: Mutex<Vec<(u64, u32, u64, u64)>> = Mutex::new(Vec::new());
+    static STAMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// timeline values of the submissions of a dump frame, with whether each carries the frame's present
+    static SUBS: Mutex<Vec<(u64, bool, std::time::Instant)>> = Mutex::new(Vec::new());
+
+    /// Whether a pass of `frame` still waits for its stamp (its submission has not completed).
+    fn stamps_left(frame: u64) -> bool {
+        STAMPS.lock().unwrap().iter().any(|s| s.2 == frame)
+    }
+
+    /// A submission handed to the driver: remembered while a frame is being dumped (its game work and its present).
+    pub fn note_submit(value: u64, present: bool) {
+        let f = FRAME.load(Ordering::Relaxed);
+        let n = super::super::present::frames();
+        if f != 0 && (n + 1 == f || n == f) {
+            SUBS.lock().unwrap().push((value, present, std::time::Instant::now()));
+            STAMPED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A submission completed (`ts`: its timestamp queries in ns, 0 its start and 1 its end): for a dump frame's, its
+    /// GPU time against the wall time since it was handed over, and the GPU's clock from pass to pass.
+    pub fn stamps(pool: vk::QueryPool, value: u64, ts: &[u64]) {
+        if !STAMPED.load(Ordering::Relaxed) {
+            return;
+        }
+        let sub = {
+            let mut l = SUBS.lock().unwrap();
+            l.iter().position(|s| s.0 == value).map(|i| l.remove(i))
+        };
+        let mine: Vec<(u32, u64, u64)> = {
+            let mut l = STAMPS.lock().unwrap();
+            let raw = vk::Handle::as_raw(pool);
+            let v = l.iter().filter(|s| s.0 == raw).map(|s| (s.1, s.2, s.3)).collect();
+            l.retain(|s| s.0 != raw);
+            v
+        };
+        let Some((_, present, at)) = sub else { return };
+        let (t0, t1) = (ts.first().copied().unwrap_or(0), ts.get(1).copied().unwrap_or(0));
+        let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1e6;
+        let mut prev = t0;
+        let mut parts = vec![];
+        for (q, f, p) in &mine {
+            let t = ts.get(*q as usize).copied().unwrap_or(0);
+            if t != 0 {
+                parts.push(format!("{p}:{:.2}", ms(prev, t)));
+                super::super::framelog::gpu(*f, *p, ms(prev, t));
+                prev = t;
+            }
+        }
+        let line = format!(
+            "submission {value}{}: GPU {:.2} ms by its timestamps, {:.2} ms from the hand-over to the notice of its completion; {} passes, the GPU's clock from each pass's end to the next's (ms): [{}], then {:.2} to the end",
+            if present { " (the present)" } else { "" },
+            ms(t0, t1),
+            at.elapsed().as_secs_f64() * 1e3,
+            mine.len(),
+            parts.join(" "),
+            ms(prev, t1)
+        );
+        crate::vklog!("pass dump: {line}");
+        if super::super::framelog::enabled() {
+            super::super::framelog::submission(line);
+            super::super::framelog::report(stamps_left);
+        }
     }
 }
 
@@ -2924,6 +3446,11 @@ pub(super) mod pass_ends {
         CUR.set(opc.min(STREAM_END));
     }
 
+    /// What this thread is emitting now, by name (the pass dump's "ended by").
+    pub fn current() -> String {
+        name(CUR.get())
+    }
+
     /// An open pass was ended.
     pub fn ended() {
         BY[CUR.get() as usize].fetch_add(1, Relaxed);
@@ -2993,13 +3520,56 @@ pub(super) mod pass_ends {
     }
 }
 
+/// Ends the open pass; clears kept for a pass that never began (`clear_load`) are made first, in a pass of their own.
 fn end_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
+    if !qs.in_pass && !qs.pend.is_empty() {
+        flush_clears(g, sub, qs);
+    }
+    end_pass_open(g, sub, qs);
+}
+
+/// The kept clears as a pass of their own over the targets they were asked for: the cleared attachments alone.
+fn flush_clears(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
+    let Some((rt, n, depth)) = qs.pend_rt.take() else {
+        qs.pend.clear();
+        return;
+    };
+    let now: Targets = (qs.rt, qs.rt_n, qs.rt_depth);
+    (qs.rt, qs.rt_n, qs.rt_depth) = (rt, n, depth);
+    if begin_pass_as(g, sub, qs, true) {
+        end_pass_open(g, sub, qs);
+    }
+    qs.pend.clear();
+    (qs.rt, qs.rt_n, qs.rt_depth) = now;
+}
+
+/// Keeps a clear until its pass begins (`clear_load`; no pass is open). Clears kept for other targets are made first.
+fn keep_clear(g: &Gpu, sub: &mut Sub, qs: &mut QState, c: PendClear) {
+    if !qs.pend.is_empty() && !pend_targets_set(qs) {
+        flush_clears(g, sub, qs);
+    }
+    if qs.pend.is_empty() {
+        qs.pend_rt = Some((qs.rt, qs.rt_n, qs.rt_depth));
+    }
+    qs.pend.push(c);
+}
+
+/// Whether the targets set now are those the kept clears were asked for.
+fn pend_targets_set(qs: &QState) -> bool {
+    qs.pend_rt.as_ref().is_some_and(|(rt, n, depth)| {
+        *n == qs.rt_n && (0..*n).all(|i| rt[i].same(&qs.rt[i])) && depth.same(&qs.rt_depth)
+    })
+}
+
+fn end_pass_open(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
     end_query(g, sub, qs);
     if qs.in_pass {
         pass_ends::ended();
         unsafe { g.dev().cmd_end_rendering(sub.main) };
         qs.in_pass = false;
         barrier(g, sub);
+        // the inline uniform updates kept while the pass was open reach the pool's buffers now (`ub_inpass`)
+        flush_inpass(g, sub, qs);
         if let Some(p) = qs.raw_probe.borrow_mut().as_mut() {
             p.after_init_pass(g, sub);
         }
@@ -3069,10 +3639,16 @@ fn end_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
 }
 
 pub fn end(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
+    end_part(g, sub, qs);
+    qs.ub_upd.clear();
+}
+
+/// The end of a stream's first part (`kick_on`): the open pass ended as at the stream's end; the stream's inline
+/// uniform updates stay queued, since the rest of the stream reads handles through them too.
+pub fn end_part(g: &Gpu, sub: &mut Sub, qs: &mut QState) {
     flush_ndve(g, sub, qs);
     pass_ends::at(pass_ends::STREAM_END);
     end_pass(g, sub, qs);
-    qs.ub_upd.clear();
 }
 
 /// The image of a texture snapshot for writing (render target, copy destination): made GPU-owned, prepared in the
@@ -3424,6 +4000,18 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
     if qs.in_pass {
         return true;
     }
+    // clears kept for other targets than this pass's are made first, in a pass of their own
+    if !qs.pend.is_empty() && !pend_targets_set(qs) {
+        flush_clears(g, sub, qs);
+    }
+    begin_pass_as(g, sub, qs, false)
+}
+
+/// Begins the pass over the targets set, with the clears kept for it (`clear_load`). `clears_only`: a pass for those
+/// clears alone, holding only the attachments they touch (false when there is nothing to clear).
+fn begin_pass_as(g: &Gpu, sub: &mut Sub, qs: &mut QState, clears_only: bool) -> bool {
+    let pend = std::mem::take(&mut qs.pend);
+    qs.pend_rt = None;
     let mut colors = Vec::new();
     let mut formats = [0i32; 8];
     let mut extent = vk::Extent2D {
@@ -3432,6 +4020,21 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
     };
     let mut samples = vk::SampleCountFlags::TYPE_1;
     let mut layers = u32::MAX;
+    // the verbose frame log: the attachments as the driver is given them
+    let flog = passdump::active() && super::framelog::enabled();
+    let mut fl_atts: Vec<super::framelog::Att> = Vec::new();
+    let fl_att = |slot: String, serial: u64, fmt: vk::Format, e: vk::Extent2D, s: vk::SampleCountFlags| {
+        super::framelog::Att {
+            slot,
+            serial,
+            format: format!("{fmt:?}"),
+            w: e.width,
+            h: e.height,
+            samples: s.as_raw(),
+            load: "load",
+            store: "store",
+        }
+    };
     for i in 0..qs.rt_n {
         let r = qs.rt[i];
         let a = r
@@ -3439,6 +4042,9 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
             .and_then(|t| attach_view_layers(g, sub, qs, &t, r.view.as_ref()));
         match a {
             Some(((view, fmt, e, s, _), nl)) => {
+                if flog {
+                    fl_atts.push(fl_att(format!("c{i}"), r.tex.map_or(0, |t| t.serial), fmt, e, s));
+                }
                 layers = layers.min(nl);
                 colors.push(
                     vk::RenderingAttachmentInfo::default()
@@ -3462,6 +4068,14 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
         let dv = qs.rt_depth.view;
         if let Some(((view, fmt, e, s, kind), nl)) = attach_view_layers(g, sub, qs, &t, dv.as_ref())
         {
+            if flog {
+                let slot = match kind {
+                    Kind::Stencil => "stencil",
+                    Kind::DepthStencil => "depth+stencil",
+                    _ => "depth",
+                };
+                fl_atts.push(fl_att(slot.into(), t.serial, fmt, e, s));
+            }
             layers = layers.min(nl);
             depth = Some((view, kind));
             dfmt = fmt.as_raw();
@@ -3516,12 +4130,35 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
             }
         }
     }
-    let da = depth.map(|(v, _)| {
-        vk::RenderingAttachmentInfo::default()
+    let layer_count = layers.clamp(1, g.d.props.limits.max_framebuffer_layers);
+    // the clears kept for this pass: load values where they cover it, clears drawn after it has begun where not
+    let plan = resolve_clears(&pend, extent, qs.pass_scale, layer_count == 1);
+    for (i, c) in colors.iter_mut().enumerate() {
+        if clears_only && !plan.touches_color(i) {
+            // a pass for the clears alone leaves the other attachments out: nothing of them is loaded or stored
+            *c = vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null());
+        } else if let Some(v) = plan.color[i] {
+            *c = c.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(v);
+        }
+    }
+    let ds_used = !clears_only || plan.touches_ds();
+    if clears_only
+        && !ds_used
+        && colors.iter().all(|c| c.image_view == vk::ImageView::null())
+    {
+        return false;
+    }
+    let da = depth.filter(|_| ds_used).map(|(v, _)| {
+        let base = vk::RenderingAttachmentInfo::default()
             .image_view(v)
             .image_layout(vk::ImageLayout::GENERAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let with = |c: Option<vk::ClearValue>| match c {
+            Some(v) => base.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(v),
+            None => base,
+        };
+        [with(plan.depth), with(plan.stencil)]
     });
     let mut ri = vk::RenderingInfo::default()
         .render_area(vk::Rect2D {
@@ -3529,16 +4166,16 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
             extent,
         })
         // a layered pass: as many layers as every attachment's view has (the shaders choose one per primitive)
-        .layer_count(layers.clamp(1, g.d.props.limits.max_framebuffer_layers))
+        .layer_count(layer_count)
         .color_attachments(&colors);
     let da_arr;
     if let (Some(d), Some((_, kind))) = (da, depth) {
-        da_arr = [d];
+        da_arr = d;
         if kind != Kind::Stencil {
             ri = ri.depth_attachment(&da_arr[0]);
         }
         if matches!(kind, Kind::DepthStencil | Kind::Stencil) {
-            ri = ri.stencil_attachment(&da_arr[0]);
+            ri = ri.stencil_attachment(&da_arr[1]);
         }
     }
     // NXGFX_CHECKPOINTS=all: the pass's targets (texture serial, address, view)
@@ -3624,7 +4261,51 @@ fn begin_pass(g: &Gpu, sub: &mut Sub, qs: &mut QState) -> bool {
         }
         qs.chain_views[8] = depth.map(|(view, _)| view).unwrap_or_default();
     }
+    if flog {
+        // what the clears kept for this pass made of each attachment: a load value, or left out of a clears-only pass
+        fl_atts.retain_mut(|a| {
+            match a.slot.strip_prefix('c').and_then(|i| i.parse::<usize>().ok()) {
+                Some(i) => {
+                    if colors[i].load_op == vk::AttachmentLoadOp::CLEAR {
+                        a.load = "clear";
+                    }
+                    colors[i].image_view != vk::ImageView::null()
+                }
+                None => {
+                    let cleared = if a.slot == "stencil" { plan.stencil } else { plan.depth };
+                    if cleared.is_some() {
+                        a.load = "clear";
+                    }
+                    ds_used
+                }
+            }
+        });
+        super::framelog::begin(super::framelog::Pass {
+            frame: super::present::frames() + 1,
+            sub: sub.serial,
+            area: (extent.width, extent.height),
+            layers: layer_count,
+            atts: fl_atts,
+            clears_only,
+            drawn_clears: plan.after.len() as u32,
+            ..Default::default()
+        });
+    }
     unsafe { g.dev().cmd_begin_rendering(sub.main, &ri) };
+    for (a, r) in &plan.after {
+        unsafe { g.dev().cmd_clear_attachments(sub.main, &[*a], &[*r]) };
+    }
+    if !pend.is_empty() {
+        super::perf::add(
+            super::perf::C::ClearsLoaded,
+            plan.color.iter().flatten().count() as u64
+                + plan.depth.is_some() as u64
+                + plan.stencil.is_some() as u64,
+        );
+        if clears_only {
+            super::perf::inc(super::perf::C::ClearPasses);
+        }
+    }
     super::perf::inc(super::perf::C::Passes);
     super::perf::render_size(extent.width, extent.height, depth.is_some());
     qs.in_pass = true;
@@ -5178,12 +5859,48 @@ fn ubo_info(
     (a, n): (u64, u64),
     zero: vk::Buffer,
     max_ubo: u64,
+    kept: &[InPassUpdate],
 ) -> vk::DescriptorBufferInfo {
     let range = if a != 0 && n != 0 {
         ub_bound(n, room_cached(a), max_ubo)
     } else {
         0
     };
+    // inline updates kept while their pass is open (`ub_inpass`): the pool's buffer does not hold them yet
+    if range != 0 && !kept.is_empty() {
+        match ub_how(kept, a, n, range) {
+            UbHow::Pool => {}
+            // the update's staged bytes stand for the pool's range
+            UbHow::Staged => {
+                if let Some((buffer, offset, left)) = inpass_staged(kept, a, n) {
+                    return vk::DescriptorBufferInfo {
+                        buffer,
+                        offset,
+                        range: range.min(left),
+                    };
+                }
+            }
+            // a copy of the block with the updates over it, as long as what this module can read of the block
+            // (`Facts::ub_used`); a module that reads none of the updated bytes binds the pool's buffer
+            UbHow::Scratch => {
+                let used = facts(m).ub_used[(bank - 3) as usize];
+                let len = used.div_ceil(256).saturating_mul(256).min(range);
+                if inpass_meets(kept, a, len) {
+                    if let Some((buffer, offset)) = ub_scratch(g, sub, a, len) {
+                        return vk::DescriptorBufferInfo {
+                            buffer,
+                            offset,
+                            range: len,
+                        };
+                    }
+                    crate::log::red_once(&format!(
+                        "uniform bank c{bank} at {a:#x} (+{n:#x}) holds an inline update kept in the open pass and \
+                         no copy of it could be made: the draw reads it without the update"
+                    ));
+                }
+            }
+        }
+    }
     let r = if range != 0 {
         resolve_cached(g, sub, a, range)
     } else {
@@ -5419,7 +6136,7 @@ fn stage_set(
                         } else if dumping {
                             said.push(format!("c{k}@{a:#x}+{n:#x}"));
                         }
-                        ubo_info(g, sub, m, k, (a, n), zero, max_ubo)
+                        ubo_info(g, sub, m, k, (a, n), zero, max_ubo, &qs.inpass)
                     }
                     _ => vk::DescriptorBufferInfo {
                         buffer: zero,
@@ -5702,6 +6419,7 @@ fn stage_set(
                             imgs.by_serial.get(&serial).map(|im| {
                                 let d = &im.tex.d;
                                 passdump::want_tex(serial, d.width, d.height);
+                                super::framelog::sampled(serial);
                                 format!(
                                     "ser{serial} fmt{:#x} {}x{}x{} t{} v{:?}",
                                     d.format,
@@ -6637,6 +7355,7 @@ mod set_patch_tests {
             ubo: [(0, 0); 16],
             pgen: 5,
             ugen: (0, 0),
+            inl: 0,
             extent: (64, 64),
             pools: (0, 0),
             dispatch: [0; 3],
@@ -8079,6 +8798,9 @@ fn draw_setup_ex(
         }
         let dt = ds.get(ds_field::DT) != 0 && raster_mask & 1 == 0;
         let dw = ds.get(ds_field::DW) != 0;
+        if passdump::active() && super::framelog::enabled() {
+            super::framelog::draw(dt || dw || ds.get(ds_field::ST) != 0);
+        }
         let df = super::tables::compare_op(ds.get(ds_field::DF));
         if dyn_new(&mut dy.depth, (dt, dw, df.as_raw()), sk) {
             dev.cmd_set_depth_test_enable(cb, dt);
@@ -8850,6 +9572,9 @@ fn draw(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_draw) {
             p.source_binding(&vs.key, info, zero);
         }
     }
+    if passdump::active() {
+        super::framelog::verts(d.count as u64, inst as u64, d.ind != 0);
+    }
     let dev = g.dev();
     if d.ind != 0 {
         if let Some((b, o)) = rec {
@@ -8935,6 +9660,9 @@ fn draw_idx(g: &Gpu, sub: &mut Sub, qs: &mut QState, d: p_draw_idx) {
     };
     if !draw_setup(g, sub, qs, d.prim, d.base_instance as u32) {
         return;
+    }
+    if passdump::active() {
+        super::framelog::verts(d.count as u64, inst as u64, d.ind != 0);
     }
     let dev = g.dev();
     if d.prim == prim::QUADS && d.ind == 0 {
@@ -10126,12 +10854,16 @@ mod first_store_groups_tests {
 }
 
 fn clear_rect(qs: &QState) -> vk::ClearRect {
+    clear_rect_of(qs.pass_extent, qs.pass_scale, qs.scissor)
+}
+
+/// The rectangle a clear covers in a pass of `pass_extent` whose targets are scaled by `ps`, under `scissor`.
+fn clear_rect_of(pass_extent: vk::Extent2D, ps: f32, scissor: Option<[i32; 4]>) -> vk::ClearRect {
     let full = vk::Rect2D {
         offset: vk::Offset2D::default(),
-        extent: qs.pass_extent,
+        extent: pass_extent,
     };
-    let ps = qs.pass_scale;
-    let sc = qs.scissor.map(|[x, y, w, h]| {
+    let sc = scissor.map(|[x, y, w, h]| {
         if ps == 1.0 {
             [x, y, w, h]
         } else {
@@ -10148,8 +10880,8 @@ fn clear_rect(qs: &QState) -> vk::ClearRect {
         Some([x, y, w, h]) => {
             let x0 = x.max(0) as u32;
             let y0 = y.max(0) as u32;
-            let x1 = ((x + w).max(0) as u32).min(qs.pass_extent.width);
-            let y1 = ((y + h).max(0) as u32).min(qs.pass_extent.height);
+            let x1 = ((x + w).max(0) as u32).min(pass_extent.width);
+            let y1 = ((y + h).max(0) as u32).min(pass_extent.height);
             vk::Rect2D {
                 offset: vk::Offset2D {
                     x: x0 as i32,
@@ -10433,6 +11165,116 @@ pub fn run(g: &Gpu, sub: &mut Sub, qs: &mut QState, stream: &[u8]) -> Option<usi
     None
 }
 
+/// `NXGFX_KICK` (`1` on, `0` off; on by default on iOS, off elsewhere): a frame's stream is handed to the GPU in two
+/// submissions, the first once the records up to `kick_cut` are translated, so the GPU works on the frame's first
+/// part while the rest is translated and encoded. In one submission the GPU got nothing until all of it was ready:
+/// on an iPad (A14) 5 ms after the pool sync, of a frame whose length is that wait plus the GPU's 16 ms
+/// (docs/waves/IOS-IPA.md §8k). `NXGFX_KICK_AT=<percent>` (25): the share of the stream's draws before the cut. A
+/// quarter leaves the rest enough draws to be translated in segments on the lanes (`translate_min`); with a third,
+/// New Super Mario Bros. U Deluxe's rest fell under it and was translated on the replay thread alone, which cost
+/// more than the early start gave in handheld mode (docs/waves/IOS-IPA.md §8k has the runs).
+pub fn kick_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("NXGFX_KICK").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg!(target_os = "ios"),
+    })
+}
+
+pub fn kick_percent() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_usize("NXGFX_KICK_AT", 25).clamp(1, 99))
+}
+
+/// The fewest draws a stream has for a hand-over in two parts (a smaller one is translated in less time than a
+/// second submission costs).
+const KICK_MIN_DRAWS: usize = 64;
+
+/// Where a stream is cut for `kick_on`: the offset of the first SetRenderTargets record with at least `percent` of
+/// the stream's draws before it and at least a quarter of them after it. None: a stream with fewer than
+/// `KICK_MIN_DRAWS` draws, with no such record, with a wait in it (it may park: one piece, as before) or malformed.
+pub fn kick_cut(stream: &[u8], percent: usize) -> Option<usize> {
+    let mut p = 0usize;
+    let mut draws = 0usize;
+    // (offset, draws before it) of every SetRenderTargets record
+    let mut sets: Vec<(usize, usize)> = Vec::new();
+    while p + 8 <= stream.len() {
+        let h = unsafe { rd::<op_hdr>(stream.as_ptr().add(p)) };
+        let sz = h.size as usize;
+        if sz < 8 || p + sz > stream.len() {
+            return None;
+        }
+        match h.op {
+            op::WAIT_EVENT | op::WAIT_SYNC => return None,
+            op::SET_RT => sets.push((p, draws)),
+            o if is_draw(o) => draws += 1,
+            _ => {}
+        }
+        p += sz;
+    }
+    if draws < KICK_MIN_DRAWS {
+        return None;
+    }
+    let want = (draws * percent).div_ceil(100).max(1);
+    sets.iter()
+        .find(|(_, before)| *before >= want)
+        .filter(|(_, before)| draws - before >= draws / 4)
+        .map(|(at, _)| *at)
+}
+
+#[cfg(test)]
+mod kick_tests {
+    use super::*;
+
+    fn rec(opc: u32, payload: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&opc.to_le_bytes());
+        v.extend_from_slice(&((8 + payload) as u32).to_le_bytes());
+        v.resize(8 + payload, 0);
+        v
+    }
+    /// `passes` passes of `each` draws: a SetRenderTargets record, then the draws.
+    fn frame(passes: usize, each: usize) -> (Vec<u8>, Vec<usize>) {
+        let (mut s, mut at) = (Vec::new(), Vec::new());
+        for _ in 0..passes {
+            at.push(s.len());
+            s.extend(rec(op::SET_RT, 16));
+            for _ in 0..each {
+                s.extend(rec(op::DRAW, 24));
+            }
+        }
+        (s, at)
+    }
+
+    /// The cut is at the first SetRenderTargets record with the asked share of the draws before it.
+    #[test]
+    fn the_cut_is_at_a_target_change_after_the_asked_share() {
+        let (s, at) = frame(10, 10);
+        assert_eq!(kick_cut(&s, 33), Some(at[4]), "34 of 100 draws wanted: 40 are before the fifth pass");
+        assert_eq!(kick_cut(&s, 50), Some(at[5]));
+        assert_eq!(kick_cut(&s, 1), Some(at[1]), "never before the first draw");
+    }
+
+    /// No cut: too few draws, too little left after it, a wait in the stream, or a record that does not fit.
+    #[test]
+    fn small_parking_and_broken_streams_stay_in_one_piece() {
+        let (s, _) = frame(6, 10);
+        assert_eq!(kick_cut(&s, 33), None, "60 draws");
+        let (s, _) = frame(10, 10);
+        assert_eq!(kick_cut(&s, 90), None, "less than a quarter of the draws would be left");
+        let (mut w, _) = frame(10, 10);
+        w.extend(rec(op::WAIT_EVENT, 16));
+        assert_eq!(kick_cut(&w, 33), None);
+        let mut b = s.clone();
+        b.extend_from_slice(&[1, 0, 0, 0, 0xff, 0xff, 0, 0]);
+        assert_eq!(kick_cut(&b, 33), None);
+        // one pass holding every draw has no target change to cut at
+        let (s, _) = frame(1, 100);
+        assert_eq!(kick_cut(&s, 33), None);
+    }
+}
+
 // ---------- segmented translation (MKW-RECORD steps 3-4) ----------
 //
 // A long stream is cut into segments at records that end the pass anyway (targets, barriers, dispatches, copies,
@@ -10493,15 +11335,18 @@ fn is_draw(opc: u32) -> bool {
 }
 
 /// Records before which a segment may start: each ends the pass first and changes no state a later draw reads from
-/// the pass itself.
+/// the pass itself. An inline uniform update is one only where it ends the pass (not with `ub_inpass`: a segment
+/// cut there would end the pass the update is meant to keep open).
 fn is_cut(opc: u32) -> bool {
+    if opc == op::UPDATE_UB {
+        return !ub_inpass();
+    }
     matches!(
         opc,
         op::SET_RT
             | op::BARRIER
             | op::DISPATCH
             | op::COPY_B2B
-            | op::UPDATE_UB
             | op::CLEAR_BUF
             | op::COPY_B2T
             | op::COPY_T2B
@@ -11631,6 +12476,7 @@ fn record_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> b
             _ => "",
         };
         if !name.is_empty() {
+            super::framelog::op(name);
             let head: Vec<String> = rec
                 .chunks_exact(4)
                 .take(8)
@@ -11739,6 +12585,109 @@ fn same_targets(qs: &QState, rec: &[u8]) -> bool {
         .then(|| unsafe { record_texture::<p_set_rt>(rec, qs.rt_n, r.depth) });
     let view = (t.is_some() && r.has_dview != 0).then_some(r.dview);
     same(&qs.rt_depth, t, view)
+}
+
+#[cfg(test)]
+mod clear_load_tests {
+    use super::*;
+
+    fn color(slot: usize, v: f32, scissor: Option<[i32; 4]>) -> PendClear {
+        PendClear {
+            slot,
+            aspects: vk::ImageAspectFlags::COLOR,
+            value: vk::ClearValue { color: vk::ClearColorValue { float32: [v; 4] } },
+            scissor,
+        }
+    }
+    fn ds(aspects: vk::ImageAspectFlags, depth: f32, scissor: Option<[i32; 4]>) -> PendClear {
+        PendClear {
+            slot: 8,
+            aspects,
+            value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 7 } },
+            scissor,
+        }
+    }
+    const E: vk::Extent2D = vk::Extent2D { width: 1920, height: 1080 };
+    fn red(v: Option<vk::ClearValue>) -> Option<f32> {
+        v.map(|v| unsafe { v.color.float32[0] })
+    }
+
+    /// A kept clear that covers the pass is its attachment's load value (no scissor, or one at least as large as
+    /// the pass); one a scissor cuts short is drawn after the pass begins, with the rectangle a drawn clear has.
+    #[test]
+    fn whole_clears_load_and_cut_ones_are_drawn() {
+        let p = resolve_clears(
+            &[color(0, 0.5, None), color(1, 0.25, Some([0, 0, 2048, 2048])), color(2, 1.0, Some([0, 0, 1920, 512]))],
+            E,
+            1.0,
+            true,
+        );
+        assert_eq!(red(p.color[0]), Some(0.5));
+        assert_eq!(red(p.color[1]), Some(0.25));
+        assert!(p.color[2].is_none());
+        assert_eq!(p.after.len(), 1);
+        assert_eq!(p.after[0].0.color_attachment, 2);
+        assert_eq!(p.after[0].1.rect.extent, vk::Extent2D { width: 1920, height: 512 });
+        assert!(p.touches_color(0) && p.touches_color(2) && !p.touches_color(3) && !p.touches_ds());
+    }
+
+    /// Order is kept: a whole clear replaces what was kept for its attachment before it, a cut one after a whole one
+    /// is drawn over the load value, and the last whole clear's value is the one loaded.
+    #[test]
+    fn later_clears_win_as_when_drawn_in_order() {
+        let cut = Some([10, 10, 100, 100]);
+        let p = resolve_clears(&[color(0, 0.1, cut), color(0, 0.2, None), color(0, 0.3, None)], E, 1.0, true);
+        assert_eq!(red(p.color[0]), Some(0.3));
+        assert!(p.after.is_empty(), "the cut clear before the whole ones is overwritten by them");
+        let p = resolve_clears(&[color(0, 0.2, None), color(0, 0.1, cut), color(1, 0.4, cut)], E, 1.0, true);
+        assert_eq!(red(p.color[0]), Some(0.2));
+        assert_eq!(p.after.len(), 2);
+        assert_eq!(unsafe { p.after[0].0.clear_value.color.float32[0] }, 0.1);
+    }
+
+    /// Depth and stencil are loaded apart: a clear of one aspect leaves the other loaded from the image, and a whole
+    /// clear of one aspect takes only that aspect out of a cut clear of both kept before it.
+    #[test]
+    fn depth_and_stencil_are_planned_by_aspect() {
+        let (d, s) = (vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL);
+        let p = resolve_clears(&[ds(d, 1.0, None)], E, 1.0, true);
+        assert!(p.depth.is_some() && p.stencil.is_none() && p.touches_ds());
+        assert_eq!(unsafe { p.depth.unwrap().depth_stencil.depth }, 1.0);
+        let p = resolve_clears(&[ds(d | s, 0.5, Some([0, 0, 8, 8])), ds(d, 1.0, None)], E, 1.0, true);
+        assert!(p.depth.is_some() && p.stencil.is_none());
+        assert_eq!(p.after.len(), 1);
+        assert_eq!(p.after[0].0.aspect_mask, s);
+        let p = resolve_clears(&[ds(d | s, 0.0, None)], E, 1.0, true);
+        assert!(p.depth.is_some() && p.stencil.is_some() && p.after.is_empty());
+        // nothing to clear: no aspects, or a scissor outside the pass
+        let p = resolve_clears(&[ds(vk::ImageAspectFlags::empty(), 0.0, None), color(0, 1.0, Some([4000, 0, 8, 8]))], E, 1.0, true);
+        assert!(!p.touches_ds() && !p.touches_color(0));
+    }
+
+    /// A layered pass draws its clears as before (a drawn clear reaches layer 0 alone, a load value every layer).
+    #[test]
+    fn a_layered_pass_keeps_its_clears_drawn() {
+        let p = resolve_clears(&[color(0, 0.5, None)], E, 1.0, false);
+        assert!(p.color[0].is_none());
+        assert_eq!(p.after.len(), 1);
+        assert_eq!(p.after[0].1.rect.extent, E);
+        assert_eq!((p.after[0].1.base_array_layer, p.after[0].1.layer_count), (0, 1));
+    }
+
+    /// Kept clears go into the next pass only when the targets set then are the ones they were asked for.
+    #[test]
+    fn kept_clears_belong_to_their_targets() {
+        let mut qs = QState::new(false);
+        assert!(!pend_targets_set(&qs), "nothing kept");
+        qs.rt_n = 1;
+        qs.pend_rt = Some((qs.rt, qs.rt_n, qs.rt_depth));
+        assert!(pend_targets_set(&qs));
+        qs.rt_n = 2;
+        assert!(!pend_targets_set(&qs), "another count of colour targets");
+        qs.rt_n = 1;
+        qs.rt[0].view = Some(view_t { min_layer: 1, ..Default::default() });
+        assert!(pend_targets_set(&qs), "no texture in the slot either way: the view alone is nothing");
+    }
 }
 
 #[cfg(test)]
@@ -11918,6 +12867,9 @@ fn global_op(g: &Gpu, opc: u32, rec: &[u8]) {
 fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
     let dev = g.dev();
     pass_ends::at(opc);
+    if passdump::active() && super::framelog::enabled() {
+        super::framelog::record(opc);
+    }
     match opc {
         op::SET_RT => {
             // (counted only: the targets of the open pass set again, where nothing changes and the pass could go on.
@@ -11926,8 +12878,17 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
             if qs.in_pass && same_targets(qs, rec) {
                 pass_ends::SAME_RT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            end_pass(g, sub, qs);
+            // (clears kept for a pass that has not begun stay kept: their targets may be set again before a draw)
+            end_pass_open(g, sub, qs);
             set_rt_state(qs, rec);
+            if passdump::active() {
+                crate::vklog!(
+                    "pass dump {}: render targets set: colour {:?}, depth {:?}",
+                    passdump::pass_no(),
+                    qs.rt[..qs.rt_n].iter().map(|r| r.tex.map_or(0, |t| t.serial)).collect::<Vec<_>>(),
+                    qs.rt_depth.tex.map(|t| t.serial)
+                );
+            }
         }
         op::CLEAR_COLOR => {
             // conditional rendering covers clears too (agl's clear-once records)
@@ -11937,7 +12898,7 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
             super::perf::inc(super::perf::C::Clears);
             let c: p_clear_color = rd_payload(rec);
             let i = c.index.clamp(0, 7) as usize;
-            if i >= qs.rt_n || qs.rt[i].tex.is_none() || !begin_pass(g, sub, qs) {
+            if i >= qs.rt_n || qs.rt[i].tex.is_none() {
                 return true;
             }
             if c.mask & 0xf != 0xf {
@@ -11957,6 +12918,28 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
                 },
                 _ => vk::ClearColorValue { float32: c.rgba },
             };
+            if !qs.in_pass && clear_load() {
+                // kept until the pass begins: the attachment's load value where it covers the pass
+                if passdump::active() {
+                    crate::vklog!(
+                        "pass dump {}: clear colour {i} of ser{} kept for its pass (scissor {:?})",
+                        passdump::pass_no(),
+                        qs.rt[i].tex.map_or(0, |t| t.serial),
+                        qs.scissor
+                    );
+                }
+                let c = PendClear {
+                    slot: i,
+                    aspects: vk::ImageAspectFlags::COLOR,
+                    value: vk::ClearValue { color: v },
+                    scissor: qs.scissor,
+                };
+                keep_clear(g, sub, qs, c);
+                return true;
+            }
+            if !begin_pass(g, sub, qs) {
+                return true;
+            }
             let a = [vk::ClearAttachment {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 color_attachment: i as u32,
@@ -11984,9 +12967,6 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
             let Some(t) = qs.rt_depth.tex else {
                 return true;
             };
-            if !begin_pass(g, sub, qs) {
-                return true;
-            }
             let kind = format::tex_format(t.d.format)
                 .map(|f| f.kind)
                 .unwrap_or(Kind::Depth);
@@ -11996,6 +12976,26 @@ fn emit_op(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> boo
             }
             if c.stencil_mask != 0 && matches!(kind, Kind::DepthStencil | Kind::Stencil) {
                 asp |= vk::ImageAspectFlags::STENCIL;
+            }
+            if !qs.in_pass && clear_load() {
+                // kept until the pass begins: the attachment's load value where it covers the pass. A stencil
+                // clear under a partial write mask clears every bit when drawn too (vkCmdClearAttachments)
+                let c = PendClear {
+                    slot: 8,
+                    aspects: asp,
+                    value: vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: c.depth.clamp(0.0, 1.0),
+                            stencil: c.stencil as u32,
+                        },
+                    },
+                    scissor: qs.scissor,
+                };
+                keep_clear(g, sub, qs, c);
+                return true;
+            }
+            if !begin_pass(g, sub, qs) {
+                return true;
             }
             if !asp.is_empty() {
                 let a = [vk::ClearAttachment {
@@ -12231,6 +13231,50 @@ fn state_op(g: &Gpu, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
 /// Records that record commands: draws, dispatches, copies, events, counters.
 fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bool {
     let dev = g.dev();
+    // inline uniform updates are kept while their pass is open (`ub_inpass`): only another update, or a plain draw
+    // that reads none of their ranges through the pool's buffers, goes on in that pass; anything else ends it
+    // first (an indirect or multi draw, a draw over a kept range, every other record), which makes the copies
+    if !qs.inpass.is_empty() {
+        let sc = ScratchCtx {
+            max_ubo: (g.d.props.limits.max_uniform_buffer_range as u64).min(65536),
+            raw: sub.gmem.is_some(),
+            other: &sub.gpu_wr,
+        };
+        let why = match opc {
+            op::UPDATE_UB => None,
+            op::DRAW => {
+                let d: p_draw = rd_payload(rec);
+                if d.ind != 0 || d.mdi_cnt != 0 {
+                    Some("an indirect draw".to_string())
+                } else {
+                    inpass_conflict(qs, (0, 0), &sc)
+                }
+            }
+            op::DRAW_IDX => {
+                let d: p_draw_idx = rd_payload(rec);
+                // at most four bytes an index, whatever its type
+                let bytes = (d.count.max(0) as u64 * 4).max(1);
+                if d.ind != 0 || d.mdi_cnt != 0 {
+                    Some("an indirect draw".to_string())
+                } else {
+                    inpass_conflict(qs, (d.ibuf, bytes), &sc)
+                }
+            }
+            // a record that ends the pass anyway, or one this rule does not cover
+            _ => Some(String::new()),
+        };
+        if let Some(why) = why {
+            if !why.is_empty() {
+                // a pass this rule could not keep open: counted as the update that ended it, and the first few said
+                super::perf::inc(super::perf::C::UbPassEnds);
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                    crate::vklog!("inline uniform update: its pass is ended before a draw after all: {why} (NXGFX_UB_INPASS)");
+                }
+            }
+            end_pass(g, sub, qs);
+        }
+    }
     match opc {
         op::DRAW => draw(g, sub, qs, rd_payload(rec)),
         op::DRAW_IDX => draw_idx(g, sub, qs, rd_payload(rec)),
@@ -12264,12 +13308,35 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
         }
         op::UPDATE_UB => {
             super::perf::inc(super::perf::C::UbUpdates);
+            let [dst, n]: [u64; 2] = unsafe { rd_at(rec, 0) };
+            let data = &rec[24..24 + n as usize];
+            // inside a pass the update is kept and the pass stays open (`ub_inpass`): the draws after it bind the
+            // staged bytes, the copy into the pool's buffer is made when the pass ends. Not where the update's
+            // range is one a draw may read through the pool's buffer (`inpass_draw_ok` at each draw)
+            if qs.in_pass && ub_inpass() && n != 0 {
+                if let Some((db, doff, _)) = super::mem::resolve(g, sub, dst, n) {
+                    qs.ugen = new_bgen();
+                    if ub_update_kept(dst, n, rec.len()) {
+                        qs.ub_upd.push(dst, data);
+                    }
+                    let len = (n + 255) & !255;
+                    let stage = if len == n {
+                        sub.stage_bytes(g, data)
+                    } else {
+                        let mut padded = vec![0u8; len as usize];
+                        padded[..n as usize].copy_from_slice(data);
+                        sub.stage_bytes(g, &padded)
+                    };
+                    qs.inpass.push(InPassUpdate { dst, n, stage, len, pool: (db, doff) });
+                    sub.inl_upd.push((dst, n, stage.0, stage.1));
+                    qs.inl = new_bgen();
+                    return true;
+                }
+            }
             if qs.in_pass {
                 super::perf::inc(super::perf::C::UbPassEnds);
             }
             end_pass(g, sub, qs);
-            let [dst, n]: [u64; 2] = unsafe { rd_at(rec, 0) };
-            let data = &rec[24..24 + n as usize];
             // a cached set holding a storage address read from uniform memory is stale after this (`SetKey::ugen`)
             qs.ugen = new_bgen();
             // queued for handle reads by the same rule as the segments' pre-pass (audit L1), before the pool is made
@@ -12290,7 +13357,13 @@ fn emit_op2(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
                         }],
                     )
                 };
-                super::mem::note_gpu_write(g, sub, dst, n);
+                if ub_inpass() {
+                    // a block's copy made later in this recording runs before this copy: it lays the bytes over
+                    sub.inl_upd.push((dst, n, sb, so));
+                    note_inline_write(g, sub, dst, n);
+                } else {
+                    super::mem::note_gpu_write(g, sub, dst, n);
+                }
                 barrier(g, sub);
             }
         }
@@ -13085,6 +14158,178 @@ fn emit_op3(g: &Gpu, sub: &mut Sub, qs: &mut QState, opc: u32, rec: &[u8]) -> bo
 #[cfg(test)]
 mod downstream_tests {
     use super::*;
+
+    fn kept(dst: u64, n: u64, stage_off: u64) -> InPassUpdate {
+        InPassUpdate {
+            dst,
+            n,
+            stage: (vk::Buffer::null(), stage_off),
+            len: (n + 255) & !255,
+            pool: (vk::Buffer::null(), dst),
+        }
+    }
+
+    /// A uniform binding inside a kept inline update binds its staged bytes: the last update that holds the whole
+    /// binding, at the binding's offset in it, with what is left of the staged copy; a binding no kept update
+    /// holds whole keeps the pool's buffer.
+    #[test]
+    fn a_binding_inside_a_kept_update_takes_its_staged_bytes() {
+        let k = [kept(0x1000, 0x1a0, 0x4000), kept(0x2000, 0x100, 0x5000), kept(0x1000, 0x1a0, 0x6000)];
+        // the later update of the same range wins
+        assert_eq!(inpass_staged(&k, 0x1000, 0x1a0), Some((vk::Buffer::null(), 0x6000, 0x200)));
+        // a binding of a part of it, at its offset
+        assert_eq!(inpass_staged(&k, 0x1100, 0x80), Some((vk::Buffer::null(), 0x6100, 0x100)));
+        assert_eq!(inpass_staged(&k, 0x2000, 0x100), Some((vk::Buffer::null(), 0x5000, 0x100)));
+        // past the update's end, before it, or elsewhere: the pool's buffer
+        assert_eq!(inpass_staged(&k, 0x1100, 0x100), None);
+        assert_eq!(inpass_staged(&k, 0xf00, 0x200), None);
+        assert_eq!(inpass_staged(&k, 0x3000, 0x100), None);
+        assert_eq!(inpass_staged(&[], 0x1000, 0x1a0), None);
+    }
+
+    /// A plain draw goes on in the open pass only while nothing it can read through the pool's buffers meets a kept
+    /// update: a uniform binding inside the last update over it is fine (it binds the staged bytes); one that
+    /// straddles an update, one a later update covers in part, a storage or vertex buffer over an update, an index
+    /// buffer at one, or transform feedback end the pass first.
+    #[test]
+    fn a_draw_that_reads_a_kept_range_through_the_pool_ends_the_pass() {
+        let mut qs = QState::new(false);
+        qs.inpass = vec![kept(0x1000, 0x200, 0x4000)];
+        qs.ubo[0][0] = (0x1000, 0x200);
+        qs.ubo[1][2] = (0x1100, 0x40);
+        qs.ubo[1][3] = (0x8000, 0x100); // elsewhere
+        qs.ssbo[1][0] = (0x9000, 0x1000);
+        qs.vbuf[0] = (0xa000, 0x1000);
+        assert!(inpass_draw_ok(&qs, (0, 0)));
+        assert!(inpass_draw_ok(&qs, (0x800, 0x800)), "an index buffer that ends where the update begins");
+        assert!(inpass_draw_ok(&qs, (0x1200, 0x4000)), "one that begins where it ends");
+        assert!(!inpass_draw_ok(&qs, (0x800, 0x801)), "an index buffer that runs into the update");
+        // a uniform binding that straddles the update's end
+        qs.ubo[2][0] = (0x1180, 0x100);
+        assert!(!inpass_draw_ok(&qs, (0, 0)));
+        qs.ubo[2][0] = (0, 0);
+        // a later update over part of a binding the first one held whole
+        qs.inpass.push(kept(0x1100, 0x20, 0x5000));
+        assert!(!inpass_draw_ok(&qs, (0, 0)), "c0 at 0x1000+0x200 has the later bytes in neither copy");
+        qs.inpass.pop();
+        assert!(inpass_draw_ok(&qs, (0, 0)));
+        // a storage buffer, then a vertex buffer, over the update
+        qs.ssbo[4][5] = (0x11f0, 0x20);
+        assert!(!inpass_draw_ok(&qs, (0, 0)));
+        qs.ssbo[4][5] = (0, 0);
+        qs.vbuf[3] = (0xf00, 0x101);
+        assert!(!inpass_draw_ok(&qs, (0, 0)));
+        qs.vbuf[3] = (0, 0);
+        assert!(inpass_draw_ok(&qs, (0, 0)));
+        qs.tf_on = true;
+        assert!(!inpass_draw_ok(&qs, (0, 0)), "transform feedback writes pool memory in the pass");
+    }
+
+    /// NSMBU's pattern: a 64 KiB block bound whole and 0x40 bytes of it updated before each draw. The binding is
+    /// given a copy, not the staged bytes and not the pool; a binding inside the update still takes the staged
+    /// bytes, one the updates do not meet the pool.
+    #[test]
+    fn a_binding_that_holds_a_kept_update_takes_a_copy() {
+        let k = [kept(0x1010, 0x40, 0x4000)];
+        assert_eq!(ub_how(&k, 0x1000, 0x10000, 0x10000), UbHow::Scratch);
+        assert_eq!(ub_how(&k, 0x1010, 0x40, 0x100), UbHow::Staged);
+        assert_eq!(ub_how(&k, 0x1020, 0x10, 0x100), UbHow::Staged);
+        assert_eq!(ub_how(&k, 0x1040, 0x40, 0x100), UbHow::Scratch, "a binding that straddles the update's end");
+        assert_eq!(ub_how(&k, 0x2000, 0x100, 0x100), UbHow::Pool);
+        assert_eq!(ub_how(&k, 0x1050, 0x100, 0x100), UbHow::Pool, "one that begins where the update ends");
+        // the bytes a binding is rounded up by are read too: an update there needs the copy
+        assert_eq!(ub_how(&k, 0xf80, 0x80, 0x100), UbHow::Scratch);
+        // a later update over part of a binding that an earlier one held whole
+        let k2 = [kept(0x1000, 0x200, 0x4000), kept(0x1100, 0x20, 0x5000)];
+        assert_eq!(ub_how(&k2, 0x1000, 0x200, 0x200), UbHow::Scratch);
+        assert_eq!(ub_how(&[], 0x1000, 0x200, 0x200), UbHow::Pool);
+    }
+
+    /// The copy is refused where it would lack bytes: the block not one range of one pool, memory that has
+    /// another address, a GPU write of this recording that is no inline update.
+    #[test]
+    fn a_copy_is_refused_where_it_would_lack_a_write() {
+        assert_eq!(ub_scratch_refused(0x1000, 0x10000, 0x20000, false, &[]), None);
+        assert!(ub_scratch_refused(0x1000, 0x10000, 0x8000, false, &[]).is_some(), "the pool ends in the block");
+        assert!(ub_scratch_refused(0x1000, 0, 0x8000, false, &[]).is_some());
+        assert!(ub_scratch_refused(0x1000, 0x10000, 0x20000, true, &[]).is_some());
+        let wrote = [(0x800, 0x800), (0x11000, 0x40)];
+        assert_eq!(ub_scratch_refused(0x1000, 0x10000, 0x20000, false, &wrote), None, "writes at both edges");
+        assert!(ub_scratch_refused(0x1000, 0x10000, 0x20000, false, &[(0x800, 0x801)]).is_some());
+        assert!(ub_scratch_refused(0x1000, 0x10000, 0x20000, false, &[(0x10fff, 1)]).is_some());
+    }
+
+    /// What `ub_scratch` copies over the pool's bytes, checked against the updates applied one by one to a block
+    /// of bytes: an update inside the block, at each edge, across each edge, outside, two of one range, one made
+    /// outside a pass between two made inside (the list holds them all in order).
+    #[test]
+    fn the_copy_holds_the_updates_in_order() {
+        let (a, len) = (0x1000u64, 0x100u64);
+        let cases: [&[(u64, u64)]; 6] = [
+            &[(0x1010, 0x40)],
+            &[(0x1000, 0x10), (0x10f0, 0x10)],
+            &[(0xff0, 0x20), (0x10f8, 0x20), (0x900, 0x100), (0x1100, 0x40)],
+            &[(0x1010, 0x40), (0x1010, 0x40), (0x1010, 0x40)],
+            &[(0x1010, 0x40), (0x1030, 0x40), (0x1020, 0x8), (0x1000, 0x100), (0x1040, 0x10)],
+            &[],
+        ];
+        for upd in cases {
+            // each update's bytes are its number + 1; the pool's are 0
+            let mut want = vec![0u8; len as usize];
+            for (i, &(d, n)) in upd.iter().enumerate() {
+                for x in d.max(a)..(d + n).min(a + len) {
+                    want[(x - a) as usize] = i as u8 + 1;
+                }
+            }
+            let plan = overlay_plan(a, len, upd);
+            let mut got = vec![0u8; len as usize];
+            let mut seen = vec![false; len as usize];
+            for &(i, from, to, n) in &plan {
+                let (d, un) = upd[i];
+                assert!(from + n <= un && to + n <= len, "{upd:x?}: a part outside its update or the block");
+                assert_eq!(d + from, a + to, "{upd:x?}: a part moved");
+                for x in to..to + n {
+                    assert!(!seen[x as usize], "{upd:x?}: two parts over one byte");
+                    seen[x as usize] = true;
+                    got[x as usize] = i as u8 + 1;
+                }
+            }
+            assert_eq!(got, want, "{upd:x?}");
+        }
+        // 15 updates of one range, as NSMBU makes them: one part, the last update's
+        let same = [(0x1010u64, 0x40u64); 15];
+        assert_eq!(overlay_plan(a, 0x10000, &same), vec![(14, 0, 0x10, 0x40)]);
+    }
+
+    /// A set made while an update is kept is not the set of the same bindings made before or after: the key holds
+    /// the kept updates' generation, and a patch between the two writes every uniform slot again.
+    #[test]
+    fn a_set_key_changes_with_the_kept_updates() {
+        let old = SetKey { inl: 0, ..patch_tests_key() };
+        let new = SetKey { inl: 77, ..patch_tests_key() };
+        assert!(old != new);
+        assert_eq!(patch_classes(&old, &new), Some(0xffff));
+        assert_eq!(patch_classes(&old, &old), Some(0));
+    }
+
+    fn patch_tests_key() -> SetKey {
+        SetKey {
+            module: (16, [1; 8]),
+            bgen: [3, 4],
+            ubo: [(0, 0); 16],
+            pgen: 5,
+            ugen: (0, 0),
+            inl: 0,
+            extent: (64, 64),
+            pools: (0, 0),
+            dispatch: [0; 3],
+            base_instance: 0,
+            serial: 9,
+            image_gen: 1,
+            chunk: 0,
+            mesh: (0, 0, 0),
+        }
+    }
 
     /// A segment's entry state carries every state field and no pass or per-submission cache; `state_diff` names a
     /// field that differs.

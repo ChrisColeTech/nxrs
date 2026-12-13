@@ -36,7 +36,7 @@ static _Atomic int g_pads;
 // Documents/env.txt, else what the menu last set, else 100), and whether its controls show: -1 until a
 // controller connects (the default), 0 never, 1 always (NXRS_IOS_PAD, else the menu's choice).
 static _Atomic int g_size_pct = 100, g_opacity_pct = 100, g_show = -1;
-static _Atomic int g_fps_show, g_fps_x10;
+static _Atomic int g_fps_show, g_fps_x10;   // the FPS counter: shown, and the game's frames a second times ten
 static int (*g_fps_items)(NxFpsRow *, int);
 static void (*g_fps_pick)(int);
 static void (*g_quit)(void);
@@ -73,7 +73,7 @@ double nxrs_ios_pad_unit(double short_side, double long_side, int size_pct) {
     UIView *_base[2], *_knob[2];                // the left and the right stick
     UIView *_dpad;                              // the D-pad's disc under its four arrows
     UIButton *_gear;
-    UILabel *_fps;
+    UILabel *_fps;                              // the FPS counter (the menu's row), top left
     NSMapTable<UITouch *, NSNumber *> *_held;   // a touch -> the bit or the control it holds
     uint64_t _dpadBits;
 }
@@ -130,6 +130,7 @@ double nxrs_ios_pad_unit(double short_side, double long_side, int size_pct) {
             done([me menuNow]);
         }]]];
         [self addSubview:_gear];
+        // the FPS counter: the game's own frames a second, as the title bar says them on a desktop
         _fps = [UILabel new];
         _fps.userInteractionEnabled = NO;
         _fps.accessibilityIdentifier = @"game-fps-counter";
@@ -203,7 +204,7 @@ double nxrs_ios_pad_unit(double short_side, double long_side, int size_pct) {
     [pad addObject:[UIMenu menuWithTitle:@"Opacity" children:opac]];
     [all addObject:[UIMenu menuWithTitle:@"On-Screen Pad" children:pad]];
     BOOL fps = atomic_load(&g_fps_show) != 0;
-    [all addObject:[self row:@"FPS Counter" on:fps does:^{ [me setFpsShown:!fps]; }]];
+    [all addObject:[self row:@"FPS Counter" on:fps does:^{ [me setFpsShown:fps ? 0 : 1]; }]];
     if (g_quit) {
         UIAction *q = [UIAction actionWithTitle:@"Quit" image:nil identifier:nil handler:^(UIAction *x) { (void)x; g_quit(); }];
         q.attributes = UIMenuElementAttributesDestructive;
@@ -302,6 +303,7 @@ double nxrs_ios_pad_unit(double short_side, double long_side, int size_pct) {
     _fps.frame = CGRectMake(CGRectGetMinX(s) + 8, CGRectGetMinY(s) + 8, 84, 24);
 }
 
+// The FPS counter's text and whether it shows (the menu's row; `nxrs_ios_pad_set_fps` each second).
 - (void)showFps {
     int x10 = atomic_load(&g_fps_x10);
     _fps.hidden = !atomic_load(&g_fps_show);
@@ -312,6 +314,7 @@ double nxrs_ios_pad_unit(double short_side, double long_side, int size_pct) {
     atomic_store(&g_fps_show, on);
     [NSUserDefaults.standardUserDefaults setInteger:on forKey:@"nxrs.fps.show"];
     [self showFps];
+    fprintf(stderr, "[front] the FPS counter is %s (the menu)\n", on ? "shown" : "hidden");
 }
 
 - (void)knob:(int)i to:(CGPoint)p {
@@ -430,10 +433,16 @@ void nxrs_ios_pad_set_look(int size_pct, int opacity_pct) {
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view setSize:size_pct opacity:opacity_pct]; });
 }
 
-// Called by the front end once a second; UIKit work stays on the main thread.
+// The game's frames a second for the FPS counter (the front end, once a second). Any thread.
 void nxrs_ios_pad_set_fps(double fps) {
     atomic_store(&g_fps_x10, fps > 0 && fps < 100000 ? (int)(fps * 10 + 0.5) : 0);
-    if (atomic_load(&g_fps_show)) dispatch_async(dispatch_get_main_queue(), ^{ [g_view showFps]; });
+    if (!atomic_load(&g_fps_show)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ [g_view showFps]; });
+}
+
+// The FPS counter shown or hidden as the menu's row does (the control command `fpscounter`). Any thread.
+void nxrs_ios_pad_show_fps(int on) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [g_view setFpsShown:on ? 1 : 0]; });
 }
 
 // Puts the pad over a winit UIView (above the Metal view) and starts counting controllers. Once; main thread.
@@ -452,8 +461,9 @@ void nxrs_ios_pad_install(void *ui_view, int (*items)(NxFpsRow *, int), void (*p
     if (sz && *sz) atomic_store(&g_size_pct, clamp_pct(atoi(sz), 50, 200));
     if (op && *op) atomic_store(&g_opacity_pct, clamp_pct(atoi(op), 10, 100));
     if (show && (*show == '0' || *show == '1')) atomic_store(&g_show, *show == '1');
-    atomic_store(&g_fps_show, [d boolForKey:@"nxrs.fps.show"]);
+    // the FPS counter: the menu's last choice, then NXRS_IOS_FPS=0|1 over it
     const char *fc = getenv("NXRS_IOS_FPS");
+    if ([d objectForKey:@"nxrs.fps.show"]) atomic_store(&g_fps_show, [d integerForKey:@"nxrs.fps.show"] ? 1 : 0);
     if (fc && (*fc == '0' || *fc == '1')) atomic_store(&g_fps_show, *fc == '1');
     UIView *parent = (__bridge UIView *)ui_view;
     g_view = [[NxrsPadView alloc] initWithFrame:parent.bounds];

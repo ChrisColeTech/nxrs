@@ -67,7 +67,16 @@ pub fn on() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NXGFX_HOT_COPY").as_deref() != Ok("0"))
+    // Apple hosts: off unless asked (`1`). It needs a write watch, so it was never reached there before the
+    // page-protection watch, and it is not proven there: an import is a Metal buffer over the guest's own pages,
+    // whose protection that watch changes all the time and which on iOS are a shared file mapping. With the watch
+    // on, NSMBU on an M5 imported two pools (11 MB) and drew right; nothing was measured for or against it
+    // (docs/waves/IOS-IPA.md §8l)
+    *ON.get_or_init(|| match std::env::var("NXGFX_HOT_COPY").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => cfg!(not(target_vendor = "apple")),
+    })
 }
 
 /// Bytes the GPU copied from imports a frame; pools given an import, imports refused (since start).

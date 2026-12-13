@@ -130,7 +130,8 @@ pub const FRAMEWORKS: &[&str] = &[
 /// the working folder is `Documents`, which the Files app shows (`UIFileSharingEnabled`). A sideloaded app can be
 /// given no environment from outside, so `Documents/env.txt` holds switches, one `KEY=VALUE` a line (`#` comments):
 /// nxnative's convention (`dm/ios/Sources/main.m`). The data folder is the bundle's `<name>_data`.
-pub const STUB_C: &str = r#"#include <limits.h>
+pub const STUB_C: &str = r#"#include <CoreFoundation/CoreFoundation.h>
+#include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -162,6 +163,24 @@ static void env_file(const char *path) {
     fclose(f);
 }
 
+/* Marks a file or folder (with what it holds) as not for backups, and says in the log what the system then
+   answers for it. A path that does not exist is passed over. */
+static void no_backup(const char *path, const char *what) {
+    CFURLRef u;
+    CFBooleanRef is = NULL;
+    if (access(path, F_OK) != 0) return;
+    u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    if (!u) return;
+    CFURLSetResourcePropertyForKey(u, kCFURLIsExcludedFromBackupKey, kCFBooleanTrue, NULL);
+    CFURLClearResourcePropertyCache(u);
+    if (!CFURLCopyResourcePropertyForKey(u, kCFURLIsExcludedFromBackupKey, &is, NULL) || !is || !CFBooleanGetValue(is))
+        fprintf(stderr, "[RED] boot: Documents/%s could not be kept out of backups\n", what);
+    else
+        fprintf(stderr, "boot: Documents/%s is kept out of backups\n", what);
+    if (is) CFRelease(is);
+    CFRelease(u);
+}
+
 int main(int argc, char **argv) {
     char self[PATH_MAX], doc[PATH_MAX], a[PATH_MAX + 64], b[PATH_MAX + 64];
     uint32_t size = sizeof self;
@@ -179,6 +198,16 @@ int main(int argc, char **argv) {
     }
     snprintf(a, sizeof a, "%s/env.txt", doc);
     env_file(a);
+    /* what grows and can be made again stays out of the device's backups (docs/47 P7): the logs and the captures
+       folder (pictures, dumps). The save and the settings stay in. The guest's memory files are in the app's tmp and
+       the caches in Library/Caches, which no backup takes */
+    snprintf(a, sizeof a, "%s/captures", doc);
+    mkdir(a, 0755);
+    no_backup(a, "captures");
+    snprintf(a, sizeof a, "%s/run.log", doc);
+    no_backup(a, "run.log");
+    snprintf(a, sizeof a, "%s/run.prev.log", doc);
+    no_backup(a, "run.prev.log");
     setenv("NXRS_NAME", name, 0);
     /* the per-user home of the save (<home>/games/<title id>/save, os savehome): Documents, so the Files app
        shows the save and it can be copied in or out */

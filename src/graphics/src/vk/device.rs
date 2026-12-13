@@ -258,6 +258,8 @@ pub(crate) fn vulkan_entry() -> Result<ash::Entry, String> {
 
 impl Device {
     pub fn new() -> Result<Device, String> {
+        // before the driver is first called (MoltenVK reads its configuration from the environment then)
+        super::framelog::before_instance();
         #[cfg(not(target_os = "emscripten"))]
         let entry = vulkan_entry()?;
         // the web build: the Vulkan device implemented on the page's WebGPU (crate::web)

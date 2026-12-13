@@ -636,6 +636,12 @@ impl Dev {
         match &mut self.kind {
             Kind::X(i) => match xinput::state(*i) {
                 Some(g) => {
+                    // macOS and iOS: the pad's motion sensors through GameController (a DualSense, a DualShock 4,
+                    // a Switch Pro pad), into its player's stream as a raw-HID pad's are
+                    #[cfg(target_vendor = "apple")]
+                    if let (Some((acc, rad)), Some(p)) = (gc_apple::motion(*i), self.slot) {
+                        motion().pad[p].lock().unwrap().add(now, acc, rad, motion_gain());
+                    }
                     self.buttons = xinput::buttons(&g);
                     self.axes = [
                         xinput::dz(g.lx as i32),

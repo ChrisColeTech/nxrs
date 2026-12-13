@@ -98,8 +98,14 @@ pub fn enabled() -> bool {
     // on by default since lane G3 rev 8 (Pokemon Violet 150 s clean at its 30 FPS cap, write-back 0.5 ms a frame
     // against 1.3 ms copied back eagerly); NXGFX_WB_LAZY=0: every write-back lands at completion
     // the web has no page protection or access faults to bring a page back with: always off there (docs/35)
+    // Apple hosts: off. It was never reached there (it needs a watched pool, and Apple had no write watch); with
+    // the watch it would be, and it is not built for them: a lazy page is one 4 KiB guest page made inaccessible,
+    // and the host page is 16 KiB, so its three neighbours would go with it and their first access would find no
+    // lazy page to bring back; `lazy_fault` also tests SIGSEGV where arm64 Darwin raises SIGBUS. Every write-back
+    // lands at completion there, as it always has (docs/waves/IOS-IPA.md §8l).
     *V.get_or_init(|| {
-        cfg!(not(target_os = "emscripten")) && std::env::var("NXGFX_WB_LAZY").as_deref() != Ok("0")
+        cfg!(not(any(target_os = "emscripten", target_vendor = "apple")))
+            && std::env::var("NXGFX_WB_LAZY").as_deref() != Ok("0")
     })
 }
 

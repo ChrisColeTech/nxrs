@@ -6,7 +6,12 @@
 //!   Rewritten (another time or size), it plays again. `#` lines are comments.
 //! - `NXRS_KEYS=<steps>` (or `@<file>`): "seconds:key[+key][~hold][*count/interval],..." as nxnative's DM_KEYS: keys
 //!   A B X Y LS RS L R ZL ZR Plus Minus Left Up Right Down, LLeft LUp LRight LDown / RLeft... (a stick pushed), L<x>/<y>
-//!   and R<x>/<y> (a stick part way, -1..1, y up); held 0.15 s by default.
+//!   and R<x>/<y> (a stick part way, -1..1, y up); held 0.15 s by default. Two more kinds of token, for a route that
+//!   must not drift with the frame rate or the loading times (a device run has no other way to be steered):
+//!   `on:<text>` — the steps after it count their seconds from the moment the game opens a file whose path contains
+//!   `<text>` (letters compared without case; the steps before it that have not played by then are dropped), and
+//!   `seconds:!command_with_arguments` — a control command (`_` for the spaces: `12:!shot_course.png`,
+//!   `20:!passdump`), as the control pipe would run it.
 //! - The control pipe's `press <keys>[~hold]` and `P<n> <keys>[~hold]` (player n).
 
 use super::{ilog, Path, PLAYERS, REPLAYING, SCRIPT, SCRIPT_P, SCRIPT_PLAYERS};
@@ -18,12 +23,16 @@ pub const KEY_NAMES: [&str; 16] = [
     "Down",
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Step {
     pub at: f64,
     pub hold: f64,
     pub btn: u64,
     pub axes: [i32; 4],
+    /// the part of the route it belongs to: 0 from the start, n after the n-th `on:<text>`
+    pub part: usize,
+    /// a control command instead of keys
+    pub cmd: Option<String>,
 }
 
 /// "key[+key]" into buttons and sticks.
@@ -75,8 +84,15 @@ pub fn parse_keys(spec: &str) -> Result<(u64, [i32; 4]), String> {
 
 /// A step list into steps, in time order.
 pub fn parse_steps(spec: &str) -> (Vec<Step>, Vec<String>) {
+    let (steps, _, errs) = parse_route(spec);
+    (steps, errs)
+}
+
+/// A step list into steps (by part, then in time order), the texts of its `on:<text>` tokens, and what was wrong.
+pub fn parse_route(spec: &str) -> (Vec<Step>, Vec<String>, Vec<String>) {
     let mut out = vec![];
     let mut errs = vec![];
+    let mut ons: Vec<String> = vec![];
     for tok in spec
         .split([',', ' ', '\t', '\r', '\n'])
         .filter(|t| !t.is_empty())
@@ -85,6 +101,15 @@ pub fn parse_steps(spec: &str) -> (Vec<Step>, Vec<String>) {
             errs.push(format!("step lacks 'seconds:': {tok}"));
             continue;
         };
+        if t.eq_ignore_ascii_case("on") {
+            if rest.is_empty() {
+                errs.push("on: lacks the text of a file's path".to_string());
+            } else {
+                ons.push(rest.to_lowercase());
+            }
+            continue;
+        }
+        let part = ons.len();
         let Ok(at) = t.parse::<f64>() else {
             errs.push(format!("bad time in {tok}"));
             continue;
@@ -107,22 +132,116 @@ pub fn parse_steps(spec: &str) -> (Vec<Step>, Vec<String>) {
             }
             None => (1, 0.0),
         };
-        match parse_keys(keys) {
-            Ok((btn, axes)) => {
+        let parsed = match keys.strip_prefix('!') {
+            Some(c) if !c.is_empty() => Ok((0, [0; 4], Some(c.replace('_', " ")))),
+            Some(_) => Err(format!("no command in {tok}")),
+            None => parse_keys(keys).map(|(b, a)| (b, a, None)),
+        };
+        match parsed {
+            Ok((btn, axes, cmd)) => {
                 for i in 0..count {
                     out.push(Step {
                         at: at + i as f64 * every,
                         hold,
                         btn,
                         axes,
+                        part,
+                        cmd: cmd.clone(),
                     });
                 }
             }
             Err(e) => errs.push(e),
         }
     }
-    out.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap());
-    (out, errs)
+    out.sort_by(|a, b| (a.part, a.at).partial_cmp(&(b.part, b.at)).unwrap());
+    (out, ons, errs)
+}
+
+/// The `on:<text>` tokens of the route being played, each with the moment its file was opened.
+static ONS: std::sync::Mutex<Vec<(String, Option<std::time::Instant>)>> =
+    std::sync::Mutex::new(Vec::new());
+/// An `on:<text>` still waits for its file (the file system asks only then).
+static ON_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The game opened a file: the route's next `on:<text>` starts its part if the path holds its text.
+pub fn file_opened(path: &str) {
+    if !ON_WAITS.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut l = ONS.lock().unwrap();
+    let Some(i) = l.iter().position(|o| o.1.is_none()) else {
+        ON_WAITS.store(false, Ordering::Relaxed);
+        return;
+    };
+    if path_holds(path, &l[i].0) {
+        l[i].1 = Some(std::time::Instant::now());
+        crate::log!(
+            "NXRS_KEYS: on:{}: the game opened {path}; the steps after it count from now",
+            l[i].0
+        );
+        if i + 1 == l.len() {
+            ON_WAITS.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether a path holds an `on:` text (the text is lower case already).
+fn path_holds(path: &str, text: &str) -> bool {
+    path.to_lowercase().contains(text)
+}
+
+/// When the route's n-th `on:<text>` (from 1) saw its file, if it has.
+fn on_at(n: usize) -> Option<std::time::Instant> {
+    ONS.lock().unwrap().get(n.wrapping_sub(1)).and_then(|o| o.1)
+}
+
+/// Plays a route: each part's steps at their seconds from the part's start; a part ends, whatever is left of it,
+/// when the next part's file is opened.
+fn play_route(steps: Vec<Step>, parts: usize) {
+    let slice = std::time::Duration::from_millis(20);
+    let mut t0 = std::time::Instant::now();
+    for part in 0..=parts {
+        if part > 0 {
+            // the part before has played out (or never had a step): its file starts this one
+            t0 = loop {
+                match on_at(part) {
+                    Some(t) => break t,
+                    None => std::thread::sleep(slice),
+                }
+            };
+        }
+        'part: for s in steps.iter().filter(|s| s.part == part) {
+            loop {
+                if part < parts && on_at(part + 1).is_some() {
+                    break 'part;
+                }
+                let el = t0.elapsed().as_secs_f64();
+                if s.at <= el {
+                    break;
+                }
+                std::thread::sleep(slice.min(std::time::Duration::from_secs_f64(s.at - el)));
+            }
+            match &s.cmd {
+                Some(c) => {
+                    let r = nxconfig::ctl::run(c);
+                    crate::log!(
+                        "NXRS_KEYS: {:.2} (part {part}) command {c}: {}",
+                        s.at,
+                        r.trim_end()
+                    );
+                }
+                None => {
+                    crate::log!(
+                        "NXRS_KEYS: {:.2} press {:#x} (hold {:.2} s)",
+                        s.at,
+                        s.btn,
+                        s.hold
+                    );
+                    press(&SCRIPT, s.btn, s.axes, s.hold);
+                }
+            }
+        }
+    }
 }
 
 fn press(path: &'static Path, btn: u64, axes: [i32; 4], hold: f64) {
@@ -147,36 +266,36 @@ pub fn start_keys() {
         },
         None => spec,
     };
-    let (steps, errs) = parse_steps(&text);
+    let (steps, ons, errs) = parse_route(&text);
     for e in errs {
         ilog!("[RED] NXRS_KEYS: {e}");
     }
     if steps.is_empty() {
         return;
     }
-    ilog!("NXRS_KEYS: {} steps", steps.len());
+    if ons.is_empty() {
+        ilog!("NXRS_KEYS: {} steps", steps.len());
+    } else {
+        ilog!(
+            "NXRS_KEYS: {} steps in {} parts, each later one started by a file the game opens: {}",
+            steps.len(),
+            ons.len() + 1,
+            ons.join(", ")
+        );
+    }
+    let parts = ons.len();
+    *ONS.lock().unwrap() = ons.into_iter().map(|o| (o, None)).collect();
+    ON_WAITS.store(parts > 0, Ordering::Relaxed);
     std::thread::Builder::new()
         .name("NXRS_KEYS".into())
-        .spawn(move || {
-            let t0 = std::time::Instant::now();
-            for s in steps {
-                let el = t0.elapsed().as_secs_f64();
-                if s.at > el {
-                    std::thread::sleep(std::time::Duration::from_secs_f64(s.at - el));
-                }
-                crate::log!(
-                    "NXRS_KEYS: {:.2} press {:#x} (hold {:.2} s)",
-                    s.at,
-                    s.btn,
-                    s.hold
-                );
-                press(&SCRIPT, s.btn, s.axes, s.hold);
-            }
-        })
+        .spawn(move || play_route(steps, parts))
         .ok();
 }
 
 fn register_commands() {
+    // iOS: the alerts' commands (a route answers a dialog with them)
+    #[cfg(target_os = "ios")]
+    crate::desk::register_commands();
     nxconfig::ctl::register(
         "press",
         "<keys>[~seconds]: presses player 1's keys (A+B, LUp, L0.5/-1 ...), 0.15 s by default",
@@ -389,6 +508,29 @@ mod tests {
         assert_eq!(s[3].axes[..2], [16384, -32767]);
         assert_eq!(s[5].at, 24.0);
         assert!(parse_keys("Q").is_err());
+    }
+    /// A route in parts: the steps after an `on:<text>` belong to its part and are ordered inside it, a `!` step is a
+    /// control command with its `_` as spaces, and a part's text is matched in a path without case.
+    #[test]
+    fn route_parts_and_commands() {
+        let (s, ons, e) =
+            parse_route("15:L+R,21:A*3/4,on:Course/1-1,12:!shot_a.png,5:Right~2,on:x,1:A");
+        assert!(e.is_empty(), "{e:?}");
+        assert_eq!(ons, ["course/1-1", "x"]);
+        assert_eq!(
+            s.iter().map(|s| s.part).collect::<Vec<_>>(),
+            [0, 0, 0, 0, 1, 1, 2]
+        );
+        assert_eq!((s[4].at, s[4].hold, s[4].btn), (5.0, 2.0, 1 << 14));
+        assert_eq!(s[5].cmd.as_deref(), Some("shot a.png"));
+        assert_eq!(s[5].btn, 0);
+        assert!(path_holds("rom:/Course/1-1.SZS", "course/1-1"));
+        assert!(!path_holds("rom:/Course/1-2.szs", "course/1-1"));
+        let (_, _, e) = parse_route("on:,3:!");
+        assert_eq!(e.len(), 2, "{e:?}");
+        // the old form is unchanged: no part, no command
+        let (s, e) = parse_steps("8:A");
+        assert!(e.is_empty() && s[0].part == 0 && s[0].cmd.is_none());
     }
     #[test]
     fn record_lines() {

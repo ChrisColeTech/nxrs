@@ -904,7 +904,53 @@ mod watch {
 }
 // ---------- web: no write watch (wasm cannot track writes; docs/35 W4 replaces pool sync's use of it) ----------
 // Every answer is "not watched", which pool sync already treats as "take the whole range".
-#[cfg(not(any(windows, target_os = "linux")))]
+// ---------- Apple write watch (the runtime's page-protection watch, `nxrt::macos::written_pages`) ----------
+// Guest addresses in, guest addresses out: the backed 32-bit map's pages live at `guest + offset` (docs/43 R19).
+// A page the watch has not armed is answered as written; off (`NXRS_WRITE_WATCH`), every answer is None and the
+// pools compare snapshots as before.
+#[cfg(target_vendor = "apple")]
+mod watch {
+    /// [lo, hi) as the host range the runtime's page states are kept at, and the offset back; None where the range
+    /// is not one piece of host memory (it leaves the backed map's translated part).
+    fn host(lo: u64, hi: u64) -> Option<(u64, u64)> {
+        let h = nxrt::a32::host_of(lo);
+        let off = h - lo;
+        (hi > lo && nxrt::a32::host_of(hi - 1) == hi - 1 + off).then_some((h, off))
+    }
+    pub fn take(lo: u64, hi: u64, reset: bool) -> Option<Vec<u64>> {
+        let (h, off) = host(lo, hi)?;
+        if !nxrt::macos::watched(h) || nxrt::macos::allocation_of(h, h + (hi - lo)) == 0 {
+            return None;
+        }
+        super::WATCH_SCAN_B.fetch_add(hi - lo, std::sync::atomic::Ordering::Relaxed);
+        let mut v = nxrt::macos::written_pages(h, hi - lo, reset)?;
+        if off != 0 {
+            for p in &mut v {
+                *p -= off;
+            }
+        }
+        Some(v)
+    }
+    /// As `take`: (pages, answered). One call answers for the whole range or not at all.
+    pub fn take_partial(lo: u64, hi: u64, reset: bool) -> (Vec<u64>, bool) {
+        match take(lo, hi, reset) {
+            Some(v) => (v, true),
+            None => (Vec::new(), false),
+        }
+    }
+    /// The reservation holding [lo, hi), 0 when none does: a name for "the same allocation" only (for the backed
+    /// map it is the backing window's host address), never an address to read.
+    pub fn alloc_of(lo: u64, hi: u64) -> u64 {
+        match host(lo, hi) {
+            Some((h, _)) => nxrt::macos::allocation_of(h, h + (hi - lo)),
+            None => 0,
+        }
+    }
+    pub fn reset(lo: u64, hi: u64) {
+        let _ = take(lo, hi, true);
+    }
+}
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
 mod watch {
     pub fn take(_lo: u64, _hi: u64, _reset: bool) -> Option<Vec<u64>> {
         None
@@ -5103,6 +5149,10 @@ pub(crate) fn note_gpu_write_version(
     if n == 0 {
         return;
     }
+    // what a copy of a uniform block made before this recording's main commands would lack (`exec::ub_scratch`)
+    if super::exec::ub_inpass() {
+        sub.gpu_wr.push((a, n));
+    }
     {
         static W: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         if let Some(w) = *W.get_or_init(|| {
@@ -5851,6 +5901,7 @@ pub fn summary(g: &Gpu, frames: u64) -> String {
         + &super::upskip::report(f)
         + &super::wbdiff::report(f)
         + &web_summary(f)
+        + &apple_watch_summary(f)
         + &format!(
             "; CPU flushes queued instead of waiting for the pool lock: {:.1} a frame",
             FLUSHES_QUEUED.swap(0, Ordering::Relaxed) as f64 / f
@@ -5867,6 +5918,45 @@ pub fn summary(g: &Gpu, frames: u64) -> String {
 
 /// Bytes the write-watch calls of the pool syncs and their pieces were asked over (HOOKSHOT-EXEC: what WB-CHUNKS cuts).
 pub static WATCH_SCAN_B: AtomicU64 = AtomicU64::new(0);
+
+/// (Apple) What the page-protection write watch did a frame since the last summary, and, in its comparison mode
+/// (`NXRS_WRITE_WATCH=check`), how many pages the byte compare read and how many writes the watch missed in all.
+#[cfg(target_vendor = "apple")]
+fn apple_watch_summary(f: f64) -> String {
+    use nxrt::macos as m;
+    let (on, check) = m::watch_state();
+    if !on {
+        return String::new();
+    }
+    static LAST: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    let cur = [
+        &m::W_FAULTS, &m::W_TAKES, &m::W_PAGES, &m::W_UNARMED, &m::W_DISARMED, &m::W_OPENED, &m::W_PROTECTS,
+        &m::W_CHECKED, &m::W_HOT,
+    ];
+    let mut d = [0f64; 9];
+    for (i, c) in cur.iter().enumerate() {
+        let v = c.load(Ordering::Relaxed);
+        d[i] = v.saturating_sub(LAST[i].swap(v, Ordering::Relaxed)) as f64 / f;
+    }
+    let mut s = format!(
+        "; write watch by page protection, a frame: {:.1} faults, {:.1} resets answering {:.1} pages ({:.1} of them \
+         not armed: hot, mixed or new), {:.2} host pages turned hot, {:.1} taken off by protection or commitment \
+         changes, {:.1} opened for host writes, {:.1} protection calls (NXRS_WRITE_WATCH)",
+        d[0], d[1], d[2], d[3], d[8], d[4], d[5], d[6]
+    );
+    if check {
+        s.push_str(&format!(
+            "; byte compare beside it: {:.0} pages a frame, {} missed writes in all",
+            d[7],
+            m::W_MISSED.load(Ordering::Relaxed)
+        ));
+    }
+    s
+}
+#[cfg(not(target_vendor = "apple"))]
+fn apple_watch_summary(_f: f64) -> String {
+    String::new()
+}
 
 /// (web) What the compare by use read a frame, and its time.
 #[cfg(target_os = "emscripten")]

@@ -350,6 +350,10 @@ pub fn open_file(path: &str, mode: u32) -> Result<u64, u64> {
         (1..=2, Err(e)) => crate::log!("fs trace: open {path} -> {e:#x}"),
         _ => {}
     }
+    if r.is_ok() {
+        // a scripted route's `on:<text>` (NXRS_KEYS) starts its next part at this file
+        crate::input::script::file_opened(path);
+    }
     r
 }
 

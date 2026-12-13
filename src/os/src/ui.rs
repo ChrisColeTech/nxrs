@@ -420,7 +420,8 @@ pub fn pads_lr() -> (bool, bool) {
 /// The prompt on Linux: the desktop's question dialog (zenity / kdialog, `desk.rs`) with the title and the line;
 /// OK = Return (confirm), Cancel / closing it = Escape (cancel). The pads answer through the state machines as on
 /// Windows, and `hide` closes the dialog. With no display or no dialog tool nothing opens (the pads still answer).
-#[cfg(target_os = "linux")]
+/// iOS the same with the app's own alert (`desk_ios.rs`): OK confirms, Cancel cancels, the pads answer too.
+#[cfg(any(target_os = "linux", target_os = "ios"))]
 mod window {
     use super::*;
     use std::sync::atomic::AtomicU64;
@@ -472,7 +473,7 @@ mod window {
 }
 
 /// The prompt on macOS: the desktop's dialog (osascript); the pads answer through the state machines as on Windows.
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 mod window {
     use super::*;
 

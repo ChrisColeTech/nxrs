@@ -35,13 +35,17 @@ mod shim {
         /// bring up the modal restore prompt on the main thread (docs/43 R19).
         #[cfg(target_os = "macos")]
         pub fn nxrs_secure_restorable_state();
-        #[cfg(target_os = "ios")]
-        pub fn nxrs_ios_pad_set_fps(fps: f64);
 
         /// iOS (adapter/ios_pad.m): the on-screen pad over the view, with its gear menu (the Frame Rate rows and
         /// their setter, `menu_macos`; Quit); then the pad's state each tick (buttons as `keys::HELD`'s low 16
         /// bits, sticks -32767..32767, up positive); returns the number of controllers connected (their own
         /// input is the input layer's, `nxos::input::gc_apple`).
+        /// iOS: the game's frames a second for the pad view's FPS counter (the gear menu's row), and the counter
+        /// shown or hidden as that row does.
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_set_fps(fps: f64);
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_show_fps(on: i32);
         #[cfg(target_os = "ios")]
         pub fn nxrs_ios_pad_install(
             view: *mut c_void,
@@ -122,11 +126,19 @@ pub fn set_state(slot: usize, text: &str) {
 pub fn set_fps(fps: f64) {
     *FPS.lock().unwrap() = format!("{fps:.1} FPS");
     refresh_title();
+    // iOS has no title bar: the gear menu's FPS Counter row shows the same figure over the game
     #[cfg(target_os = "ios")]
-    // SAFETY: the shim copies the number and updates its label on the main thread.
+    // SAFETY: a plain value; the shim updates its label on the main thread
     unsafe {
-        shim::nxrs_ios_pad_set_fps(fps);
-    }
+        shim::nxrs_ios_pad_set_fps(fps)
+    };
+}
+
+/// iOS: the FPS counter shown or hidden, as the gear menu's row does (the control command `fpscounter`).
+#[cfg(target_os = "ios")]
+pub fn show_fps_counter(on: bool) {
+    // SAFETY: a plain value; the shim works on the main thread
+    unsafe { shim::nxrs_ios_pad_show_fps(on as i32) };
 }
 
 fn title_text() -> String {

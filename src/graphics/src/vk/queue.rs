@@ -95,6 +95,20 @@ pub struct Sub {
     pub dropped: Vec<Sub>,
     /// indirect draw records this recording already holds to the device's limits (`clampwin`)
     pub clamp: super::clampwin::ClampWindows,
+    /// commands that run right before `main` and after everything submitted before it: every upload buffer of the
+    /// submission and the main buffers of the stream's earlier segments. Begun at its first use (`mid_cb`) and
+    /// submitted only then. The copies of uniform blocks made for draws in a pass that inline updates keep open
+    /// (`exec::ub_scratch`) are recorded here: they cannot be recorded inside the pass.
+    pub mid: vk::CommandBuffer,
+    pub mid_on: bool,
+    /// (`exec::ub_inpass`) the inline uniform updates recorded into `main` so far, in order: (guest address, bytes,
+    /// the staged bytes' buffer and offset)
+    pub inl_upd: Vec<(u64, u64, vk::Buffer, u64)>,
+    /// (`exec::ub_inpass`) the guest ranges anything else recorded into `main` wrote on the GPU so far
+    /// (`mem::note_gpu_write`)
+    pub gpu_wr: Vec<(u64, u64)>,
+    /// (`exec::ub_scratch`) the copies made so far, by (block address, bytes, `inl_upd`'s length when made)
+    pub memo_scratch: std::collections::HashMap<(u64, u64, usize), (vk::Buffer, u64)>,
 }
 
 pub(crate) const DB_CHUNK: u64 = 4 << 20;
@@ -617,6 +631,20 @@ impl Sub {
         self.stage_used = n;
         (self.stage.len() - 1, 0)
     }
+    /// The command buffer that runs right before `main` (`Sub::mid`), begun at its first use.
+    pub fn mid_cb(&mut self, g: &Gpu) -> vk::CommandBuffer {
+        if !self.mid_on {
+            let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            unsafe {
+                g.dev()
+                    .reset_command_buffer(self.mid, vk::CommandBufferResetFlags::empty())
+                    .unwrap();
+                g.dev().begin_command_buffer(self.mid, &bi).unwrap();
+            }
+            self.mid_on = true;
+        }
+        self.mid
+    }
     pub fn stage_ptr(&self, chunk: usize) -> (*mut u8, vk::Buffer) {
         (self.stage[chunk].ptr, self.stage[chunk].buf)
     }
@@ -1002,6 +1030,11 @@ fn make_sub(
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         let main = unsafe { g.dev().allocate_command_buffers(&ai) }.expect("command buffers")[0];
+        let ai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(main_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let mid = unsafe { g.dev().allocate_command_buffers(&ai) }.expect("command buffers")[0];
         let cbs = [pre, main];
         let qi = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
@@ -1051,8 +1084,18 @@ fn make_sub(
             qshare: None,
             dropped: Vec::new(),
             clamp: Default::default(),
+            mid,
+            mid_on: false,
+            inl_upd: Vec::new(),
+            gpu_wr: Vec::new(),
+            memo_scratch: Default::default(),
         }
     };
+    // `mid` is reset where it is begun (`mid_cb`)
+    s.mid_on = false;
+    s.inl_upd.clear();
+    s.gpu_wr.clear();
+    s.memo_scratch.clear();
     static SUB_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     s.serial = SUB_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
     s.pre_serial = s.serial;
@@ -1211,6 +1254,7 @@ pub fn submit_raw(g: &Gpu, si: &[vk::SubmitInfo2], fence: vk::Fence) {
 /// Ends and submits a recorded submission; returns its timeline value.
 fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
     wait_diag::phase("submit: writebacks");
+    chain_trace::note("sub_in", s.serial, s.children.len() as u64);
     let q = &g.q;
     // segments in child submissions (`exec::run_segmented`): the last child's buffers are the submission's last, so
     // what is recorded below at the end of `pre` (sparse fills, write-back baselines) and of `main` (write-back copies,
@@ -1220,6 +1264,9 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
         let l = &mut s.children[nchild - 1];
         std::mem::swap(&mut s.pre, &mut l.pre);
         std::mem::swap(&mut s.main, &mut l.main);
+        // each main buffer's `mid` goes with it
+        std::mem::swap(&mut s.mid, &mut l.mid);
+        std::mem::swap(&mut s.mid_on, &mut l.mid_on);
     }
     super::gmem::end_submit(g, &mut s);
     // write-backs: copy the GPU-written ranges into one readback buffer at the end of the replay
@@ -1353,6 +1400,7 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
             .cmd_pipeline_barrier2(s.main, &vk::DependencyInfo::default().memory_barriers(&mb))
     };
     wait_diag::phase("submit: sparse fills/end command buffers");
+    chain_trace::note("sub_end", s.serial, 0);
     super::sparse::fills(g, s.pre);
     barrier_all(g, s.pre);
     unsafe {
@@ -1365,6 +1413,12 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
             g.dev().end_command_buffer(c.pre).unwrap();
             super::defer::end(c.main);
             g.dev().end_command_buffer(c.main).unwrap();
+        }
+        for c in std::iter::once(&s).chain(&s.children) {
+            if c.mid_on {
+                barrier_all(g, c.mid);
+                g.dev().end_command_buffer(c.mid).unwrap();
+            }
         }
         // a dropped child's upload buffer: begun, so ended and submitted with the others (a parallel segment's
         // initializations are in the shared one, `share_pre`); its main buffer is not
@@ -1396,7 +1450,21 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
             .iter()
             .map(|c| vk::CommandBufferSubmitInfo::default().command_buffer(c.pre)),
     );
-    cbs.extend(order(|x| x.main));
+    // every main buffer in stream order, each with its `mid` right before it where that was used
+    {
+        let mut subs: Vec<&Sub> = Vec::with_capacity(nchild + 1);
+        if nchild > 0 {
+            subs.push(&s.children[nchild - 1]);
+            subs.extend(&s.children[..nchild - 1]);
+        }
+        subs.push(&s);
+        for x in subs {
+            if x.mid_on {
+                cbs.push(vk::CommandBufferSubmitInfo::default().command_buffer(x.mid));
+            }
+            cbs.push(vk::CommandBufferSubmitInfo::default().command_buffer(x.main));
+        }
+    }
     let mut sig = vec![vk::SemaphoreSubmitInfo::default()
         .semaphore(q.timeline)
         .value(value)
@@ -1429,6 +1497,7 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
         .signal_semaphore_infos(&sig)
         .wait_semaphore_infos(&wait)];
     wait_diag::phase("submit: vkQueueSubmit2");
+    chain_trace::note("sub_q", s.serial, value);
     super::newndve::trace::link(s.serial, value, false);
     // Optional bounded pre-fault export through the existing logger. Never entered
     // from fatal72; snapshot releases its try-lock before the sink is called.
@@ -1445,6 +1514,7 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
     });
     q.last.store(value, Ordering::Release);
     chain_trace::note("vk_submit", value, s.present.len() as u64);
+    super::exec::passdump::note_submit(value, !s.present.is_empty());
     super::lost::ring::note_submit(s.serial, value);
     for c in &s.children {
         super::lost::ring::note_submit(c.serial, value);
@@ -1453,6 +1523,9 @@ fn submit_sub(g: &'static Gpu, mut s: Sub) -> u64 {
         let l = &mut s.children[nchild - 1];
         std::mem::swap(&mut s.pre, &mut l.pre);
         std::mem::swap(&mut s.main, &mut l.main);
+        // each main buffer's `mid` goes with it
+        std::mem::swap(&mut s.mid, &mut l.mid);
+        std::mem::swap(&mut s.mid_on, &mut l.mid_on);
     }
     super::newndve::trace::link(s.serial, value, true);
     {
@@ -1753,6 +1826,7 @@ fn completion_loop(g: &'static Gpu) {
             v.iter().map(|&t| (t as f64 * period) as u64).collect()
         };
         let (t0, t1) = (ts[0], ts[1]);
+        super::exec::passdump::stamps(sub.query, item.value, &ts);
         if t1 >= t0 && t1 > 0 {
             // the submission's own GPU time (chain trace: gpu_done less vk_submit = queueing + this + the wake)
             chain_trace::note("gpu_ts", item.value, t1 - t0);
@@ -2765,10 +2839,30 @@ fn run_stream_due(
         .remove(&qserial)
         .unwrap_or_else(|| QState::new(origin_ll));
     let segs0 = exec::seg_stats::SEGMENTS.load(Ordering::Relaxed);
+    // (`exec::kick_on`) the stream's first part goes to the GPU before the rest is translated
+    let cut = (exec::kick_on() && receipts.is_empty())
+        .then(|| exec::kick_cut(&stream, exec::kick_percent()))
+        .flatten();
     let rest = super::perf::timed(super::perf::C::ReplayNs, || {
+        let mut from = 0;
+        if let Some(c) = cut {
+            let r = exec::run_segmented(g, &mut sub, &mut qs, &stream[..c], &mut || new_sub(g, st))
+                .unwrap_or_else(|| exec::run(g, &mut sub, &mut qs, &stream[..c]));
+            if r.is_some() {
+                // (a part without waits does not park; if it does, the stream parks there as ever)
+                return r;
+            }
+            exec::end_part(g, &mut sub, &mut qs);
+            chain_trace::note("kick", c as u64, stream.len() as u64);
+            super::perf::inc(super::perf::C::Kicks);
+            let first = std::mem::replace(&mut sub, chained_sub(g, st));
+            submit_sub(g, first);
+            from = c;
+        }
         // a long stream in segments (`NXGFX_TRANSLATE_THREADS`), each in a child submission of this one
-        exec::run_segmented(g, &mut sub, &mut qs, &stream, &mut || new_sub(g, st))
-            .unwrap_or_else(|| exec::run(g, &mut sub, &mut qs, &stream))
+        exec::run_segmented(g, &mut sub, &mut qs, &stream[from..], &mut || new_sub(g, st))
+            .unwrap_or_else(|| exec::run(g, &mut sub, &mut qs, &stream[from..]))
+            .map(|off| from + off)
     });
     wait_diag::phase("end replay/pass");
     exec::end(g, &mut sub, &mut qs);

@@ -728,23 +728,385 @@ submission by Metal's own `GPUStartTime` / `GPUEndTime` against the wall time (M
 the 8 ms. Whether handheld is the right default on an A14 is the owner's choice (one line:
 `NXRS_OPTIONS=docked=0`, or `docked=0` in the ini): it gives 42-51 where docked gives 35-48.
 
+## 8k. Cause 2 measured and cut down, and the rest of the plan's rows (2026-12-12, a fourth agent)
+
+**A route that does not drift.** `NXRS_KEYS` takes two more tokens (`os/src/input/script.rs`): `on:<text>` starts
+the steps after it at the moment the game opens a file whose path holds the text, and `seconds:!command` runs a
+control command (`_` for spaces). The course route is keyed on `Model/MarioOffsetDataW1.bin` (the world map's load)
+and `Course/1-1.sarc` (the course's): `15:L+R,21:A*9/4,60:A*40/8,on:MarioOffsetDataW1,2:A*12/8,30:Right~2*40/8,
+33:A*40/8,on:Course/1-1.sarc,20:!shot_stand.png,26:Right+A~0.8*8/1,35:!shot_hops.png`. **The stretch** is Mario
+standing at the start of Acorn Plains-1 from 13.5 to 20 s after the course's file is opened (a Goomba reaches him
+at about 21 s at today's speed, later when the game runs slower); `…/scratchpad/p4/course20.py <run.log>` reads it
+from the log (`course.py` is the first form, 15 to 26 s: see the correction under the table). With a save that has file 1 the course is
+entered 70 s after the start, with a new save (the opening plays) later. Correction to §8j: perf8 did enter the
+course (its pictures at 240, 300 and 325 s), at 37-40 frames a second.
+
+**The account (before any change; runs p4-diag1, p4-base-docked, p4-base-hh).** Tools: the pass dump
+(`NXGFX_DUMP_AT_S`) now says what ended each pass and, per submission, the GPU's clock from pass to pass and the
+wall time from the hand-over to the notice of completion; the chain trace (`NXGFX_CHAIN_TRACE`) notes the parts of
+a submission; MoltenVK's own statistics (`MVK_CONFIG_PERFORMANCE_TRACKING=1`, `…_LOGGING_STYLE=0`,
+`…_LOGGING_FRAME_COUNT=600` in `env.txt`).
+
+1. *Not a latency per submission.* The two submissions a frame are the game's stream and the present. The present
+   is 0.02-0.8 ms of GPU. MoltenVK's "Execute a MTLCommandBuffer on GPU" reads 18.7-19.4 ms for the course frame, as
+   the engine's timestamps do: the A14's GPU is busy 16-18 ms on this frame at 1920x1080.
+2. *The frame is a chain.* The game's draw thread hands the frame over; the replay thread needs 7-8 ms before the
+   GPU has anything (pool sync 1.7-2.8 ms, translation 3 ms, 1.7-2.2 ms inside `vkQueueSubmit2`, which is MoltenVK
+   encoding Metal commands); the GPU runs 16 ms; the game's main thread, which waits in `nvnSyncWait` on that
+   frame's own fence, wakes, and 1.3-2.3 ms later the next frame is handed over. The game's own 8-10 ms of work a
+   frame runs beside the replay and is not on the path. Signalling the fence before the GPU is done would be a
+   forced completion (docs/31 §4): not done.
+3. *Where the GPU's 16 ms go* (73 passes): 39 passes of 48x48 light probes, about 4 ms (two of them 1.0-1.6 ms each,
+   every frame: the game's shaders); five or six passes that held nothing but a clear at 1920x1080, 0.6-1.1 ms each
+   (a drawn clear touches every tile, and a tile-based GPU loads and stores every attachment of a touched tile);
+   15 passes ended only by an inline uniform update, about 0.1 ms each; the scene and the full-screen post passes,
+   0.6-1.4 ms each.
+4. *No write watch on macOS and iOS* (`vk/mem.rs`: Windows and Linux only): every pool sync compares 22 MB of
+   mirrors with their snapshots, 1.7 ms a frame of the replay thread, on the chain. Not corrected (below).
+
+**Corrections, each measured on the same stretch.**
+
+| Step | What | Shared or iOS | Docked 1080p | Handheld 720p |
+|---|---|---|---|---|
+| baseline (`2c32fd5`) | | | 35.6 fps, GPU 16.2 ms (p4-base-docked) | 46.4 fps, GPU 10.7 ms (p4-base-hh) |
+| clears as load values (`NXGFX_CLEAR_LOAD`, `vk/exec.rs`) | a clear asked for while no pass is open is kept until the pass begins and becomes its attachment's load value; with no draw after it, a pass holding the cleared attachment alone. 7 clears a frame, all 7 load values, in 5 passes of their own | shared code, on by default on iOS only | 42.3 fps, GPU 13.6 ms (p4-f1-docked) | 50.5 fps, GPU 10.1 ms (p4-f1-hh; 50.1 in a second run, p4-f2c-hh) |
+| the first quarter of the frame to the GPU early (`NXGFX_KICK`, `NXGFX_KICK_AT`, `vk/queue.rs`) | the stream is cut at the first target change after a quarter of its draws; that part is submitted before the rest is translated | shared code, on by default on iOS only | 43.6, 43.6 and 46.8 fps in three runs (p4-f2b-docked, p4-f3-docked, p4-q-docked-linear); world map 48 -> 56.5 | 57.4, 54.3 and 52.9 fps in three runs (p4-f2b-hh, p4-f3-hh, p4-q-hh-linear); world map 49.5 -> 55-58 |
+
+**The window, corrected.** The figures in this table are over 13.5 to 20 s after the course's file is opened
+(`…/p4/course20.py`), where every run has the same 141-143 draws and 75-77 passes a frame. The notes sent to the
+lead during the work used 15 to 26 s; once the game ran faster the Goomba reached Mario inside that window
+(the pictures at +21 s show it), and the faster runs' figures were mixed with the frames of his fall: they read
+lower for handheld (48-51) than the stretch itself gives.
+
+**The owner's two questions, with pictures** (`…/scratchpad/p4/owner-modes/`: four pictures of the iPad's window,
+four of the game's own picture, `table.md`, one run each on the same build):
+
+| Mode | Course, frames a second | GPU ms a frame | World map |
+|---|---|---|---|
+| docked 1080p, linear upscale (the default) | 46.8 | 14.3 | 56.5 |
+| handheld 720p, linear | 52.9 | 10.8 | 58.3 |
+| docked, sharp upscale | 39.9 | 19.0 | 43.1 |
+| handheld, sharp | 49.3 | 14.9 | 44.4 |
+
+**The floor, split** (course, from the per-pass times of p4-diag1 and the per-submission times of p4-f3-hh;
+estimates to about half a millisecond). Docked, of 14.3 ms of GPU: the game's own work at 1920x1080 about 12 ms
+(light probes 4, scene and post passes 8); the engine's about 2.3 ms (the 15 passes split by uniform updates 1.5,
+the present with its upscale 0.5-0.8). Handheld, of 10.8 ms: the game's about 8.5 ms (probes 4, scene and post
+4.5), the engine's the same 2.3. Around the GPU, all the engine's: 2.8 ms before the GPU starts (pool sync 1.4,
+of which the byte compare for want of a write watch is nearly all; the first part's translation and encoding
+1.4), about 1 ms of latency a submission; and the game's 1.3 ms between waking and the next hand-over. 60 needs
+a 16.7 ms frame: handheld stands at 17.4-18.9, docked at 21.4-22.9.
+
+Tried and not kept: MoltenVK's prefill of Metal command buffers by `env.txt` (38.6 against 37.5, inside the run
+to run spread; nothing in the build sets it); the cut after a third of the draws (the rest then fell under
+`NXGFX_TRANSLATE_MIN` and was translated on the replay thread alone: handheld no better than without it, by the
+first window 45.0 against 48.1, where a quarter gave 50.6).
+
+**Mac check** (the `nsmbu` scenario on the macOS test build with `NXGFX_CLEAR_LOAD=1 NXGFX_KICK=1` forced on; both
+are off there by default, so the default path is the code as before): on route at every checked shot, sheets
+read (`build/play/20261212-145721-p4-cl2`, `…-151058-p4-k2`).
+
+**Dialogs on iOS** (`os/src/desk_ios.rs`, `desk_ios.m`). One UIKit alert at a time over the game's view: asked
+for from a game thread, shown and answered on the main thread, polled. `message` (OK), `entry` (a text field, OK,
+Cancel), and `Question` for the prompt window of `ui.rs` (the controller prompt, the Home prompt, the user
+picker), which iOS now runs as the Linux desktop does. The freeze of §8j reproduced by route on the build before
+(`15:L+R,30:A,32:Right~2,34.5:Right+A~0.8` with three new files: `controller applet: 2 players wanted`, `no
+dialog shown`, no frame after 32.5 s; p4-dlg-before2), then with the alert (p4-dlg-after): `alert 1: "2 players
+wanted" … (OK, Cancel)`, the picture of the window with the alert over the game (`captures/prompt-ui.png`, by the
+new control command `uishot`), `alert cancel` (the command that answers as a tap), `closed as the player would
+(canceled)`, and 60 frames a second at "How many people are playing?" again.
+
+**A save file lost on the way (said plainly).** The first form of that route was the third agent's perf3 keys,
+which press L+R a second time inside the file select. perf3 ran with three new files; today file 1 existed, L is
+Delete there, and the keys deleted file 1 on the iPad (p4-dlg-before). The pictures of the day show it held no
+cleared course; there was no copy. Since then `…/p4/save-pull.sh <label>` copies `Documents/games` before a new
+route, and no route presses L or R in the file select.
+
+**The rest of the rows.** Controller motion through GameController (`nxrs_gc_motion`; the axes follow the
+framework's documented frame, unproven without a pad). Logs and captures kept out of backups (the app's `main`;
+three lines in the log of every start). The FPS Counter row of the gear menu. The probe's lines for the 64-bit
+layout (`probe: layout: …`: the executable's and the shared cache's addresses, every base from 4 to 64 GiB where a
+5 GiB window can be reserved, the address space that can be held at once). The DROP rows of `docs/PORT_PLAN.md`
+and `--bundle-prefix` in the contract. `relink` for iOS is not built: docs/47 leaves it to the macOS fix.
+
+## 8l. The write watch for Apple systems, and the uniform-update passes raised (2026-12-12, a fifth agent)
+
+**The watch (`runtime/src/macos.rs`, shared by macOS and iOS; `NXRS_WRITE_WATCH`).** Page protection and the
+fault handler, as §8f designed it, with these rules, each held by a unit test:
+
+- The marks are two bits of the page-state bytes (`PSTATE`), one byte a 4 KiB guest page; a 16 KiB host page is
+  *armed* (protected to read) when all four of its guest pages are committed read-write. A store faults; the hook
+  (`watch_fault`, SIGBUS on arm64 Darwin) marks the four guest pages written and opens the host page. A reset
+  clears the marks of the guest pages asked about and protects the host page again. Two pools that share a host
+  page each keep their own marks (hazard 2).
+- A read-write page that is not armed reads as written (hazard 4), and so does every page of a host page of mixed
+  states (its real protection is what the last change of a neighbour left: `set_prot` widens to the host page).
+  A host page whose four guest pages are alike and not read-write (not committed, no access, read-only) cannot be
+  stored into as it stands; its pages are answered only when marked. Without this rule a pool's untouched
+  lazy-heap pages were answered at every sync (3,670 pages a frame in NSMBU).
+- Every change of a page's state marks it, and `commit`, `decommit`, `protect` and `release` first take the watch
+  off the host pages they touch, under the watch's lock (hazard 3). One spin lock orders the handler, the resets
+  and the protection changes; its holders touch no guest memory.
+- A system call's own store into a protected page fails with EFAULT (hazard 1, shown by a test on anonymous
+  memory and on a shared file mapping, which is what the guest's memory is on iOS): `mem::open_for_write` marks
+  and opens a range first, and `os::mem::prepare`, the existing "before an OS call writes guest memory" call,
+  runs it. No read-like system call in the tree takes a guest pointer today (file and socket reads go through a
+  host buffer); a reset between the opening and the call protects the pages again, so a caller that ever does
+  must retry on EFAULT.
+- A page written at three resets in a row turns *hot*: left open and answered as written for sixty resets, then
+  watched again (`NXRS_WRITE_WATCH_HOT`). A store into a watched page costs 2.9 us on the M5 (the ignored test
+  `measure_a_watched_store_and_a_reset`); a page rewritten every frame is cheaper read than faulted.
+- The comparison mode the lead asked for: `NXRS_WRITE_WATCH=check` keeps a copy of every page a reset answers and
+  compares the pages it did not answer with their copy at one reset in eight (`checkall`: at every reset); a
+  difference is a missed write, logged in red and counted in the pools line. It runs under the watch's lock.
+
+Also corrected, both the ledger's open item: `Fault::write` and `exec` are read from the exception syndrome in
+the signal context (a test faults a page by read and by write and reads the flag and SIGBUS), and
+`os/src/wwatch.rs`'s hook takes SIGBUS on Apple hosts, translates the fault's host address to the guest's, asks
+the page state at the host address and widens its ranges to host pages (it never saw a write on a Mac).
+
+**What the watch switches on in the graphics layer, and what was held back.** A watched pool takes the paths
+Windows and Linux take (`vk/mem.rs` `p.watched`). Two of them were never reached on Apple and are now off there by
+rule, as before the watch: lazy write-back (`vk/lazy.rs`: it makes single 4 KiB pages inaccessible, a 16 KiB host
+page would take three neighbours along, and its hook tests SIGSEGV) and hot copies (`vk/hotcopy.rs`, imports of
+guest pages: `NXGFX_HOT_COPY=1` turns them on; with the watch NSMBU imported two pools and drew right, nothing
+measured). Sealing was Windows-only already.
+
+**A trap in the Mac runs (an hour lost to it).** The Mac's display went off (screen locked) at 16:28. From then
+on every run of the test build dropped to about 40 frames a second with 50-120 ms stalls and went off route, watch
+on or off; I took it for the watch's cost and told the lead so before finding it. Mac runs are now wrapped in
+`caffeinate -d -u` (the lock screen stays, the display is on): 52 frames a second in the scenario's window where
+the fourth agent's runs with an unlocked screen had 56.
+
+**Results, Mac** (the `nsmbu` scenario on the macOS test build, display awake, the same build):
+
+| Run | Route | Scenario window | Pool sync a frame, opening / map and course |
+|---|---|---|---|
+| watch off (`p5-off2`) | on route | 52.4 fps | 1.08 ms / 1.52 ms |
+| watch on (`p5-w9`, sheet read) | on route | 52.1 fps | 0.32 ms / 0.82 ms |
+| comparison mode (`p5-wchk2`, `-wchk3`, `p5-chk4`) | on route to the map; the course shots come late (the compare slows the game) | not valid | 0 missed writes in each, 22,000-52,000 pages compared a frame |
+
+The watch run: 367 faults a frame on average (most 821), 1,930 pages answered, 464 of them hot or mixed. A stack
+sample of a watch run has the fault handler in at most 1.3% of any thread's samples.
+
+**Results, iPad** (the course stretch of §8k, the route with the file-3 guard, `…/scratchpad/ipad-docs/<label>`).
+Comparison mode, docked (`p5-chk-docked`): 0 missed writes over the run to the course and the hops, the picture
+right (`captures/stand.png`), 253 faults a frame on average (most 814). Then three runs each with the watch on:
+
+| | Before (§8k's three runs) | Watch on | Pool sync in the stretch | Faults a frame |
+|---|---|---|---|---|
+| docked 1080p | 43.6, 43.6, 46.8 fps | 46.3, 44.4, 42.9 fps (`p5-w-docked1..3`) | 2.39 ms -> 1.22, 1.31, 1.38 | 186-190 |
+| handheld 720p | 57.4, 54.3, 52.9 fps | 55.9, 56.2, 54.2 fps (`p5-w-hh1..3`) | 1.86 ms -> 1.20, 1.19, 1.31 | 204-206 |
+
+**What it bought: 0.6 to 1.1 ms of the replay thread a frame, and no frame rate.** Both means are inside the
+run-to-run spread (docked 44.7 before, 44.5 after; handheld 54.9 and 55.4). The pool sync did not go to nothing as
+§8k expected: about 1.2 ms is left with the watch (the walk over 327 pools, the hashing of the answered pages),
+and the game stores into about 200 host pages of its pools every frame. The frame is still the GPU's: 14.3-14.5 ms
+docked, 9.9-10.0 ms handheld by the engine's timestamps, with 143 draws in 76 passes. **60 is not reached.** The
+watch is the default on iOS on these results (`WATCH_DEFAULT`) and off on macOS, whose comparison runs had no
+missed write but did not keep the scenario's timed route through the course.
+
+**The chain and the split after this round** (handheld; docked in brackets): pool sync 1.2 ms (1.3); the first
+quarter translated and encoded about 1.4 ms; the GPU 9.9-10.0 ms (14.3-14.5), of which the game's own work about
+8.5 (12) and the engine's about 1.5-2.3 (the 15 passes split by uniform updates 1.5, the present 0.5-0.8); about
+1 ms of latency a submission; the game's 1.3 ms. Frame 17.8-18.4 ms handheld (21.6-23.3 docked) against 16.7. The
+next millisecond, by size: the uniform-update passes (1.5 ms of GPU, the work package in the handover), the
+latency of three submissions a frame, the first part's translation and encoding. Docked needs 5 ms, more than the
+engine's whole share: at 1080p the game's own GPU work on this chip is about 12 ms beside a chain of about 5, so
+60 docked is not reachable by engine work found so far; that is the owner's handheld decision.
+
+**The uniform-update passes: built as designed, no gain in NSMBU, raised with the lead.** `NXGFX_UB_INPASS`
+(`vk/exec.rs`): an update made in an open pass is kept (`QState::inpass`), the draws after it bind its staged bytes
+where a uniform binding lies wholly inside the update (`ubo_info`), the copies into the pool are made when the
+pass ends (`flush_inpass`); a draw that could read the range through the pool's buffer ends the pass first
+(`inpass_conflict`: a binding not inside the update, a storage, vertex or index buffer over it, an indirect draw,
+transform feedback); set keys and patches carry the kept updates' generation; a segment is not cut at an update.
+Measured (`p5-ub1` to `-ub3`): still 15 updates a frame ending a pass, 75 passes, because NSMBU binds a whole
+64 KiB uniform buffer and updates 0x40 bytes of it at +0x10 before each draw: the binding is never inside the
+update. The rule is in the source, off on every host. The form that fits is the handover's work package.
+
+
+## 8m. The course frame as a table, and three things it ruled out (2026-12-12, a sixth agent)
+
+**The brief:** see the frame once, pass by pass, then fix the largest cause. The owner chose the engine's own log
+over Apple's profiler. **Nothing in this round made the game faster.** What it leaves is the table, the switch that
+writes it, and three causes measured away.
+
+**The switch (kept, every host):** `NXGFX_FRAME_LOG=<s>[,<s>...]` (`vk/framelog.rs`; `docs/env_switches.tsv`). At
+each moment one frame goes to the log as `[vk] frame log <frame>: pass <n> ...` lines: render area, draws (how many
+use depth, vertices times instances), GPU ms, the work and the records (by opcode) since the pass before, what
+ended it, `resumes pass` / `resumed by pass`, and per attachment the texture, format, size, samples, load/store and
+where it is next attached or sampled; then `summary:` lines and the frame's submissions. It is the pass dump of
+§8k without pictures; on Apple hosts it also turns on MoltenVK's statistics. The times are the dump's: one
+timestamp after each pass, which MoltenVK takes with an empty pass of its own, so a pass's floor reads 0.02-0.03 ms.
+Reader for several runs side by side: `…/scratchpad/p7/cmp.py <label>...`.
+
+**The table** (Acorn Plains-1 standing, the build of `a7d8db8` plus the log; docked `p7-r-docked`, handheld
+`p7-a-hh-off`, in `…/scratchpad/ipad-docs/<label>/run.log`; every pass asks load and store of every attachment):
+
+| Group | Passes | Docked 1080p, ms | Handheld 720p, ms | What it is |
+|---|---|---|---|---|
+| Light probes, 48x48, one 3-vertex draw each, one colour target, no depth | 38 (0-37) | 2.8-4.0 | 3.6-4.3 | 34 of them 0.02-0.03 ms; **1.0-1.4 ms on pass 3 and on pass 9**, 0.2 on 0 and 6, sometimes 0.4-0.8 on 15 |
+| Full-screen passes of one draw (3 or 6 vertices) | 9 (39, 40, 45, 48, 50, 51, 52, 53, 57) | 7.0 | 3.65 | post-processing: 0.5-1.35 ms each docked |
+| Clear-only passes (§8k's kept clears whose targets changed before a draw) | 5 (43, 44, 46, 49, 56) | 1.3 | 0.6 | one 1080p colour target cleared and stored 0.26-0.30 ms, depth alone 0.11, two colours and depth 0.56 |
+| Scene geometry | 2 (38: 41 draws, 47: 16-18 draws) | 1.3 | 0.8 | |
+| Shadow 2048x512, 300x150, the HUD's 18 draws | 4 | 0.4 | 0.35 | |
+| All | 58 | 12.9-14.0 | 9.0-9.7 | |
+
+**What the table says.** (1) The full-screen passes follow the pixels: 2.25 times fewer pixels, half the time or
+less (pass 40 0.76 -> 0.29, 50 1.35 -> 0.69, 53 1.07 -> 0.49); pass 57 keeps its 1080p target in handheld and still
+halves (0.72 -> 0.34: the picture drawn into it is 720p), and the three 720p passes on one target are cheaper when
+their source is 720p. Targets add up (the clear passes above): about 0.13 ms per megapixel of colour stored, about
+30 GB a second, which is memory speed. On this work the A14 is not several times a Switch. (2) Nothing large rides
+with the probes: the costly ones are identical to the cheap ones in target, size, shaders (two, no loop, two or three
+samples), vertices, uniforms' kind and the records before them (one set-render-targets, one indexed draw).
+
+**Tried, each one pair on the iPad, each taken out again:**
+
+| Attempt | What | Result |
+|---|---|---|
+| Depth that rides along | a look-ahead over the records to the pass's end; depth not stored where no draw writes it, not loaded either where none reads it (`VK_KHR_load_store_op_none`) | applied to passes 40, 52, 55 (the log said load/none, none/none); those passes the same to 0.02 ms; handheld GPU 9.58 -> 9.59 ms, 58.1 -> 56.8 fps; docked 14.29 -> 13.33 ms, 44.9 -> 50.8 fps, all of it in the probe stalls of those two runs (three later docked runs with it on: 45.2, 45.3, 44.8). Mac picture check on route (`build/play/…-p7-a2`, sheet read). No gain |
+| Colour loaded and then overwritten | as a guess (unblended full-mask first draw, no tests, full viewport): load "don't care" | applied to 45, 48, 51, 52, 53, 57; every pass the same to 0.06 ms (`p7-g-docked`, `p7-g-hh`). No gain: on this GPU the load of a tile that is overwritten costs nothing measurable |
+| GPU waking up | 24 empty 8x8 passes submitted when the replay takes up the frame, 2.6 ms before the real work (MoltenVK counted the fourth command buffer a frame) | probe stalls unchanged at passes 3 and 9 (1.07, 1.35 ms; `p7-w-docked-24`) |
+| The read-back of CPU-readable targets | `NXGFX_RT_READBACK=0` for one run | stalls unchanged (`p7-x-docked-norb`) |
+
+So the avoidable part of the full-screen passes is not load or depth traffic: what they cost is the store and the
+shading and reading of their sources, which the game asks for.
+
+**The probe stalls: 2 to 3 ms a frame, cause unknown.** They sit on the same two passes in every frame of every run,
+docked and handheld, with the early hand-over or (§8k's dumps) without; their size varies from frame to frame
+(0.7-1.5 ms each). Ruled out: the pass's own work, anything the game records between passes, the engine's read-back,
+an idle GPU in the simple form above, the resolution. Not looked at: what the driver and the GPU do between two
+passes (the engine's log ends at the command buffer). In handheld they are the largest single item, and the frame
+there is 17.2-17.8 ms against 16.7: they alone stand between handheld and 60.
+
+**Frame rate now, as before the round** (course stretch, single runs): docked 44.8-45.3 (one run 50.8), handheld
+56.2-58.1.
+
 ## 8f. Handover (2026-12-12): what is built, what is next, what the plan does not say
 
-**State (rewritten by the third agent; §8j is the story since the second handover).** The NSMBU device output under
-`nxrs-ios/` is built from the last commit and was run on the iPad 10th generation (A14, 4 GB) as perf8 and perf9:
-right picture (r7, the lead's), levels load (the owner), 300 s without a red line, 1.5-1.7 GB of room to the memory
-limit with the guest's memory in files, 35-48 frames a second docked and 42-51 handheld. **60 is not reached**
-(§8j, cause 2: the next agent's first item). The third agent ran the device itself through the lead's script (the
-owner's authorisation, relayed by the lead; the identity is in the script, never in the repository). The owner has
-confirmed the on-screen pad's touches and that levels load; a two-player mode freezes at the controller prompt
-(dialogs on iOS are not built).
+**State (rewritten by the fifth agent; §8l is the story since the fourth handover).** The NSMBU device output
+under `nxrs-ios/` is built from this branch's last code commit and is the build on the iPad 10th generation (A14,
+4 GB), with the write watch on by default. In Acorn Plains-1, standing at the start (§8k's stretch): **43-46
+frames a second docked, 54-56 handheld**, as before this round (§8l's table: the watch took 0.6-1.1 ms off the
+pool sync and nothing off the frame). **60 is not reached.** The chain and the split are at the end of §8l's
+results. The device is run through the lead's scripts (the owner's authorisation; the identity is in the scripts,
+never in the repository, and the scripts are run, not printed); `…/scratchpad/p4/` holds the fourth agent's
+scripts (`build.sh`, `mac.sh`, `course20.py`, `save-pull.sh`), `…/scratchpad/p5/` this one's (`route3s.txt`,
+`perf6.sh`, `macsum.sh`). **Rules learned the hard way:** a copy of the device's save before every new route
+(`save-pull.sh`), no L or R in the file select, routes that are not about saves use file 3, one background task
+at a time, repository files only through the editor tools, and **a Mac run is only valid with the display awake**
+(`caffeinate -d -u -t <seconds> &` around it; `pmset -g log | grep 'Display is turned'` says when it went off: a
+locked, dark Mac runs the test build at 40 frames a second with stalls, whatever the build).
 
-**The third agent's brief and what of it was not done** (the owner's rule: said plainly). Done: the frame rate's
-first cause and the measurements (§8j), the guest's memory in files (docs/47 A3 / P11), `--bundle-prefix`, the
-account lines and switches for a device. **Not done, none of it started:** dialogs and the text prompt on iOS
-(`desk_ios`), controller motion, the backup exclusion of large folders, `relink` for iOS, the DROP rows of
-`docs/PORT_PLAN.md`, the probe's address-space lines for the 64-bit layout, an FPS counter row. Reason: the order
-was changed to frame rate first and the context went to the device loop. Each is still owed.
+**After the sixth agent (§8m; this paragraph is its handover).** The source at the branch's head is `a7d8db8` plus
+the verbose frame log (`NXGFX_FRAME_LOG`), nothing else: the three attempts of §8m are out of the source. **The
+build on the iPad is an intermediate one of that round**: the frame log, the depth look-ahead on by default (it
+changes no picture: Mac check and the device's `stand.png` read; it gains nothing) and two experiments that are off
+unless their switch is in `env.txt` (`NXGFX_LOAD_GUESS`, `NXGFX_GPU_WAKE`). It plays as `a7d8db8` does (45 docked, 56-58
+handheld in the stretch); the next install from the branch replaces it. Not done: 60 in either mode; no Mac
+harness run after the removals (the last Mac check, `p7-a2`, was of the build with the depth look-ahead on; what
+remains in the source beside `a7d8db8` only logs); the cross-target checks for Linux and Windows finish at the head.
+Scripts of the round: `…/scratchpad/p7/` (`cmp.py`, `pair-a.sh`, `pair-b.sh`, `waitfor.sh`). **Remaining
+candidates, by size:** (1) the probe stalls, 2-3 ms a frame in both modes, cause unknown: the one question that
+needs a look inside the GPU (what runs between probe pass 2 and 3 of the frame's first submission); the owner
+declined Apple's profiler for this round. (2) The five clear-only passes, 1.3 ms docked and 0.6 handheld, about
+two thirds removable: carry a kept clear to the pass that next attaches the texture (passes 43, 44 -> 47), drop the
+clear that is cleared again before any use (46 -> 49) and the depth nothing reads; it needs proof that no draw in
+between samples the texture, which the engine does not have cheaply (textures are bound by handle). (3) Nothing
+further in the full-screen passes without changing what the game asks for.
+
+**The fifth agent's brief and what of it was not done** (the owner's rule: said plainly). Done: the write watch
+for macOS and iOS with its unit tests, its comparison mode and the two `wwatch.rs` corrections; its Mac and iPad
+proof and measurement; the course stretch three runs docked and handheld; the file-3 guard in the route
+(`19:Right,19.6:Right` before the first A, and `20.4:!shot_file.png` to show which file is chosen); the pad's
+placement checked against the plan (below); `cargo check --workspace --all-targets` for Linux and Windows.
+**Not done:** 60 frames a second; the uniform-update passes in a form that gains anything (raised with the lead,
+who made it the work package below); the 737,280-byte allocations and the allocator's slack; the 30-minute
+looping session on the device; a nearly full disk. The guard is proven: `captures/file.png` of `p5-w-hh3` shows the
+cursor on file 3, which has a save (files 1 and 2 read NEW), so the course is entered 70 s after the start.
+**Not proven:** the watch through a long session, a second title, or a 64-bit macOS title; the comparison mode with the Mac scenario on route to its end.
+
+**The pad over the picture (the lead's question; proposed, not changed).** docs/47 says only "a UIKit overlay
+... one layout first" and cites nxnative, whose front end in landscape centres the picture and draws the
+controls over it (`dm/ios/Sources/front_ios.m`, its first lines), as ours does; the plan is silent on bars. On
+the iPad 10th generation in landscape (1180x820 points) the 16:9 picture is 664 points high with a 78-point bar
+above and below; a cluster with its shoulder row is 7.2 units, 307 points at the default size, so it cannot sit
+in a bar. Proposal: (1) on a screen less wide than 16:9, put the picture at the top, so one 156-point bar is
+under it and the lower half of both clusters (the stick, the D-pad, B and the lower face buttons) is off the
+picture; (2) make the idle look fainter, as nxnative's is (its idle fill is white at 0.14 and its outline at
+0.38, ours a grey at 0.35-0.45 with a 0.6 outline and 0.85 text); the Opacity row of the gear menu already
+scales it. Neither is built: the owner's choice.
+
+**Work package: the uniform-update passes, the form that fits NSMBU (owed, the lead's order; about 1.5 ms of GPU
+a frame on the A14).** The pattern: one uniform buffer of 64 KiB bound whole (`BIND_UBO` at one address, size
+0x10000), and before each of 15 draws a frame an `UPDATE_UB` of 0x40 bytes at +0x10 while the pass is open. Each
+draw must read the whole block with that draw's bytes in it, so a staged copy of the update alone cannot stand
+for the binding (what `NXGFX_UB_INPASS` does today; its conflict rule ends the pass and its log line names the
+binding and the update).
+
+1. *What to build.* For each update met in an open pass, a scratch copy of the block as the draw after it must
+   see it: the pool's range with every inline update of this submission up to and including this one laid over
+   it. The copies cannot be recorded inside the pass (no buffer copy in a rendering instance), so they are made
+   before it: either in the submission's upload commands, which run before `sub.main` (pool's buffer -> scratch,
+   then the updates' staged bytes over it, a chain: scratch i is scratch i-1 plus update i, and every update to
+   that block after the chain starts, in a pass or not, makes a new scratch, since the upload commands all run
+   before any draw), or by looking ahead from the record that begins the pass to its end and recording the
+   copies in `sub.main` just before `begin_pass`. The draws then bind the scratch for that binding
+   (`ubo_info`, where `inpass_staged` is asked today); the updates still reach the pool's buffer when the pass
+   ends (`flush_inpass`, `note_gpu_write`: the write-back to guest memory depends on it).
+2. *The declared block size.* The engine binds `ub_bound(n, …)`, the binding's size rounded up, not what the
+   shader declares; with it each copy is 64 KiB (15 a frame is 1 MB of GPU copies, and every update of the block
+   after the chain starts adds one). The block's size from the shader's reflection (`Module::res` has the bank
+   only) makes it a few hundred bytes. Needed before this is cheap enough to be a gain.
+3. *What it touches.* The upload ordering: the pool sync's uploads are recorded at `begin_submit`, before
+   translation, so a copy recorded during translation sees them; an upload recorded later for the same range
+   (`sync_range` at a buffer-to-texture copy, the pre-pass copy at `vk/mem.rs` `take` under `gate::pre_lock`)
+   would land after the copy and is not in it: such a range must end the pass as today. The parallel lanes: each
+   segment ends its pass at its end and starts with no kept update (`fork_state`), a lane's upload commands go
+   through the shared upload buffer's lock in a parallel run, and the order of two lanes' copies there is not the
+   stream's order: the chain must be per segment, starting from the pool's buffer plus `ub_upd` (which
+   `fork_state` carries: every update of the stream before the segment), or the stream kept in one piece where a
+   block's chain would cross a cut. `is_cut` already stops cutting at an update while the switch is on.
+4. *Hazards.* A GPU write into the block's range in the same submission by anything but an inline update
+   (transform feedback, a compute store, a buffer copy): the scratch lacks it, end the pass. A second binding of
+   part of the block, a storage / vertex / index buffer over it: `inpass_conflict` as it stands. The set caches:
+   `SetKey::inl` already keys a set by the kept updates' generation and `patch_classes_x` remakes every uniform
+   slot. Reading the block from guest memory instead of the pool's buffer is wrong: the replay runs after the
+   game has gone on, and guest memory may hold the next frame's bytes.
+5. *How to prove it.* Unit tests of the chain's contents (update inside, at the edge, two updates of one block,
+   an update outside a pass between two inside). On the Mac with `NXGFX_UB_INPASS=1` (display awake): the
+   `nsmbu` scenario on route, sheets read, and in the course the lines `replay up to frame …` going from
+   `99 uniform updates (15.0 ending a pass)` and 75-76 passes to 0 ending and about 61 passes, with the pass
+   dump (`NXGFX_DUMP_AT_S`) no longer naming "uniform update" as what ended a pass. On the iPad: the course
+   stretch three runs docked and handheld against this round's table, GPU ms a frame down by about 1.5, pictures
+   `stand.png` and `hops.png` read.
+
+**The 64-bit layout, from the probe on the iPad** (`NXRS_IOS_PROBE=1`, three starts: p4-probe1, 2, 3; no
+extended-addressing entitlement). The same every time: the largest single reservation 5 GiB (6 and more refused);
+6 GiB held at once in 1 GiB pieces; the shared library cache at `0x19aa7c000`-`0x29e900000` (4.06 GiB); the
+executable at `0x100000000` plus a slide that differs (`0x454000`, `0x16c000`, `0x4e8000`); every fixed region of
+the desktop 64-bit layout refused (module window at `0x70_0000_0000`, kernel region, host functions, the 16 TiB
+block, the alias region); of the bases 4 to 64 GiB a 5 GiB window can be reserved at exactly one, **12 GiB
+(`0x3_0000_0000`)**, which is where the 32-bit backed map already sits. What it implies: docs/47 §B2 option 1 has
+one candidate base on this device class, the window can be 5 GiB at most, and that leaves 1 GiB of address space
+for the host stacks, Metal's mappings and the heap, which a 32-bit title with a 4 GiB window already shares; a
+64-bit title's compact map (256 MiB stack, the heap, the alias region, the modules, the kernel and host-function
+regions right above them) has to fit 5 GiB at that base, or the build needs the extended-addressing entitlement
+(option 2), which a personal-account signature may not grant. Next: size one 64-bit title's compact map against
+5 GiB before any code.
+
+**Routes and labels of the fourth agent** (`Documents/env.txt` lines; `…/scratchpad/ipad-docs/<label>/`). The
+course route (file 1; a new route should press `19:Right,19.6:Right` before the first A to use file 3):
+`NXRS_KEYS=15:L+R,21:A*9/4,60:A*40/8,on:MarioOffsetDataW1,2:A*12/8,30:Right~2*40/8,33:A*40/8,on:Course/1-1.sarc,
+20:!shot_stand.png,26:Right+A~0.8*8/1,35:!shot_hops.png` (`…/p4/route.txt`), 112 s with a save that has the file,
+330 s when the opening plays; handheld `NXRS_OPTIONS=docked=0`; sharp `NXRS_OPTIONS=upscale=sharp`. The prompt
+route (only with three new files): `15:L+R,30:A,32:Right~2,34.5:Right+A~0.8,42:!uishot_prompt-ui.png,
+46:!alert_cancel,50:!uishot_after-ui.png`. Labels: `p4-diag1` (per-pass GPU times, MoltenVK's statistics),
+`p4-base-docked` / `-hh` (baseline), `p4-e1-prefill`, `p4-f1-*` (clears), `p4-f2-*` (hand-over after a third),
+`p4-f2b-*` (after a quarter), `p4-f2c-hh` (handheld, no hand-over), `p4-f3-*` (the build with the quarter as
+default; `-hh` has pass dumps in its window), `p4-dlg-before` (the run that deleted file 1), `p4-dlg-before2`,
+`p4-dlg-after`, `p4-probe1..3`, `p4-q-*` (the owner's question: docked and handheld, linear and sharp).
 
 **How to see a picture without the device.** A macOS build of this branch in a folder of its own
 (`<title>/nxrs-ios-mactest/<name>`, `nxrs-build build … --outdir`; never `nxrs/`; a full build again relinks in
@@ -755,20 +1117,25 @@ what the A14's Metal refuses.
 
 **Next, in order.**
 
-1. **Frame rate, cause 2** (§8j's last paragraph, its next steps in order): the two submissions a frame and the
-   4.5-5 ms each takes whatever the picture's size; then the 43 passes; then the game code at `-O2`. Measure with
-   the same route (`NXRS_KEYS` of §8j's table) and `NXRS_SAMPLE=1`; an env-only change needs no install
-   (`…/t3/device-rerun.sh`; the scratchpad may be gone: it is the lead's script from the `env.txt` line on).
-   The blind route never enters a course at this speed (perf5-9 end on the world map): a route that does is owed.
-2. **Dialogs on iOS** (`desk_ios`, UIKit alerts on the main thread): a two-player mode freezes without them.
-3. Memory, if more is wanted: the 155 MB of 737,280-byte allocations in the engine's heap (name them with
-   `MallocStackLogging` on the Mac build), the allocator's slack (§8i's next form), the pool mirrors, mip chains
-   decoded whole. And the guest files over a long session: the flush stalls, the disk.
-4. On the device, what is built and unproven: the gear menu, the D-pad and the right stick, a controller, the hold
-   on the way to the home screen and back, sound after an interruption.
-5. The rest of the third agent's brief, not started: controller motion, the backup exclusion, `relink` for iOS,
-   the DROP rows of `docs/PORT_PLAN.md`, the probe's address-space lines for the 64-bit layout, the FPS counter
-   row; then the 64-bit device layout and a second program.
+1. **Frame rate:** the uniform-update work package above (1.5 ms of GPU), then the course stretch again docked
+   and handheld (`…/p5/route3s.txt`, `course20.py`), then the latency of the three submissions a frame and the
+   first part's translation and encoding. Docked at 60 is the owner's handheld decision (§8l).
+2. The loose ends, none touched this round: the 155 MB of 737,280-byte allocations in the engine's heap
+   (`MallocStackLogging=1` on the Mac build, `heap <pid> -addresses all` for one of that size, `malloc_history`
+   for its stack), the allocator's slack (§8i's next form), a 30-minute session on the device with a looping route
+   (memory room, disk, stalls, thermal state, frame rate over time; a route that keeps walking after
+   `on:Course/1-1.sarc` loops through deaths and the map), a nearly full disk (on the Mac: a small disk image as
+   `NXRS_GUEST_FILE_DIR` with `NXRS_GUEST_FILE=1`, to see the stop with exit 87; on the device only the start-up
+   refusal can be shown, by `NXRS_GUEST_FILE_MIN_FREE` above what is free).
+2a. The watch: the comparison mode through the Mac scenario on route to its end (a keyed route as the device's,
+   or `NXRS_WRITE_WATCH_CHECK_EVERY=64`), then the macOS default; lazy write-back and hot copies on Apple hosts
+   are off by rule and would each need building for 16 KiB host pages (§8l).
+3. On the device, what is built and unproven: a finger on an alert, the text prompt, the gear menu and its FPS
+   Counter row under a finger, the D-pad and the right stick, a controller (buttons, rumble, motion), the hold on
+   the way to the home screen and back, sound after an interruption.
+4. The 64-bit device layout from the probe's lines (§8k's device runs), then a second program.
+5. The Mac check of the default path after the last change (the `nsmbu` scenario on the macOS test build with no
+   switch).
 6. The owner's decision on the bundle id (§8d's table): the prefix is now one option (`nxrs-build build
    --bundle-prefix <prefix>`, `NXRS_IOS_BUNDLE_PREFIX`, default `com.nxrs`, `ios::BUNDLE_PREFIX`); then the
    launcher's part of it.
@@ -805,29 +1172,29 @@ what the A14's Metal refuses.
 | P0 toolchain | built | both Rust targets installed; every build since |
 | P1 engine compiles for iOS | built | both triples build; macOS tests at base counts; Linux and Windows `cargo check`; CI green on Linux at `152a65a` (Windows was still running when last read) |
 | P2 layout: simulator and 32-bit device | built | simulator: the macOS layout; device: the backed map at `0x300000000` on the iPad (the lead's log) |
-| P2 probe | built | simulator; in the title's app by `NXRS_IOS_PROBE`; the deliberate fault's report in `run.log`. Not run on a device |
-| P2 64-bit device layout (`IOS_FIRST_BASE`, compact map) | not built | needs the probe's address-space lines from a device to pick a base (docs/47 §B2 options 1-3); a 64-bit title is refused by name until then |
+| P2 probe | built | simulator; in the title's app by `NXRS_IOS_PROBE`; the deliberate fault's report in `run.log`. §8k: run on the iPad three times with the lines for the 64-bit layout (the handover has the numbers) |
+| P2 64-bit device layout (`IOS_FIRST_BASE`, compact map) | not built | the probe's lines from the iPad now exist (the handover): one base where a 5 GiB window fits, 12 GiB, 6 GiB of address space in all; a 64-bit title's compact map has to be sized against that before any code (docs/47 §B2 option 1, else the entitlement of option 2); a 64-bit title is refused by name until then |
 | P3 MoltenVK | built | simulator (instance, device, swapchain); the Mac as an iPad app and the iPad (the lead's runs: frames, 147 draws) |
 | P4 codecs | built | archives reproducible, linked; no movie has been played on iOS |
 | P5 window, lifecycle | built | winit; landscape; the game held while the app is not active or in the background (§8i). Proven: the simulator's log around a trip to Settings (the probe: no guest). Not proven: a game held and resumed on a device |
 | P5 safe area, idle timer, thermal state | built | the pad inside the safe area (simulator pictures); the idle timer off; the thermal state in the log (simulator: nominal). Nothing is throttled on heat |
 | P5 touch pad | built | §8h: both sticks, D-pad, every button, sized in points, size and opacity settings. Proven: simulator pictures on a phone and an iPad; the owner's touches on the first form. Not proven: the D-pad and right stick under a finger. Not built: other layouts (2D / tap), motion |
-| P5 controllers | built | §8h: `gc_apple.rs` / `.m`, macOS and iOS, four slots, rumble through CoreHaptics; mapping tested. Not proven on any hardware (no controller on this Mac). Not built: motion (the axes need a pad to check), lights, adaptive triggers |
-| P5 settings (gear menu) | built | §8h: Frame Rate, pad show / size / opacity, Quit. Not proven: a tap on it (the simulator cannot be tapped from here). Not built: an FPS counter row (the engine has no FPS overlay to switch) |
+| P5 controllers | built | §8h: `gc_apple.rs` / `.m`, macOS and iOS, four slots, rumble through CoreHaptics; mapping tested. §8k: motion (`nxrs_gc_motion`: the framework's acceleration with gravity and its rotation rate into the player's motion stream, sensors switched on where the pad wants that). Not proven on any hardware (no controller on this Mac or the iPad): buttons, rumble, and for motion the axes' signs, which are taken from the framework's documented frame and need a pad to check. Not built: lights, adaptive triggers, the device's own motion (Core Motion) for the on-screen pad |
+| P5 settings (gear menu) | built | §8h: Frame Rate, pad show / size / opacity, Quit. Not proven: a tap on it (the simulator cannot be tapped from here). §8k: the FPS Counter row (a label at the top left with the game's frames a second, the figure a desktop's title bar shows; kept in the app's defaults, `NXRS_IOS_FPS`, the control command `fpscounter`) |
 | P5 audio session | built | §8i: Playback, 5 ms asked, interruptions end in a reopened output. Proven: the session's line in the simulator. Not proven: an interruption |
-| P5 dialogs, text prompt | not built | `desk_ios.rs` answers "no dialog" by name; needs UIKit alerts on the main thread. A known failure now: a two-player mode waits for ever at the controller prompt (§8j, perf3) |
+| P5 dialogs, text prompt | built | §8k: `desk_ios.rs` / `.m`, one UIKit alert at a time (message, question with Cancel, text field), asked from the game's threads and shown on the main one; the prompt window of `ui.rs` uses it as the Linux desktop's. Proven on the iPad: the two-player controller prompt reproduced frozen with a route (p4-dlg-before2), then shown and answered Cancel, the game back at 60 (p4-dlg-after, `prompt-ui.png`). Not proven: a finger on the buttons (the route answers through the control command `alert`), the text prompt (no title here opens the keyboard), a message box |
 | P5 ExecuteProgram | not built | no process can be spawned on iOS; P11 |
 | P6 `--target ios`, `ios-sim` | built (32-bit titles) | NSMBU for both; inspected `.ipa`; the lead's installs |
 | P6 `--sign` | built | every refusal tested, the one for any target but `ios` included (§8i); the success path not run by an agent (the lead signs by hand) |
-| P6 `relink` for iOS | not built | corrected in the plan: a full build reuses every object (19 s) |
+| P6 `relink` for iOS | not built | docs/47 itself (§C, P6, "corrected at review") leaves it out of the first version and puts it with the macOS `relink` fix in the lead's ledger: a full `--target ios` build reuses every object (18-19 s here, measured again in §8k). Raised with the lead by the fourth agent instead of built |
 | P6 icon | built | files and plist keys in the bundle, held by a test (§8i); that the home screen shows it is not confirmed |
-| P7 files | built | simulator: bundle untouched by a run; log, settings, save, trace in `Documents`, caches in `Library/Caches`. Backup exclusion of large folders: not built |
+| P7 files | built | simulator: bundle untouched by a run; log, settings, save, trace in `Documents`, caches in `Library/Caches`. §8k: kept out of backups: `Documents/captures`, `run.log`, `run.prev.log` (the app's `main` marks them at every start and the log says what the system answers: three "is kept out of backups" lines on the iPad, p4-dlg-after); the guest's memory files are in the app's `tmp` and the caches in `Library/Caches`, which no backup takes; the save and the settings stay in backups |
 | P8 harness | built (simulator) | `play.py --ios-sim` (§8i), one run of NSMBU in the simulator read. A device has no route but `NXRS_SHOTS` and `run.log` |
 | P9 CI | built, not run | job `apple`, `workflow_dispatch` only (§8i); every command ran here, the job never on a hosted runner |
-| P10 docs | built | contract, DECISIONS §12, README, env switches, this document, a status table at the head of docs/47. Not done: the DROP rows of `docs/PORT_PLAN.md` |
+| P10 docs | built | contract, DECISIONS §12, README, env switches, this document, a status table at the head of docs/47; §8k: the DROP rows of `docs/PORT_PLAN.md` revised (five rows), `--bundle-prefix` in the contract |
 | C2.1 textures | superseded and built | BC decoded on the CPU (§8d, §8g, §8h: BC4 into R8, BC5 into R8G8). Proven: the Mac with decode forced. Not proven: the iPad's picture. Native ASTC pass-through not built (ASTC still decodes to RGBA8) |
 | Memory on a 4 GB device (not in the plan) | built | §8h, §8i: no driver pipeline cache, images with memory of their own, fewer spares; §8j: the guest's memory in files, the linear upscale. Proven on the iPad: 300 s with 1.5-1.7 GB of room (perf8), the device kept (r7, perf1-9). Without the files the same route was ended at 158 s (perf4) |
-| Frame rate on an A14 (not in the plan) | part | §8j: the 32-bit run loop's clock and hashing gone (the main thread 24 → 8 ms a frame), the sharp upscale off on iOS. Proven on the iPad: title 60, play 35-48 docked, 42-51 handheld. **60 not reached**: the game waits for the GPU's two submissions a frame |
+| Frame rate on an A14 (not in the plan) | part | §8j: the 32-bit run loop's clock and hashing gone (the main thread 24 → 8 ms a frame), the sharp upscale off on iOS. §8k: clears as load values and the frame's first quarter handed to the GPU early. Proven on the iPad, Acorn Plains-1 standing: 35.6 → 44-47 docked, 46.4 → 53-57 handheld; the world map 56-58. **60 not reached**: the frame is the replay's start (2.8 ms), the GPU's 12-16 ms and 1.3 ms of the game, one after the other. §8l: the write watch for Apple systems (page protection; on by default on iOS after a comparison run with no missed write on the iPad): the course's pool sync 2.4 -> 1.3 ms docked, 1.9 -> 1.2 handheld, the frame rate unchanged (43-46 docked, 54-56 handheld, three runs each). The uniform-update passes: the rule of the design is built behind `NXGFX_UB_INPASS` and gains nothing in NSMBU; the form that does is the handover's work package, not built |
 | C2.2 shaders | as measured | `--shaders-from` imported the two run-time shaders; a shader first met on iOS has no translator |
 | C2.3 diagnosing a device failure | built | fault report fixed and seen in the simulator; memory line every 10 s (seen in the iPad log); `.ips` route seen in the simulator |
 | C2.4 licences | built | `legal/` in every bundle, tested |

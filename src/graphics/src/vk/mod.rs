@@ -25,6 +25,7 @@ pub mod defer;
 pub mod device;
 pub mod exec;
 pub mod framegen;
+pub mod framelog;
 pub mod gate;
 pub mod gmem;
 pub mod hotcopy;

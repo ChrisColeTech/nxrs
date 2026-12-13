@@ -95,6 +95,81 @@ fn address_space() {
             );
         }
     }
+    layout64();
+}
+
+/// The lines the 64-bit device layout is chosen from (docs/47 §B2, option 1: a compact window at a base fixed at
+/// build time): where this start put the executable and the system's shared library cache (both move from start to
+/// start), every base from 4 to 64 GiB at which a 5 GiB window can be reserved now, and how much address space can
+/// be held at once. A base is usable only if it is free at every start: run the probe several times and compare.
+fn layout64() {
+    const GIB: u64 = 1 << 30;
+    #[cfg(target_vendor = "apple")]
+    {
+        extern "C" {
+            fn _dyld_get_shared_cache_range(length: *mut usize) -> *const core::ffi::c_void;
+        }
+        // SAFETY: plain queries of the loader; image 0 is the executable
+        let (image, slide, cache, cache_len) = unsafe {
+            let mut n = 0usize;
+            let c = _dyld_get_shared_cache_range(&mut n) as u64;
+            (libc::_dyld_get_image_header(0) as u64, libc::_dyld_get_image_vmaddr_slide(0) as u64, c, n as u64)
+        };
+        crate::flog!(
+            "probe: layout: the executable at {image:#x} (slide {slide:#x}); the shared library cache {cache:#x} to {:#x} ({:.2} GiB)",
+            cache + cache_len,
+            cache_len as f64 / GIB as f64
+        );
+    }
+    let free: Vec<u64> = (4..=64u64)
+        .filter(|g| {
+            let ok = nxrt::sys::reserve(g * GIB, 5 * GIB, false);
+            if ok {
+                nxrt::sys::release(g * GIB);
+            }
+            ok
+        })
+        .collect();
+    crate::flog!(
+        "probe: layout: a 5 GiB window can be reserved at these bases (GiB) of 4 to 64: {}",
+        free_words(&free)
+    );
+    // how much can be held at once, in pieces of 1 GiB wherever the system puts them (at most 256)
+    let mut held = Vec::new();
+    while held.len() < 256 {
+        match nxrt::sys::reserve_anywhere(GIB, false) {
+            Some(at) => held.push(at),
+            None => break,
+        }
+    }
+    let (lo, hi) = (held.iter().min().copied().unwrap_or(0), held.iter().max().copied().unwrap_or(0));
+    crate::flog!(
+        "probe: layout: {} GiB held at once in 1 GiB pieces{} (the lowest at {lo:#x}, the highest at {hi:#x})",
+        held.len(),
+        if held.len() == 256 { ", the most asked for" } else { ", then refused" }
+    );
+    for at in held {
+        nxrt::sys::release(at);
+    }
+}
+
+/// Bases as runs: "8-23, 40, 42-64"; "none" when empty.
+fn free_words(free: &[u64]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < free.len() {
+        let mut j = i;
+        while j + 1 < free.len() && free[j + 1] == free[j] + 1 {
+            j += 1;
+        }
+        out.push(if j > i { format!("{}-{}", free[i], free[j]) } else { free[i].to_string() });
+        i = j + 1;
+    }
+    if out.is_empty() {
+        "none".into()
+    } else {
+        out.join(", ")
+    }
 }
 
 /// Resident memory, the machine's memory, and on iOS the room left before the system ends the app
@@ -304,6 +379,15 @@ mod tests {
             cores: cores.map(|(p, e)| (p * 1_000_000, e * 1_000_000)),
             priority: (pri, pri),
         }
+    }
+
+    /// The free bases are said as runs.
+    #[test]
+    fn free_bases_are_said_as_runs() {
+        use super::free_words;
+        assert_eq!(free_words(&[]), "none");
+        assert_eq!(free_words(&[8]), "8");
+        assert_eq!(free_words(&[8, 9, 10, 23, 40, 41]), "8-10, 23, 40-41");
     }
 
     #[test]
