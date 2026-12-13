@@ -57,6 +57,25 @@ fn share_equal(data: &Path, entries: &[(String, String)], seen: &mut std::collec
     Ok(())
 }
 
+/// Bound staging space before the next program is built. The writer has
+/// already extracted the NSP, and final verification still reads it in full.
+/// Never trust a cache key or an old manifest as evidence of byte equality.
+fn share_previous(active: &Path, data: &Path) -> Result<()> {
+    let leaf = data.file_name().context("missing staged data name")?;
+    let prior = active.join("Contents/Resources").join(leaf).join("romfs");
+    if !prior.try_exists()? {
+        return Ok(());
+    }
+    ensure!(prior.symlink_metadata()?.is_dir(), "unexpected prior RomFS link");
+    let mut old = Vec::new();
+    inventory(&prior, "", &mut old)?;
+    let mut seen = old.into_iter().map(|(name, key)| (key, prior.join(name))).collect();
+    let mut fresh = Vec::new();
+    let romfs = data.join("romfs");
+    inventory(&romfs, "", &mut fresh)?;
+    share_equal(&romfs, &fresh, &mut seen)
+}
+
 fn verify_resources(game: &Game, data: &Path, record: &Path) -> Result<String> {
     let mut entries = Vec::new();
     inventory(data, "", &mut entries)?;
@@ -105,7 +124,8 @@ pub(super) fn build(programs: &[Program], out: &Out) -> Result<Built> {
     let tx = mac_publish::Publication::begin(&output, name, &identities[0].1.state)?;
     let output = tx.active.parent().context("no output")?;
     let previous = tx.active.join("Contents/Resources/programs.json");
-    if previous.try_exists()? {
+    let managed = previous.try_exists()?;
+    if managed {
         mac_publish::verify(&tx.active)?;
         let m: serde_json::Value = serde_json::from_slice(&fs::read(previous)?)?;
         ensure!(m["name"] == name && m["application"] == format!("{base:016x}"), "different active application");
@@ -117,8 +137,13 @@ pub(super) fn build(programs: &[Program], out: &Out) -> Result<Built> {
         program_state::migrate(output, name, stem, paths)?;
     }
     out.say(&format!("Preparing managed generation {}", tx.id));
-    let built = prepare(programs, &tx.root, |args, game, product|
-        pipeline::build(args, out, Some(game), product))?;
+    let built = prepare(programs, &tx.root, |args, game, product| {
+        let artifact = pipeline::build(args, out, Some(game), product)?;
+        if managed {
+            share_previous(&tx.active, &artifact.data)?;
+        }
+        Ok(artifact)
+    })?;
     let mac = tx.stage.join("Contents/MacOS");
     let resources = tx.stage.join("Contents/Resources");
     fs::create_dir_all(&mac)?;
@@ -168,4 +193,25 @@ pub(super) fn build(programs: &[Program], out: &Out) -> Result<Built> {
     timings.push(("total", start.elapsed().as_secs_f64()));
     Ok(Built { exe: tx.active.join("Contents/MacOS").join(name),
         data: tx.active.join(format!("Contents/Resources/{name}_data")), timings })
+}
+
+#[test]
+fn sharing_never_replaces_new_bytes_or_links_old_writes() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("sxsg-share-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let old = root.join("Contents/Resources/G_data/romfs");
+    let data = root.join("G_data");
+    let new = data.join("romfs");
+    for dir in [&old, &new] {
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join("same"), "identical")?;
+    }
+    fs::write(old.join("changed"), "old")?;
+    fs::write(new.join("changed"), "new")?;
+    share_previous(&root, &data)?;
+    fs::write(new.join("same"), "edited")?;
+    assert_eq!(fs::read(old.join("same"))?, b"identical");
+    assert_eq!(fs::read(new.join("changed"))?, b"new");
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
