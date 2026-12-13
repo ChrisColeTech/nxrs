@@ -296,6 +296,40 @@ impl Memory {
         self.st.lock().unwrap().heap_size
     }
 
+    /// Current-process A32 heap only. None leaves unsupported regions and
+    /// host failures to the normal NotImplemented path with gap accounting.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn flush_process_data_cache(&self, handle: u32, a: u64, size: u64) -> Option<u64> {
+        if self.space.address_limit() > 1 << 32 {
+            return None;
+        }
+        if size == 0 {
+            return Some(R_INVALID_SIZE);
+        }
+        // This kernel issues no real process handles, only the pseudo-handle.
+        if handle != 0xffff_8001 {
+            return Some(nxrt::kernel::R_BAD_HANDLE);
+        }
+        let Some(end) = a.checked_add(size).filter(|&e| e <= self.space.address_limit()) else {
+            return Some(R_INVALID_STATE);
+        };
+        if a < self.space.heap.base {
+            return None;
+        }
+        let st = self.st.lock().unwrap();
+        if !self.in_heap(&st, a, size)
+            || st.maps.iter().any(|m| m.src < end && a < m.src + m.size)
+            || st.marks.iter().any(|m| {
+                m.base < end && a < m.base + m.size && m.perm.is_some_and(|p| p & 1 == 0)
+            })
+        {
+            return Some(R_INVALID_STATE);
+        }
+        // SAFETY: the entire guest range is readable heap. State excludes
+        // shrink, loans and permission changes through the platform call.
+        unsafe { nxrt::sys::flush_a32_data(a, size) }.then_some(0)
+    }
+
     /// Whether [a, a+n) is wholly guest memory this layer keeps mapped: the heap within its size (an uncommitted
     /// page commits at its first touch, the host's included), MapPhysicalMemory runs and shared memory views. From
     /// the table only: VirtualQuery inside the heap walks the page tables to the end of its committed run (13 ms a

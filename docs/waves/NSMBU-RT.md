@@ -635,7 +635,7 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
 
 * Device held until explicit release; Mac GPU still assigned elsewhere.
   Lead reports all 11721 files verified on Mac USB; no device USB evidence.
-* [ ] RT3 `batch-hh/trace32.log`: 12501 capped `0x5f` calls at 010c0944,
+* [x] RT3 `batch-hh/trace32.log`: 12501 capped `0x5f` calls at 010c0944,
   current process, zero high halves, all inside the active heap, no adjacent
   identical ranges; 8329 × 64 and 4055 × 1920 bytes, 9076288 total bytes.
   Generated SDK wrapper 01099bcc calls 010c0938 and restores stack/returns
@@ -648,16 +648,30 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   line, result and 100001 count assertions; 120 runtime pass, one ignored.
   At 4373 calls/s this host delta is ~2.1 ms/s, too small to explain the
   producer deficit. Not iPad timing, excludes the actual kernel operation.
-* [ ] Follow Atmosphère `libmesosphere/source/svc/kern_svc_cache.cpp`
+* [x] Follow Atmosphère `libmesosphere/source/svc/kern_svc_cache.cpp`
   FlushProcessDataCache and `libvapours/.../svc_results.hpp`: zero size,
   process handle, address-space bounds, current-process data clean and
   invalidate. Apple `libkern/OSCacheControl.h` operation 2, translated
   committed A32 heap only. Pin against resize and loans; verify permissions,
   no address truncation or caller-supplied host pointers. Leave unsupported
   paths explicitly unimplemented. No invented device or GPU synchronization.
+  `flush-before.log`: valid unaligned backed span failed with 0xf601.
+  `flush-suite.log`: real macOS cache call plus ARM64 DSB SY, CPU ABI entry
+  to return, 10000 × 64 B 371.708 µs, 10000 × 1920 B 372 µs (hot repeated
+  addresses, no scheduled contender). Old fallback 2564 µs per 10000,
+  unsupported lazy span now 3479 µs. No physical writeback claim. Child
+  verifies unchanged data, zero size, high words, overflow, wrong handle,
+  loan/unloan, permission loss, shrink, 30013 calls and exactly 10002 gaps.
+  Runtime 120 pass/1 ignored; OS 253 pass. Nonheap, uncommitted pages,
+  platform failure, A64 and non-Apple keep fallback. Device success fraction
+  and CPU remain open; pursue DSP ahead of further SVC optimization.
 * [ ] RT2/8 exercise callback burst integrity, timeline discontinuities,
   route changes and accounting. Differential CPU tests only. Physical
   fidelity, cadence, route matching and instrumentation cost stay open.
+* [ ] RT4: bound A32 channel references by the header's mix-buffer count
+  and live guest mappings. Check malformed positive indices using a valid
+  sentinel allocation, six-channel successive Q15 blocks against a wide
+  integer reference and split 32→48 kHz history against one continuous run.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
