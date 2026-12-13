@@ -515,7 +515,11 @@ unsafe fn render_main(c: *mut Cpu) {
                 free.push(b);
                 break;
             }
-            without_core(|| out.wait(10));
+            if let Some(p) = &mut period {
+                p.wait_tag(&out);
+            } else {
+                without_core(|| out.wait(10));
+            }
             if !a.open.load(Ordering::Relaxed) {
                 break;
             }
@@ -1207,10 +1211,26 @@ static RENDER_MU: Mutex<()> = Mutex::new(());
 // never blocks. Don't schedule another guest into the middle of acquiring
 // an idle processor. Still yield to waiters between blocks: a slow render
 // loop may never need to sleep waiting for a released buffer.
-fn processor_lock(mu: &Mutex<()>) -> (std::sync::MutexGuard<'_, ()>, bool) {
+fn processor_lock<'a>(
+    mu: &'a Mutex<()>,
+    mut timing: Option<&mut cadence::Processor>,
+) -> (std::sync::MutexGuard<'a, ()>, bool) {
+    let before = timing.as_ref().map(|_| Instant::now());
     crate::sched::checkpoint(true);
+    if let (Some(t), Some(start)) = (&mut timing, before) {
+        t.checkpoint = start.elapsed();
+    }
     match mu.try_lock() {
         Ok(guard) => (guard, false),
+        Err(_) if timing.is_some() => {
+            let start = Instant::now();
+            let (guard, acquired) = without_core(|| (mu.lock().unwrap(), Instant::now()));
+            if let Some(t) = timing {
+                t.mutex = acquired - start;
+                t.resume = acquired.elapsed();
+            }
+            (guard, true)
+        }
         Err(_) => (without_core(|| mu.lock().unwrap()), true),
     }
 }
@@ -1268,7 +1288,9 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Optio
         return Some(0x40299);
     }
     let start = Instant::now();
-    let (guard, contended) = processor_lock(&RENDER_MU);
+    let mut timing = (matches!(dest, Destination::Playback) && cadence_enabled())
+        .then(cadence::Processor::default);
+    let (guard, contended) = processor_lock(&RENDER_MU, timing.as_mut());
     let t0 = Instant::now();
     crate::guest::call(c, f.lock, &[sys + f.mu_off])?;
     let locked = Instant::now();
@@ -1294,8 +1316,9 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Optio
     let processed = Instant::now();
     a.publish(dest, capture(a, cl, n));
     drop(guard);
-    if matches!(dest, Destination::Playback) && cadence_enabled() {
-        cadence::processed(start.elapsed());
+    if let Some(mut timing) = timing {
+        timing.total = start.elapsed();
+        cadence::processed(timing);
     }
     let stages = [
         t0 - start,
@@ -1512,7 +1535,7 @@ mod tests {
     #[test]
     fn idle_processor_needs_no_blocking_handoff() {
         let mu = Mutex::new(());
-        let (guard, waited) = processor_lock(&mu);
+        let (guard, waited) = processor_lock(&mu, None);
         assert!(!waited);
         assert!(mu.try_lock().is_err());
         drop(guard);

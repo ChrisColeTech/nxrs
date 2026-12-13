@@ -3,7 +3,8 @@
 Plan for lead review · 2026-12-13 · `NSMBU-RT` from `a28637a` · USB1–4a.
 Approved `e194ba0`, implementation tranche RT1. Merged `ed9d431` including
 IOS-FIRST font before code. Physical A14 and Mac GPU 0 assigned; NSMBU only,
-one instance across products, never native desktop. Return slots when idle.
+one instance across products, never native desktop. Mac GPU 0 released to
+SXSG-PACK at `73e9dba`; CPU builds/tests and physical iPad only until reassigned.
 
 ### Review amendments (supersede scheduling and build notes below)
 
@@ -402,6 +403,18 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   off-core mutex wait and reacquisition separately before changing handoff;
   current `without_core(|| mu.lock())` returns holding the mutex through
   core reacquisition. A pending ticket must not hold the scheduler lock.
+
+### Resumed tranche — matched corrections
+
+* [x] Existing PID 9541 at resume, no second launch. `hh-resume` confirms
+  1280×720, temporary save, unchanged original INI and save.
+* [ ] Baseline Handheld exit, save checks, inspect all images and quantify
+  the 10520→10960 shot interval, with hop_1 at the latter.
+* [ ] Before corrected runs add metrics-only nested tag/processor timing,
+  preserving identical input and wall timeout. Same release archive for both
+  corrected modes; verify link, signature, PID, isolated save, mode, exit and
+  originals after each. Keep A32 sampling off in matched runs.
+* [ ] Rank residual CPU/DSP/GPU and queue drift, then profile separately.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
