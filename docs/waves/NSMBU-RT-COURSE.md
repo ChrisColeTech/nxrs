@@ -73,3 +73,45 @@ Restart notes from source at `8440520` and mobile `3fff1e4`:
   wait reports describe whole threads; the 2,000-render DSP times include
   descheduling. Neither alone gives CPU time inside guest DSP. Compare only
   complete in-course periods and distinguish 400-append reports from renders.
+
+## Save recovered and protected; cold gameplay pending
+
+Master: `/Users/chris/Projects/nxrs/build/saves/NSMBU-RT-COURSE/Acorn-Plains-Quick-Save-1.0.2.6HPpdaKe/master/`.
+The parent holds `README.md`, `SHA256SUMS` and eight scaled captures.
+`nxrs/build/save-home-evidence/base-rebuild1.log` confirms 1.0.2 (v131072).
+Recovered the archived SAVE-HOME test, not a live save. All eight files
+match `nxrs/build/backup/20261211-save-home-known-save/{save,home-known-save-after-rebuild}`
+and pass the manifest. Master made read-only. `user1/rp_savedata.dat` and
+`user1.work/rp_savedata.dat` are 49,780 bytes each, SHA-256
+`b1243a2cf449ff30e19c694d982fa602dc63c1ae7ba12d287f1c11bdffea55bb`.
+Both fresh `build/play/course/restore-{1,2}/rp_savedata.dat` copies match.
+
+Inspected `nxrs/build/save-home-evidence/b1-baseline/` captures 06–12.
+Map 184.32 s: Mario ×05 at the node immediately left of 1-1. Plus, Down,
+A, Right, A → Quick save complete at 219.85 s. One-use warning explicit.
+A → file 1 with balloon, A → one player highlighted. Full exit 250.667 s.
+Historical `c3/02-select.png`: after rebuild L+R 18.681 s → slot 1 visible
+24.78 s. These are Mac archive times, not device or minimum times. Shortest
+known route starts L+R, A on slot 1, one player; verify subsequent prompts
+then Right, A from map. No observed restored movement or time to course yet.
+
+`606d6fd`: for this separate calibration only, stage a disposable copy of
+the committed file as the only file at `tmp/nxrs-route-seed/rp_savedata.dat`
+in the mobile app container. Require an absent staging directory before
+transfer and hash-check the readback. `NXRS_TEST_ROUTE` example:
+`seed-user1,1950:shot,2000:L+R:9,4500:shot,4600:A:8,5000:shot,5100:end`.
+The prefix requests a new transaction from the fixed temporary input.
+Unprefixed launches ignore it. Never reuse the transaction's working copy.
+Do not score these pictures against the empty-slot baseline.
+
+`build/play/course/`: `front-tests.log` 31 before, `seed-tests.log` 32
+after, `scripts.test_play` 33 pass. New test exercises two restores,
+consumption isolation, occupied destination, absent/empty/ambiguous seed
+and symlinks; not run red before implementation. `seed-cross.log` and
+`seed-link.log`: release `front`, own `NXRS_SOURCE` and archive, mobile
+`3fff1e4` Debug iPhoneOS26.0 in `build/dd-seed`. Linker trace resolves
+this tree's `target/aarch64-apple-ios/release/libnxfront.a` (SHA-256
+`9b3f94fff958469c68bee5fd368c72627095b041d543e7f019ba84f37d6dadb5`).
+Strict deep signature, exact existing configured mobile profile and seed
+marker verified. Debug dylib UUID `CC2587E3-3283-3D0C-9C24-F524E912AA03`.
+Local only. No install, game launch, live data access or hardware result.
