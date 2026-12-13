@@ -45,6 +45,38 @@ free. Freeze `440f502` route references. Test actual code layout/signature,
 successor and publication first; retain W0 and the entire displaced bundle. Use
 the original NSP only, no legacy publication. Conditional W4 after signed W3 M.
 
+**W3 CPU evidence, 2026-12-13.** `693ef57` compiled two real loaders with fixture
+dylibs. Both launched without argv and replaced a stale positional path with their
+own Resources while preserving options. Both refused launch under output lock.
+Inside-out ad hoc signing and `codesign --verify --deep --strict` passed before
+and after both exits, failed on changed manifest. `17566f1`: both cross-RomFS
+directions read distinct real fixture files, missing index refused. Exec subprocesses
+received empty and non-empty private unlinked parameters and previous index, missing
+loader failed. Guest pop remains once-only. `e4428f1` binds generation, resource,
+layout, source, link and ordered object hashes; rejects mixed data. Private transaction
+tests cover exclusive first publish, replacement, reversal after failed validation,
+stale journal, replay after rollback rename and simulated ENOSPC before/after exchange.
+Parallel fork briefly retained a directory lock in the first interruption test;
+explicit unlock on Drop corrected it, 3/3 rerun. Release front 29, OS 243, translator
+86 unit + 11 integration and DLC subprocess, CLI 95 + 4 before added interruption test.
+`697e8fd` freezes W0→rollback identity and copies managed state into per-run homes;
+30 harness tests. `a91aac1` derives launcher facts without persisting new keys, guards
+cleanup, covers sparse import and mixed generations. `src/launcher` cargo test 168
+passed, cargo clippy --all-targets -- -D warnings passed. Real UI checks pending.
+
+**W3 real build started at `a91aac1`.** Rechecked W0 inventory before launch; no
+default library. `cargo build --release -p nxrs-cli -p front -p runtime`, then
+`bash scripts/build/build_macos.sh`; SHA-256 of nxrs-build, libnxfront.a and libnxrt.a
+matched dist. Unrelated 3DS archive and optional spirv-val absent. 102 GiB free.
+Build command below with NXGFX_GPU=0, NXRS_DATA_DIR=$PWD/build/sxsg-w3/home
+(verified W0 homes copy), Seatbelt deny writes to real Application Support/nxrs and
+Library/Caches/nxrs. `build/sxsg-w3/build.log`, generation `000000000000000018f0d68cf4cea200`.
+Concurrent nonblocking exclusive lock probes refused at output and isolated P0 home.
+Both saves matched W0 immediately after import, P1 absent. Both personal INIs and
+distinct compatible cache roots (234/31 MiB) present. This migration applies to the
+isolated home only: preserve the displaced legacy settings for the owner's eventual
+handoff. No real-library edits.
+
 **W0a/b evidence (`b41eb93` integration).** Reconfirmed `main.rs:387` uses
 `built.exe.parent()` and `oe.rs:322` only falls back to a nested loader for nonzero index.
 `python3 -B scripts/play_programs.py snapshot build/backup/sxsg-pre --output "$O"`:
