@@ -10,6 +10,38 @@ fn entry() -> State {
 }
 
 #[test]
+fn switch32_thread_and_counter_service() {
+    use crate::{a32::svc, rt};
+    // translator3ds/tests/switch32.rs 0x9c prefix, then GetSystemTick and store r1:r0.
+    let words = [
+        0xee1d_0f70, 0xee0d_1f50, 0xee1d_2f50, 0xee1e_3f10, 0xec55_4f0e, 0xec57_6f1e,
+        0xef00_001e, 0xe508_0008, 0xe508_1004, 0xe518_9008, 0xef00_000a,
+    ];
+    let p = Program::decode(PC, &words).unwrap();
+    let mut s = entry();
+    s.tls = 0x0abc_0000;
+    s.r[1] = 0x1234_5678;
+    s.r[8] = DATA + 8;
+    let mut bytes = [0; 8];
+    let mut mem = Window::new(DATA, &mut bytes).unwrap();
+    let start = rt::rt_ticks();
+    let (Stop::Svc(number), 7) = p.run(&mut s, &mut mem, 100).unwrap() else {
+        panic!("missing service");
+    };
+    assert_eq!(number, 0x1e);
+    assert_eq!(s.r[..4], [s.tls, 0x1234_5678, 0x1234_5678, rt::tick_hz()]);
+    assert_eq!(s.tpidrurw, s.r[1]);
+    let physical = s.r[4] as u64 | (s.r[5] as u64) << 32;
+    let virtual_count = s.r[6] as u64 | (s.r[7] as u64) << 32;
+    let ticks = rt::rt_ticks();
+    assert!(start <= physical && physical <= virtual_count && virtual_count <= ticks);
+    svc::dispatch(number, &mut s.r, &mut |x| x[0] = ticks).unwrap();
+    assert_eq!(p.run(&mut s, &mut mem, 4), Ok((Stop::Svc(10), 4)));
+    assert_eq!(s.r[9], ticks as u32);
+    assert_eq!(bytes, ticks.to_le_bytes());
+}
+
+#[test]
 fn transform_matches_native_at_service_boundaries() {
     // VLD1/VST1 from translator3ds/tests/neon.rs; VADD aliases its first input.
     let code = [
@@ -119,7 +151,10 @@ fn invalid_code_and_targets() {
     for (base, words) in [(PC + 1, &[0u32][..]), (PC, &[]), (u32::MAX - 3, &[0, 0])] {
         assert!(matches!(Program::decode(base, words), Err(Error::CodeRange)));
     }
-    for word in [0xf222_0845, 0xf42f_0a8f, 0xe590_f000, 0xe080_0011, 0xfa00_0000, 0xffff_ffff] {
+    for word in [
+        0xf222_0845, 0xf42f_0a8f, 0xe590_f000, 0xe080_0011, 0xfa00_0000, 0xffff_ffff,
+        0xec51_0f2e, 0xee01_0f10, 0xec50_0f0e,
+    ] {
         assert_eq!(Program::decode(PC, &[word]).err(), Some(Error::Unsupported { pc: PC, word }));
     }
     assert_eq!(Program::decode(PC, &[0x0a00_0000]).err(), Some(Error::Target(PC + 8)));

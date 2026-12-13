@@ -16,6 +16,11 @@ pub(super) enum Kind {
     Branch,
     Bx,
     Svc,
+    ReadTls,
+    ReadThread,
+    WriteThread,
+    Frequency,
+    Counter,
 }
 
 pub(super) struct Op {
@@ -110,6 +115,20 @@ fn lower(pc: u32, word: u32) -> Option<Op> {
     }
     if d == 15 || n == 15 {
         return None;
+    }
+    // Switch32 EL0 cp15 subset (translator3ds/tests/switch32.rs).
+    if bits >> 24 == 14 {
+        let kind = match bits & !0xf000 {
+            0x0e1d_0f70 => ReadTls,
+            0x0e1d_0f50 => ReadThread,
+            0x0e0d_0f50 => WriteThread,
+            0x0e1e_0f10 => Frequency,
+            _ => return None,
+        };
+        return Some(Op { kind, cond, d, n, arg: 0 });
+    }
+    if bits & 0x0ff0_0fef == 0x0c50_0f0e && d != n {
+        return Some(Op { kind: Counter, cond, d, n, arg: 0 });
     }
     let imm = (word & 255).rotate_right((word >> 8 & 15) * 2);
     let offset = word & 4095;

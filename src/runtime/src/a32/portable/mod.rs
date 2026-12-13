@@ -1,5 +1,6 @@
 //! Checked ARM-state execution. Code is immutable and separate from the caller's RW window.
-//! No native module, runtime globals or host pointers in the program or register file.
+//! No native module or host pointers in the program or register file. Counter instructions
+//! use the runtime clock; configure the Switch tick rate before starting guest threads.
 
 #[allow(dead_code)]
 #[path = "../../../../translator3ds/src/arm.rs"]
@@ -22,6 +23,9 @@ pub struct State {
     pub v: bool,
     /// q0..q15, least significant u32 first.
     pub q: [[u32; 4]; 16],
+    /// TPIDRURO: guest TLS address installed by the host.
+    pub tls: u32,
+    pub tpidrurw: u32,
 }
 
 impl State {
@@ -95,6 +99,15 @@ impl Program {
                 let n = op.n as usize;
                 let x = op.arg;
                 match op.kind {
+                    Kind::ReadTls => s.r[d] = s.tls,
+                    Kind::ReadThread => s.r[d] = s.tpidrurw,
+                    Kind::WriteThread => s.tpidrurw = s.r[d],
+                    Kind::Frequency => s.r[d] = crate::rt::tick_hz(),
+                    Kind::Counter => {
+                        let ticks = crate::rt::rt_ticks();
+                        s.r[d] = ticks as u32;
+                        s.r[n] = (ticks >> 32) as u32;
+                    }
                     Kind::Mov => s.r[d] = x,
                     Kind::Add => s.r[d] = s.r[n].wrapping_add(x),
                     Kind::AddReg => s.r[d] = s.r[n].wrapping_add(s.r[x as usize]),
