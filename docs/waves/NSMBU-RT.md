@@ -356,6 +356,12 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   Report instruction mix, not CPU share; avoid timing across a checkpoint.
   Count skipped predicates and raw Extended words separately. Compare with
   host samples before deciding what to specialize.
+* RT4 capture audit: local `flight-account.log` 18.850 s confirms SDK6
+  headers, unique 0x128 ID 15 sink, 6 inputs at 48 kHz × 240. DSP means
+  7.02/7.82/7.07/6.66 ms in consecutive periods ending 451.690–518.501;
+  scheduling alone cannot erase that elapsed cost at the same mix. Exercise
+  these exact command dimensions on Apple with a relocated mix pointer,
+  check clipping polarity and malformed lengths before any DSP substitution.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

@@ -1,7 +1,7 @@
 //! Device harness. Launch environment only, never package metadata. Scripted
 //! runs always use a fresh save root; no caller-selected paths or commands.
-use std::path::PathBuf;
-use std::sync::OnceLock;
+#[cfg(target_os = "ios")]
+use std::{path::PathBuf, sync::OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
@@ -10,11 +10,13 @@ enum Action {
     End,
 }
 
+#[cfg(target_os = "ios")]
 struct Route {
     events: Vec<(u64, Action)>,
     save: PathBuf,
 }
 
+#[cfg(target_os = "ios")]
 static ROUTE: OnceLock<Route> = OnceLock::new();
 
 // start:buttons:duration in presents, start:shot, last:end.
@@ -57,6 +59,7 @@ fn parse(text: &str) -> Option<Vec<(u64, Action)>> {
     (ended && events.last()?.1 == Action::End).then_some(events)
 }
 
+#[cfg(target_os = "ios")]
 pub(super) fn prepare() {
     let Some(spec) = std::env::var_os("NXRS_TEST_ROUTE") else { return };
     let Some(events) = spec.to_str().and_then(parse) else {
@@ -68,10 +71,12 @@ pub(super) fn prepare() {
     }
 }
 
+#[cfg(target_os = "ios")]
 pub(super) fn save() -> Option<PathBuf> {
     ROUTE.get().map(|r| r.save.clone())
 }
 
+#[cfg(target_os = "ios")]
 pub(super) fn runner() -> impl FnMut() {
     let mut events = ROUTE.get().into_iter().flat_map(|r| &r.events).peekable();
     move || {
