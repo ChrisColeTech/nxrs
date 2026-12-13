@@ -55,8 +55,18 @@ pub(super) fn cached_scalar(word: u32) -> Option<Op> {
     let offset = word & 4095;
     if matches!(class, 0x30 | 0x34) {
         let imm = offset | (n as u32) << 12;
-        let (kind, arg) = if class == 0x30 { (Mov, imm) } else { (MovTop, imm << 16) };
-        return Some(Op { kind, cond, d, n, arg });
+        let (kind, arg) = if class == 0x30 {
+            (Mov, imm)
+        } else {
+            (MovTop, imm << 16)
+        };
+        return Some(Op {
+            kind,
+            cond,
+            d,
+            n,
+            arg,
+        });
     }
     if n == 15 {
         return None;
@@ -76,7 +86,13 @@ pub(super) fn cached_scalar(word: u32) -> Option<Op> {
         0x54 => (StoreByte, offset.wrapping_neg()),
         _ => return None,
     };
-    Some(Op { kind, cond, d, n, arg })
+    Some(Op {
+        kind,
+        cond,
+        d,
+        n,
+        arg,
+    })
 }
 
 impl Program {

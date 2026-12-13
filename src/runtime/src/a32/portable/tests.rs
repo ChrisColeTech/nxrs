@@ -42,7 +42,10 @@ fn cached_scalar_loop_matches_single_steps() {
     for i in 0..slices {
         let start = std::time::Instant::now();
         let mut mem = Window::new(DATA, &mut data).unwrap();
-        assert_eq!(cache.dispatch(&mut cpu, &mut mem, fetch, |_| false), Ok(None));
+        assert_eq!(
+            cache.dispatch(&mut cpu, &mut mem, fetch, |_| false),
+            Ok(None)
+        );
         elapsed += start.elapsed();
         if i < 3 {
             let mut mem = Window::new(DATA, &mut expected).unwrap();
@@ -58,15 +61,27 @@ fn cached_scalar_loop_matches_single_steps() {
             assert_eq!(data, expected);
         }
     }
-    eprintln!("{slices} slices: {elapsed:?}, r4={}, data={data:?}", cpu.r[4]);
+    eprintln!(
+        "{slices} slices: {elapsed:?}, r4={}, data={data:?}",
+        cpu.r[4]
+    );
 }
 
 #[test]
 fn cached_forms_match_scalar_flags_aliases_and_faults() {
     for word in [
-        0xe30f_1fff, 0xe34f_1abc, 0xe1a0_1002, 0xe1a0_1f81, 0xe081_1f82,
-        0xe041_2002, 0xe021_1002, 0xe151_0002, 0xe5d0_0001, 0xe5c0_1001,
-        0xe550_1001, 0xe540_2001,
+        0xe30f_1fff, // movw
+        0xe34f_1abc, // movt
+        0xe1a0_1002, // mov
+        0xe1a0_1f81, // lsl #31
+        0xe081_1f82, // add with lsl #31
+        0xe041_2002, // sub
+        0xe021_1002, // eor
+        0xe151_0002, // cmp
+        0xe5d0_0001, // ldrb into base
+        0xe5c0_1001, // strb
+        0xe550_1001, // ldrb negative offset
+        0xe540_2001, // strb negative offset
     ] {
         assert!(decode::cached_scalar(word).is_some());
         for cond in [0, 1, 14] {
@@ -81,7 +96,8 @@ fn cached_forms_match_scalar_flags_aliases_and_faults() {
                     let mut reference = cpu.clone();
                     let mut bytes = [0xaa, 0xbb, 0xcc];
                     let mut expected = bytes;
-                    let result = execute(&mut cpu, &mut Window::new(DATA, &mut bytes).unwrap(), word);
+                    let result =
+                        execute(&mut cpu, &mut Window::new(DATA, &mut bytes).unwrap(), word);
                     let slow = scalar::execute(
                         &mut reference,
                         &mut Window::new(DATA, &mut expected).unwrap(),
@@ -94,9 +110,59 @@ fn cached_forms_match_scalar_flags_aliases_and_faults() {
         }
     }
     // Unconditional extension space, PC, flag-setting, register shift and writeback.
-    for word in [0xf301_1001, 0xe1a0_f001, 0xe1a0_100f, 0xe1b0_1001, 0xe081_1213, 0xe5f0_1001] {
+    for word in [
+        0xf301_1001,
+        0xe1a0_f001,
+        0xe1a0_100f,
+        0xe1b0_1001,
+        0xe081_1213,
+        0xe5f0_1001,
+    ] {
         assert!(decode::cached_scalar(word).is_none());
     }
+}
+
+#[test]
+fn warm_byte_ops_observe_permission_changes_from_another_thread() {
+    // Exercise live portable permissions without installing a process-wide guest mapping.
+    struct Heap<'a>(&'a Mapped, Window<'a>);
+    impl Memory for Heap<'_> {
+        fn read<const N: usize>(&self, a: u32) -> Option<[u8; N]> {
+            self.0.allowed(a as u64, N as u64, false).then_some(())?;
+            self.1.read(a)
+        }
+        fn write<const N: usize>(&mut self, a: u32, bytes: [u8; N]) -> Option<()> {
+            self.0.allowed(a as u64, N as u64, true).then_some(())?;
+            self.1.write(a, bytes)
+        }
+    }
+    let base = crate::a32::regions::HEAP_BASE;
+    let pages = Mapped::new(&[]);
+    pages.resize(4096);
+    let mut bytes = [7, 0];
+    let mut heap = Heap(&pages, Window::new(base as u32, &mut bytes).unwrap());
+    let mut cache = Cache::default();
+    let mut s = entry();
+    s.r[0] = base as u32;
+    let code = [0xe5d0_1000, 0xe5c0_1001, 0xef00_0001]; // ldrb; strb; svc
+    let fetch = |pc: u32| code.get(((pc - PC) / 4) as usize).copied();
+    assert_eq!(
+        cache.dispatch(&mut s, &mut heap, fetch, |_| false),
+        Ok(Some(1))
+    );
+    assert_eq!(heap.read(base as u32), Some([7, 7]));
+    heap.write(base as u32, [9]).unwrap();
+    for (perm, write) in [(1, true), (0, false)] {
+        std::thread::scope(|scope| {
+            scope.spawn(|| pages.mark(base, 4096, Some(perm), false));
+        });
+        s.r[15] = PC;
+        let result = cache.dispatch(&mut s, &mut heap, |_| panic!("cache miss"), |_| false);
+        let address = base as u32 + u32::from(write);
+        assert_eq!(result, Err(Error::Memory { address, write }));
+        assert_eq!(s.r[15], PC + 4 * u32::from(write));
+    }
+    assert_eq!(bytes, [9, 7]);
 }
 
 #[test]

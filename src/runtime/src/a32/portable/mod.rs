@@ -216,7 +216,11 @@ fn step(
         Kind::SubReg => s.r[d] = s.r[n].wrapping_sub(s.r[x as usize]),
         Kind::Subs | Kind::Cmp | Kind::CmpReg => {
             let a = s.r[n];
-            let x = if op.kind == Kind::CmpReg { s.r[x as usize] } else { x };
+            let x = if op.kind == Kind::CmpReg {
+                s.r[x as usize]
+            } else {
+                x
+            };
             let result = a.wrapping_sub(x);
             s.n = (result as i32) < 0;
             s.z = result == 0;
