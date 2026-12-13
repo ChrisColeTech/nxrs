@@ -245,7 +245,7 @@ enum Destination {
 }
 
 impl Ar {
-    // Publish before releasing RENDER_MU, so another producer cannot
+    // Publish before releasing the processor turn, so another producer cannot
     // overtake the block just processed.
     fn publish(&self, dest: Destination, pcm: Vec<i16>) {
         match dest {
@@ -1205,34 +1205,77 @@ fn fns() -> &'static Fns {
     })
 }
 
-static RENDER_MU: Mutex<()> = Mutex::new(());
+static PROCESSOR: ProcessorQueue = ProcessorQueue::new();
+
+// A late playback loop can immediately take an unlocked mutex again,
+// starving Update for hundreds of milliseconds. Reserve in arrival order.
+// Only the current turn may access the shared SDK processor. No host lock
+// spans guest execution, waiting for a virtual core, or publication.
+struct ProcessorQueue {
+    next: AtomicU64,
+    serving: Mutex<u64>,
+    changed: Condvar,
+}
+
+struct Turn<'a>(&'a ProcessorQueue);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut serving = self.0.serving.lock().unwrap();
+        *serving = serving.wrapping_add(1);
+        drop(serving);
+        self.0.changed.notify_all();
+    }
+}
+
+impl ProcessorQueue {
+    const fn new() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            serving: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn wait(&self, ticket: u64) {
+        let mut serving = self.serving.lock().unwrap();
+        while *serving != ticket {
+            serving = self.changed.wait(serving).unwrap();
+        }
+    }
+}
 
 // without_core releases and reacquires a virtual core even if its closure
 // never blocks. Don't schedule another guest into the middle of acquiring
 // an idle processor. Still yield to waiters between blocks: a slow render
 // loop may never need to sleep waiting for a released buffer.
 fn processor_lock<'a>(
-    mu: &'a Mutex<()>,
+    queue: &'a ProcessorQueue,
     mut timing: Option<&mut cadence::Processor>,
-) -> (std::sync::MutexGuard<'a, ()>, bool) {
+) -> (Turn<'a>, bool) {
     let before = timing.as_ref().map(|_| Instant::now());
     crate::sched::checkpoint(true);
     if let (Some(t), Some(start)) = (&mut timing, before) {
         t.checkpoint = start.elapsed();
     }
-    match mu.try_lock() {
-        Ok(guard) => (guard, false),
-        Err(_) if timing.is_some() => {
-            let start = Instant::now();
-            let (guard, acquired) = without_core(|| (mu.lock().unwrap(), Instant::now()));
-            if let Some(t) = timing {
-                t.mutex = acquired - start;
-                t.resume = acquired.elapsed();
-            }
-            (guard, true)
-        }
-        Err(_) => (without_core(|| mu.lock().unwrap()), true),
+    let ticket = queue.next.fetch_add(1, Ordering::Relaxed);
+    if *queue.serving.lock().unwrap() == ticket {
+        return (Turn(queue), false);
     }
+    if let Some(t) = timing {
+        let start = Instant::now();
+        let acquired = without_core(|| {
+            queue.wait(ticket);
+            Instant::now()
+        });
+        t.mutex = acquired - start;
+        t.resume = acquired.elapsed();
+    } else {
+        without_core(|| queue.wait(ticket));
+    }
+    // Only dropping this turn can advance serving.
+    debug_assert_eq!(*queue.serving.lock().unwrap(), ticket);
+    (Turn(queue), true)
 }
 
 #[derive(Default)]
@@ -1290,7 +1333,7 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Optio
     let start = Instant::now();
     let mut timing = (matches!(dest, Destination::Playback) && cadence_enabled())
         .then(cadence::Processor::default);
-    let (guard, contended) = processor_lock(&RENDER_MU, timing.as_mut());
+    let (guard, contended) = processor_lock(&PROCESSOR, timing.as_mut());
     let t0 = Instant::now();
     crate::guest::call(c, f.lock, &[sys + f.mu_off])?;
     let locked = Instant::now();
@@ -1534,12 +1577,32 @@ mod tests {
 
     #[test]
     fn idle_processor_needs_no_blocking_handoff() {
-        let mu = Mutex::new(());
-        let (guard, waited) = processor_lock(&mu, None);
+        let queue = ProcessorQueue::new();
+        let (guard, waited) = processor_lock(&queue, None);
         assert!(!waited);
-        assert!(mu.try_lock().is_err());
+        assert_eq!(*queue.serving.try_lock().unwrap(), 0);
         drop(guard);
-        assert!(mu.try_lock().is_ok());
+        assert_eq!(*queue.serving.try_lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn queued_update_precedes_repeated_playback_even_on_early_return() {
+        let queue = ProcessorQueue::new();
+        let (first, _) = processor_lock(&queue, None);
+        std::thread::scope(|s| {
+            let update = s.spawn(|| -> Option<()> {
+                let (_turn, _) = processor_lock(&queue, None);
+                assert_eq!(*queue.serving.lock().unwrap(), 1);
+                None
+            });
+            while queue.next.load(Ordering::Relaxed) != 2 {
+                std::thread::yield_now();
+            }
+            drop(first);
+            let (_playback, _) = processor_lock(&queue, Some(&mut cadence::Processor::default()));
+            assert_eq!(*queue.serving.try_lock().unwrap(), 2);
+            assert_eq!(update.join().unwrap(), None);
+        });
     }
 
     #[test]

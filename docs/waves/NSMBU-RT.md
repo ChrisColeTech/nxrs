@@ -463,6 +463,18 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   allowance against the donor only, not against newly ready better threads.
   Keep SVC, displacement and native-only rules. Recheck worker progress,
   load landmarks, priority, affinity, and disable semantics in tests.
+* `18ad6c4`: 248 os tests pass including donation, delayed equal requeue,
+  higher peer interruption, displacement and opt-out. `donate-launch.json`
+  is a separate startup calibration with both samplers, delayed L+R and
+  no course window. `fifo-hh` exited 0; inspected sheet, all black, 12
+  gates and known red. Both off-route runs' save and INI compare clean.
+* RT2: `fifo-hh` final three 2000-render periods show max processor waits
+  589/222/324 ms; `0x100d` Update off-core waits up to 519 ms while
+  playback repeatedly takes the processor. `fix-hh` same failure, 352 ms
+  vs DSP max 7.45 ms at 196.882 s. Replace unfair try-lock reacquisition
+  with FIFO tickets. Park off core, drop queue lock before regaining core,
+  check turn on return, publish in processor order. Test non-barging and
+  error release. Measure again before attributing any improvement.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
