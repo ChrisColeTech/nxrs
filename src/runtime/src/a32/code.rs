@@ -35,6 +35,7 @@ pub type AddrMap<V> = HashMap<u32, V, std::hash::BuildHasherDefault<AddrHasher>>
 /// Every entry of the loaded libraries, by address (bit 0 for Thumb).
 #[derive(Default)]
 pub struct CodeMap {
+    pub(crate) portable: Option<super::portable::Mapped>,
     entries: AddrMap<Code>,
     /// (module name, entries) per library, for the log.
     pub libraries: Vec<(String, usize)>,
@@ -48,9 +49,17 @@ unsafe impl Send for CodeMap {}
 unsafe impl Sync for CodeMap {}
 
 impl CodeMap {
+    /// Only NSO text, never its page padding or adjacent rodata, is executable.
+    pub fn portable(space: &'static crate::mem::Space, modules: &[super::Module32]) -> Self {
+        Self { portable: Some(super::portable::Mapped::new(space, modules)), ..Self::default() }
+    }
+
     /// Makes the function starting at `address` hand its address to the host instead of running (recomp.h's stale
     /// function: its start set to `NO_START`, its flag set). False when no library has a function starting there.
     pub fn take_over(&self, address: u32) -> bool {
+        if let Some(m) = &self.portable {
+            return m.executable(address);
+        }
         let mut found = false;
         for &o in &self.origins {
             // SAFETY: a library's exported `recomp_origins[0]`, its arrays `count` long.

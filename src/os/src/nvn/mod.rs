@@ -339,6 +339,33 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
     // the pipeline cache, the pipeline keys, the shader recipes and the ASTC pack: beside the data on a desktop. An
     // iOS app's data is inside its read-only bundle, so they live in the app's Library/Caches (rebuildable, not in
     // backups; docs/47 P7), started from what the build shipped (the keys and recipes an earlier native run learned)
+    if !crate::boot32::read_only_data() {
+        attach_caches(&data);
+    }
+    crate::log!(
+        "graphics: NVN on Vulkan, {} procs, SDK {major}{}, shaders {}",
+        nxgfx::nvn::procs().len(),
+        if prof.switch2 { ", NVN2" } else { "" },
+        shaders.display()
+    );
+    if std::env::var("NXGFX_HEADLESS").is_err() && !FRONT_WINDOW.load(Ordering::Acquire) {
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            nxgfx::host_window::set_key_handler(window_key);
+            nxgfx::host_window::open(&prof.name, 1920, 1080);
+        }
+    }
+    let threads = std::env::var("NXGFX_PREWARM_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    std::thread::spawn(move || {
+        let r = nxgfx::prewarm(threads);
+        crate::log!("graphics: pipeline prewarm {r:?}");
+    });
+}
+
+fn attach_caches(data: &std::path::PathBuf) {
     #[cfg(target_os = "ios")]
     let cache = {
         // (the hosted start names this title's cache folder itself: `NXRS_CACHE_DIR`, docs/48 §4.3)
@@ -362,27 +389,6 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
     #[cfg(not(target_os = "ios"))]
     let cache = data.clone();
     nxgfx::set_cache_dir(cache);
-    crate::log!(
-        "graphics: NVN on Vulkan, {} procs, SDK {major}{}, shaders {}",
-        nxgfx::nvn::procs().len(),
-        if prof.switch2 { ", NVN2" } else { "" },
-        shaders.display()
-    );
-    // the front end (lane I, src/front) owns the game window when it is linked: it set FRONT_WINDOW and gave graphics its window
-    // (a web build has no host window: the page's canvas is the window, docs/35 W4)
-    #[cfg(not(target_os = "emscripten"))]
-    if std::env::var("NXGFX_HEADLESS").is_err() && !FRONT_WINDOW.load(Ordering::Acquire) {
-        nxgfx::host_window::set_key_handler(window_key);
-        nxgfx::host_window::open(&prof.name, 1920, 1080);
-    }
-    let threads = std::env::var("NXGFX_PREWARM_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
-    std::thread::spawn(move || {
-        let r = nxgfx::prewarm(threads);
-        crate::log!("graphics: pipeline prewarm {r:?}");
-    });
 }
 
 /// The keyboard as player 1's controller while the graphics layer's host window is the game window (the

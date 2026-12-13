@@ -7,6 +7,9 @@
 mod arm;
 mod decode;
 mod memory;
+mod scalar;
+mod mapped;
+pub(crate) use mapped::Mapped;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +29,8 @@ pub struct State {
     /// TPIDRURO: guest TLS address installed by the host.
     pub tls: u32,
     pub tpidrurw: u32,
+    pub fpscr: u32,
+    pub exclusive: Option<(u32, usize, u64)>,
 }
 
 impl State {
@@ -90,10 +95,32 @@ impl Program {
             let count = left.min(self.ends[start] as u64 - start as u64);
             left -= count;
             for op in &self.ops[start..start + count as usize] {
+                if let Some(id) = step(s, mem, op, |a| self.index(a).map(|_| ()))? {
+                    return Ok((Stop::Svc(id), budget - left));
+                }
+            }
+        }
+        Ok((Stop::Budget, budget))
+    }
+}
+
+/// Module text may contain literal pools. Decode only the current word.
+pub(crate) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result<Option<u32>, Error> {
+    let pc = s.r[15];
+    if let Some(op) = decode::lower(pc, word) {
+        // The dispatch loop validates every next address against text or a host entry.
+        step(s, mem, &op, |_| Ok(()))
+    } else {
+        scalar::execute(s, mem, word)?;
+        Ok(None)
+    }
+}
+
+fn step(s: &mut State, mem: &mut impl Memory, op: &Op, check: impl Fn(u32) -> Result<(), Error>) -> Result<Option<u32>, Error> {
                 let next = s.r[15].wrapping_add(4);
                 if op.cond != 14 && !s.holds(op.cond) {
                     s.r[15] = next;
-                    continue;
+                    return Ok(None);
                 }
                 let d = op.d as usize;
                 let n = op.n as usize;
@@ -151,7 +178,7 @@ impl Program {
                     }
                     Kind::Branch | Kind::Bx => {
                         let target = if op.kind == Kind::Bx {
-                            self.index(s.r[n])?;
+                            check(s.r[n])?;
                             s.r[n]
                         } else {
                             x
@@ -160,16 +187,13 @@ impl Program {
                             s.r[14] = next;
                         }
                         s.r[15] = target;
-                        break;
+                        return Ok(None);
                     }
                     Kind::Svc => {
                         s.r[15] = next;
-                        return Ok((Stop::Svc(x), budget - left));
+                        return Ok(Some(x));
                     }
                 }
                 s.r[15] = next;
-            }
-        }
-        Ok((Stop::Budget, budget))
-    }
+    Ok(None)
 }

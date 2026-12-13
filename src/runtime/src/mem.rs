@@ -974,6 +974,11 @@ impl Space {
         self.lazy.store(on, Ordering::Relaxed);
     }
 
+    /// Current guest heap extent, including pages committed on first touch.
+    pub(crate) fn heap_limit(&self) -> u64 {
+        self.heap.base + self.heap_end.load(Ordering::Acquire)
+    }
+
     /// Commits the heap pages of [a, a+n) that are not yet (lazy heap); other ranges are left alone.
     pub fn ensure_committed(&self, a: u64, n: u64) {
         if !self.lazy.load(Ordering::Relaxed) || n == 0 {

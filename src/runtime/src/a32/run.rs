@@ -388,6 +388,7 @@ pub struct Thread32 {
     eventful: bool,
     /// entries into generated code since the stall watch last read the clock (`STALL_EVERY`)
     entries: u32,
+    reservation: Option<(u32, usize, u64)>,
 }
 
 /// The stall watch reads the clock once in this many entries into generated code: the read at every entry was a
@@ -470,6 +471,7 @@ impl Thread32 {
             stall_dump: 0,
             eventful: true,
             entries: 0,
+            reservation: None,
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -507,7 +509,14 @@ impl Thread32 {
         let (saved, flags) = (ctx.r, [ctx.n, ctx.z, ctx.c, ctx.v, ctx.q, ctx.thumb, ctx.ge]);
         let mut sp = ctx.r[13];
         if args.len() > 4 {
-            sp = (sp - 4 * (args.len() as u32 - 4)) & !7;
+            let bytes = 4 * (args.len() as u32 - 4);
+            let Some(base) = sp.checked_sub(bytes) else {
+                return Ended::Stopped("callback stack underflow".into());
+            };
+            sp = base & !7;
+            if !mapped(sp, bytes, true) || !crate::mem::readable(sp as u64, bytes as u64) {
+                return Ended::Stopped(format!("unmapped callback stack {sp:#x}"));
+            }
             for (i, a) in args[4..].iter().enumerate() {
                 // SAFETY: the thread's own stack, mapped in the write table (the host address via `host_of`, R19).
                 unsafe { (super::host_of((sp + 4 * i as u32) as u64) as *mut u32).write_unaligned(*a) };
@@ -565,7 +574,15 @@ impl Thread32 {
                 self.host64(at);
                 continue;
             }
-            let Some(code) = lookup(p, pc) else {
+            let code = lookup(p, pc);
+            if let Some(mem) = &p.code.portable {
+                if code.is_none() {
+                    self.portable_slice(p, mem, pc);
+                    stall_watch(self);
+                    continue;
+                }
+            }
+            let Some(code) = code else {
                 let lr = ctx.r[14];
                 self.stop_with(format!("no code at {} (lr {})", named(pc), named(lr)));
                 continue;
@@ -585,6 +602,41 @@ impl Thread32 {
 }
 
 impl Thread32 {
+    fn portable_slice(&mut self, p: &Process32, mut mem: &super::portable::Mapped, pc: u32) {
+        use super::portable::{execute, Error, State};
+        let c = &self.s.ctx;
+        let mut state = State {
+            r: c.r, n: c.n != 0, z: c.z != 0, c: c.c != 0, v: c.v != 0,
+            q: std::array::from_fn(|i| std::array::from_fn(|j| self.vfp[4*i+j])),
+            tls: c.tls, tpidrurw: self.s.tpidrurw, fpscr: self.fpscr, exclusive: self.reservation,
+        };
+        state.r[15] = pc;
+        let mut stop = Ok(None);
+        for i in 0..16384 {
+            let at = state.r[15];
+            if i != 0 && (at >= HOSTFN_BASE as u32 || p.special.contains_key(&at)) { break; }
+            stop = mem.fetch(at).ok_or(Error::Target(at)).and_then(|w| execute(&mut state, &mut mem, w));
+            if !matches!(stop, Ok(None)) { break; }
+        }
+        let c = &mut self.s.ctx;
+        c.r = state.r;
+        [c.n, c.z, c.c, c.v] = [state.n as u8, state.z as u8, state.c as u8, state.v as u8];
+        self.vfp.copy_from_slice(state.q.as_flattened());
+        self.s.tpidrurw = state.tpidrurw;
+        self.fpscr = state.fpscr;
+        self.reservation = state.exclusive;
+        match stop {
+            Ok(None) => {}
+            // SAFETY: this is the same live Thread32 context as the native SVC callback.
+            Ok(Some(id)) => unsafe { host_svc(c, id) },
+            Err(e) => {
+                let at = state.r[15];
+                self.stop_with(format!("portable {e:?} at {} word {:08x?} lr {} regs {:08x?}",
+                    named(at), mem.fetch(at), named(state.r[14]), state.r));
+            }
+        }
+    }
+
     /// Runs a host call where the guest entered it (lr = its caller), as `nxrt_host_invoke` runs a 64-bit host
     /// function (panic guard, the scheduler's host section), then returns to lr unless a guest call it made ended
     /// the thread.
