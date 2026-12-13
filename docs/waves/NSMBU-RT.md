@@ -1,0 +1,362 @@
+# NSMBU-RT — real-time play and sound on iPad
+
+Plan for lead review · 2026-12-13 · `NSMBU-RT` from `a28637a` · USB1–4a.
+Plan only. No builds, runs, installs, title, save or drive operations this round.
+Same session owns the numbered work below after review. NSMBU only, one instance
+across all products. Mac GPU 0 by appointment, **portable runner only**; physical
+iPad belongs to IOS-FIRST until explicitly handed over. Never launch native Mac.
+
+**First fix to test:** restore the scheduler's guest/host boundary across nested
+A32 guest calls and give a waiting higher-priority thread a safe preemption point
+at an interpreted quantum. Couple this to measurements of the actual audio and
+frame paths. There is a source-level mismatch and evidence of contention, not
+proof this recovers 2.7 ms/block, let alone 42 ms/frame. Plan for both a faster
+executor and a shorter GPU dependency chain. No preliminary benchmark gate.
+
+## What the existing evidence actually bounds
+
+Private paths relative to `../nxrs-ios-launcher/build/play/`. Read USB-BOOT,
+SPEED, BLOCKS, AUDIO, LISTEN and COMBINED alongside the captures.
+
+* `usb-listen/after/title/run.log` → `usb-combined/after/title/run.log`,
+  `usb-combined/{baseline,combined}.txt`: no input, **temporary local** Portable
+  Test, no device shots/report or listening. Treat as launch/title/attract,
+  not verified course or USB. Docked 1920×1080, scale 1, host dynamic resolution
+  off, game auto, shadows 1, target and limit 60, skip 0, LSFG off, metrics off.
+  Over 60–120 s, rounded frame brackets 718–720 and 1736–1740 interpolate to
+  16.985 presents/s (last logged edges 16.97), from 15.45. 58.9 → 16.67 ms
+  requires ~3.53× throughput **in this scene**. Matched 600–1860: 15.27 → 17.10.
+* `src/graphics/src/vk/{perf,queue}.rs`: the 17 summaries ending in that window
+  cover 60-frame deltas, not exactly those edges. Replay busy 5.72 + idle 53.13
+  ms; idle is waiting for queue work, including time the producer can itself
+  be blocked. GPU 16.03 ms is summed submission timestamp spans arriving at
+  completion (~2 submissions/frame), not additive to idle or all necessarily
+  useful shading. **Zero room and fence-publication waits do not mean zero
+  sync**: `GPU time up to frame` 720…1680 gives 31.05/17 = **1.83 ms/frame**
+  sync (0–5.57), acquire/finish 0. `Pacer` in `nvn/window.rs` resets when a
+  full period late. Neither unlocking the cap nor shrinking pixels explains
+  the gap. At 60 the same GPU demand alone would occupy ~96% of a period.
+* `src/os/src/services/audren.rs:1169–1255`: each `RenderTime` period counts
+  2,000 **completed render_once records** across playback, catch-up and manual,
+  after dropping the processor guard. Not 2,000 iterations of `render_main`,
+  updates, callbacks or guaranteed appends. `a.frames` instead counts successful
+  DeviceSink captures; `renders` increments before processing; catch-ups count
+  requests. The logged 12,000 captures at 117.309 corroborate the cumulative
+  estimate. Linear interpolation 60–120 s: 98.9 → 128.9 records/s (last 2.691 s
+  use exit capture total and a slope including later stalls). Whole combined
+  periods 70.398→84.973→101.008→117.309: 46.911 s/6,000 = **7.8185 ms**,
+  127.90/s, 115 catch-ups included, vs LISTEN 4,000/40.723 s = 98.22/s.
+  Need 200 unique ordered blocks/s (240 stereo frames, 48 kHz), ~1.56×.
+  Equal denominators: render (4.40+4.60+4.57)/3 = **4.523 ms**, of which
+  4.313 DSP including setup, ~0.21 generation/unlock, negligible SDK lock
+  and capture. Processor (0.44+0.68+0.66)/3 = **0.593 ms**, includes
+  checkpoint, contention and reacquisition; max 48.15. The ~2.70 difference
+  is **not a measured sleep**: producer waits overlap another render, clocks
+  include descheduling, mode/device and outer SDK calls, queue drains, append,
+  reporting and release/core waits fall outside. Even deleting that difference
+  would leave 5.12 ms of summed work/wait. DSP alone at 200 would cost 863 ms/s
+  of serialized elapsed time at this mix, not necessarily that much CPU.
+* `media/sink.rs::{pull,take,pace,tick}`: eight tags paced on wall time by a
+  ~2 ms clock, independent of slowed PCM consumption. 50 ms prime or timeout,
+  35 ms renderer response floor. `played` counts interpolated output, `slowed`
+  when rate <.999, underruns count entries into dry, not samples lost. Combined
+  56.854–117.309: +60.5 played, +60.4 slowed, 21 dry unchanged. Exit 13,629
+  captures (~68.145 source seconds), 566 catch-ups, 103.5 played, 101.6 slowed,
+  120.7 device seconds/22,638 callbacks (~256 each), 29 dry, limiter 0;
+  overflow 0 only known through 12,000. Eight new dry after 117.309 cannot
+  be assigned precisely. Five 1.46–1.86 s frames around 1880–86, 1881 idle
+  1852.8 ms. LISTEN similar around 1884–88. No evidence that the samples or
+  sound are correct. USB-AUDIO's reserve eliminated synthetic dry entries at
+  7.375 ms by **more** slowdown, not more source.
+* `usb-combined/after/title/{trace32.log,threads.txt,run.log}`: 1004 submits
+  and presents, 100b executes the renderer (priority 37, core 0), 1001 main
+  priority 44. 100b took core 0 from 1001 after 9/10/3/8/20/15 ms at
+  60.683–66.399. A steal log checks host depth again after the decision;
+  don't infer a 5 s guest timeout or charge every delay to it. At second 135
+  frame 1884, 1005 in ReadFile, 1004 waiting on 1001, 100d on 100b. One
+  snapshot, not proof of I/O causation. 100d calls FlushProcessDataCache
+  (`0x5f`, current process, returns 0xf601); 375,667 unimplemented in run.
+  Track along with startup sampler-cap red, primitive restart warnings, 82
+  gate give-ups/retranslations vs 86. No logged skipped draws/dropped work.
+  Peak footprint 1965 MB, ~920 MB room near exit, not course headroom.
+* `../nxrs-mobile/build/usb-player-evidence/ipad-first/`: first-minute
+  368 catch-ups by 55.698; speed-status-dec13 60.260–110.651 4,000 records,
+  511 catch-ups; gear-relaunch says Docked. Different builds/sessions.
+  USB-SPEED/BLOCKS loop wins are not game speedups. Mac `20261212-201125-usb-final`
+  report and **both sheets read**: 83/83, 5/5 distances .040/.002/.013/.008/.102,
+  title to map, walk, jump, pipes, two coins; 141 gates, 59 near file select,
+  40 near end, none near other shots, zero reds. 172–185 s is intro. Course
+  ~579.74–618.2; frame 11466 74 ms, idle 68.1/GPU 6.2; 38 metrics rows
+  580–618.2, 593 dry in 36 rows, 1,264,915 slowed frames; 10,725 dry overall.
+  Older interpreter, different host and callback size. No device extrapolation.
+
+## Products, dependencies and recovery
+
+* Portable: docs/48A, `front/src/{hosted,lib}.rs`, `os/src/boot32.rs`,
+  interface 1 kind 33, format 2 original NSOs and two-column program table,
+  anonymous guest space. One generic signed app, no per-title code, dynamic
+  libraries, executable mappings, debugger/JIT entitlement, game-derived native
+  helpers, disk caches or staging. Only checked data and bounded RAM. Existing
+  local test folder is a temporary comparison only. Preserve all saves.
+* Read-only mobile integration: `../nxrs-mobile/scripts/{engine,ipa}.sh`,
+  `project.yml`, `App/{Play,Host/EngineHost}.swift`, NxrsKit `PlayerSwitches`.
+  Lead builds from clean commit with explicit `NXRS_SOURCE` (default points
+  elsewhere), release Rust static archive, separate Swift configuration;
+  `-play` DEBUG only. Record engine/mobile SHAs, archive + installed executable
+  hash/UUID, SDK, flags, app ID, package version/inventory, device, active
+  settings, session route and competing load. Check real link, not stale Xcode
+  output. Host passes `/dev/null` cache and `NXOS_SAVE` but kind 33 removes
+  that env; verify derived `home_save(NXRS_DATA_DIR, NPDM id)` and actual
+  transactional log match expected local title before play. Do not rely on an
+  env override. Host exits on ended; relaunch between sessions.
+* `git log HEAD..IOS-IPA`: **base lacks** `ea73167` clear-load/kick and
+  keyed script, `f1b02eb` Apple watch, `a7d8db8` in-pass updates and `9294b52`
+  frame log. Gear already ported. Coordinate selective engine integration with
+  lead after IOS-FIRST; no branch sweep, no native guestfile backing in portable.
+  IOS-FIRST owns iPad, shared renderer/Apple/device changes and build slots
+  until handoff; agree exact revisions and order before touching overlaps.
+  SXSG-PACK owns Sonic, CLI/package/cache/switching work: keep ABI, layout,
+  launcher and title-neutral save contract stable; coordinate `front`, boot,
+  build scripts, graphics and config conflicts. No edits in sibling trees.
+* Before each authorized route, preserve both products' logs, settings, saves
+  including `.work` and system, verify backup by hash; isolated harness save,
+  protected device test state, file 3 after visual confirmation, never L/R in
+  file select, no blind prompts. Quit normally, compare, restore experiment
+  changes backup → device and verify hashes; never overwrite intervening user
+  progress. Stop only own PID. Reset/loss: stop, retain evidence, diagnose
+  first, no unchanged rerun. Per-change commits, revert own failed change,
+  restore prior compatible app via lead without uninstall/data loss. No
+  switch-off comparisons. Report blockers immediately and continue independent
+  items. No push, delegation, ledger edits or unrelated title work.
+
+## Numbered implementation and verification checklist
+
+Commands and repeated comparison rule below apply to every step. Numerical
+stage goals are proposed decision criteria, not permission to call 60 achieved.
+
+1. [ ] **RT1 — playable baseline and first correction** (runtime, os, front,
+   harness). Extend `scripts/play.py`/scenario tests with portable present-based
+   waits as in USB-BOOT and actual shot-delimited course window. Record missed
+   route rather than force progress. On device use pad/controller and timed
+   shots plus external synchronized video; confirm controllable Mario and
+   movement before measuring. No assumption portable accepts `NXRS_KEYS`,
+   env.txt or unrestricted diagnostics: Swift allows only numeric shots (≤32)
+   and metrics. Add bounded engine summaries under metrics, fixed-size
+   per-thread counters/rings, common monotonic origin, sequence and present
+   IDs, flush off callback. Reuse `waitacct.rs`, `hostsample.rs`, `vk/chain_trace.rs`
+   where supported. Get one diagnostic baseline per product/mode on its
+   actual route before behavior changes. Add timing reconciliation tests
+   (overlap, partial window, dropped events): zero lost records in selected
+   windows, playback loop wall coverage ≥99%, no double-counted child times.
+   Implement in same wave:
+   * `os/src/guest.rs:148`, `runtime/src/a32/run.rs:118,565,673,724` enter
+     nested guest via `call_current` without `boundary.rs:61`'s host suspension.
+     `sched.rs:228–417,513–544` considers positive depth stealable even while
+     executing interpreted SDK code. Balance suspend/restore around every
+     host→A32 reentry, including original, recursive, stopped and error paths;
+     test displaced owner reacquires before executing. Distinguish true budget
+     exhaustion from takeover in `portable/cache.rs`; offer priority-aware
+     checkpoint through `kernel::Scheduler` there, not unconditional spin/yield.
+     Preserve exact 16,384 budget, fairness, affinity, locks and exclusions.
+     Test nested depth/early return, two waiters, equal priority, reentrant
+     callbacks and long guest loops. Zero false host ownership/dual execution;
+     target p99 runnable-to-core <1 ms for renderer and fewer missed deadlines.
+     If tails persist, follow actual holder/waker, not lower steal thresholds.
+     Reject cost-only checkpoint if no gain; check native callbacks separately.
+2. [ ] **RT2 — recover the missing cadence** (os/runtime). In
+   `audren.rs::{render_main,processor_lock,render_once,sys_update}` separate
+   release eligibility→tick→wake→core, free tags, CQ hit/full, guest EXEC
+   wrapper before/after, mode/device checks, checkpoint, mutex, SDK update
+   exclusion, generation, Setup/Process, publish, append and next iteration.
+   Count per destination, successful capture vs empty fallback, append tag,
+   queue age and source sequence. Join waits to owners; time `without_core`
+   closure separately from reacquisition. If tags ready yet blocked, fix
+   notification/deadline or core handoff; if waiting holding `RENDER_MU`
+   after contended lock, use signalled off-core wait then recheck/claim with
+   core and fair ordering. If no free tags during underproduction inspect
+   `pace` stop/rebase and late ticks; preserve true 48 kHz releases. If free,
+   reject release hypothesis. No enlarged buffers, dropped updates or weakened
+   SDK exclusion. Deterministic contention, close, catch-up races, burst/late
+   clock and ordering tests. Target ≥200/s within endpoint tolerance below,
+   zero overflow, no reordered/missing PCM; otherwise rank residual by wall
+   and CPU per destination and proceed to RT3–5.
+3. [ ] **RT3 — instruction work and service cost** (runtime/os). Sample
+   stratified slices by thread, guest PC/module, DSP vs main vs draw, branch,
+   predication, Extended class, decoded pages, checked transfers, exits,
+   HLE/SVC time and instructions/frame and /block. Bound sampling bias by
+   random phase and CPU samples; exclude blocked time. `portable/{cache,mod,
+   decode,mapped,scalar}.rs`, `scalar/vector.rs`, `run.rs::portable_slice`:
+   predecode measured hot Extended forms (candidate NEON widening multiply,
+   saturation, multiple loads), specialize checked in-page transfers and
+   reduce State/VFP copies across pure budget exits. If host dominates, target
+   `hle32.rs` marshalling, host-call counter locks, `guest::call` allocation
+   and SVC wake paths instead. Trace `0x5f` callers, retries and cache contract;
+   only implement if warranted with genuine handle/range/visibility/error
+   semantics. No stub success. Test raw-step differential registers, flags,
+   FPSCR/NaNs, lane aliases, saturation, faults, ordering, live permissions,
+   loans, exclusives, PC/LR, callbacks and precise stop budgets. Zero differences;
+   aim ≥10% reduction of targeted guest CPU/frame or /block and measure
+   replay idle and cadence. Re-rank if low hot coverage.
+4. [ ] **RT4 — DSP headroom and sample correctness** (os/runtime). Profile
+   command mix and SDK loops, not just `Process` wrapper. If still dominant,
+   accelerate proven arithmetic kernels by generic checked vector handlers or
+   exact multi-op execution. If inadequate, implement generic versioned
+   command processing for validated layouts with full state/history, voice
+   updates, biquad, resample, mix, effects and buffer writes; preflight entire
+   supported unit, fallback to original before side effects, never run both
+   on live state. Keep ordered publication; only overlap independent preparation
+   with ownership of immutable input proven. Compare cloned test state against
+   guest execution for all touched bytes and PCM over successive blocks. Audit
+   SDK6 header/SDK4 ID 0xf shape inference, six inputs → stereo Q15 channel
+   order, clipping, mute, phase, 32→48 path and silence. Test impulses per
+   channel, ramps, tones, malformed lists and real command boundaries including
+   Apple 32-bit fixture gap. Aim render p95 ≤4 ms, zero unexplained PCM/state
+   differences. If source clean but output wrong isolate sink/device in RT8.
+5. [ ] **RT5 — structural CPU path if incremental wins fall short** (runtime,
+   front build). Compute maximum recovery from measured critical fraction
+   `f`: new path time ≥ unaffected serial time, optimistic speedup
+   `1/(1-f+f/s)`; a 3.53× scene needs >71.7% removable even at infinite `s`.
+   Recompute for actual course and both audio producers after each change.
+   Compare release disassembly, code size/I-cache and on-device effect of
+   target-compatible ThinLTO/codegen units before proposing build defaults.
+   For dispatch-bound loops replace per-word OnceLock/match on hot runs with
+   bounded RAM block IR, static generic fused handlers, local register/flag
+   liveness and checked successor linking. Split at special entries, page,
+   budget, trap and ordering boundaries; support interior resumes and precise
+   deopt. Cap cache and fall back on eviction. If still dispatch-bound evaluate
+   precompiled generic threaded handlers or verified portable data IR, never
+   executable title output. Same RT3 differential suite plus concurrent
+   eviction/invalidation, malformed records, bounded memory, target ≥2× hot
+   path and recalculate total. If remaining serial lower bound exceeds 16.67
+   or 5 ms document limiting path, device and next architectural experiment;
+   do not infer impossibility from a fixture or silently switch products.
+6. [ ] **RT6 — long stalls, I/O and clock chain** (os, runtime, graphics).
+   Capture bounded tails around >33/50/100 ms, especially 330 and 1880, join
+   file offset/bytes/service, guest decompression, locks, compile/upload,
+   page faults, memory pressure, audio and `nvn/window.rs` pacer, VI/vsync,
+   SVC sleep/ticks, present queue/drawable and actual display. If late and
+   still sleeping fix double pacing at its owner, keep 60 and tick semantics.
+   `services/fs.rs:432,1403`: if ReadFile holds a virtual core during blocked
+   I/O, release only around proven blocking host reads after handle ownership,
+   before guest write; if sequential USB latency dominates use bounded RAM
+   read-ahead with cancellation and exact short-read/errors. If CPU decode or
+   pipeline creation dominates, schedule independent work earlier with actual
+   consumers waiting on completion. Test deadlines, disconnect/truncation,
+   concurrent close and no partial save commit. Target zero second-scale
+   stalls and zero >100 ms active-play intervals; retain cold transitions
+   separately, never trim bad frames.
+7. [ ] **RT7 — shared GPU chain and separate native IPA** (graphics/runtime/
+   shaders/front; after lead integration). `../nxrs-ios-ipa/docs/waves/IOS-IPA.md`
+   §§8f–m: preserve BC view fixes, image/block lifetimes after OOM/loss,
+   dialogs, controller and interruption handling. Native signed title modules
+   are a separate iPad product. Historical standing course ~45 Docked,
+   56–58 Handheld, **not** sustained movement; docs/48A's hops image was intro.
+   `usb-combined/before/native.log` shows a 1708 ms frame 1429 with 1662.8
+   replay, unlike portable 1881. Reproduce separately, check compile and
+   descriptor costs, lifecycle, audio and memory; no cancelled native benchmark.
+   * Use chain trace push→prep→translation→submit→GPU timestamps→land→signal→
+     actual `nvnSyncWait` return→next push. Validate clear-load, early legal
+     cut and in-pass uniforms from IOS-IPA one at a time on portable. Watch
+     only with 16K/4K mixed-page, EFAULT and comparison tests (zero missed
+     writes); prior pool savings did not prove FPS. Check `vk/{queue,exec,
+     mem,perf,framelog}.rs`, query validity and target sizes. If serial fence
+     dominates, start safe translation/encoding earlier, adjust cut using
+     dependencies, overlap independent pool preparation with prior GPU work;
+     preserve guest fence visibility, writebacks, event ordering and latency.
+   * Native §8m 58 passes, GPU ~13–14/9–10 ms. Probe 3/9 spikes ~2–3 ms total
+     in both modes: bracket encoder/barrier/attachment transitions and preceding
+     work with engine timestamps, vary safe submission boundaries, see whether
+     stalls follow boundary or resource. No Apple profiler assumption. Don't
+     repeat ineffective depth/load guesses, empty wake or readback switches.
+     If pixel traffic dominates (nine full screens ~7/3.65 ms), coalesce
+     compatible clear/pass or tile-local producer/consumer work only with
+     complete alias/read/resolve and precision proof. If translation layer
+     overhead persists evaluate direct Metal encoding of measured hot pass
+     classes with equivalent shaders and fallback. Never skip probes/draws.
+     Test command ordering, hazards, clears, queries, resize, loss, image
+     comparisons and visual sheets. Target ≥1 ms critical-path reduction per
+     material change, then ≤16.67 ms end-to-end; report each mode separately.
+8. [ ] **RT8 — output and listening** (os/front). Instrument `sink.rs`
+   append, actual `take` source frames, dry/fade/prime frames, phase/rate,
+   fill, callback size/deadlines, limiter, mute and reopen. Compare ordered
+   raw PCM before smoothing to mixed output (`NXOS_AUDIO_DUMP` Mac only,
+   bounded in-memory taps with off-thread flush for approved device diagnostics)
+   and synchronized external recording/listener at the iPad speakers. Avoid
+   callback locks/allocation in new probes. `Timeline` pre-tap is game-clock
+   placed, not raw; distinguish 48 kHz mix from final route. Test 256/512
+   bursts, rate changes, delayed production, channel polarity, interruption
+   and reactivation (`front/adapter/ios_app.m`). Fix callback contention or
+   route/reopen only if source is timely and output isn't; if samples wrong
+   before sink return to RT4. Verify music tempo/pitch, jump, coin and hit
+   cues, no crackle, gaps, loops, drift or lost sound after resume; record
+   listener, device route and timestamps. No audible pass without listening.
+9. [ ] **RT9 — real drive and sustained acceptance** (lead hardware slot).
+   Known-good format 2 export only; historic 4,817/11,725 partial format 1
+   is unusable. Lead supplies authorized fresh verified media, remount and
+   verify against trusted Mac inventory (USB1 format 2 had 11,721 hashes).
+   Same installed generic app, select real external folder via Files, confirm
+   scope held through teardown, `program/` and `data/` paths and actual course
+   reads from volume, no Mac connection required. Compare local/USB cold and
+   warm, reconnect, relaunch and resume; authorized disconnect on disposable
+   state: fail safely, no save damage. Trace writes during play and compare
+   inventories before/after, zero package mutations, title payload in app
+   or local staging/cache. If no trusted drive, scope, write evidence, listener
+   or device, leave that proof open with next action, never substitute local.
+
+## Commands and decision rule after review
+
+Use applicable rows each wave, every changed crate in release, record before-fix
+failures and results. Proposed harness timing support in RT1; `--seconds` alone
+does not retime inputs. `$GAME` is the verified configured absolute portable
+folder; `$D` is 1 then 0. Run separately, display awake.
+
+```sh
+export PYTHONDONTWRITEBYTECODE=1
+python3 scripts/play.py --list
+python3 -m unittest scripts.test_play
+cargo test --release -p runtime -p os -p front
+cargo test --release -p graphics -p shaders
+cargo test --release -p os --lib renderer_callback_reserve -- --nocapture
+cargo build --locked --release -p front --lib --target aarch64-apple-ios
+cargo build --locked --release -p front --features portable-runner --bin nxfront-portable
+python3 scripts/play.py nsmbu --exe "$PWD/target/release/nxfront-portable" --env NXGFX_GPU=0 --env "NXRS_PORTABLE_GAME=$GAME" --option "docked=$D" --seconds 1200 --label nsmbu-rt
+python3 scripts/play.py report "$RUN"
+git diff --check a28637a
+```
+
+Baseline add `--env NXRS_WAIT_ACCT=1 --env NXRS_SAMPLE=1` and a short
+`--env NXGFX_CHAIN_TRACE=<route-second>:1` at the relevant stretch. Use
+`--faults` for transients. Lead mobile build in its checkout:
+`NXRS_SOURCE=../nxrs-nsmbu-rt scripts/ipa.sh` (unsigned; inspect `nm -gU`,
+`otool -L`, `unzip -l`, then lead's normal signed build/install). Native only
+via lead's configured iOS title build/sign path after handoff. Device diagnostics
+`NXRS_METRICS=1`, `NXRS_SHOTS=<comma-separated integer seconds>` in Properties;
+anchor actual windows from pictures/log, not predicted time. Verify mode via
+gear, restart, `oe` and render sizes 1920×1080/1280×720, not just INI.
+
+* After each source change compare normal matched gameplay against diagnostic
+  baseline, not toggles. Read every sheet, anomaly table, near-shot and five
+  route checks; preserve logs/CSV, inputs and timestamps, equivalent device
+  shots/report, audio counters, per-stage p50/95/99/max, memory and load.
+  Off-route invalid. Match save, version, controls by game frames, title,
+  map, first playable, stand, walk/jump/hop landmarks and timer progression;
+  report transitions separately. Keep only reproducible improvements beyond
+  run spread or demonstrated correctness fixes. If ambiguous repeat three
+  matched routes, report all, revert regressions. New red, corruption, loss,
+  altered pace/quality, starvation or missing work invalidates a win.
+* Final: three independent runs per mode **each** local portable, real USB,
+  native iPad; include cold and warm and ≥10 min extended play per cell.
+  Predeclare ≥60 s continuous controllable course movement per run plus the
+  matched opening route. Count distinct guest presents and displayed cadence,
+  not UI refresh; compare game events/timer to known full-speed route (≤1%
+  drift). Target 60 Hz within one boundary frame per 60 s, p95 ≤17.5 ms,
+  p99 ≤20 ms, zero >33.33 ms active play. Report every miss and worst 5 s.
+  Concurrently 12,000 ordered 240-frame blocks/60 s ±1 at boundaries, 48,000
+  source frames/s consumed within callback/queue endpoint accounting, no
+  growing backlog, zero dry/fade/drop/overflow, synthetic fallback, slowed
+  frames or callback losses after prime, unity progression, no new clipping,
+  A/V cue drift ≤one frame over 60 s and RT8 listening. Report startup,
+  pause/resume and shutdown counters separately. No lower quality, frame
+  generation, rate manipulation, silent substitution or disabled work.
+  If missed, publish residual critical path, attainable bound with assumptions,
+  failed experiments and next falsifiable change per product/mode.
