@@ -148,6 +148,14 @@ impl Stream {
     pub fn queued(&self) -> usize {
         self.st.lock().unwrap().queued
     }
+    pub(crate) fn stats(&self) -> String {
+        let st = self.st.lock().unwrap();
+        format!(
+            "{}, {} frames queued",
+            stats_line(&self.name, &st),
+            st.queued
+        )
+    }
     /// Blocks queued and not released yet.
     pub fn blocks(&self) -> usize {
         self.st.lock().unwrap().pending.len()
@@ -1294,11 +1302,13 @@ mod tests {
     #[test]
     fn renderer_callback_reserve() {
         for extra in [0, 114, 480, 714] {
-            callback_reserve(extra);
+            callback_reserve(extra, 0);
         }
+        // A 46 ms block instead of 5 ms, with no compensating burst.
+        callback_reserve(0, 41 * 48);
     }
 
-    fn callback_reserve(extra: usize) {
+    fn callback_reserve(extra: usize, stall: usize) {
         // One second of 5 ms blocks in 1, 1.475 (Mac course), 3 or 3.975 seconds,
         // then real time. Times in 48 kHz frames.
         // A 512-frame callback pulls whole mixer chunks, including a partial
@@ -1311,7 +1321,7 @@ mod tests {
         let mut peak = 0;
         for callback in 0..400 {
             let now = callback * 512;
-            while sent * 240 + sent.min(200) * extra <= now {
+            while sent * 240 + sent.min(200) * extra + if sent >= 100 { stall } else { 0 } <= now {
                 let pcm = (1..=240).flat_map(|i| {
                     let x = (sent * 240 + i) as f32 / 131072.0;
                     [x, -x]
@@ -1336,11 +1346,11 @@ mod tests {
         }
         let state = s.st.lock().unwrap();
         eprintln!(
-            "extra={extra}, dry={}, peak={peak}, rate={}, slowed={}",
+            "extra={extra}, stall={stall}, dry={}, peak={peak}, rate={}, slowed={}",
             state.underruns, state.rate, state.slowed
         );
         assert_eq!(state.underruns, 0);
-        if extra == 0 {
+        if extra == 0 && stall == 0 {
             assert_eq!(state.slowed, 0);
         }
         assert!(peak <= PRIME as usize + CHUNK);

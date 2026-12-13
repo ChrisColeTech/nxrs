@@ -26,6 +26,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 const P_DEVICE: u64 = 0x2c;
 const P_MODE: u64 = 0x30;
@@ -220,11 +221,13 @@ pub struct Ar {
     updates: AtomicU64,
     renders: AtomicU64,
     catchups: AtomicU64,
+    overflows: AtomicU64,
     last_r: AtomicU64,
     updated: AtomicBool,
     sink_logged: AtomicBool,
     up: Mutex<Up>,
     out: Mutex<Option<Arc<Stream>>>,
+    timing: Mutex<RenderTime>,
 }
 
 #[derive(Clone, Copy)]
@@ -255,6 +258,10 @@ impl Ar {
                 let mut q = self.cq.lock().unwrap();
                 if q.len() < CQ {
                     q.push_back(pcm);
+                } else {
+                    // The existing 50 ms safety timeout expired or another
+                    // update filled the last slot. Distinct from sink underrun.
+                    self.overflows.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Destination::Manual => {}
@@ -276,6 +283,7 @@ impl Ar {
             updates: AtomicU64::new(0),
             renders: AtomicU64::new(0),
             catchups: AtomicU64::new(0),
+            overflows: AtomicU64::new(0),
             last_r: AtomicU64::new(0),
             updated: AtomicBool::new(false),
             sink_logged: AtomicBool::new(false),
@@ -284,6 +292,7 @@ impl Ar {
                 pos: 0,
             }),
             out: Mutex::new(None),
+            timing: Mutex::default(),
         }
     }
 }
@@ -1135,7 +1144,57 @@ fn fns() -> &'static Fns {
 }
 
 static RENDER_MU: Mutex<()> = Mutex::new(());
-static RENDER_TIME: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+
+// without_core releases and reacquires a virtual core even if its closure
+// never blocks. Don't schedule another guest into the middle of acquiring
+// an idle processor. Still yield to waiters between blocks: a slow render
+// loop may never need to sleep waiting for a released buffer.
+fn processor_lock(mu: &Mutex<()>) -> (std::sync::MutexGuard<'_, ()>, bool) {
+    crate::sched::checkpoint(true);
+    match mu.try_lock() {
+        Ok(guard) => (guard, false),
+        Err(_) => (without_core(|| mu.lock().unwrap()), true),
+    }
+}
+
+#[derive(Default)]
+struct RenderTime {
+    frames: u64,
+    contended: u64,
+    sum: [u64; 6],
+    max: [u64; 6],
+}
+
+impl RenderTime {
+    fn record(&mut self, contended: bool, stages: [u64; 5]) -> Option<Self> {
+        self.frames += 1;
+        self.contended += contended as u64;
+        // Keep the original render measurement (excludes processor wait).
+        let render = stages[1..].iter().sum();
+        for (i, ns) in stages.into_iter().chain([render]).enumerate() {
+            self.sum[i] += ns;
+            self.max[i] = self.max[i].max(ns);
+        }
+        (self.frames == 2000).then(|| std::mem::take(self))
+    }
+
+    fn report(&self, a: &Ar) {
+        let mean = self.sum.map(|n| n as f64 / self.frames as f64 / 1e6);
+        let max = self.max.map(|n| n as f64 / 1e6);
+        crate::log!(
+            "audren: render time mean {:.2} ms / max {:.2} ms (5 ms budget a frame, last 2000 frames); catch-up frames so far {}",
+            mean[5], max[5], a.catchups.load(Ordering::Relaxed)
+        );
+        crate::log!(
+            "audren: renderer {} mean/max ms: processor wait {:.2}/{:.2} ({} contended), SDK lock {:.2}/{:.2}, generate+unlock {:.2}/{:.2}, DSP {:.2}/{:.2}, capture+publish {:.2}/{:.2}; catch-up overflows so far {}",
+            a.idx, mean[0], max[0], self.contended, mean[1], max[1],
+            mean[2], max[2], mean[3], max[3], mean[4], max[4], a.overflows.load(Ordering::Relaxed)
+        );
+        if let Some(out) = a.out.lock().unwrap().as_ref() {
+            crate::log!("{}", out.stats());
+        }
+    }
+}
 
 /// One frame: commands generated under the update lock, processed on the CPU, the DeviceSink taken.
 unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Option<u64> {
@@ -1150,9 +1209,11 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Optio
     if md != 1 || dv != 1 {
         return Some(0x40299);
     }
-    let _g = without_core(|| RENDER_MU.lock().unwrap());
-    let t0 = std::time::Instant::now();
+    let start = Instant::now();
+    let (guard, contended) = processor_lock(&RENDER_MU);
+    let t0 = Instant::now();
     crate::guest::call(c, f.lock, &[sys + f.mu_off])?;
+    let locked = Instant::now();
     let (cl, n) = match f.gen20 {
         Some(g) => {
             let r = crate::guest::call(c, g, &[sys, r64(sys + 0xf8), r64(sys + 0x100)]);
@@ -1166,26 +1227,29 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Optio
         }
     };
     crate::guest::call(c, f.unlock, &[sys + f.mu_off])?;
+    let generated = Instant::now();
     a.renders.fetch_add(1, Ordering::Relaxed);
     crate::guest::zero(f.proc_obj, 0x100);
     crate::guest::call(c, f.tmax, &[f.proc_obj, 0xffff_ffff])?;
     crate::guest::call(c, f.setup, &[f.proc_obj, cl, n])?;
     crate::guest::call(c, f.process, &[f.proc_obj])?;
+    let processed = Instant::now();
     a.publish(dest, capture(a, cl, n));
-    drop(_g);
-    let d = t0.elapsed().as_nanos() as u64;
-    let mut t = RENDER_TIME.lock().unwrap();
-    t.0 += d;
-    t.1 = t.1.max(d);
-    t.2 += 1;
-    if t.2 == 2000 {
-        crate::log!(
-            "audren: render time mean {:.2} ms / max {:.2} ms (5 ms budget a frame, last 2000 frames); catch-up frames so far {}",
-            t.0 as f64 / 2000.0 / 1e6,
-            t.1 as f64 / 1e6,
-            a.catchups.load(Ordering::Relaxed)
-        );
-        *t = (0, 0, 0);
+    drop(guard);
+    let stages = [
+        t0 - start,
+        locked - t0,
+        generated - locked,
+        processed - generated,
+        processed.elapsed(),
+    ];
+    let report = a
+        .timing
+        .lock()
+        .unwrap()
+        .record(contended, stages.map(|d| d.as_nanos() as u64));
+    if let Some(t) = report {
+        t.report(a);
     }
     Some(RES_OK)
 }
@@ -1279,17 +1343,19 @@ unsafe fn sys_update(c: *mut Cpu) {
                 crate::log!("audren: renderer {}: no frame rendered before update {u}, rendering a catch-up frame first ({n} so far)", a.idx);
             }
             // a full queue waits for the render thread to play one (every 5 ms), at most 50 ms
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-            without_core(|| {
-                let mut q = a.cq.lock().unwrap();
-                while a.open.load(Ordering::Relaxed) && q.len() >= CQ {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        break;
+            if a.cq.lock().unwrap().len() >= CQ {
+                let deadline = Instant::now() + std::time::Duration::from_millis(50);
+                without_core(|| {
+                    let mut q = a.cq.lock().unwrap();
+                    while a.open.load(Ordering::Relaxed) && q.len() >= CQ {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        q = a.cq_cv.wait_timeout(q, deadline - now).unwrap().0;
                     }
-                    q = a.cq_cv.wait_timeout(q, deadline - now).unwrap().0;
-                }
-            });
+                });
+            }
             if render_once(c, a, sys, Destination::CatchUp).is_none() {
                 return;
             }
@@ -1374,6 +1440,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_processor_needs_no_blocking_handoff() {
+        let mu = Mutex::new(());
+        let (guard, waited) = processor_lock(&mu);
+        assert!(!waited);
+        assert!(mu.try_lock().is_err());
+        drop(guard);
+        assert!(mu.try_lock().is_ok());
+    }
+
+    #[test]
+    fn render_period_separates_wait_from_dsp() {
+        let mut t = RenderTime::default();
+        for _ in 0..1999 {
+            assert!(t.record(false, [0, 1, 2, 3, 4]).is_none());
+        }
+        let period = t.record(true, [70, 1, 2, 30, 4]).unwrap();
+        assert_eq!(period.contended, 1);
+        assert_eq!(period.max, [70, 1, 2, 30, 4, 37]);
+        assert_eq!(period.sum[5], 1999 * 10 + 37);
+        assert_eq!(t.frames, 0);
+        assert_eq!(t.max, [0; 6]);
+    }
+
+    #[test]
+    fn full_catch_up_queue_preserves_oldest_and_counts_overflow() {
+        let a = ar();
+        for id in 0..=CQ {
+            a.publish(Destination::CatchUp, vec![id as i16]);
+        }
+        assert_eq!(a.overflows.load(Ordering::Relaxed), 1);
+        a.publish(Destination::Playback, vec![99]);
+        assert_eq!(*a.frame.lock().unwrap(), [0]);
+        let q = a.cq.lock().unwrap();
+        assert_eq!(q.len(), CQ);
+        assert_eq!(q.back().unwrap(), &[99]);
+    }
+
+    #[test]
     fn catch_up_during_execute_keeps_dsp_order() {
         let a = ar();
         // The render loop found no backlog and entered the SDK. Update
@@ -1444,6 +1548,7 @@ mod tests {
             updates: AtomicU64::new(0),
             renders: AtomicU64::new(0),
             catchups: AtomicU64::new(0),
+            overflows: AtomicU64::new(0),
             last_r: AtomicU64::new(0),
             updated: AtomicBool::new(false),
             sink_logged: AtomicBool::new(false),
@@ -1452,6 +1557,7 @@ mod tests {
                 pos: 0,
             }),
             out: Mutex::new(None),
+            timing: Mutex::default(),
         }
     }
 
