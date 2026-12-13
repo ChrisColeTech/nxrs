@@ -853,16 +853,19 @@ fn boot32_game(space: nxrt::mem::Space, mode: nxos::boot32::Execution) {
     if let Err(e) = nxos::boot32::start(space, &layout, mode) {
         nxrt::rt::fatal(&format!("the 32-bit boot: {e}"));
     }
-    // the main thread's end (nn::init::Start returned, or a stop) in the log, with what the boot reached
+    // A portable worker fault must also end the run, or the main thread may wait forever.
     let _ = std::thread::Builder::new()
         .name("a32 main".into())
-        .spawn(|| {
+        .spawn(move || {
             let t0 = std::time::Instant::now();
             let why = loop {
                 if let Some(w) = nxrt::a32::run::wait_done(std::time::Duration::from_secs(3600)) {
                     break w;
                 }
             };
+            if portable {
+                quit(&format!("portable thread ended: {why}"));
+            }
             flog!("[RED] the 32-bit main thread ended: {why}");
             let s = nxos::boot32::summary("32-bit boot", Some(&why), t0.elapsed().as_secs_f64());
             for l in s.lines() {

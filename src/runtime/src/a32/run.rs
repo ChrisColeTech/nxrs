@@ -215,6 +215,20 @@ pub struct Process32 {
 
 static PROCESS: OnceLock<Process32> = OnceLock::new();
 
+/// Mirror the OS memory table while its writer holds the map lock. A guest
+/// load need not enter the kernel or lock against another core's loads.
+pub fn portable_heap(size:u64) {
+    if let Some(m)=PROCESS.get().and_then(|p|p.code.portable.as_ref()) {
+        m.resize(size);
+    }
+}
+
+pub fn portable_permission(a:u64,n:u64,perm:Option<u32>,lent:bool) {
+    if let Some(m)=PROCESS.get().and_then(|p|p.code.portable.as_ref()) {
+        m.mark(a,n,perm,lent);
+    }
+}
+
 fn process() -> &'static Process32 {
     PROCESS.get().unwrap_or_else(|| crate::rt::fatal("a32: the process is not installed"))
 }
@@ -835,7 +849,7 @@ pub fn run_thread(cpu: &mut Cpu, entry: u64, main: bool) {
         eprintln!("[a32] thread {:#x} ends: {why}", t.handle);
     }
     CURRENT.set(core::ptr::null_mut());
-    if main {
+    if main || (p.code.portable.is_some() && matches!(ended, Ended::Stopped(_))) {
         finish(why);
     }
 }

@@ -10,6 +10,75 @@ fn entry() -> State {
 }
 
 #[test]
+fn lazy_call_stack_literals_and_fault() {
+    let mut s = entry();
+    let mut bytes = [0u8;32];
+    bytes[24..28].copy_from_slice(&0x12345678u32.to_le_bytes());
+    let mut mem = Window::new(PC,&mut bytes).unwrap();
+    s.r[13] = PC+16;
+    s.r[14] = 0x7e000000;
+    s.r[4] = 0xabcd;
+    for w in [
+        0xe92d4010, // push {r4,lr}
+        0xe59f400c, // ldr r4,[pc,#12]
+        0xe1a00104, // mov r0,r4,lsl #2
+        0xe8bd8010, // pop {r4,pc}
+    ] { assert_eq!(execute(&mut s,&mut mem,w),Ok(None)); }
+    assert_eq!(s.r[0],0x48d159e0);
+    assert_eq!((s.r[4],s.r[13],s.r[15]),(0xabcd,PC+16,0x7e000000));
+    let bad=0xe7f000f0;
+    assert_eq!(execute(&mut s,&mut mem,bad),Err(Error::Unsupported{pc:0x7e000000,word:bad}));
+    assert_eq!(s.r[15],0x7e000000);
+}
+
+#[test]
+fn media_and_vector_boot_words() {
+    let mut s = entry();
+    let mut bytes = [0u8;16];
+    let mut mem = Window::new(DATA,&mut bytes).unwrap();
+    s.r[6]=7;
+    execute(&mut s,&mut mem,0xe7c1601f).unwrap();
+    assert_eq!(s.r[6],4);
+    s.r[4]=0xfffe;
+    s.r[9]=10;
+    execute(&mut s,&mut mem,0xe1039684).unwrap();
+    assert_eq!(s.r[3],2);
+    s.q[8]=[1;4];
+    execute(&mut s,&mut mem,0xf2c00050).unwrap();
+    assert_eq!(s.q[8],[0;4]);
+    s.q[0]=[0,0,2.0f32.to_bits(),(-2.0f32).to_bits()];
+    s.q[1]=[1.0f32.to_bits(),0,0,0];
+    execute(&mut s,&mut mem,0xf2224f01).unwrap();
+    assert_eq!(s.q[2][..2],[1.0f32.to_bits(),(-2.0f32).to_bits()]);
+    s.q[0][0]=17;
+    s.q[4][2]=22;
+    for (z,want) in [(true,22),(false,17)] {
+        s.z=z;
+        execute(&mut s,&mut mem,0xfe301a09).unwrap();
+        assert_eq!(s.q[0][2],want);
+    }
+}
+
+#[test]
+fn exclusives_fail_on_interference_and_clear_after_store() {
+    let mut s = entry();
+    let mut bytes = [0u8;4];
+    let mut mem = Window::new(DATA,&mut bytes).unwrap();
+    s.r[0]=DATA;
+    s.r[3]=123;
+    execute(&mut s,&mut mem,0xe1901f9f).unwrap();
+    mem.write(DATA,9u32.to_le_bytes()).unwrap();
+    execute(&mut s,&mut mem,0xe1802f93).unwrap();
+    assert_eq!(s.r[2],1);
+    execute(&mut s,&mut mem,0xe1901f9f).unwrap();
+    assert_eq!(s.r[1],9);
+    execute(&mut s,&mut mem,0xe1802f93).unwrap();
+    assert_eq!(s.r[2],0);
+    assert_eq!(mem.read(DATA),Some(123u32.to_le_bytes()));
+    assert!(s.exclusive.is_none());
+}
+
+#[test]
 fn switch32_thread_and_counter_service() {
     use crate::{a32::svc, rt};
     // translator3ds/tests/switch32.rs 0x9c prefix, then GetSystemTick and store r1:r0.

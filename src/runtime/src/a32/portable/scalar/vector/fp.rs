@@ -25,7 +25,19 @@ pub(super) fn execute(s:&mut State,word:u32) -> Result<(),Error> {
     let op = w>>20&11;
     let neg = w&64!=0;
     let (a,b,c) = (get(s,n,wide),get(s,m,wide),get(s,d,wide));
-    if op!=11 {
+    if word>>28==15 {
+        if word & 0xff800e50 == 0xfe000a00 {
+            let src = if s.holds([0,6,10,12][op&3]) {n} else {m};
+            if wide {put(s,d,dreg(s,src));} else {s.q.as_flattened_mut()[d]=s.q.as_flattened()[src];}
+        } else if word & 0xffb00e10 == 0xfe800a00 {
+            set(s,d,wide,if neg {a.min(b)} else {a.max(b)});
+        } else if word & 0xffbc0ed0 == 0xfeb80a40 || word & 0xffbc0e50 == 0xfebc0a40 {
+            let x = match vn&3 {0=>b.round(),1=>b.round_ties_even(),2=>b.ceil(),_=>b.floor()};
+            if vn<12 {set(s,d,wide,x);} else {
+                s.q.as_flattened_mut()[reg(vd,db,false)] = if nb==1 {x as i32 as u32} else {x as u32};
+            }
+        } else {return Err(err);}
+    } else if op!=11 {
         macro_rules! calc {
             ($t:ty) => {{
                 let (a,b,c) = (a as $t,b as $t,c as $t);

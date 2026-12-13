@@ -2,6 +2,7 @@
 use super::{reg,Error,Memory,State};
 use super::super::memory::{load,store};
 mod fp;
+mod shuffle;
 
 fn words(s: &mut State, mem: &mut impl Memory, start: u32, first: usize, count: usize, read: bool, word:u32) -> Result<(),Error> {
     if count == 0 || first+count>64 { return Err(Error::Unsupported { pc:s.r[15],word }); }
@@ -33,11 +34,57 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
     let op = w>>8&15;
     let count = 1+(w>>6&1);
     if w>>24 == 0xf4 {
-        if n==15 || w&0x900000!=0 { return Err(err); }
+        if n==15 || w&0x100000!=0 { return Err(err); }
+        if w&0x800000!=0 {
+            if op&3!=0 {return Err(err);}
+            let a=s.r[n];
+            let replicate = op==12;
+            let size=if replicate {w>>6&3} else {op>>2};
+            let read=w&0x200000!=0;
+            let bits=8<<size;
+            let mask=u64::MAX>>(64-bits);
+            let off=if replicate {0} else {(w>>(5+size)&(7>>size))*bits};
+            let v=dreg(s,d);
+            if read {
+                let x=match size {
+                    0=>load::<1>(mem,a)?[0] as u64,
+                    1=>u16::from_le_bytes(load(mem,a)?) as u64,
+                    2=>u32::from_le_bytes(load(mem,a)?) as u64,
+                    _=>return Err(err),
+                };
+                if replicate {
+                    let count=1+(w>>5&1);
+                    if d+count>32 {return Err(err);}
+                    for i in d..d+count {put(s,i,x*(u64::MAX/mask));}
+                } else {put(s,d,(v&!(mask<<off)) | x<<off);}
+            } else if !replicate {
+                match size {
+                    0=>store(mem,a,[(v>>off) as u8])?,
+                    1=>store(mem,a,((v>>off) as u16).to_le_bytes())?,
+                    2=>store(mem,a,((v>>off) as u32).to_le_bytes())?,
+                    _=>return Err(err),
+                }
+            } else {return Err(err);}
+            s.r[n]=a.wrapping_add(match m {15=>0,13=>1<<size,_=>s.r[m]});
+            return Ok(());
+        }
         let regs = match op { 7=>1,10=>2,6=>3,2=>4,_=>return Err(err) };
         let a = s.r[n];
         words(s,mem,a,2*d,2*regs,w&0x200000!=0,word)?;
         s.r[n] = a.wrapping_add(match m {15=>0,13=>8*regs as u32,_=>s.r[m]});
+        return Ok(());
+    }
+    if w&0xb00050==0xa00040 && matches!(op,1|5|9) {
+        let count=if w&0x1000000!=0 {4} else {2};
+        let n=n|(w>>3&16);
+        if count==4 && (n|d)&1!=0 {return Err(err);}
+        let r=s.q.as_flattened_mut();
+        let scalar=f32::from_bits(r[2*m+(w>>5&1)]);
+        for i in 0..count {
+            let x=f32::from_bits(r[2*n+i])*scalar;
+            let acc=f32::from_bits(r[2*d+i]);
+            r[2*d+i]=match op {1=>acc+x,5=>acc-x,_=>x}.to_bits();
+        }
         return Ok(());
     }
     if count==2 && d&1!=0 { return Err(err); }
@@ -64,6 +111,30 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
         return Ok(());
     }
     let (n,m) = (n | (w>>3&16),m | (w>>1&16));
+    if w&0x1b00010==0xb00000 {
+        if count==2 && (n|m)&1!=0 || op>=count*8 {return Err(err);}
+        let mut bytes=[0;32];
+        for (i,k) in (n..n+count).chain(m..m+count).enumerate() {
+            bytes[i*8..i*8+8].copy_from_slice(&dreg(s,k).to_le_bytes());
+        }
+        for i in 0..count {
+            put(s,d+i,u64::from_le_bytes(std::array::from_fn(|j|bytes[op+i*8+j])));
+        }
+        return Ok(());
+    }
+    if w&0x1b00810==0x1b00000 {
+        return shuffle::execute(s,word,d,m,count);
+    }
+    if w&0xffb00f90==0xf3b00c00 {
+        let imm=w>>16&15;
+        let size=imm.trailing_zeros();
+        if size>2 {return Err(err);}
+        let bits=8<<size;
+        let mask=u64::MAX>>(64-bits);
+        let val=(dreg(s,m)>>((imm>>(size+1))*bits))&mask;
+        for i in d..d+count {put(s,i,val*(u64::MAX/mask));}
+        return Ok(());
+    }
     if w & 0x800000 != 0 || count==2 && (n|m)&1!=0 { return Err(err); }
     let kind = w>>20&3;
     let u = w>>24&1;
@@ -81,6 +152,36 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
                     let (x,y) = (a>>j,b>>j);
                     let sum = if u==0 {x.wrapping_add(y)} else {x.wrapping_sub(y)};
                     v |= (sum&mask)<<j;
+                }
+                v
+            }
+            (12..=15,bit) if kind&1==0 => {
+                let pair = u==1 && bit==0 && (op==15 || op==13 && kind==0);
+                if pair && count!=1 {return Err(err);}
+                let mut v=0;
+                for j in 0..2 {
+                    let lane=|x:u64,k:usize| f32::from_bits((x>>(32*k)) as u32);
+                    let (x,y)=if pair {let r=[a,b][j];(lane(r,0),lane(r,1))} else {(lane(a,j),lane(b,j))};
+                    let z=lane(c,j);
+                    let high=kind==2;
+                    let signed=if high {-x} else {x};
+                    let boolmask=|b:bool|f32::from_bits(0u32.wrapping_sub(b as u32));
+                    let r=match (op,bit,u) {
+                        (12,1,0)=>signed.mul_add(y,z),
+                        (13,0,_) if !high=>x+y,
+                        (13,0,0)=>x-y,
+                        (13,0,1)=>(x-y).abs(),
+                        (13,1,0)=>z+signed*y,
+                        (13,1,1) if !high=>x*y,
+                        (14,0,0) if !high=>boolmask(x==y),
+                        (14,0,1)=>boolmask(if high {x>y} else {x>=y}),
+                        (14,1,1)=>boolmask(if high {x.abs()>y.abs()} else {x.abs()>=y.abs()}),
+                        (15,0,_) if x.is_nan()||y.is_nan()=>f32::NAN,
+                        (15,0,_)|(15,1,1)=>if high {x.min(y)} else {x.max(y)},
+                        (15,1,0)=>if high {(3.0-x*y)*0.5} else {2.0-x*y},
+                        _=>return Err(err),
+                    };
+                    v|=(r.to_bits() as u64)<<(32*j);
                 }
                 v
             }

@@ -1,20 +1,40 @@
 use super::Memory;
 use crate::a32::{host_of, regions, run, Module32};
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::{Acquire,Release,SeqCst,Relaxed}};
 
 pub(crate) struct Mapped {
-    heap: fn(u64,u64) -> bool,
+    heap_end: AtomicU64,
+    permissions: Box<[AtomicU8]>,
     text: Vec<std::ops::Range<u64>>,
 }
 
 impl Mapped {
-    pub(crate) fn new(heap: fn(u64,u64) -> bool, modules: &[Module32]) -> Self {
+    pub(crate) fn new(modules: &[Module32]) -> Self {
         let text = modules.iter().map(|m| {
             let (off, len) = m.image.text;
             let start = m.base as u64 + off;
             start..start + len
         }).collect();
-        Self { heap, text }
+        Self { heap_end: AtomicU64::new(regions::HEAP_BASE), text,
+            permissions: (0..1<<20).map(|_|AtomicU8::new(3)).collect() }
+    }
+
+    pub(crate) fn resize(&self,size:u64) {
+        self.heap_end.store(regions::HEAP_BASE+size,Release);
+    }
+
+    /// Low bits: SetMemoryPermission. Bit 2: lent by MapMemory.
+    pub(crate) fn mark(&self, a:u64,n:u64,perm:Option<u32>,lent:bool) {
+        let end=a.saturating_add(n).min(1<<32);
+        for page in (a>>12)..end.div_ceil(4096) {
+            let p=&self.permissions[page as usize];
+            let old=p.load(Relaxed);
+            let new=match perm {
+                Some(v)=>(old&4)|(v as u8&3),
+                None=>(old&3)|((lent as u8)<<2),
+            };
+            p.store(new,Release);
+        }
     }
 
     pub(crate) fn executable(&self, pc: u32) -> bool {
@@ -33,10 +53,18 @@ impl Mapped {
         let a = addr as u64;
         // The standard A32 tables cover the entire reservation. Restrict dynamic
         // regions to active mappings; the heap commits on demand via lazy_fault.
+        for i in (a>>12)..(a+n as u64).div_ceil(4096) {
+            let perm=self.permissions[i as usize].load(Acquire);
+            if perm&4!=0 || perm&(1<<write as u8)==0 {return None;}
+        }
         if a >= regions::HEAP_BASE {
-            if !(self.heap)(a,n as u64) { return None; }
-        } else if a >= regions::STACK_BASE && !crate::mem::readable(a, n as u64) {
-            return None;
+            if a+n as u64>self.heap_end.load(Acquire) { return None; }
+        } else if a >= regions::STACK_BASE {
+            #[cfg(target_vendor="apple")]
+            let valid=crate::macos::guest_pages(a,n as u64,write);
+            #[cfg(not(target_vendor="apple"))]
+            let valid=crate::mem::readable(a,n as u64);
+            if !valid {return None;}
         }
         Some(host_of(a) as usize)
     }

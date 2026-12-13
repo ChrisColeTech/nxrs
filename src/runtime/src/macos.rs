@@ -233,6 +233,20 @@ fn ps_get(addr: u64) -> u8 {
     unsafe { *pstate().add((addr / PAGE) as usize) }
 }
 
+/// Guest-only check for stack and TLS accesses in the reserved backing. Unlike
+/// `readable`, no foreign mappings are possible here, so the runtime's 4K
+/// page state suffices without a Mach read for every interpreted stack word.
+pub(crate) fn guest_pages(a: u64, n: u64, write: bool) -> bool {
+    let first = backed(a);
+    let need = if write { PS_RW } else { PS_NONE + 1 };
+    let mut page = first;
+    while page < first + n {
+        if ps_get(page) < need { return false; }
+        page = (page | (PAGE-1)) + 1;
+    }
+    true
+}
+
 fn track(addr: u64, n: u64) {
     RESERVATIONS
         .lock()

@@ -50,8 +50,8 @@ unsafe impl Sync for CodeMap {}
 
 impl CodeMap {
     /// Only NSO text, never its page padding or adjacent rodata, is executable.
-    pub fn portable(heap: fn(u64,u64) -> bool, modules: &[super::Module32]) -> Self {
-        Self { portable: Some(super::portable::Mapped::new(heap, modules)), ..Self::default() }
+    pub fn portable(modules: &[super::Module32]) -> Self {
+        Self { portable: Some(super::portable::Mapped::new(modules)), ..Self::default() }
     }
 
     /// Makes the function starting at `address` hand its address to the host instead of running (recomp.h's stale

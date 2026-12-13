@@ -34,6 +34,7 @@ pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result
     let flag = w & (1<<20) != 0;
     if cond == 15 {
         match word {
+            _ if word & 0xff000e10 == 0xfe000a00 => vector::vfp(s,mem,word)?,
             _ if word & 0xfe000000 == 0xf2000000 || word >> 24 == 0xf4 =>
                 vector::neon(s,mem,word)?,
             0xf57ff01f => s.exclusive = None,
