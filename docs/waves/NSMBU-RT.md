@@ -328,6 +328,30 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
 
 ## Commands and decision rule after review
 
+### RT1/2 work log — 2026-12-13, first local diagnostic
+
+* `build/play/rt1/`: preserved native and mobile originals, including `.work`.
+  Hosted launch bypassed `start32`; stopped own PID 9362 before input,
+  `diff -qr` on save and `cmp` on INI clean. `8b1c0c1` on device, PID 9365:
+  `route-boot.log` confirms isolated tmp save, Docked, metrics + wait accounting.
+  `route-sha.txt`, `xcode-route.log`, `install-route.json` identify the build.
+  First title/file captures 851/1241. At 268–283 s main core waits ~512 ms/s,
+  renderer ~410 ms/s (overlapping); 4.49 ms/render in last 2,000 at 282.966.
+  These are intro samples. No course or listening verdict yet.
+* `394a49f` balances host reentry (test caught an eager guard drop during
+  development, not a before/after title comparison). `e068268` only offers
+  priority preemption after 16,384 instructions; also tests an explicit SDK
+  renderer core on portable when authorized and available. Treat as experiment:
+  check actual affinity, contention, separation of effects and starvation.
+  `de6fcab` measures 400-append wall intervals plus device work and source
+  counts. Callback execution over budget alone cannot detect late starts.
+  Release tests `tests-fix.log`: front 30, os 245, runtime 116 (1 ignored),
+  integration tests passed. Cross-build and Debug relink, cadence and core
+  markers verified, strict codesign passed (`fix-sha.txt`); not yet installed.
+* Mac route: add `--present-waits --shot-window course hop_1` to the command
+  below. Check actual captures before using that window. No fallback to
+  intro rows if a named window has no metrics.
+
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
 does not retime inputs. `$GAME` is the verified configured absolute portable

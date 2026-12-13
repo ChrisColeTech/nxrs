@@ -250,6 +250,20 @@ class Route(unittest.TestCase):
 
 
 class Steps(unittest.TestCase):
+    def test_long_wait_uses_actual_frame_progress_and_short_settle_stays_timed(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as d:
+            run = play.Run(Path(d), None, [], 10, 10, present_waits=True)
+            self.addCleanup(run.events.close)
+            run.done = Mock()
+            run.done.wait.return_value = False
+            run.ctl = Mock(side_effect=[None, 'frame 21\n', 'frame 260\n', 'frame 261\n'])
+            self.assertFalse(run.settle(4))
+            self.assertEqual(run.ctl.call_count, 4)
+            self.assertFalse(run.settle(.2))
+            run.done.wait.assert_called_with(.2)
+            self.assertEqual(json.loads((Path(d) / 'steps.jsonl').read_text())['wait_for_frame'], 261)
+
     def test_wait_and_repeat(self):
         self.assertEqual(play.expand(['press A ; 4 * 3', 'shot boot', 'wait 2']),
                          [('press A', 4.0)] * 3 + [('shot boot', 0.0), ('wait 2', 0.0)])
@@ -279,6 +293,11 @@ class Report(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.f = Path(d.name)
         (self.f / 'run.json').write_text(json.dumps(dict(scenario='t', exe='g.exe', window=[2, 4], fps=60)))
+
+    def test_empty_course_window_never_reports_intro(self):
+        (self.f / 'metrics-1.csv').write_text(
+            '#seconds,frames,fps,cpu_percent,private_mb\n1.0,60,60,100,500\n')
+        self.assertNotIn('fps_mean', play_report.metrics(self.f, [2, 4]))
 
     def test_metrics_log_and_failure(self):
         (self.f / 'metrics-1.csv').write_text(

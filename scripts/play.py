@@ -389,8 +389,9 @@ def copy_save(real, folder):
 
 
 class Run:
-    def __init__(self, folder, exe, steps, seconds, stall):
+    def __init__(self, folder, exe, steps, seconds, stall, present_waits=False):
         self.folder, self.exe, self.steps = folder, exe, steps
+        self.present_waits = present_waits
         self.seconds, self.stall = seconds, stall
         self.pid = self.root = None
         self.log_at = 0
@@ -443,6 +444,23 @@ class Run:
             self.pid = int(m.group(2))
             self.note(successor=m.group(1).strip(), pid=self.pid)
 
+    def settle(self, seconds):
+        """Long scenario waits at 60 game frames/s. Keep actual presses on the wall clock."""
+        if not self.present_waits or seconds < 4:
+            return self.done.wait(seconds)
+        goal = None
+        while not self.done.wait(.05):
+            status = self.ctl('status', timeout=1, quiet=True) or ''
+            match = re.search(r'^frame (\d+)', status, re.M)
+            if match:
+                now = int(match.group(1))
+                if goal is None:
+                    goal = now + round(seconds * 60)
+                    self.note(wait_for_frame=goal)
+                if now >= goal:
+                    return False
+        return True
+
     def run_steps(self):
         try:
             for i, (step, settle) in enumerate(self.steps):
@@ -460,7 +478,7 @@ class Run:
                 else:
                     self.ctl(step)
                 self.steps_done = i + 1
-                if self.done.wait(settle):
+                if self.settle(settle):
                     return
         except Exception as e:  # a broken step ends the scenario, never the watchdog
             self.step_error = '%s: %s' % (type(e).__name__, e)
@@ -572,7 +590,7 @@ def start(a, sc, name):
         meta['save_from'] = save_from  # the folder this run's save is a copy of
     (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
     print(folder, flush=True)
-    run = Run(folder, exe, expand(sc['steps']), seconds, a.stall)
+    run = Run(folder, exe, expand(sc['steps']), seconds, a.stall, getattr(a, 'present_waits', False))
     with (folder / 'run.log').open('wb') as log:
         # Linux / macOS: a session (and process group) of its own, so `kill` ends the game with what it started
         if sim:
@@ -614,6 +632,19 @@ def start(a, sc, name):
         for src, name in ((files / 'run.log', 'hosted-run.log'), (files.parent.parent / 'host.log', 'host.log')) if files else ():
             if src.is_file():
                 shutil.copyfile(src, folder / name)
+    if run.present_waits:
+        meta['present_waits'] = True
+        meta['window'] = None  # the scenario's launch-time window is no longer meaningful
+        if a.shot_window:
+            _, actual = play_events.from_log(folder / 'run.log')
+            by_name = {play_route.shot_name(k): t for k, (t, _) in actual.items()}
+            lo, hi = (by_name.get(k) for k in a.shot_window)
+            if lo is not None and hi is not None and lo < hi:
+                meta['window'] = [lo, hi]
+            else:
+                result['window_error'] = 'missing shot window'
+                (folder / 'result.json').write_text(json.dumps(result, indent=1), encoding='utf-8')
+        (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
     print(play_report.write(folder))
     return folder
 
@@ -694,6 +725,10 @@ def main():
     ap.add_argument('scenario', nargs='?', choices=sorted(scenarios))
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--exe')
+    ap.add_argument('--present-waits', action='store_true',
+                    help='time waits of 4 s or longer by guest presents at 60 per scenario second')
+    ap.add_argument('--shot-window', nargs=2, metavar=('FIRST', 'LAST'),
+                    help='with --present-waits, measure between two named screenshot presents')
     ap.add_argument('--seconds', type=int, help='time limit (default: the scenario\'s)')
     ap.add_argument('--stall', type=int, default=30, help='seconds without a presented frame that count as hung')
     ap.add_argument('--diag', choices=['none', 'pipeline', 'render'], default='none',
@@ -721,6 +756,8 @@ def main():
                          '--ios-layout folder) the host runs')
     ap.add_argument('--label')
     a = ap.parse_args()
+    if a.shot_window and not a.present_waits:
+        ap.error('--shot-window requires --present-waits')
     if a.list or not a.scenario:
         for name, sc in sorted(scenarios.items()):
             print('%-14s %-38s %4d s  %s' % (name, sc['title'], sc['seconds'], sc.get('about', '')))
