@@ -36,6 +36,8 @@ mod cheats;
 mod fpsfind;
 // iOS outputs (docs/47 P6): made on a Mac (Xcode's clang, codesign); the other hosts compile it and refuse by name
 mod ios;
+#[path = "../../runtime/src/ios_layout.rs"]
+mod ios_layout;
 // the game folder form of an iOS build, for the mobile launcher (docs/48 §4.2)
 mod ios_folder;
 mod ios_portable;
