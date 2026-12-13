@@ -564,6 +564,33 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   relative pad/shot sequence, checked by `scripts.test_play` (32 pass).
   No substitute landmark or relaxed check. `b005757` engine, iPhoneOS26.0,
   cursor and integer changes together. Check source/sink independently.
+* `batch-hh` finished exit 0 at 723.010 s. Final save and INI comparisons
+  clean. Sheet checked: file and map transitions black, world flyover at
+  end, only title passed. No gameplay metric. 171 gate events, one known
+  startup red. 107115 renders, 1834 catch-ups; max processor wait 19.97 ms,
+  last period DSP 7.72 mean, 13.72 max. Minimum sampled room 232 MiB.
+
+### RT7 native signing handoff
+
+* [x] Lead supplied one exact personal wildcard profile and entitlements.
+  Verified mobile team, installed native bundle, allowed entitlements,
+  provisioned device and first certificate identity. No increased-memory
+  capability. Never choose by name or use automatic profile discovery.
+  Keep all identity and device details out of commits.
+* [ ] Build the configured 1.0.2 native package with the release engine
+  into the wave's persistent iOS output. Verify bundle before signing each
+  library, then embed the exact profile and sign with the supplied plist.
+  Read back team, entitlements and nested signatures. No uninstall.
+* [ ] A foreign native instance was backgrounded after the portable run.
+  Preserve it. Require owner release before another launch or native install.
+  Recheck saves against a new snapshot, retain any owner changes.
+* `native-before-rt7` save (including working tree), INI and `env.txt`
+  compare byte-identical to the initial backup. Native Documents includes
+  an older time-based key script. `ios.rs::STUB_C` gives launch variables
+  precedence: set `NXRS_KEYS` to an empty string at launch, override mode,
+  never edit Documents. Check report for conflicting time-based presses,
+  missing or delayed scheduled input/release and non-isolated save paths,
+  in addition to pictures and present counts. No cross-product launch.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

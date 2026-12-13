@@ -289,6 +289,18 @@ class Steps(unittest.TestCase):
 
 
 class Device(unittest.TestCase):
+    def test_input_requires_isolation_and_complete_timed_pad_sequence(self):
+        route = '5:shot,10:Right+A:8,20:end'
+        log = ('fs: save: -> /app/tmp/nxrs-route-42/user1 (transactional save)\n'
+               'test route: present 11 (target 10) Pad(16385, [0, 0, 0, 0])\n'
+               'test route: present 18 (target 18) Pad(0, [0, 0, 0, 0])\n')
+        self.assertEqual(play_device.input_errors(log, route), [])
+        for bad in (log.replace('tmp/nxrs-route-42', 'Documents/save'),
+                    log + 'controllers: NXRS_KEYS: 155 steps in 3 parts',
+                    log.replace('present 18', 'present 20'),
+                    log.replace('16385', '16384'), log.rsplit('test route:', 1)[0]):
+            self.assertTrue(play_device.input_errors(bad, route))
+
     def test_loading_variant_preserves_course_inputs_and_shots(self):
         import tomllib
         with Path(__file__).with_name('scenarios.toml').open('rb') as f:

@@ -85,6 +85,33 @@ def window(rows, lo, hi):
                 **{k: summary(float(r[k]) for r in data[1:]) for k in keys})
 
 
+def input_errors(log, route):
+    """Check application of the scheduled digital inputs, including releases."""
+    errors = []
+    saves = re.findall(r'fs: save: -> (.+)', log)
+    if not saves or any(not re.search(r'/tmp/nxrs-route-\d+/user1(?: |$)', path) for path in saves):
+        errors.append('missing or non-isolated test save')
+    if re.search(r'NXRS_KEYS: (?:\d+ steps|[\d.]+ press)', log):
+        errors.append('concurrent time-based input')
+    buttons = 'A B X Y LS RS L R ZL ZR Plus Minus Left Up Right Down'.lower().split()
+    expected = []
+    for step in route.split(','):
+        at, action, *hold = step.split(':')
+        if hold:
+            mask = 0
+            for key in action.lower().split('+'):
+                if key not in buttons:
+                    return errors + ['unsupported digital route key: ' + key]
+                mask |= 1 << buttons.index(key)
+            expected.extend([(int(at), mask), (int(at) + int(hold[0]), 0)])
+    actual = re.findall(r'test route: present (\d+) \(target (\d+)\) Pad\((\d+), \[0, 0, 0, 0\]\)', log)
+    if [(int(target), int(mask)) for _, target, mask in actual] != sorted(expected):
+        errors.append('missing, extra or mismatched pad event')
+    if any(not 0 <= int(now) - int(target) <= 1 for now, target, _ in actual):
+        errors.append('pad outside target tolerance')
+    return errors
+
+
 def report(folder, name, scenario):
     cfg = scenario['device']
     log = (folder / 'run.log').read_text(encoding='utf-8', errors='replace')
@@ -99,7 +126,7 @@ def report(folder, name, scenario):
     if shots:
         items = [(p, f'{p.stem} @{t:.2f}s') for p, t in shots]
         play_sheet.sheet(folder / 'device-sheet.png', items, 3, 400)
-    errors = []
+    errors = input_errors(log, cfg['route'])
     if 'exit: device test route completed' not in log:
         errors.append('route did not complete')
     if len(shots) != len(expected):
