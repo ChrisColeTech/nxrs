@@ -334,7 +334,7 @@ fn device_block_mb() -> u64 {
 /// | a texture's device memory (`image_scheme`; buffers keep their blocks, `own_memory`) | a share of a 256 MiB block | an allocation of its own, of its size | with under 256 MiB of room left a block is refused, and every image, pool and buffer that needed a new one is not made (seen on an A14 iPad: black models, skipped draws, zeroed uniforms); and the blocks' unused parts were 60 to 440 MB |
 /// | image arenas (`arena`) | 256 MiB each | not used | the same; an image's own memory goes back with it anyway |
 /// | spare staging chunks kept (`queue`) | 32 (256 MiB) | 12 (96 MiB) | they were 256 MiB held for the next upload burst; fewer than the submissions in flight use makes new chunks every frame |
-/// | spare scratch chunks kept | 4 (256 MiB) | 1 (64 MiB) | |
+/// | spare scratch chunks kept | 4 (256 MiB) | 1 (8 MiB) | concurrent translation lanes each need scratch; oversized requests still get their full size |
 pub fn small_memory() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

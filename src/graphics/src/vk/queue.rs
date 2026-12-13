@@ -100,7 +100,12 @@ pub struct Sub {
 pub(crate) const DB_CHUNK: u64 = 4 << 20;
 unsafe impl Send for Sub {}
 
-const ARENA_CHUNK: u64 = 64 << 20;
+// Each translation lane can need its own scratch even for a small upload.
+// Four 64 MiB chunks alone fill an entire device-local allocator block.
+// Keep large requests contiguous; only reduce the floor on small hosts.
+fn scratch_chunk() -> u64 {
+    super::small_or(8, 64) << 20
+}
 
 /// (MEM3) Scratch chunks of completed submissions, shared by all: a submission that needs scratch takes one from here
 /// before allocating. Each pooled submission kept its own 64 MB chunk for its next use, so the chunks held were the
@@ -197,7 +202,7 @@ fn give_stage(g: &Gpu, stage: &mut Vec<Buf>) {
 /// A completed submission's scratch chunks: the ordinary ones to the shared spares, the rest (and the overflow) freed.
 fn give_scratch(g: &Gpu, arena: &mut Vec<Buf>) {
     for b in arena.drain(..) {
-        let over = if b.size == ARENA_CHUNK {
+        let over = if b.size == scratch_chunk() {
             SCRATCH_FREE.lock().unwrap().give(b, scratch_keep())
         } else {
             Some(b)
@@ -546,9 +551,10 @@ impl Sub {
                 return Some((last.buf, off));
             }
         }
-        let size = n.max(ARENA_CHUNK);
+        let chunk = scratch_chunk();
+        let size = n.max(chunk);
         // a completed submission's chunk (`give_scratch`), else a new one
-        let spare = if size == ARENA_CHUNK {
+        let spare = if size == chunk {
             SCRATCH_FREE.lock().unwrap().take()
         } else {
             None

@@ -415,6 +415,34 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   corrected modes; verify link, signature, PID, isolated save, mode, exit and
   originals after each. Keep A32 sampling off in matched runs.
 * [ ] Rank residual CPU/DSP/GPU and queue drift, then profile separately.
+* `45b4a19` nested measurements, `tranche-tests.log`: 247 os, 117 runtime
+  (1 ignored), 30 front pass, including overlap and reacquisition. `nested-sha.txt`
+  and `xcode-nested.log` identify linked/signed app. `b77a497` adds
+  `python3 -B scripts/play_device.py nsmbu <copied-title-folder>`; 30 harness
+  tests pass and regenerated Docked baseline report reconciles all intervals.
+  Only file-select capture has nearby gates (69). Next exercise an actual
+  taken-over original and native ABI entry through `call_current` in the
+  isolated backed-page child, including a pre-entry stack rejection.
+* RT3: 2,593,029 unimplemented `0x5f` calls over Docked baseline. In the
+  capped 20,000-line trace 14,055 flushes, none consecutively identical by
+  address and size among flushes. No evidence of an immediate retry loop;
+  leave return codes alone. The 0x100d thread (update plus catch-up and these
+  SVCs) uses ~120 ms/s near the end vs ~520 main and ~570 renderer. Profile
+  before prioritizing even the avoidable post-cap formatting.
+* **Handheld baseline interruption** (`hh-interrupt`, `handheld-launch.json`):
+  PID 9541 signal 9, last slow frame 6459 at 436.90 s, 42 pipelines,
+  2,777 ms replay. No matching JetsamEvent in available crash list, so cause
+  unconfirmed. Save and INI byte-identical. No course result. At 430 s
+  footprint 2,553 MiB, room 313 vs Docked 2,330/536. Near present 6060,
+  Handheld 950 MiB allocator blocks / 511 allocated vs Docked 715/532;
+  **256 MiB more non-image blocks**, despite 21 MiB fewer textures. Both
+  have 64 MiB scratch spare, nine scratch allocations since launch.
+  RT7 dependency now: reduce the minimum per-submission GPU scratch chunk
+  to 8 MiB on small-memory devices. Preserve full oversize requests,
+  alignment, shared blocks and fence lifetimes. `gpu-allocator` 0.27 ignores
+  the block-size switch; dedicated buffers previously lost Metal resources.
+  Test changed build on Handheld first. If it reaches course, still no
+  paired pre-change Handheld course; compare shared phases and isolate changes.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
