@@ -372,6 +372,37 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   real PCM. `displaced.log`: five scheduler tests pass including simulated
   displacement against live TLS/owner state; native runtime stress still open.
 
+### RT1 local iPad Docked baseline, 8b1c0c1
+
+* `build/play/rt1/base-docked`, `route-launch.json`, engine seconds
+  875.6306–903.9749 (frame CSV 10520→10961, 441 intervals). PID 9365
+  completed the route, exit 0. `diff -qr` on save and `cmp` on INI clean.
+  Inspected title, file, intro, start map, Acorn Plains-1 selected, course
+  396/395, walk 394, jump 393, blocks 390 and past the cliff 385. Hist
+  distances title .026, file .004, map .018, course .017, end vs hop_1
+  .054. Earlier 10731 .078 is still at the ? blocks; use 10961 as hop.
+  112 gate give-ups (9 in window), one known startup sampler-cap red.
+* **15.56 presented FPS**, not display rate; frame ms mean/p50/95/99/max
+  64.27/56.20/93.91/96.63/185.89, 440 >33.33. No skipped draws.
+  GPU mean 17.07 p95 19.88, replay 2.60 p95 2.51 max 135.58, acquire
+  .001 mean. Slow-frame subset only (422): replay idle mean 57.74.
+  Last two complete wait samples main core wait 458/477 ms/s and audio
+  419/437. Even eliminating 47% of the whole frame would leave ~34 ms;
+  74.1% removal needed at infinite speedup. GPU and CPU overlap.
+* 876.918–898.181 s: 2,000 render records including 44 catch-ups, **94.06/s**
+  (not observed output blocks); 6.17 ms mean render, 5.78 DSP, .72
+  processor wait (46 contended, max 47.72); zero overflow. Played +21.3,
+  slowed +21.3 s, dry events 70→70, queue 927→952. Whole run 90,750
+  captures, 166,239 callbacks, 886.6 s CoreAudio 48 kHz stereo, limiter 0.
+  Fails timing. No inference of listening quality.
+* Handheld PID 9541 same installed build, isolated save and `docked=0`
+  confirmed by `hh-boot.log`. Next build `c3a2208` (`mix-sha.txt`): verified
+  linked route/core/sampling/timestamp markers and strict signature. No
+  concurrent Mac title. `sink-test.log` 10 pass. Measure checkpoint,
+  off-core mutex wait and reacquisition separately before changing handoff;
+  current `without_core(|| mu.lock())` returns holding the mutex through
+  core reacquisition. A pending ticket must not hold the scheduler lock.
+
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
 does not retime inputs. `$GAME` is the verified configured absolute portable
