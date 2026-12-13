@@ -859,23 +859,93 @@ fn start() {
         .expect("audio device thread");
     std::thread::Builder::new()
         .name("nxos audio clock".into())
-        .spawn(|| loop {
-            std::thread::sleep(Duration::from_millis(2));
-            tick(Instant::now());
+        .spawn(|| {
+            #[cfg(target_os = "macos")]
+            let mut activity = None;
+            let trace = crate::trace::on("audio");
+            let mut last = Instant::now();
+            let mut report = last;
+            let mut ticks = 0;
+            let mut longest = Duration::ZERO;
+            loop {
+                std::thread::sleep(Duration::from_millis(2));
+                let now = Instant::now();
+                let playing = tick(now);
+                #[cfg(target_os = "macos")]
+                playback::update(&mut activity, playing);
+                if trace && playing {
+                    ticks += 1;
+                    longest = longest.max(now.duration_since(last));
+                    if now.duration_since(report) >= Duration::from_secs(5) {
+                        let streams = sink().streams.lock().unwrap().clone();
+                        for stream in streams {
+                            let (source, paced, pending, queue) = {
+                                let st = stream.st.lock().unwrap();
+                                (st.appended, st.paced, st.pending.len(), st.queued)
+                            };
+                            crate::log!("audio clock {}: {ticks} ticks, longest {} us, appended {source}, paced {paced}, pending {pending}, queued {queue}",
+                                        stream.name, longest.as_micros());
+                        }
+                        report = now;
+                        ticks = 0;
+                        longest = Duration::ZERO;
+                    }
+                }
+                last = now;
+            }
         })
         .expect("audio clock thread");
 }
 
 /// The release clock of every stream (every 2 ms): blocks it is past go back to their producers.
-fn tick(now: Instant) {
+fn tick(now: Instant) -> bool {
     let s = sink();
     let streams: Vec<Arc<Stream>> = s.streams.lock().unwrap().clone();
+    let mut playing = false;
     for strm in &streams {
-        if pace(&mut strm.st.lock().unwrap(), now) {
+        let released = {
+            let mut st = strm.st.lock().unwrap();
+            playing |= st.started;
+            pace(&mut st, now)
+        };
+        if released {
             strm.cv.notify_all();
             if let Some(tx) = s.notify.lock().unwrap().as_ref() {
                 let _ = tx.send(strm.clone());
             }
+        }
+    }
+    playing
+}
+
+// CoreAudio keeps asking for frames while App Nap coalesces the game's
+// producer and tag-release wakeups. Protect the work, not the window: even
+// an occluded player can be playing audio. One token on the clock thread,
+// outside stream locks and the device callback. Normal idle sleep is allowed.
+#[cfg(target_os = "macos")]
+mod playback {
+    use objc2::{rc::{autoreleasepool, Retained}, runtime::ProtocolObject};
+    use objc2_foundation::{ns_string, NSActivityOptions, NSObjectProtocol, NSProcessInfo};
+
+    pub(super) struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+    impl Drop for Activity {
+        fn drop(&mut self) {
+            // SAFETY: the token is exactly the retained result of beginActivity below.
+            autoreleasepool(|_| unsafe { NSProcessInfo::processInfo().endActivity(&self.0) });
+        }
+    }
+
+    pub(super) fn update(activity: &mut Option<Activity>, playing: bool) {
+        if !playing {
+            *activity = None;
+        } else if activity.is_none() {
+            *activity = Some(autoreleasepool(|_| Activity(
+                NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                    NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+                    ns_string!("Real-time game audio playback"),
+                ),
+            )));
         }
     }
 }
@@ -1297,6 +1367,60 @@ mod tests {
             n += 1;
         }
         assert!(n >= 2399, "every sample played ({n} pulls)");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn playback_activity_tracks_playing_streams() {
+        let mut token = None;
+        playback::update(&mut token, false);
+        assert!(token.is_none());
+        playback::update(&mut token, true);
+        assert!(token.is_some());
+        playback::update(&mut token, true);
+        playback::update(&mut token, false);
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn audioout_release_wake_budget() {
+        // Three 240-frame tags in flight. The guest immediately recycles every
+        // returned tag. Model a coalesced wake, not a slower audio device.
+        let simulate = |wake_ms| {
+            let s = st();
+            s.start();
+            let t0 = Instant::now();
+            let mut next = 0;
+            let mut released = 0;
+            let mut pulled = 0;
+            for ms_now in 0..5000 {
+                if ms_now % wake_ms == 0 {
+                    pace(&mut s.st.lock().unwrap(), ms(t0, ms_now));
+                    while let Some(tag) = s.released() {
+                        assert_eq!(tag, released);
+                        released += 1;
+                    }
+                    while next - released < 3 {
+                        s.append(next, vec![0.25; 480]);
+                        next += 1;
+                    }
+                }
+                if pulled <= ms_now * 48 {
+                    let mut state = s.st.lock().unwrap();
+                    for _ in 0..512 {
+                        s.pull(&mut state, &mut [0.0; 2], true);
+                        pulled += 1;
+                    }
+                }
+            }
+            let state = s.st.lock().unwrap();
+            (released, state.underruns, state.slowed)
+        };
+        let late = simulate(20);
+        let timely = simulate(2);
+        eprintln!("released/dry/slowed: late {late:?}, timely {timely:?}");
+        assert!(late.0 < 750 && late.1 > 0 && late.2 > 0);
+        assert!(timely.0 >= 998 && timely.1 == 0 && timely.2 == 0);
     }
 
     #[test]
