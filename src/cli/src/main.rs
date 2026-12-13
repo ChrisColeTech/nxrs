@@ -49,6 +49,8 @@ mod pipeline;
 mod priority;
 mod profile;
 mod programs;
+#[cfg(target_os = "macos")]
+mod program_state;
 mod relink;
 mod shaderimport;
 mod shaderxlate;
