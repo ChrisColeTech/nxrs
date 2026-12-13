@@ -59,14 +59,57 @@ fn parse(text: &str) -> Option<Vec<(u64, Action)>> {
     (ended && events.last()?.1 == Action::End).then_some(events)
 }
 
+// An optional developer launch prefix restores one committed file, never
+// the transaction's .work tree. The launch cannot name a source or destination.
+fn isolate(tmp: &std::path::Path, pid: u32, seeded: bool) -> std::io::Result<std::path::PathBuf> {
+    use std::{fs, io};
+    let save = tmp.join(format!("nxrs-route-{pid}"));
+    fs::create_dir(&save)?;
+    if !seeded {
+        return Ok(save);
+    }
+    let seed = tmp.join("nxrs-route-seed");
+    if !seed.symlink_metadata()?.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut files = fs::read_dir(seed)?;
+    let file = files.next().ok_or(io::ErrorKind::NotFound)??;
+    if files.next().is_some() || !file.file_type()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let input = options.open(file.path())?;
+    let meta = input.metadata()?;
+    if !meta.is_file() || !(1..=16 * 1024 * 1024).contains(&meta.len()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let user = save.join("user1");
+    fs::create_dir(&user)?;
+    let mut output = fs::File::create_new(user.join(file.file_name()))?;
+    use io::Read;
+    if io::copy(&mut input.take(meta.len() + 1), &mut output)? != meta.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(save)
+}
+
 #[cfg(target_os = "ios")]
 pub(super) fn prepare() {
     let Some(spec) = std::env::var_os("NXRS_TEST_ROUTE") else { return };
-    let Some(events) = spec.to_str().and_then(parse) else {
+    let spec = spec.to_str().unwrap_or_default();
+    let seeded = spec.strip_prefix("seed-user1,");
+    let Some(events) = parse(seeded.unwrap_or(spec)) else {
         nxrt::rt::fatal("invalid device test route");
     };
-    let save = std::env::temp_dir().join(format!("nxrs-route-{}", std::process::id()));
-    if std::fs::create_dir(&save).is_err() || ROUTE.set(Route { events, save }).is_err() {
+    let save = isolate(&std::env::temp_dir(), std::process::id(), seeded.is_some())
+        .unwrap_or_else(|e| nxrt::rt::fatal(&format!("cannot isolate device test save: {e}")));
+    if ROUTE.set(Route { events, save }).is_err() {
         nxrt::rt::fatal("cannot isolate device test save");
     }
 }
@@ -109,4 +152,38 @@ fn bounded_pad_script_releases_and_fails_closed() {
         assert!(parse(bad).is_none(), "{bad}");
     }
     assert!(parse(&("1:shot,".repeat(33) + "2:end")).is_none());
+}
+
+#[test]
+fn restore_single_use_save_to_fresh_transactions_only() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("route-restore-test-{}", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    let seed = tmp.join("nxrs-route-seed");
+    assert!(isolate(&tmp, 1, true).is_err());
+    fs::create_dir(&seed).unwrap();
+    assert!(isolate(&tmp, 2, true).is_err());
+    fs::write(seed.join("slot.dat"), b"map").unwrap();
+    let empty = isolate(&tmp, 3, false).unwrap();
+    assert!(!empty.join("user1").exists());
+    let first = isolate(&tmp, 4, true).unwrap().join("user1/slot.dat");
+    fs::write(&first, b"consumed").unwrap();
+    assert!(isolate(&tmp, 4, true).is_err());
+    let second = isolate(&tmp, 5, true).unwrap().join("user1/slot.dat");
+    assert_eq!(fs::read(first).unwrap(), b"consumed");
+    assert_eq!(fs::read(second).unwrap(), b"map");
+    assert_eq!(fs::read(seed.join("slot.dat")).unwrap(), b"map");
+    fs::create_dir(seed.join("extra")).unwrap();
+    assert!(isolate(&tmp, 6, true).is_err());
+    #[cfg(unix)]
+    {
+        fs::rename(&seed, tmp.join("original")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("original"), &seed).unwrap();
+        assert!(isolate(&tmp, 7, true).is_err());
+        fs::remove_file(&seed).unwrap();
+        fs::create_dir(&seed).unwrap();
+        std::os::unix::fs::symlink(tmp.join("original/slot.dat"), seed.join("slot.dat")).unwrap();
+        assert!(isolate(&tmp, 8, true).is_err());
+    }
+    fs::remove_dir_all(tmp).unwrap();
 }

@@ -31,6 +31,17 @@ Expected files, subject to measurements and overlap coordination: this record,
 `src/os/src/{input,services/audren.rs,sched.rs}` or `src/runtime/src/a32/portable/`
 and focused tests. Run release suites for changed crates and `scripts.test_play`.
 
+## Additional deliverable: reusable post-intro save
+
+Keep separate from the empty-save baseline. Check the archived SAVE-HOME
+scratch Quick Save against its post-relaunch copy and captures. Preserve
+the verified master read-only under the lead's `nxrs/build/saves/NSMBU-RT-COURSE/`
+in a unique directory. Restore only to new scratch directories, never load
+the master. For device reuse, plan a launch-only fixed scratch seed under
+the app's temporary directory in `src/front/src/test_route.rs`, with tests
+for isolation, missing files and unsafe paths. Verify by independent cold
+launches, inspect menus, course entry and movement; time separately.
+
 ## First preflight
 
 `devicectl` listed the paired iPad as available, but its process list contained
