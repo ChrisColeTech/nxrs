@@ -739,6 +739,68 @@ mod tests {
     }
 
     #[test]
+    fn a64_callback_reclaims_displaced_core_before_guest_entry() {
+        use nxrt::boundary::{call_guest, GuestCall};
+        use nxrt::cpu::Cpu;
+        use nxrt::dispatch::{Module, Table};
+        use nxrt::kernel::Scheduler;
+        const CHILD: &str = "NXRS_TEST_A64_CORE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a64_callback_reclaims_displaced_core_before_guest_entry", "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("NXRS_INTERP_ONLY")
+                .env_remove("NXOS_FREE_CORES")
+                .env_remove("NXOS_CORES")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        const ENTRY: u64 = 0x7A00_0000_0200;
+        fn owns_core(depth: u64) -> bool {
+            let i = me().unwrap();
+            let st = ST.lock().unwrap();
+            let t = &st.threads[i];
+            st.owner[0] == Some(i) && !t.displaced && t.host.load(Ordering::SeqCst) == depth
+        }
+        unsafe extern "C" fn guest(c: *mut Cpu) {
+            (*c).x[0] = u64::from(owns_core(0));
+        }
+        unsafe fn host(c: *mut Cpu) {
+            assert!(owns_core(1));
+            {
+                // A peer took the core while we were in HLE and has released it.
+                let i = me().unwrap();
+                let mut st = ST.lock().unwrap();
+                st.threads[i].disp.store(true, Ordering::SeqCst);
+                st.threads[i].displaced = true;
+                st.owner[0] = None;
+            }
+            assert_eq!(call_guest(c, ENTRY), GuestCall::Returned);
+            assert!(owns_core(1));
+        }
+        init(1);
+        created(1, 1, 44, 0);
+        start(1, 1);
+        nxrt::dispatch::install(Table::build(vec![Module {
+            name: "callback".into(),
+            base: ENTRY,
+            size: 0x1000,
+            addrs: &[ENTRY],
+            fns: &[guest],
+        }]).unwrap()).unwrap();
+        let entry = nxrt::hostfn::register("displaced_callback", host);
+        let mut c = Cpu::new_boxed();
+        for _ in 0..128 {
+            c.x[0] = 0;
+            assert_eq!(unsafe { call_guest(&mut *c, entry) }, GuestCall::Returned);
+            assert_eq!(c.x[0], 1);
+            assert!(c.sj.is_null() && owns_core(0));
+        }
+        Cores.thread_exit(1);
+    }
+
+    #[test]
     fn displaced_host_reacquires_before_reentrant_guest_code() {
         use nxrt::kernel::Scheduler;
         if off() {

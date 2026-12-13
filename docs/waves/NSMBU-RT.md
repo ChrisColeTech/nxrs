@@ -591,6 +591,17 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   never edit Documents. Check report for conflicting time-based presses,
   missing or delayed scheduled input/release and non-isolated save paths,
   in addition to pictures and present counts. No cross-product launch.
+* `e5fd62e`: 33 harness tests pass; original Docked report still reconciles.
+  RT1 follow-up: drive the A64 assembly callback through a registered host
+  with a displaced virtual core, observe ownership inside the guest and on
+  both returns. Isolate global dispatch and scheduler state in a child.
+  `a64-confirm.log`: 128 return cycles passed, 252 OS tests plus integration
+  and doc tests. First invocation passed unit tests but rustdoc reported a
+  missing profiles rlib during overlapping builds; serial confirmation clean.
+* RT5 measurement next: count contiguous page-local decoded runs in the
+  existing sampled dispatches only. Break at Extended, control flow, page
+  and slice boundaries; count ops in runs ≥4 and ≥8, not projected speed.
+  Include predicated slots (a candidate must preserve their conditions).
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
