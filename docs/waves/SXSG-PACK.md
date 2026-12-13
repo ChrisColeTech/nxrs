@@ -39,6 +39,12 @@ and coordinate integration before W6. Portable A64 work stops at contract guards
   W6d same-process 0→1→0 repeated with bounded footprint, thread/handle and VA counts.
 - [ ] W7a signed install and capture; W7b both real routes, save/restart and soak.
 
+**W3–4 authorization at `6d3b485`.** GPU 0 reassigned to SXSG-PACK only; iPad
+reserved. 106 GiB available at entry, maximum 50 GiB additional, keep >35 GiB
+free. Freeze `440f502` route references. Test actual code layout/signature,
+successor and publication first; retain W0 and the entire displaced bundle. Use
+the original NSP only, no legacy publication. Conditional W4 after signed W3 M.
+
 **W0a/b evidence (`b41eb93` integration).** Reconfirmed `main.rs:387` uses
 `built.exe.parent()` and `oe.rs:322` only falls back to a nested loader for nonzero index.
 `python3 -B scripts/play_programs.py snapshot build/backup/sxsg-pre --output "$O"`:

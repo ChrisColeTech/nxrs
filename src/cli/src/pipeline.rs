@@ -2602,7 +2602,9 @@ pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product
                     engine.entry()
                 ));
                 cc::link_dll(&clang, &objs, engine, &obj, &dll)?;
-                cc::link_exe(&clang, &obj, &exe)?;
+                let program = (product == Product::Stage && cfg!(target_os = "macos"))
+                    .then_some(game.exefs.title_id).flatten();
+                cc::link_program(&clang, &obj, &exe, program)?;
                 // what `nxrs-build relink` links again after an engine change, without the source
                 let host = if engine.front { Host::Front } else { Host::Runtime };
                 LinkRecord::of(&name, &clang, host, &objs).write(&build_dir)?;

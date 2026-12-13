@@ -51,6 +51,8 @@ mod profile;
 mod programs;
 #[cfg(target_os = "macos")]
 mod program_state;
+#[cfg(target_os = "macos")]
+mod mac_publish;
 mod relink;
 mod shaderimport;
 mod shaderxlate;
