@@ -67,9 +67,13 @@ struct St {
     cur: [f32; 2],
     env: f32,
     dry: bool,
+    tail_played: bool, // last lookahead frame has already reached the mix
     // statistics
     played: u64,
     underruns: u64,
+    prime_frames: u64,
+    dry_frames: u64,
+    recovery_frames: u64,
     slowed: u64,
     nonsilent: u64,
 }
@@ -143,6 +147,9 @@ impl Stream {
         st.paced = st.appended;
         st.clock0 = None;
         st.queued = 0;
+        st.high = 0.0;
+        st.dry = false;
+        st.tail_played = false;
         drop(st);
         self.cv.notify_all();
         self.fire();
@@ -168,13 +175,14 @@ impl Stream {
     }
     /// Snapshot on the producer, never format or log from a callback.
     pub(crate) fn progress(&self) -> String {
-        let (appended, taken, discarded, queued, played, slowed, dry, rate) = {
+        let (appended, taken, discarded, queued, played, slowed, dry, rate, prime, starved, recovery) = {
             let st = self.st.lock().unwrap();
-            (st.appended, st.taken(), st.discarded, st.queued, st.played, st.slowed, st.underruns, st.rate)
+            (st.appended, st.taken(), st.discarded, st.queued, st.played, st.slowed, st.underruns,
+             st.rate, st.prime_frames, st.dry_frames, st.recovery_frames)
         };
         let device = sink();
         format!(
-            "source {appended} taken {taken} queued {queued} discarded {discarded} played {played} slowed {slowed} dry {dry} rate {rate:.5} mix {} callbacks {} device_us {} callback_us {} over_budget {} late_arrivals {} timestamp_gaps {} max_gap_us {}",
+            "source {appended} taken {taken} queued {queued} discarded {discarded} played {played} slowed {slowed} dry {dry} rate {rate:.5} prime_frames {prime} dry_frames {starved} recovery_frames {recovery} mix {} callbacks {} device_us {} callback_us {} over_budget {} late_arrivals {} timestamp_gaps {} max_gap_us {}",
             device.frames.load(Ordering::Relaxed), device.callbacks.load(Ordering::Relaxed),
             DEVICE_NS.load(Ordering::Relaxed) / 1000, CALLBACK_NS.load(Ordering::Relaxed) / 1000,
             LATE.load(Ordering::Relaxed), LATE_START.load(Ordering::Relaxed),
@@ -239,26 +247,38 @@ impl Stream {
                 finished |= take(st);
                 st.prev = st.cur;
             } else {
+                st.prime_frames += 1;
                 return finished;
             }
         }
-        if st.queued == 0 && st.blocks.is_empty() {
+        // `prev` was taken one frame ahead. An empty queue alone doesn't
+        // imply starvation until that final frame has reached the output.
+        if st.queued == 0 && st.tail_played {
             if !st.dry {
                 st.dry = true;
                 st.underruns += 1;
                 crate::metric!("audio_underruns", 1);
             }
+            st.dry_frames += 1;
+            st.env = (st.env - FADE).max(0.0);
             out[0] += st.prev[0] * st.env;
             out[1] += st.prev[1] * st.env;
-            st.env = (st.env - FADE).max(0.0);
             return finished;
         }
         st.dry = false;
         if st.env < 1.0 {
+            st.recovery_frames += 1;
             st.env = (st.env + FADE).min(1.0);
             out[0] += st.prev[0] * st.env;
             out[1] += st.prev[1] * st.env;
             return finished;
+        }
+        if st.tail_played {
+            // New source, including a just-in-time append between pulls.
+            finished |= take(st);
+            st.prev = st.cur;
+            st.phase = 0.0;
+            st.tail_played = false;
         }
         let next = peek(st);
         let p = st.phase as f32;
@@ -272,6 +292,10 @@ impl Stream {
             st.nonsilent += 1;
         }
         st.played += 1;
+        if st.queued == 0 {
+            st.tail_played = true;
+            return finished;
+        }
         if smooth {
             // the reserve: a quarter of the queue's usual fill (at most 100 ms): a producer paced by its releases
             // keeps its queue near full, so only one that falls behind plays slower
@@ -1371,6 +1395,63 @@ mod tests {
     }
 
     #[test]
+    fn restart_after_deep_queue_matches_fresh_renderer() {
+        let s = st();
+        s.start_renderer();
+        s.append(1, vec![0.25; 2 * 24000]);
+        s.stop();
+        assert_eq!(s.released(), Some(1));
+        let fresh = st();
+        for stream in [&s, &fresh] {
+            stream.start_renderer();
+            stream.append(2, (0..PRIME).flat_map(|i| {
+                let x = i as f32 / 4096.0;
+                [x, -x]
+            }).collect());
+        }
+        let mut a = s.st.lock().unwrap();
+        let mut b = fresh.st.lock().unwrap();
+        for i in 0..512 {
+            let (mut x, mut y) = ([0.0; 2], [0.0; 2]);
+            s.pull(&mut a, &mut x, true);
+            fresh.pull(&mut b, &mut y, true);
+            assert_eq!(x, y, "stale playback history at frame {i}");
+        }
+        assert_eq!(a.slowed, 0);
+    }
+
+    #[test]
+    fn last_source_frame_precedes_underrun() {
+        let s = st();
+        s.start();
+        s.append(1, vec![0.25; 2 * PRIME as usize]);
+        let mut state = s.st.lock().unwrap();
+        for _ in 0..PRIME {
+            s.pull(&mut state, &mut [0.0; 2], false);
+        }
+        assert_eq!((state.played, state.underruns), (PRIME as u64, 0));
+        drop(state);
+        s.append(2, vec![0.75, -0.75]);
+        let mut state = s.st.lock().unwrap();
+        let mut out = [0.0; 2];
+        s.pull(&mut state, &mut out, false);
+        assert_eq!(out, [0.75, -0.75]);
+        assert_eq!(state.underruns, 0);
+        s.pull(&mut state, &mut [0.0; 2], false);
+        assert_eq!((state.played, state.underruns), (PRIME as u64 + 1, 1));
+        assert_eq!((state.prime_frames, state.dry_frames), (0, 1));
+        drop(state);
+        s.append(3, vec![-0.5, 0.5]);
+        let mut state = s.st.lock().unwrap();
+        s.pull(&mut state, &mut [0.0; 2], false);
+        assert_eq!((state.recovery_frames, state.queued), (1, 1));
+        let mut out = [0.0; 2];
+        s.pull(&mut state, &mut out, false);
+        assert_eq!(out, [-0.5, 0.5]);
+        assert_eq!(state.played, state.taken());
+    }
+
+    #[test]
     fn slowdown_keeps_samples() {
         let s = st();
         s.start();
@@ -1387,17 +1468,19 @@ mod tests {
 
     #[test]
     fn renderer_callback_reserve() {
-        for extra in [0, 114, 480, 714] {
-            callback_reserve(extra, 0);
+        for burst in [256, 512] {
+            for extra in [0, 114, 480, 714] {
+                callback_reserve(burst, extra, 0);
+            }
+            // A 46 ms block instead of 5 ms, with no compensating burst.
+            callback_reserve(burst, 0, 41 * 48);
         }
-        // A 46 ms block instead of 5 ms, with no compensating burst.
-        callback_reserve(0, 41 * 48);
     }
 
-    fn callback_reserve(extra: usize, stall: usize) {
+    fn callback_reserve(burst: usize, extra: usize, stall: usize) {
         // One second of 5 ms blocks in 1, 1.475 (Mac course), 3 or 3.975 seconds,
         // then real time. Times in 48 kHz frames.
-        // A 512-frame callback pulls whole mixer chunks, including a partial
+        // A callback pulls whole mixer chunks, including a partial
         // chunk's worth of lookahead. No device, timers or producer threads.
         let s = st();
         s.start_renderer();
@@ -1405,8 +1488,7 @@ mod tests {
         let mut pulled = 0;
         let mut last = 0.0;
         let mut peak = 0;
-        for callback in 0..400 {
-            let now = callback * 512;
+        for now in (0..400 * 512).step_by(burst) {
             while sent * 240 + sent.min(200) * extra + if sent >= 100 { stall } else { 0 } <= now {
                 let pcm = (1..=240).flat_map(|i| {
                     let x = (sent * 240 + i) as f32 / 131072.0;
@@ -1417,7 +1499,7 @@ mod tests {
             }
             let mut state = s.st.lock().unwrap();
             peak = peak.max(state.queued);
-            while pulled < now + 512 {
+            while pulled < now + burst {
                 for _ in 0..CHUNK {
                     let mut out = [0.0; 2];
                     s.pull(&mut state, &mut out, true);
@@ -1436,6 +1518,8 @@ mod tests {
             state.underruns, state.rate, state.slowed
         );
         assert_eq!(state.underruns, 0);
+        assert_eq!(state.appended, state.taken() + state.queued as u64);
+        assert_eq!(state.played + state.prime_frames + state.dry_frames + state.recovery_frames, pulled as u64);
         if extra == 0 && stall == 0 {
             assert_eq!(state.slowed, 0);
         }

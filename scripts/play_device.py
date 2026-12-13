@@ -51,6 +51,9 @@ def audio(log, lo, hi):
     independent = 'discarded' in first
     if independent:
         counters += ('discarded',)
+    phases = ('prime_frames', 'dry_frames', 'recovery_frames')
+    if any(key in v for _, v in snapshots for key in phases):
+        counters += phases
     for _, v in snapshots:
         if (any(key not in v for key in (*counters, 'queued', 'empty')) or
                 ('discarded' in v) != independent or
@@ -59,6 +62,8 @@ def audio(log, lo, hi):
     if any(b[k] < a[k] for (_, a), (_, b) in zip(snapshots, snapshots[1:]) for k in counters):
         return dict(error='playback counters reset')
     delta = {key: last[key] - first[key] for key in counters}
+    if delta['source'] != 240 * delta['appended'] or delta['slowed'] > delta['played']:
+        return dict(error='inconsistent renderer block or playback count')
     return dict(seconds=[start, end], presents=[first['present'], last['present']],
                 consumption='read cursor' if independent else 'derived from queue',
                 blocks_per_second=round(delta['appended'] / elapsed, 3),

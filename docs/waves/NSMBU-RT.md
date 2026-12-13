@@ -684,6 +684,13 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   by preceding period even when requested frame count changes.
   `sink-before.log` reproduced stale slowdown on frame 1 after Stop and
   a false underrun on the last source frame (2399 played of 2400).
+  `sink-after.log`: 13 sink tests pass. Stop clears reserve and tail state.
+  Count final lookahead once and consume new source on just-in-time refill.
+  Distinct prime/dry/recovery frame counts reconcile with all pulls. 256/512
+  callback simulations each 204800 device frames, nominal, three producer
+  lags and one 41 ms extra stall each: no dry, nominal zero slowed, delayed
+  cases slowed as expected. Report rejects partial phase telemetry and short
+  240-frame block totals. 33 harness tests pass. No change to buffer sizes.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
