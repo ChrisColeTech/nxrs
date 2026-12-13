@@ -942,7 +942,10 @@ mod playback {
         } else if activity.is_none() {
             *activity = Some(autoreleasepool(|_| Activity(
                 NSProcessInfo::processInfo().beginActivityWithOptions_reason(
-                    NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+                    // UserInitiated alone still allowed CPU suppression and
+                    // 18 ms wakes on a 2 ms clock (three 5 ms tags in flight).
+                    NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                        | NSActivityOptions::LatencyCritical,
                     ns_string!("Real-time game audio playback"),
                 ),
             )));
@@ -1416,7 +1419,7 @@ mod tests {
             let state = s.st.lock().unwrap();
             (released, state.underruns, state.slowed)
         };
-        let late = simulate(20);
+        let late = simulate(18);
         let timely = simulate(2);
         eprintln!("released/dry/slowed: late {late:?}, timely {timely:?}");
         assert!(late.0 < 750 && late.1 > 0 && late.2 > 0);
