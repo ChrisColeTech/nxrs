@@ -130,6 +130,23 @@ preparation, pass the correct per-process `NXRS_MODS` to generated C before fron
 provide the signed manifest and Resources path, verify every write and both save mounts,
 and retain rollback. Do not run the legacy writer on the real output.
 
+**Review boundary after W0c.** Re-verified 14 legacy backup items against their
+originals and both home snapshots against the inventory. `play_programs.py verify`
+matched again. Copied user1/work hashes match within each route: `32946f1242f8`
+P0 systemdata, `55b9085a96a2` P1 gene_NX. Do not infer a safe merge from different
+file names. Future managed M must use an external `NXRS_TEST_PROGRAM_SAVES` root
+and verify app/home inventories against the appropriate generation.
+
+`bb1865e`: output selection now lives only around synchronous `start_main` on
+the boot thread. No output-path mutex or signal-handler lookup. The test alternates
+0→1→0 with failed starts and an unrelated worker; scope restores on return/unwind.
+The profiler threads and startup once flags themselves still require W6 lifecycle work.
+`da03a60`: red `legacy_swap_cannot_discard_a_second_program` demonstrated the old
+writer accepted a swap losing nested P1 in a synthetic fixture. Green: refuse before
+cleanup and again at swap, including `.old`, `.tmp` and managed metadata. Release
+`cargo test --release -p runtime -p os -p front -p nxrs-cli` passed; CLI rerun
+97 passed, five ignored. No edits to scheduler, DSP, pacing or common timing harness.
+
 ## What the bytes and source say
 
 Only game input: the original US v0 NSP (`S` below), 14,008,277,392 bytes, PFS0, six entries.
@@ -362,7 +379,7 @@ Stop by owned PID on device loss, retain evidence and correct before repeating.
 
 ## Ordered implementation and gates
 
-- [ ] **W0 — protect state and establish baseline** (authorization, GPU 0; ~1–4 GiB
+- [x] **W0 — protect state and establish baseline** (authorization, GPU 0; ~1–4 GiB
   captures/backups plus measured user data). Inventory hashes, permissions, home/save
   and legacy files for both IDs including moved copies, `.old`/`.tmp`, mods, DLC,
   settings and caches. Back up player state separately, verify direction and hashes,
