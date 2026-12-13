@@ -90,3 +90,19 @@ listing gives no foreground or ownership verdict. No install, launch, process
 change or container access. See `preflight-{processes,odyssey,lock}.json`.
 Resume only after owner confirmation that Odyssey has been closed and the
 device is free, lead reallocation, and fresh preflight. Never reuse these PIDs.
+
+## Host follow-up plan before code
+
+Read-only `nxrs/build/play/lead-device-20261213-1831/odyssey/`: all ten
+pictures reviewed (`recovered.png`). Guide at 9–15 s, Start with A Confirm
+at 20–43 s. The recovered `run.log` is not that run: missing font at 4.364,
+zero presents at 43.738, SIGTERM at 46.961. IDs 0x1ff, styles 0x7, FullKey
+on ID 0; INI docked. Both `user1` and `user1.work` empty.
+
+`npad_states_and_players` covers keyboard A down, `test_run_opens_no_controller`
+peeks scripted A. Neither checks scripted release in guest memory. Add one
+isolated test in `src/os/src/services/hid.rs`: run the actual NXRS_KEYS
+worker with a short A tap, synchronize after release and read consecutive
+FullKey reports through the service ABI. Check connection, latch and release
+without timing-dependent sleeps. Run focused and full release OS tests.
+No production changes or device access for this follow-up.
