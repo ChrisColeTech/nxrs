@@ -782,10 +782,13 @@ fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
 
 /// `capture` for a list in a 32-bit SDK's layout (`a32`, `Head`) or a 64-bit one's.
 fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
-    let h = head(cl, a32);
-    if len < h.first {
+    if len < if a32 { 0x18 } else { 0x20 } || cl.checked_add(len).is_none() {
         return vec![];
     }
+    capture_list(a, cl, len, a32, head(cl, a32))
+}
+
+fn capture_list(a: &Ar, cl: u64, len: u64, a32: bool, h: Head) -> Vec<i16> {
     let Head {
         ncmd,
         mix,
@@ -909,7 +912,15 @@ fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
         if cmd_id(&l, q) == l.sink_id && cmd_on(&l, q) {
             let b = (q as i64 + sink_body(&l)) as u64;
             let (count_at, inputs_at, bytes) = sink_fields(&l, a32);
+            // A valid generic command header need not contain a complete
+            // DeviceSink body. Never borrow its fields from the next command.
+            if b + inputs_at + if bytes { 6 } else { 12 } > q + size as u64 {
+                return vec![];
+            }
             let nin = r32(b + count_at);
+            if !(1..=6).contains(&nin) {
+                return vec![];
+            }
             let mut inp = [0i64; 6];
             for (j, v) in inp.iter_mut().enumerate() {
                 *v = if bytes {
@@ -927,8 +938,7 @@ fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
                     if rate == 32000 { " (32 kHz: upsampled to 48 kHz by the host)" } else { "" }
                 );
             }
-            if nin == 0
-                || samples
+            if samples
                     > if rate == 48000 {
                         FRAME_MAX
                     } else {
@@ -941,7 +951,10 @@ fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
                 crate::log_once!("audren rate", "[RED] audren: renderer sample rate {rate} (the SDK takes 32000 or 48000): no sound");
                 return vec![];
             }
-            let k = (nin as usize).min(6);
+            let k = nin as usize;
+            if inp[..k].iter().any(|&i| i < 0) {
+                return vec![];
+            }
             let ch: Vec<u64> = (0..k)
                 .map(|j| mix + (inp[j] as u64).wrapping_mul(samples as u64 * 4))
                 .collect();
@@ -955,8 +968,12 @@ fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
             for s in 0..samples {
                 if k >= 6 {
                     let cm = s32(ch[2], s) * CC + s32(ch[3], s) * CL;
-                    st.push(((s32(ch[0], s) * CF + cm + s32(ch[4], s) * CB) >> 15) as i32);
-                    st.push(((s32(ch[1], s) * CF + cm + s32(ch[5], s) * CB) >> 15) as i32);
+                    // Keep the sign of an overdriven mix until final i16
+                    // clipping, including when it goes through the upsampler.
+                    for side in 0..2 {
+                        let sum = s32(ch[side], s) * CF + cm + s32(ch[4 + side], s) * CB;
+                        st.push((sum >> 15).clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+                    }
                 } else {
                     st.push(s32(ch[0], s) as i32);
                     st.push(if k > 1 { s32(ch[1], s) } else { s32(ch[0], s) } as i32);
@@ -1584,6 +1601,45 @@ mod tests {
         v[6..8].copy_from_slice(&id.to_le_bytes());
         v[0x10] = 1;
         v
+    }
+
+    #[test]
+    fn relocated_a32_six_channel_impulses_and_clipping() {
+        let _g = fresh_layout();
+        let a = ar();
+        let mut list = vec![0u8; 0x18];
+        for id in [3, 3, 3, 3, 3, 3, 10, 13] {
+            list.extend(cmd6(id, 0x40));
+        }
+        let sink = list.len();
+        let mut cmd = cmd6(15, 0x128);
+        cmd[0x11c..0x120].copy_from_slice(&6u32.to_le_bytes());
+        cmd[0x120..0x126].copy_from_slice(&[0, 1, 2, 3, 4, 5]);
+        list.extend(cmd);
+        list.extend(cmd6(20, 0x40));
+        for (i, v) in [0u32, 10, 0xc9fcb000, 6, 240, 48000].into_iter().enumerate() {
+            list[i * 4..][..4].copy_from_slice(&v.to_le_bytes());
+        }
+        let cl = list.as_ptr() as u64;
+        let mut h = head(cl, true);
+        assert_eq!((h.first, h.mix, h.samples, h.rate), (24, 0xc9fcb000, 240, 48000));
+        // Apple cannot place a host allocation below 4 GiB. Relocate only
+        // the decoded pointer; the header and command walk stay 32-bit.
+        let mut mix = vec![0i32; 6 * 240];
+        for i in 0..6 {
+            mix[i * 240 + i] = 32768;
+            mix[i * 240 + 6] = 1 << 30;
+            mix[i * 240 + 7] = -(1 << 30);
+        }
+        h.mix = mix.as_ptr() as u64;
+        let pcm = capture_list(&a, cl, list.len() as u64, true, h);
+        assert_eq!(pcm.len(), 480);
+        assert_eq!(&pcm[..12], &[32767, 0, 0, 32767, 23167, 23167, 8224, 8224, 23167, 0, 0, 23167]);
+        assert_eq!(&pcm[12..16], &[32767, 32767, -32768, -32768]);
+        assert!(pcm[16..].iter().all(|&v| v == 0));
+        list[sink + 4..sink + 6].copy_from_slice(&0x40u16.to_le_bytes());
+        h.ncmd = 9;
+        assert!(capture_list(&a, list.as_ptr() as u64, (sink + 0x40) as u64, true, h).is_empty());
     }
 
     fn ar() -> Ar {
