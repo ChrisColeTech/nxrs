@@ -78,6 +78,18 @@ fn import_only_the_primary_and_keep_recovery_out_of_cleanup() {
     assert!(game.ini_path().ends_with("games/0000000000002000/Game.ini"));
     assert!(save_home::folder(&game).ends_with("games/0000000000002000/save"));
     assert!(load("Game_p2").is_err());
+    for relative in [
+        "Game.app/Contents/MacOS/Game_p2.app/Contents/MacOS/Game_p2",
+        ".nxrs/old/candidate.app/Contents/MacOS/candidate",
+        ".nxrs/old/rollback/Contents/MacOS/Game",
+    ] {
+        let helper = dir.join(relative);
+        fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        fs::write(&helper, []).unwrap();
+        assert!(!crate::services::build_paths::public_loader(
+            helper.to_str().unwrap()
+        ));
+    }
     assert!(kept_saves::delete_build(&game).is_err());
     fs::write(res.join("Game_p2_data/generation"), "wrong").unwrap();
     assert!(load("Game").is_err());

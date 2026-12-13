@@ -173,7 +173,7 @@ pub fn game_from_executable(path: &str) -> Result<Game, String> {
     if let Some(loader) = super::build_paths::loader_in_app(path) {
         return game_from_executable(&loader);
     }
-    if !is_file(path) {
+    if !is_file(path) || !super::build_paths::public_loader(path) {
         return Err(w::NO_EXECUTABLE.into());
     }
     let mut title = file_name(path);

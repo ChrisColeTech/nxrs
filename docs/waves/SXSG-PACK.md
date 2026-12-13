@@ -77,6 +77,18 @@ distinct compatible cache roots (234/31 MiB) present. This migration applies to 
 isolated home only: preserve the displaced legacy settings for the owner's eventual
 handoff. No real-library edits.
 
+**W3 additional checks.** `434cc25` real signed fixture fork/exec 0→1, 1→0,
+0→0; both inherited directory descriptions, rebound ExeFS and no positional
+leakage. `5aebf4f` launcher uses external runtime log, rejects stale settings
+writes and keeps the known-good entry through rebuild. Process tests detected
+private sibling and nested successor PIDs, rejected an unrelated path and sent
+Stop to each matched PID. The first fixture copied `/bin/sleep` and macOS killed
+that system binary with signal 9; replaced by a subprocess of the test executable.
+Launcher rerun: 169 passed, clippy clean. Real opt-in `programs_mac` test pending.
+`bb99c1d`, `5f63cb2`: managed home selection and pre-route artifact audit
+including a changed-object negative test. 32 Python tests passed. 81 GiB free
+during staging; remeasure before W4, require clone support to fit.
+
 **W0a/b evidence (`b41eb93` integration).** Reconfirmed `main.rs:387` uses
 `built.exe.parent()` and `oe.rs:322` only falls back to a nested loader for nonzero index.
 `python3 -B scripts/play_programs.py snapshot build/backup/sxsg-pre --output "$O"`:
