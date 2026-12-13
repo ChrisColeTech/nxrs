@@ -557,7 +557,6 @@ pub fn setup(args: &[String]) -> Vec<String> {
             eprintln!("Cannot open writable program home {}: {e}", p.state.display());
             nxrt::process::exit(2);
         }
-        nxrt::profile::set_output_dir(&p.state);
         p.state.clone()
     } else {
         exe_dir

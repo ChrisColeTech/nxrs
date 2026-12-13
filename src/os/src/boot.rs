@@ -379,7 +379,7 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
 
     // the main thread at its host function (the runtime's start request 4); before it exists: the profile's counter
     // rate over the runtime start-up's, and the virtual cores
-    nxrt::process::start_main(
+    let start = || nxrt::process::start_main(
         space,
         npdm.as_deref(),
         nxrt::process::Entry::Host(boot_main),
@@ -394,7 +394,8 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
                 m.stack_size
             );
         },
-    )?;
+    );
+    nxrt::profile::with_output_dir(process().apple.as_ref().map(|p| p.state.as_path()), start)?;
     crate::options::watch();
     std::thread::spawn(|| {
         let _ = std::panic::catch_unwind(crate::watch::run);
