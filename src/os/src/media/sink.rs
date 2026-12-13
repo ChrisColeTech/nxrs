@@ -165,10 +165,11 @@ impl Stream {
         let device = sink();
         let taken = appended.saturating_sub(queued);
         format!(
-            "source {appended} taken {taken} queued {queued} played {played} slowed {slowed} dry {dry} rate {rate:.5} mix {} callbacks {} device_us {} callback_us {} over_budget {}",
+            "source {appended} taken {taken} queued {queued} played {played} slowed {slowed} dry {dry} rate {rate:.5} mix {} callbacks {} device_us {} callback_us {} over_budget {} late_arrivals {} timestamp_gaps {} max_gap_us {}",
             device.frames.load(Ordering::Relaxed), device.callbacks.load(Ordering::Relaxed),
             DEVICE_NS.load(Ordering::Relaxed) / 1000, CALLBACK_NS.load(Ordering::Relaxed) / 1000,
-            LATE.load(Ordering::Relaxed)
+            LATE.load(Ordering::Relaxed), LATE_START.load(Ordering::Relaxed),
+            STAMP_GAPS.load(Ordering::Relaxed), MAX_GAP_NS.load(Ordering::Relaxed) / 1000
         )
     }
     /// Blocks queued and not released yet.
@@ -1050,6 +1051,9 @@ fn pick_device(names: &[String], want: &str) -> Option<usize> {
 static DEVICE_NS: AtomicU64 = AtomicU64::new(0);
 static CALLBACK_NS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
+static LATE_START: AtomicU64 = AtomicU64::new(0);
+static STAMP_GAPS: AtomicU64 = AtomicU64::new(0);
+static MAX_GAP_NS: AtomicU64 = AtomicU64::new(0);
 
 fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -1089,6 +1093,9 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
     let ch = config.channels as usize;
     let rate = config.sample_rate as u64;
     let metrics = nxconfig::metrics::enabled();
+    // Stream-local: opening a new route resets both origins. CoreAudio's
+    // host stamp describes the buffer timeline, not our actual entry time.
+    let mut previous: Option<(Instant, cpal::StreamInstant, u64)> = None;
     let mut rs = Resampler::new(config.sample_rate);
     let l2 = lost.clone();
     let err = move |e: cpal::Error| {
@@ -1099,7 +1106,7 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
         ($t:ty) => {
             dev.build_output_stream(
                 config.clone(),
-                move |data: &mut [$t], _: &cpal::OutputCallbackInfo| {
+                move |data: &mut [$t], info: &cpal::OutputCallbackInfo| {
                     let start = metrics.then(Instant::now);
                     sink().callbacks.fetch_add(1, Ordering::Relaxed);
                     for f in data.chunks_mut(ch) {
@@ -1120,6 +1127,20 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
                     if let Some(start) = start {
                         let budget = (data.len() / ch) as u64 * 1_000_000_000 / rate;
                         let elapsed = start.elapsed().as_nanos() as u64;
+                        let stamp = info.timestamp().callback;
+                        if let Some((wall, host, period)) = previous.replace((start, stamp, budget)) {
+                            let gap = start.duration_since(wall).as_nanos() as u64;
+                            MAX_GAP_NS.fetch_max(gap, Ordering::Relaxed);
+                            // Arrival jitter > half the preceding buffer is a
+                            // warning signal, not itself evidence of lost PCM.
+                            if gap > period + period / 2 {
+                                LATE_START.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let delta = stamp.duration_since(host).as_nanos() as u64;
+                            if delta.abs_diff(period) > 1_000_000_000 / rate {
+                                STAMP_GAPS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         DEVICE_NS.fetch_add(budget, Ordering::Relaxed);
                         CALLBACK_NS.fetch_add(elapsed, Ordering::Relaxed);
                         if elapsed > budget {
