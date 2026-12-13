@@ -9,6 +9,7 @@
 
 pub mod abi;
 pub mod code;
+pub mod portable;
 pub mod run;
 pub mod svc;
 

@@ -14,7 +14,7 @@ through `run.rs` to `svc::dispatch`. An INTERPRET miss cannot execute a portable
 * Add sibling fixture and tests under `portable/`: compare a synthetic memory/arithmetic/
   SIMD loop and service sequence with an independent native calculation, including complete
   state and bytes. Exercise invalid inputs, flags, branches, bounds and resumption.
-* Run runtime release tests, iOS cross-build and opt-in release timing. Record exact API,
-  commands and cost here. A mismatch fails the slice. A real workload exceeding 33.3 ms
-  per frame on hardware fails feasibility; desktop throughput alone cannot settle it.
+* Original plan included opt-in timing. Owner update during implementation: execution
+  first, no synthetic benchmark or performance gates. Prioritize a callable checked
+  memory interface, release tests, iOS cross-build and first-boot gap list.
   No title, drive, device, GPU, exporter or hosted integration in this wave.
