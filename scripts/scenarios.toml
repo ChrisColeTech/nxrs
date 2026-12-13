@@ -648,10 +648,12 @@ seconds = 500
 window = [226, 270]
 fps = 30
 checks = { title = "Combined title", select = "Sonic selected", program_1 = "Sonic Generations title", slots = "Save slot selection", after_hold = "Green Hill gameplay", run_2 = "Green Hill run and HUD" }
-steps = ["wait 165", "shot title", "press A ; 8", "shot select", "press A ; 60", "shot program 1",
-         "wait 22", "shot movie 1", "wait 6", "shot movie 2", "wait 7", "shot movie 3", "wait 7", "shot movie 4",
+# The first movie can start at P1 57 s; sample the title before its fade.
+# With a full movie the second press reaches slots; hold confirms brightness.
+steps = ["wait 165", "shot title", "press A ; 8", "shot select", "press A ; 54", "shot program 1",
+         "wait 28", "shot movie 1", "wait 6", "shot movie 2", "wait 7", "shot movie 3", "wait 7", "shot movie 4",
          "wait 8", "shot movie 5", "wait 14", "shot title again", "wait 25", "shot movie again",
-         "press A ; 6", "shot after A", "press A ; 6", "shot menu", "replay hold_a.txt ; 6", "shot slots",
+         "press A ; 6", "shot menu", "press A ; 6", "shot slots", "replay hold_a.txt ; 6", "shot brightness",
          "wait 1.8", "replay hold_a.txt ; 8 * 7", "shot after hold",
          "replay classic_run_jump.txt ; 12", "shot run 1", "replay classic_run_jump.txt ; 12", "shot run 2",
          "replay classic_run_jump.txt ; 12", "shot run 3", "replay classic_run_jump.txt ; 12", "shot end"]
