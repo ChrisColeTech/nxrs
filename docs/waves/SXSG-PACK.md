@@ -26,7 +26,7 @@ and coordinate integration before W6. Portable A64 work stops at contract guards
 - [x] W1c real NSP against W0 legacy staged fingerprints. Repeat on new staging at W3.
 - [x] W2a migration fixtures: conflicts, interrupted copies, hostile paths, empty directories.
 - [x] W2b writable resolver, runtime and build paths, override tests; real trace due W3.
-- [ ] W3a Mac assembly and OS handoff; reject case/Unicode aliases and mixed generations.
+- [x] W3a Mac assembly and OS handoff; reject case/Unicode aliases and mixed generations.
 - [ ] W3b same-volume atomic exchange, fault/stale journal and concurrent build/play
   tests including both programs. Retain rollback through verification. After verification
   allow explicit bounded reclamation only of owned regenerable cache generations outside
@@ -88,6 +88,64 @@ Launcher rerun: 169 passed, clippy clean. Real opt-in `programs_mac` test pendin
 `bb99c1d`, `5f63cb2`: managed home selection and pre-route artifact audit
 including a changed-object negative test. 32 Python tests passed. 81 GiB free
 during staging; remeasure before W4, require clone support to fit.
+
+**W3 signed run evidence (2026-12-13; hold acceptance).** `build/sxsg-w3/build.log`:
+one `@result ok`, 1031.0 s cold, compile 112.7/573.2 s, link 0.5/0.8 s.
+Original NSP rechecked before exchange. `build/backup/sxsg-managed` audited
+`000000000000000018f0d68cf4cea200`: 12970/12769 resources, 6064/4893 shader
+pairs (zero failed/skipped), both object lists, exactly two loaders and two dylibs,
+no nested app. Logical bytes: app 20,407,247,702, external build roots
+2,190,603,195, preserved W0 rollback 22,087,620,811. Free 106→79 GiB across
+work including builds/runs. W0 displacement verified; all 14 legacy state items
+matched isolated migration. Strict deep codesign passed again after both routes;
+post-smoke verification matched 55,207 output entries and both original and
+isolated homes/caches. User library still absent. No processes left.
+
+GPU 0, protected `build/play/20261213-*-sxsg-after-*-mac`, sheets 1–2 read
+for each of four runs, frozen `440f502` checks unchanged. Indicative timings:
+
+* `094804` Shadow PID 10977 normal exit, 33/33, first present 12.820 s
+  (baseline 1.981). Distances .011/.016/.015/.238/.245. ARK rail, HUD,
+  side view and restart; existing visibility defects unresolved. Six stand-ins,
+  314 gate events, 2028 KiB held back outside window, two red target mismatches
+  (356 and 498 vs baseline 356 twice; 498 near ledge/step/road). [348,420]
+  only has data through ~402 s; 1199 frames, 28.9/21.0 mean/low vs 21.3/7.0,
+  p95 34.96 ms, 3960→3987 MB peak 3987, 5 underruns. Replay/prep/pools/
+  descriptor/pipeline/GPU 3.44/28.75/28.61/2.90/2.00/7.66 ms.
+* `095613`, `100532` Sonic OFF-ROUTE, discard FPS. Title fade then brightness
+  instead of slots; second run missed slots only. `199f702` shifted title
+  capture 6 s earlier and labelled actual slots before confirmation, preserving
+  input sequence and elapsed waits vs W0. `101438` 43/43, distances
+  .003/.012/.000/.000/.016/.297 (last close to .300 cutoff). 11331→11350 at
+  176.283 s, first presents 1.505/1.637 s. One 64-byte pop from P0. Moving
+  movie, slots, brightness and Green Hill. 25 gate events (near select/title/
+  first movie), no red or stand-ins. P1 quit and Exit logged; -1 unknown
+  non-child status. [226,270] 1099 frames, 24.8/19.0 vs 21.9/9.0, p95
+  43.63 ms, 2804→2815 MB peak 3253. Same splits 4.27/34.64/34.63/8.19/
+  .76/5.81 ms. Both windows zero skipped draws; both below 30 FPS target.
+  Both programs used P0 save, distinct ID/build caches and ID pipelines.
+  P0 user1 and user1.work each have gene_NX `1bb27e3c391c` and intact
+  system/systemdata `32946f1242f8`; no P1 save.
+
+**Blocking timing finding for lead/NSMBU-RT.** P1 AudioOut underruns
+3663/3887/3745 across all three, vs 5 at `085556`. Last: 214.6 s slowed,
+244.8 s played vs 1.7/274.2, despite 274.3 s device output in both,
+25713 vs 25715 callbacks, same 48 kHz device and slowdown setting. First
+movie ends at 133.389 vs 103.399 s, same 1122 decoded pictures. All 316
+P1 guest C and object hashes match displaced build, as do layout and link
+record; loader differs. No scheduler or audio source changes from branch
+base. This does not isolate the linked runtime. Coordinate release-clock,
+queue and scheduling diagnostics with timing owner before accepting W3.
+
+**Launcher and Launch Services.** `build/sxsg-w3/launcher.log`: opt-in
+`programs_mac` passed, including real Play/Stop, save resolution, settings
+and reopen. Inspected `properties/properties.png`. `finder.log`: `open -n`
+with isolated home, PID 11472, one registered app, 459 frames shown at 17 s,
+capture `finder/launch.png`, clean quit. Focus 0; console reported locked.
+Repeat unlocked for foreground input and Dock count through successor, verify
+launcher tracking across real switch and full Shadow measurement coverage.
+Keep W3b/c open for remaining concurrency/recovery and UI/route acceptance;
+do not stage W4 until accepted. Keep both inventories and rollback.
 
 **W0a/b evidence (`b41eb93` integration).** Reconfirmed `main.rs:387` uses
 `built.exe.parent()` and `oe.rs:322` only falls back to a nested loader for nonzero index.
