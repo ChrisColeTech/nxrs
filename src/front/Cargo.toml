@@ -11,6 +11,16 @@ path = "src/lib.rs"
 # staticlib nxfront.lib carries the whole engine (front + os + graphics + runtime): what a game links
 crate-type = ["rlib", "staticlib"]
 
+# The desktop play.py runner has its own main. On iOS Xcode links libnxfront.a
+# and supplies the application entry point and Apple frameworks.
+[features]
+portable-runner = []
+
+[[bin]]
+name = "nxfront-portable"
+path = "src/bin/nxfront-portable.rs"
+required-features = ["portable-runner"]
+
 [dependencies]
 nxos = { package = "os", path = "../os" }
 nxgfx = { package = "graphics", path = "../graphics" }

@@ -94,6 +94,9 @@ reservation and exchanging only if the observed value still matches.
   saturation, interleaved loads and indexed multiply. OS checks strict vs
   legacy tables, segment order and BSS size. Front checks interface 1,
   kind 33 vs 32, rejection of unknown kinds and table selection.
+* Integration: the desktop-only test runner is opt-in with
+  `cargo build --release -p front --features portable-runner --bin nxfront-portable`.
+  This keeps a normal iOS build from also linking a desktop executable outside Xcode.
 * `cargo build --release -p front --lib --target aarch64-apple-ios` succeeded
   (`build/play/usb-anon-ios.log`). Cross-build only. `git diff --check 5f42157`
   clean. The verified game folder had no files newer than the first headless
