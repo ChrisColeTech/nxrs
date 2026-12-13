@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn sequential_pc_reaches_raw_operands_links_and_mid_page_takeovers() {
+    let cache = Cache::default();
+    let code = [
+        0xe281_1001, // add r1,r1,#1
+        0xe1a0_000f, // mov r0,pc (raw: observes PC+4+8)
+        0xeb00_0001, // bl PC+20
+        0xe281_1001, // add r1,r1,#1
+        0xef00_0007, // taken over
+        0xe281_1001, // add r1,r1,#1
+        0xe12f_ff1e, // bx lr
+    ];
+    let mut mem = Window::new(DATA, &mut []).unwrap();
+    for warm in [false, true] {
+        let mut s = entry();
+        let fetch = |pc: u32| {
+            assert!(!warm || pc == PC + 16);
+            code.get(((pc - PC) / 4) as usize).copied()
+        };
+        let special = |pc| pc == PC + 16;
+        assert_eq!(cache.dispatch(&mut s, &mut mem, fetch, special), Ok(None));
+        assert_eq!(
+            (s.r[0], s.r[1], s.r[14], s.r[15]),
+            (PC + 12, 3, PC + 12, PC + 16)
+        );
+        assert_eq!(
+            cache.dispatch(&mut s, &mut mem, fetch, special),
+            Ok(Some(7))
+        );
+        assert_eq!(s.r[15], PC + 20);
+    }
+}
+
+#[test]
 fn decoded_vfp_matches_scalar_for_aliases_predicates_and_faults() {
     let mut words = vec![
         0xed90_faff, // vldr s30,[r0,#1020]

@@ -1,6 +1,6 @@
 //! Immutable NSO text and takeover addresses are shared by all guest threads.
 //! Allocate only the directory branches and decode pages reached by execution.
-use super::{lower, step, Error, Memory, Op, State};
+use super::{execute_at, lower, Error, Flow, Memory, Op, State};
 use std::sync::OnceLock;
 
 type Table<T> = Box<[OnceLock<T>; 1024]>;
@@ -28,8 +28,8 @@ impl Cache {
     ) -> Result<Option<u32>, Error> {
         const BUDGET: usize = 16384;
         let mut left = BUDGET;
+        let mut pc = s.r[15];
         loop {
-            let pc = s.r[15];
             if pc & 3 != 0 {
                 if left != BUDGET && special(pc) {
                     return Ok(None);
@@ -43,13 +43,15 @@ impl Cache {
             let page = directory[(pc >> 12 & 1023) as usize].get_or_init(empty);
             // Chain branches in this page. Include the alignment bits in the guard
             // so a BX to the middle of a cached instruction goes back to fetch.
-            while s.r[15] & !0xffc == base {
-                let mut pc = s.r[15];
-                for slot in &page[(pc >> 2 & 1023) as usize..] {
+            while pc & !0xffc == base {
+                let slots = &page[(pc >> 2 & 1023) as usize..];
+                let count = slots.len().min(left);
+                for slot in &slots[..count] {
                     let original;
                     let op = match slot.get() {
                         Some(op) => op,
                         None => {
+                            s.r[15] = pc;
                             let host = special(pc);
                             if host && left != BUDGET {
                                 return Ok(None);
@@ -64,17 +66,23 @@ impl Cache {
                             }
                         }
                     };
-                    if let Some(id) = step(s, mem, op, |_| Ok(()))? {
-                        return Ok(Some(id));
-                    }
                     left -= 1;
-                    if left == 0 {
-                        return Ok(None);
+                    match execute_at(s, mem, op, pc, |_| Ok(())) {
+                        Ok(Flow::Next) => pc = pc.wrapping_add(4),
+                        Ok(Flow::Branch) => {
+                            pc = s.r[15];
+                            break;
+                        }
+                        Ok(Flow::Svc(id)) => return Ok(Some(id)),
+                        Err(e) => {
+                            s.r[15] = pc;
+                            return Err(e);
+                        }
                     }
-                    pc = pc.wrapping_add(4);
-                    if s.r[15] != pc {
-                        break;
-                    }
+                }
+                if left == 0 {
+                    s.r[15] = pc;
+                    return Ok(None);
                 }
             }
         }
