@@ -50,3 +50,31 @@ SSAT, `194904-usb-sat` VTBL, `195023-usb-table` VLD4. `a67f476` covers these.
 All timestamps here have prefix `20261212-`. Reports and available sheets
 read: no matching route yet, black screenshots where present. The normal
 15 s input missed the title; follow-up starts the same scenario later.
+
+## Visible output
+
+* `195158-usb-resample`: a 60 s initial wait, 2,202 presents in the capture,
+  all seven pictures black. Title/file select off route (0.937/0.913); 27 gate
+  events, none near the pictures, no red lines. This ruled out just waiting
+  longer. The scalar VFP negative accumulate selected the opposite product
+  sign from `translator3ds/src/codegen/vfp.rs` for both VNMLS and VNMLA.
+* `db78867` corrects both signs. `195540-usb-fp` (60 s first wait; frame 1417
+  passes in `usb-passes`) visibly shows the title, Story Mode's three new
+  files, then Mario selection. Route distances 0.107/0.005. 81 gate events,
+  none near shots, no reds. Harness time limit 73 s. No performance claim.
+* `195719-usb-route`: title and file select on route (0.027/0.003), then
+  Mario confirmation. 90 gate events including 71 near file select. At
+  123.6 s the audio thread stopped at `0x011c3b6c`, `f2e202c1`
+  (`VMLAL.S32 q8,d18,d1[0]`, ApplyBiquadFilter). 84 pipeline stop messages
+  during shutdown. Added indexed widening multiplies and tested both lanes.
+* `usb-boot-16599`: repeat of the headless route through `nnMain`, MountRom,
+  display, layer, then the deliberate NVN stop. The Mac graph runs use the
+  same loader with the graphics front end.
+
+For frame-paced troubleshooting runs the scenario is `nsmbu` with the same
+input order, buttons, shot names and references. An in-memory wrapper around
+`play.Run.run_steps` replaces waits and settles of at least 4 s by waiting
+for the corresponding number of presents (60 per scenario second from
+`frames-*.csv`, target recorded as `wait_for_frame` in `steps.jsonl`).
+Short presses and settles remain wall-clock. The fixed [172,185] window no
+longer identifies the course. No scripts or reference files changed.

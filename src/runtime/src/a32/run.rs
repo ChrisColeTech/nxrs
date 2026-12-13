@@ -138,6 +138,11 @@ pub fn call_current(addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     };
     match ended {
         Ended::Returned => Some((t.s.ctx.r[0], t.s.ctx.r[1])),
+        Ended::Stopped(why) if p.code.portable.is_some() => {
+            // Stack validation can fail before the nested run loop starts.
+            t.stop_with(why);
+            None
+        }
         _ => None,
     }
 }
@@ -526,7 +531,9 @@ impl Thread32 {
         let (saved, flags) = (ctx.r, [ctx.n, ctx.z, ctx.c, ctx.v, ctx.q, ctx.thumb, ctx.ge]);
         let mut sp = ctx.r[13];
         if args.len() > 4 {
-            let bytes = 4 * (args.len() as u32 - 4);
+            let Some(bytes) = u32::try_from(args.len() - 4).ok().and_then(|n| n.checked_mul(4)) else {
+                return Ended::Stopped("callback argument span overflow".into());
+            };
             let Some(base) = sp.checked_sub(bytes) else {
                 return Ended::Stopped("callback stack underflow".into());
             };

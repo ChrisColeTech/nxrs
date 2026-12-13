@@ -241,8 +241,10 @@ pub(crate) fn guest_pages(a: u64, n: u64, write: bool) -> bool {
     let need = if write { PS_RW } else { PS_NONE + 1 };
     let mut page = first;
     while page < first + n {
-        if ps_get(page) < need { return false; }
-        page = (page | (PAGE-1)) + 1;
+        if ps_get(page) < need {
+            return false;
+        }
+        page = (page | (PAGE - 1)) + 1;
     }
     true
 }

@@ -133,7 +133,7 @@ pub(super) fn execute(s: &mut State, word: u32, d: usize, n: usize, m: usize) ->
     let unsigned = w & 0x1000000 != 0;
     let op = w >> 8 & 15;
     let shift = w & 16 != 0;
-    let q = w & 64 != 0;
+    let q = shift && w & 64 != 0;
     let imm = w >> 16 & 63;
     let bits = if shift {
         if w & 128 != 0 {
@@ -149,6 +149,27 @@ pub(super) fn execute(s: &mut State, word: u32, d: usize, n: usize, m: usize) ->
         }
     } else {
         8 << (w >> 20 & 3)
+    };
+    // Scalar long multiplies use bit 6 to select an indexed D lane.
+    // Snapshot the broadcast before writing the (possibly overlapping) Qd.
+    let scalar = !shift && w & 64 != 0;
+    let (op, broadcast) = if scalar {
+        let (reg, index) = match bits {
+            16 => (w & 7, (w >> 4 & 2) | (w >> 3 & 1)),
+            32 => (w & 15, w >> 5 & 1),
+            _ => return Err(err),
+        };
+        let mask = (1u64 << bits) - 1;
+        let x = (dreg(s, reg) >> (index * bits) & mask) * (u64::MAX / mask);
+        let long_op = match op {
+            2 | 3 => 8 + (op & 1),
+            6 | 7 => 10 + (op & 1),
+            10 | 11 => 12 + (op & 1),
+            _ => return Err(err),
+        };
+        (long_op, Some(x as u128))
+    } else {
+        (op, None)
     };
     let narrow = if shift {
         matches!(op, 8 | 9)
@@ -175,7 +196,11 @@ pub(super) fn execute(s: &mut State, word: u32, d: usize, n: usize, m: usize) ->
                 0
             }
     };
-    let (a, b, c) = (read(n, wide_n), read(m, wide_m), read(d, pair));
+    let (a, b, c) = (
+        read(n, wide_n),
+        broadcast.unwrap_or_else(|| read(m, wide_m)),
+        read(d, pair),
+    );
     let dest = if long { 2 * bits } else { bits };
     let mask = (1u128 << dest) - 1;
     let mut out = 0;

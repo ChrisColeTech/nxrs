@@ -99,7 +99,14 @@ mod tests {
         let mut header = [0; 256];
         header[..4].copy_from_slice(b"NSO0");
         assert_eq!(size(&header), None);
-        for (at, value) in [(0x18, 4u32), (0x24, 4096), (0x28, 12), (0x34, 8192), (0x38, 8), (0x3c, u32::MAX)] {
+        for (at, value) in [
+            (0x18, 4u32),
+            (0x24, 4096),
+            (0x28, 12),
+            (0x34, 8192),
+            (0x38, 8),
+            (0x3c, u32::MAX),
+        ] {
             header[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         assert_eq!(size(&header), Some(8200 + u32::MAX as u64));

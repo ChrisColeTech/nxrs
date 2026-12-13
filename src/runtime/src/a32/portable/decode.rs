@@ -24,7 +24,7 @@ pub(super) enum Kind {
     Counter,
 }
 
-#[derive(Clone,Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct Op {
     pub kind: Kind,
     pub cond: u8,

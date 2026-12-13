@@ -328,9 +328,18 @@ pub fn start(space: nxrt::mem::Space, l: &Layout, execution: Execution) -> Resul
     crate::log::secs();
     let portable = execution != Execution::Native;
     READ_ONLY.store(portable, std::sync::atomic::Ordering::Release);
-    let read = |p: PathBuf| if portable { portable::read(&p, 1<<20) }
-        else { std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display())) };
-    let table = if portable { String::new() } else { String::from_utf8_lossy(&read(l.table.clone())?).into_owned() };
+    let read = |p: PathBuf| {
+        if portable {
+            portable::read(&p, 1 << 20)
+        } else {
+            std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+        }
+    };
+    let table = if portable {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&read(l.table.clone())?).into_owned()
+    };
     let libs = l.table.parent().map(PathBuf::from).unwrap_or_default();
     // main.npdm (a game's; the fixture has none: program 0, the default main thread)
     let npdm = read(l.exefs.join("main.npdm")).ok();

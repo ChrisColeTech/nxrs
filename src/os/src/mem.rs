@@ -280,6 +280,7 @@ impl Memory {
             rmem::decommit(b + size, st.heap_size - size);
         }
         if size > st.heap_size {
+            nxrt::a32::run::portable_heap(size);
             crate::log!(
                 "heap {:.2} GB (lazily committed; region {:.2} GB)",
                 size as f64 / 1e9,
@@ -287,7 +288,6 @@ impl Memory {
             );
         }
         st.heap_size = size;
-        nxrt::a32::run::portable_heap(size);
         st.heap_seen = st.heap_seen.max(size);
         Ok(b)
     }
@@ -378,7 +378,7 @@ impl Memory {
             )
         };
         st.maps.push(Mapping { dst, src, size });
-        nxrt::a32::run::portable_permission(src,size,None,true);
+        nxrt::a32::run::portable_permission(src, size, None, true);
         0
     }
 
@@ -402,7 +402,7 @@ impl Memory {
         };
         rmem::decommit(dst, size);
         st.maps.remove(i);
-        nxrt::a32::run::portable_permission(src,size,None,false);
+        nxrt::a32::run::portable_permission(src, size, None, false);
         0
     }
 
@@ -547,7 +547,7 @@ impl Memory {
         out.sort_by_key(|m| m.base);
         st.marks = out;
         if perm.is_some() {
-            nxrt::a32::run::portable_permission(a,n,perm,false);
+            nxrt::a32::run::portable_permission(a, n, perm, false);
         }
     }
 

@@ -97,6 +97,24 @@ impl Mapped {
 mod tests {
     use super::*;
     #[test]
+    fn executable_words_must_fit_entirely_inside_one_text_segment() {
+        let mut m = Mapped::new(&[]);
+        m.text = vec![0x200000..0x20000a, 0x210000..0x211000];
+        assert!(m.executable(0x200004));
+        assert!(m.executable(0x210ffc));
+        for pc in [
+            0x1ffffc,
+            0x200001,
+            0x200002,
+            0x200008,
+            0x211000,
+            u32::MAX - 3,
+        ] {
+            assert!(!m.executable(pc));
+        }
+    }
+
+    #[test]
     fn heap_lending_and_permission_changes_cover_the_whole_span() {
         let m = Mapped::new(&[]);
         let a = regions::HEAP_BASE;

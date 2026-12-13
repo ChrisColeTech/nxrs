@@ -191,7 +191,7 @@ pub(super) fn neon(s: &mut State, mem: &mut impl Memory, word: u32) -> Result<()
         return Ok(());
     }
     if w & 0x800000 != 0
-        && (w & 0x300000 != 0x300000 && w & 0x50 == 0 || w & 16 != 0 && w & 0xb80090 != 0x800010)
+        && (w & 0x300000 != 0x300000 && w & 16 == 0 || w & 16 != 0 && w & 0xb80090 != 0x800010)
     {
         return integer::execute(s, word, d, n | (w >> 3 & 16), m | (w >> 1 & 16));
     }

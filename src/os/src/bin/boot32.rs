@@ -29,7 +29,7 @@ fn main() {
         }
     }
     let Some(dir) = dir else {
-        eprintln!("usage: nxos-boot32 <dir from nxrs-build a32-build> [--seconds n] [--plan]");
+        eprintln!("usage: nxos-boot32 <dir from nxrs-build a32-build> [--seconds n] [--plan]\n       nxos-boot32 --portable <folder.nxrsgame> [--seconds n]");
         std::process::exit(2);
     };
     let r = if portable {
@@ -62,7 +62,7 @@ fn boot(dir: &Path, seconds: u64) -> Result<(), String> {
 }
 
 fn portable_boot(root: &Path, seconds: u64) -> Result<(), String> {
-    let dir = PathBuf::from(format!("build/play/usb-boot-{}",std::process::id()));
+    let dir = PathBuf::from(format!("build/play/usb-boot-{}", std::process::id()));
     std::fs::create_dir_all("build/play").map_err(|e| e.to_string())?;
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let mut l = layout(&dir);
@@ -76,8 +76,8 @@ fn portable_boot(root: &Path, seconds: u64) -> Result<(), String> {
         l.table = root.join("code/a32.tsv");
         boot32::Execution::PortableLegacyTable
     };
-    eprintln!("portable boot: diagnostics and scratch save: {}",dir.display());
-    run(&dir,seconds,l,mode)
+    eprintln!("portable boot: diagnostics and scratch save: {}", dir.display());
+    run(&dir, seconds, l, mode)
 }
 
 fn run(dir: &Path, seconds: u64, l: boot32::Layout, mode: boot32::Execution) -> Result<(), String> {

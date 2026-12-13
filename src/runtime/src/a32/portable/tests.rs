@@ -76,6 +76,12 @@ fn signed_mix_and_sticky_saturation() {
     s.q[8] = [1, 2, i32::MAX as u32, 3];
     execute(&mut s, &mut mem, 0xf26220b0).unwrap(); // vqadd.s32 d18,d18,d16
     assert_eq!(s.q[9][..2], [1, 2]);
+    s.q[0][2..].copy_from_slice(&[(-3i32) as u32, 5]);
+    s.q[8] = [2, 0, 10, 0];
+    execute(&mut s, &mut mem, 0xf2e202c1).unwrap(); // vmlal.s32 q8,d18,d1[0]
+    assert_eq!(s.q[8], [u32::MAX, u32::MAX, 4, 0]);
+    execute(&mut s, &mut mem, 0xf2e202e1).unwrap(); // d1[1]
+    assert_eq!(s.q[8], [4, 0, 14, 0]);
     s.r[5] = 0x12345678;
     execute(&mut s, &mut mem, 0xe6af5015).unwrap();
     assert_eq!(s.r[5], 32767);

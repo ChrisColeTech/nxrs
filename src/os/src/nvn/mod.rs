@@ -348,12 +348,11 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
         if prof.switch2 { ", NVN2" } else { "" },
         shaders.display()
     );
+    // The front end owns the window when linked; on web the page owns the canvas.
+    #[cfg(not(target_os = "emscripten"))]
     if std::env::var("NXGFX_HEADLESS").is_err() && !FRONT_WINDOW.load(Ordering::Acquire) {
-        #[cfg(not(target_os = "emscripten"))]
-        {
-            nxgfx::host_window::set_key_handler(window_key);
-            nxgfx::host_window::open(&prof.name, 1920, 1080);
-        }
+        nxgfx::host_window::set_key_handler(window_key);
+        nxgfx::host_window::open(&prof.name, 1920, 1080);
     }
     let threads = std::env::var("NXGFX_PREWARM_THREADS")
         .ok()
@@ -365,7 +364,7 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
     });
 }
 
-fn attach_caches(data: &std::path::PathBuf) {
+fn attach_caches(data: &std::path::Path) {
     #[cfg(target_os = "ios")]
     let cache = {
         // (the hosted start names this title's cache folder itself: `NXRS_CACHE_DIR`, docs/48 §4.3)
@@ -376,7 +375,7 @@ fn attach_caches(data: &std::path::PathBuf) {
                 std::env::var_os("HOME")
                     .map(|h| std::path::PathBuf::from(h).join("Library").join("Caches").join("nxrs"))
             })
-            .unwrap_or_else(|| data.clone());
+            .unwrap_or_else(|| data.to_path_buf());
         let _ = std::fs::create_dir_all(&dir);
         for seed in ["shader-variants.tsv", "pipeline-keys.bin"] {
             if !dir.join(seed).exists() && data.join(seed).is_file() {
@@ -387,7 +386,7 @@ fn attach_caches(data: &std::path::PathBuf) {
         dir
     };
     #[cfg(not(target_os = "ios"))]
-    let cache = data.clone();
+    let cache = data.to_path_buf();
     nxgfx::set_cache_dir(cache);
 }
 
