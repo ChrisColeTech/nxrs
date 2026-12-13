@@ -102,6 +102,56 @@ lead releases it. No Mac game.
    this tree; the ranked candidates are in
    `nxrs/docs/NSMBU-HANDOFF-2026-12-13.md`.
 
+### Host preparation result and the order on release
+
+Logs in `build/play/course/wave2/`. Source `031a898`; later doc-only
+commits leave the link unchanged. Release `front` 34 pass, 1 opt-in
+ignored; restore fixture passes (two fresh restores of 49,780 bytes);
+`scripts.test_play` 33 pass; the parser accepts the exact `device_menu`
+(105 events) and `device` (68) strings. Master manifest 8/8, seed hash
+`b1243a2c…`. `NxrsMobile.app` under `build/dd-wave2`, mobile `3fff1e4`
+unchanged, team 68UXRFWBF2, strict deep signature passes.
+
+* `libnxfront.a` SHA-256 `cb18559aec6878cecffa0ceee9d674b7f0e0be3591bef46342ab9385031062b0`
+* `NxrsMobile.debug.dylib` SHA-256 `cc9738c6924539e0767566e520fe23aca4d4b16b50f4a0865a8f58d4b8815347`
+* **Run log must print** `hosted: engine image UUID E25915EA-DE03-39EA-9632-9EF9F28B9FC3`
+
+After the lead's release, `D` = the assigned device, `B`, `domain` as below,
+from this worktree. Check the process list first
+(`xcrun devicectl device info processes --device "$D"`); a running nxrs or
+native title that this wave did not start means stop and report.
+
+```sh
+B=com.chriscoletech.nxrs.mobile
+domain=(--device "$D" --domain-type appDataContainer --domain-identifier "$B")
+BK=$(mktemp -d "$PWD/build/play/course/backup.XXXXXXXX")
+for p in Documents/games Library tmp; do
+  xcrun devicectl device copy from "${domain[@]}" --source "$p" --destination "$BK/$p"
+done
+find "$BK" -type f -exec shasum -a 256 {} + > "$BK.sha256"
+APP="$PWD/build/dd-wave2/Build/Products/Debug-iphoneos/NxrsMobile.app"
+xcrun devicectl device install app --device "$D" --json-output "$BK.install.json" "$APP"
+```
+
+Then, once per mode (`M=0` Handheld first, `M=1` Docked), each into a new
+`OUT`:
+
+```sh
+G='0100ea80032ea000.New Super Mario Bros U Deluxe 0100EA80032EA000v0'
+R=$(python3 -I -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["nsmbu"]["device_menu"]["route"])' scripts/scenarios.toml)
+OUT=$(mktemp -d "$PWD/build/play/course/menu-$M.XXXXXXXX")
+DEVICECTL_CHILD_NXRS_TEST_ROUTE="$R" DEVICECTL_CHILD_NXRS_OPTIONS=docked=$M \
+DEVICECTL_CHILD_NXRS_METRICS=1 DEVICECTL_CHILD_NXRS_WAIT_ACCT=1 \
+DEVICECTL_CHILD_NXRS_CONTROLLER_TRACE=1 \
+DEVICECTL_CHILD_NXOS_FS_TRACE='mark:content:/Model/MarioOffsetDataW1.bin,content:/Course/1-1.sarc' \
+xcrun devicectl device process launch --device "$D" --console --json-output "$OUT/launch.json" "$B" -- -play "$G"
+xcrun devicectl device copy from "${domain[@]}" --source Documents/games/0100ea80032ea000 --destination "$OUT/title"
+python3 -B scripts/play_device.py nsmbu "$OUT/title" --route device_menu
+```
+
+Read `device-sheet.png` and the report before any number. After both, compare
+the originals with `$BK` again.
+
 ## Save recovered and protected; cold gameplay pending
 
 Master: `/Users/chris/Projects/nxrs/build/saves/NSMBU-RT-COURSE/Acorn-Plains-Quick-Save-1.0.2.6HPpdaKe/master/`.
