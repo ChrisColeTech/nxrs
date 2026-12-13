@@ -781,7 +781,18 @@ fn up_3_2(up: &mut Up, input: &[i32]) -> Vec<i32> {
 
 /// The DeviceSink's inputs folded to stereo 16-bit (48 kHz), or nothing when the list has no usable sink.
 fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
-    capture_in(a, cl, len, nxrt::a32::run::on_a32_thread())
+    let a32 = nxrt::a32::run::on_a32_thread();
+    if a32 && !mapped_span(cl, len) {
+        return vec![];
+    }
+    capture_in(a, cl, len, a32)
+}
+
+fn mapped_span(address: u64, len: u64) -> bool {
+    match (u32::try_from(address), u32::try_from(len)) {
+        (Ok(addr), Ok(n)) => nxrt::a32::run::mapped(addr, n, false),
+        _ => false,
+    }
 }
 
 /// `capture` for a list in a 32-bit SDK's layout (`a32`, `Head`) or a 64-bit one's.
@@ -956,12 +967,24 @@ fn capture_list(a: &Ar, cl: u64, len: u64, a32: bool, h: Head) -> Vec<i16> {
                 return vec![];
             }
             let k = nin as usize;
-            if inp[..k].iter().any(|&i| i < 0) {
+            // A signed channel index must also be below the list's own
+            // buffer count; an adjacent allocation can still be readable.
+            let buffers = if a32 { r32(cl + 0xc) } else { u32::MAX };
+            if samples == 0 || mix == 0 || inp[..k].iter().any(|&i| i < 0 || i >= buffers as i64) {
                 return vec![];
             }
-            let ch: Vec<u64> = (0..k)
-                .map(|j| mix + (inp[j] as u64).wrapping_mul(samples as u64 * 4))
-                .collect();
+            let stride = samples as u64 * 4;
+            let mut ch = [0; 6];
+            let live = a32 && nxrt::a32::run::on_a32_thread();
+            for j in 0..k {
+                let Some(start) = mix.checked_add(inp[j] as u64 * stride) else {
+                    return vec![];
+                };
+                if start.checked_add(stride).is_none() || (live && !mapped_span(start, stride)) {
+                    return vec![];
+                }
+                ch[j] = start;
+            }
             let s32 = |c: u64, s: usize| r32(c + 4 * s as u64) as i32 as i64;
             // six channels to stereo with the system's default downmix (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
             const CF: i64 = 32768;
@@ -1711,7 +1734,9 @@ mod tests {
         assert_eq!((h.first, h.mix, h.samples, h.rate), (24, 0xc9fcb000, 240, 48000));
         // Apple cannot place a host allocation below 4 GiB. Relocate only
         // the decoded pointer; the header and command walk stay 32-bit.
-        let mut mix = vec![0i32; 6 * 240];
+        // The seventh channel is allocated but outside the six declared by
+        // this list. It must never be captured via a malformed index.
+        let mut mix = vec![0i32; 7 * 240];
         for i in 0..6 {
             mix[i * 240 + i] = 32768;
             mix[i * 240 + 6] = 1 << 30;
@@ -1723,6 +1748,30 @@ mod tests {
         assert_eq!(&pcm[..12], &[32767, 0, 0, 32767, 23167, 23167, 8224, 8224, 23167, 0, 0, 23167]);
         assert_eq!(&pcm[12..16], &[32767, 32767, -32768, -32768]);
         assert!(pcm[16..].iter().all(|&v| v == 0));
+        let mut seed = 1u32;
+        for block in 0..16 {
+            for sample in &mut mix[..6 * 240] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *sample = (seed as i32) >> if block % 4 == 0 { 0 } else { 16 };
+            }
+            let pcm = capture_list(&a, cl, list.len() as u64, true, h);
+            assert_eq!(pcm.len(), 480);
+            for (i, &actual) in pcm.iter().enumerate() {
+                let weights = if i % 2 == 0 {
+                    [32768, 0, 23167, 8224, 23167, 0]
+                } else {
+                    [0, 32768, 23167, 8224, 0, 23167]
+                };
+                let reference: i128 = weights.iter().enumerate().map(|(ch, &w)| {
+                    i128::from(mix[ch * 240 + i / 2]) * i128::from(w)
+                }).sum();
+                assert_eq!(actual, reference.div_euclid(32768).clamp(-32768, 32767) as i16);
+            }
+        }
+        list[sink + 0x125] = 6;
+        assert!(capture_list(&a, list.as_ptr() as u64, list.len() as u64, true, h).is_empty());
+        assert_eq!(a.frames.load(Ordering::Relaxed), 17);
+        list[sink + 0x125] = 5;
         list[sink + 4..sink + 6].copy_from_slice(&0x40u16.to_le_bytes());
         h.ncmd = 9;
         assert!(capture_list(&a, list.as_ptr() as u64, (sink + 0x40) as u64, true, h).is_empty());
@@ -1868,6 +1917,28 @@ mod tests {
         assert_eq!((pcm[0], pcm[1]), (1000, -1000));
         let l = LAYOUT.lock().unwrap();
         assert!(l.hdr6 && l.sink4 && l.sink_id == 0xf);
+    }
+
+    #[test]
+    fn upsample_preserves_phase_and_history_across_odd_splits() {
+        let input: Vec<i32> = (0..1600).flat_map(|i| {
+            let x = ((i as f64 * std::f64::consts::TAU / 32.0).sin() * 12000.0).round() as i32;
+            [x, -x]
+        }).collect();
+        let mut whole = Up { buf: vec![], pos: 0 };
+        let mut split = Up { buf: vec![], pos: 0 };
+        let reference = up_3_2(&mut whole, &input);
+        let mut actual = vec![];
+        for chunk in input.chunks(2 * 37) {
+            actual.extend(up_3_2(&mut split, chunk));
+        }
+        assert_eq!(actual, reference);
+        assert_eq!((split.pos, split.buf), (whole.pos, whole.buf));
+        assert_eq!(actual.len(), 4800);
+        assert!(actual.chunks_exact(2).all(|f| f[0] == -f[1]));
+        for i in 48..2400 - 48 {
+            assert_eq!(actual[2 * i], actual[2 * (i + 48)], "1 kHz phase at {i}");
+        }
     }
 
     #[test]

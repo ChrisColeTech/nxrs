@@ -668,10 +668,22 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
 * [ ] RT2/8 exercise callback burst integrity, timeline discontinuities,
   route changes and accounting. Differential CPU tests only. Physical
   fidelity, cadence, route matching and instrumentation cost stay open.
-* [ ] RT4: bound A32 channel references by the header's mix-buffer count
+* [x] RT4: bound A32 channel references by the header's mix-buffer count
   and live guest mappings. Check malformed positive indices using a valid
   sentinel allocation, six-channel successive Q15 blocks against a wide
   integer reference and split 32→48 kHz history against one continuous run.
+  `mix-before.log` accepted invalid index 6 of 6. `sink-before.log` now
+  rejects it without advancing capture. 7680 random/overdriven stereo
+  samples match i128 reference exactly. 1600 input frames at 1 kHz split
+  after every 37 frames match continuous output, phase and history exactly.
+  Header offsets per A32-W9. Live A32 guest span checks still need device.
+* [ ] RT8: stop currently preserves high-water history and dry state; check
+  fresh prime after stopping a previously deep queue against fresh playback.
+  Separate genuine source playback, prime waits, starvation and recovery
+  frames. Check that callback history resets at a device reopen and classify
+  by preceding period even when requested frame count changes.
+  `sink-before.log` reproduced stale slowdown on frame 1 after Stop and
+  a false underrun on the last source frame (2399 played of 2400).
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
