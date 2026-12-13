@@ -2238,6 +2238,12 @@ pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product
             with("_data"),
         )
     };
+    #[cfg(target_os = "macos")]
+    if product == Product::Standalone && !a.web && a.ios.is_none() {
+        for suffix in [".app", ".app.old", ".app.tmp"] {
+            crate::carry::require_single(&outdir.join(format!("{name}{suffix}")))?;
+        }
+    }
     // the player's mods: their code patches join the profile's table, their data bytes and RomFS go to the run
     let state = if product == Product::Stage && a.ios.is_none() {
         let (root, _) = package::apple::roots()?;
@@ -2792,6 +2798,7 @@ fn package_macos(
     // assembled as `<name>.app.tmp` and swapped in whole: a rebuild's rename cannot replace the
     // previous bundle's non-empty folders (os error 66), and a half-moved bundle would mix builds
     let staging = outdir.join(format!("{name}.app.tmp"));
+    crate::carry::require_single(&staging)?;
     let _ = std::fs::remove_dir_all(&staging);
     let macos_dir = staging.join("Contents").join("MacOS");
     std::fs::create_dir_all(&macos_dir)
