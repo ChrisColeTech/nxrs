@@ -22,6 +22,14 @@ pub(super) enum Kind {
     WriteThread,
     Frequency,
     Counter,
+    MovTop,
+    Lsl,
+    AddLsl,
+    SubReg,
+    EorReg,
+    CmpReg,
+    LoadByte,
+    StoreByte,
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +39,60 @@ pub(super) struct Op {
     pub d: u8,
     pub n: u8,
     pub arg: u32,
+}
+
+/// Additional forms for the hosted cache only. Keep the public Program decoder's
+/// accepted instruction set fixed. Leave PC operands and writeback to scalar.
+pub(super) fn cached_scalar(word: u32) -> Option<Op> {
+    use Kind::*;
+    let cond = (word >> 28) as u8;
+    let d = (word >> 12 & 15) as u8;
+    let n = (word >> 16 & 15) as u8;
+    if cond == 15 || d == 15 {
+        return None;
+    }
+    let class = word >> 20 & 255;
+    let offset = word & 4095;
+    if matches!(class, 0x30 | 0x34) {
+        let imm = offset | (n as u32) << 12;
+        let (kind, arg) = if class == 0x30 {
+            (Mov, imm)
+        } else {
+            (MovTop, imm << 16)
+        };
+        return Some(Op {
+            kind,
+            cond,
+            d,
+            n,
+            arg,
+        });
+    }
+    if n == 15 {
+        return None;
+    }
+    let m = word & 15;
+    let plain = word & 0xff0 == 0 && m != 15;
+    let lsl = word & 0x70 == 0 && m != 15;
+    let (kind, arg) = match class {
+        0x1a if n == 0 && lsl => (Lsl, offset),
+        0x08 if lsl => (AddLsl, offset),
+        0x04 if plain => (SubReg, m),
+        0x02 if plain => (EorReg, m),
+        0x15 if d == 0 && plain => (CmpReg, m),
+        0x5d => (LoadByte, offset),
+        0x5c => (StoreByte, offset),
+        0x55 => (LoadByte, offset.wrapping_neg()),
+        0x54 => (StoreByte, offset.wrapping_neg()),
+        _ => return None,
+    };
+    Some(Op {
+        kind,
+        cond,
+        d,
+        n,
+        arg,
+    })
 }
 
 impl Program {
