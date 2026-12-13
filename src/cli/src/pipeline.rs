@@ -1655,52 +1655,48 @@ fn finish_ios(
     a: &BuildArgs, out: &Out, target: crate::ios::Target, app: &Path, data: &Path,
     outdir: &Path, name: &str, title: &str, title_id: Option<u64>, libraries: &[String],
 ) -> Result<()> {
-    {
-        let version = control_version(data).unwrap_or_else(|| "1.0".into());
-        // the prefix: --bundle-prefix (checked before the build began) or the default
-        let prefix = crate::ios::bundle_prefix(std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok().as_deref())
-            .map_err(|e| anyhow::anyhow!(e))?;
-        let bundle_id = crate::ios::title_bundle_id_under(&prefix, title_id.unwrap_or(0));
-        let info = crate::ios::AppInfo {
-            exe: name,
-            bundle_id: &bundle_id,
-            display: &title_of_control(data).unwrap_or_else(|| title.to_owned()),
-            version: &version,
-        };
-        if !crate::ios::add_icon(app, &data.join("icon_AmericanEnglish.dat"))? {
-            out.say("  no icon in the title's control data: the app has none");
-        }
-        crate::ios::finish_app(target, app, &info, &[crate::ios::ENTITLEMENT_MEMORY])?;
-        // `--sign <sha1>` (docs/LAUNCHER_CONTRACT.md, iOS builds): exactly that identity or the build fails; there
-        // is no fallback to another identity or to an unsigned package. `none` or no option: unsigned
-        let signed = match a.sign.as_deref().filter(|s| !s.eq_ignore_ascii_case("none")) {
-            Some(sha1) if target == crate::ios::Target::Device => {
-                let s = crate::ios::sign_app(app, sha1, &bundle_id, libraries, None)?;
-                out.say(&format!("  signed as {} ({}), profile {}", s.team_name, s.team_id, s.profile.display()));
-                Some(s)
-            }
-            Some(_) => bail!("--sign with an identity is for --target ios (a simulator app is ad-hoc signed)"),
-            None => None,
-        };
-        let ipa = if target == crate::ios::Target::Device {
-            let ipa = outdir.join(format!("{name}.ipa"));
-            out.say(&format!("Packing {} ...", ipa.display()));
-            let bytes = crate::ios::write_ipa(app, &ipa)?;
-            out.say(&format!(
-                "  {} MB, {}",
-                bytes >> 20,
-                if signed.is_some() { "signed" } else { "unsigned (the executable and the code libraries ad-hoc signed)" }
-            ));
-            Some(ipa)
-        } else {
-            None
-        };
-        std::fs::write(
-            outdir.join("build.json"),
-            crate::ios::build_json(target, &info, app, ipa.as_deref(), libraries, signed.as_ref()),
-        )?;
-        Ok(())
+    let version = control_version(data).unwrap_or_else(|| "1.0".into());
+    let prefix = crate::ios::bundle_prefix(std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok().as_deref())
+        .map_err(|e| anyhow!(e))?;
+    let bundle_id = crate::ios::title_bundle_id_under(&prefix, title_id.unwrap_or(0));
+    let info = crate::ios::AppInfo {
+        exe: name,
+        bundle_id: &bundle_id,
+        display: &title_of_control(data).unwrap_or_else(|| title.to_owned()),
+        version: &version,
+    };
+    if !crate::ios::add_icon(app, &data.join("icon_AmericanEnglish.dat"))? {
+        out.say("  no icon in the title's control data: the app has none");
     }
+    crate::ios::finish_app(target, app, &info, &[crate::ios::ENTITLEMENT_MEMORY])?;
+    // A requested identity is exact: no fallback to another identity or an unsigned package.
+    let signed = match a.sign.as_deref().filter(|s| !s.eq_ignore_ascii_case("none")) {
+        Some(sha1) if target == crate::ios::Target::Device => {
+            let s = crate::ios::sign_app(app, sha1, &bundle_id, libraries, None)?;
+            out.say(&format!("  signed as {} ({}), profile {}", s.team_name, s.team_id, s.profile.display()));
+            Some(s)
+        }
+        Some(_) => bail!("--sign with an identity is for --target ios (a simulator app is ad-hoc signed)"),
+        None => None,
+    };
+    let ipa = if target == crate::ios::Target::Device {
+        let ipa = outdir.join(format!("{name}.ipa"));
+        out.say(&format!("Packing {} ...", ipa.display()));
+        let bytes = crate::ios::write_ipa(app, &ipa)?;
+        out.say(&format!(
+            "  {} MB, {}",
+            bytes >> 20,
+            if signed.is_some() { "signed" } else { "unsigned (ad-hoc signature)" }
+        ));
+        Some(ipa)
+    } else {
+        None
+    };
+    std::fs::write(
+        outdir.join("build.json"),
+        crate::ios::build_json(target, &info, app, ipa.as_deref(), libraries, signed.as_ref()),
+    )?;
+    Ok(())
 }
 
 /// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
@@ -2539,10 +2535,8 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         ));
         timings.push(("compile", t.elapsed().as_secs_f64()));
         let t = Instant::now();
-        out.say(&format!(
-            "Linking {} ...",
-            dll.file_name().unwrap().to_string_lossy()
-        ));
+        let linked = if a.ios.is_some() { &exe } else { &dll };
+        out.say(&format!("Linking {} ...", linked.file_name().unwrap().to_string_lossy()));
         out.progress("link", 0, 0);
         let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
         match (&engine, a.ios) {
