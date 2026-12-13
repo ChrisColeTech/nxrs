@@ -678,6 +678,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blocked_acquire_observes_rotation_and_background_grant() {
+        use nxrt::kernel::Scheduler;
+        // Exercise the real process-global core table without racing
+        // other tests that install their own scheduler or create threads.
+        const CHILD: &str = "NXRS_TEST_HANDOFF_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["blocked_acquire_observes_rotation_and_background_grant", "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("NXOS_FREE_CORES")
+                .env_remove("NXOS_STEAL_ANY_MS")
+                .env_remove("NXOS_CORES")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        init(1);
+        created(1, 1, 44, 0);
+        start(1, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workers = [(2, 50), (3, 44)].map(|(id, priority)| {
+            created(id as u32, id, priority, 0);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                start(id as u32, id);
+                {
+                    let st = ST.lock().unwrap();
+                    assert_eq!(st.owner[0], me());
+                    assert_eq!(st.threads.iter().filter(|t| t.core == Some(0)).count(), 1);
+                }
+                tx.send(id).unwrap();
+                Cores.thread_exit(id);
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut st = ST.lock().unwrap();
+            if st.threads.iter().filter(|t| t.waiting).count() == 2 {
+                for t in st.threads.iter_mut().filter(|t| t.waiting) {
+                    t.ready_since = Some(Instant::now() - STEAL_ANY);
+                }
+                break;
+            }
+            drop(st);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        for expected in [3, 2] {
+            Cores.guest_quantum();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), expected);
+            assert_eq!(ST.lock().unwrap().owner[0], me());
+        }
+        Cores.thread_exit(1);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(STEALS_GUEST.load(Ordering::Relaxed), 0);
+        assert_eq!(ST.lock().unwrap().owner[0], None);
+    }
+
+    #[test]
     fn displaced_host_reacquires_before_reentrant_guest_code() {
         use nxrt::kernel::Scheduler;
         if off() {

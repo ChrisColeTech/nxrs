@@ -408,13 +408,13 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
 
 * [x] Existing PID 9541 at resume, no second launch. `hh-resume` confirms
   1280×720, temporary save, unchanged original INI and save.
-* [ ] Baseline Handheld exit, save checks, inspect all images and quantify
-  the 10520→10960 shot interval, with hop_1 at the latter.
-* [ ] Before corrected runs add metrics-only nested tag/processor timing,
+* [x] Baseline Handheld exit, save checks and images: signal 9 before
+  gameplay, no course interval to quantify.
+* [x] Before corrected runs add metrics-only nested tag/processor timing,
   preserving identical input and wall timeout. Same release archive for both
   corrected modes; verify link, signature, PID, isolated save, mode, exit and
   originals after each. Keep A32 sampling off in matched runs.
-* [ ] Rank residual CPU/DSP/GPU and queue drift, then profile separately.
+* [ ] Complete matched corrected runs and rank residual CPU/DSP/GPU and queue drift.
 * `45b4a19` nested measurements, `tranche-tests.log`: 247 os, 117 runtime
   (1 ignored), 30 front pass, including overlap and reacquisition. `nested-sha.txt`
   and `xcode-nested.log` identify linked/signed app. `b77a497` adds
@@ -493,12 +493,25 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   117 runtime (one ignored), 249 os, 30 front. `batch-sha.txt` signed
   Debug relink verified, isolated Handheld PID 9854, no samplers.
 * RT3 next: renderer 0x011c7fe8–8010 repeated extended hot sites include
-  ASR, SBFX, SMULBB, MUL/MLA, indexed word loads. `donate-hh` final host
+  ASR, BFC, SMULBB, MUL/MLA, indexed word loads. `donate-hh` final host
   sample of renderer: scalar execute 33.4%, slice 27.9%, vector integer
   10.1%, transfer 4.4%. Lower generic integer forms in hosted cache only,
   keep malformed, flags, PC, writeback and conditional special space on
   reference path. Differential test flags, aliasing, faults and boundaries;
   retain only with measured gain. No PC-based execution decisions.
+* `f41d1a7` pre-change test failed first cached-form check `e1a06740`
+  (not an arithmetic error); 118 runtime tests pass, one ignored. Synthetic
+  1024 × 16384-op DSP loop 23.63 ms on Mac, first three slices compared
+  against scalar at every boundary, `integer-slices.log`. `integer-sha.txt`
+  and `xcode-integer.log` identify the relink, pending device test.
+* `batch-intro` first 16 × 2000-render summaries vs `fifo-hh` same count:
+  mean processor wait .159 vs .861 ms, median of period maxima 8.61 vs
+  306.735, worst 13.11 vs 519. DSP mean 5.50 vs 5.09; different scenes,
+  combined change, **not** a matched speed comparison. Title visible at
+  851 but 3240 black (file pipelines 3337–38); 5591 still Mario confirm.
+  Keep invalid. Add isolated two-waiter scheduler test to exercise actual
+  blocked acquire wakeup, single ownership and donor return, then retime
+  menu inputs and validate against the original five landmarks.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
