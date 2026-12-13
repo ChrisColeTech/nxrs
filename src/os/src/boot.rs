@@ -280,6 +280,8 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
     nxrt::fiber::register();
     let mut reg = crate::hle::Registry::default();
     crate::services::register(&mut reg);
+    #[cfg(target_os = "ios")]
+    crate::services::oe::ios_recording(&mut reg);
     if let Some(h) = hook {
         unsafe { h() };
     }
