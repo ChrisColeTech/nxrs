@@ -36,15 +36,33 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
     let count = 1+(w>>6&1);
     if w>>24 == 0xf4 {
         if n==15 || w&0x100000!=0 { return Err(err); }
-        if w&0x800000!=0 {
-            if op&3!=0 {return Err(err);}
-            let a=s.r[n];
-            let replicate = op==12;
-            let size=if replicate {w>>6&3} else {op>>2};
+        let single=w&0x800000!=0;
+        if single || !matches!(op,7|10|6|2) {
+            let base=s.r[n];
+            let replicate = single && op>=12;
+            let size=if replicate || !single {w>>6&3} else {op>>2};
+            let size=if replicate && op==15 && size==3 && w&16!=0 {2} else {size};
+            if size==3 {return Err(err);}
             let read=w&0x200000!=0;
             let bits=8<<size;
             let mask=u64::MAX>>(64-bits);
-            let off=if replicate {0} else {(w>>(5+size)&(7>>size))*bits};
+            let (fields,regs,stride)=if single {
+                let spaced=if replicate {w>>5&1} else if size!=0 {w>>(4+size)&1} else {0};
+                ((op&3)+1,1,1+spaced)
+            } else {
+                match op {
+                    8|9=>(2,1,op-7),3=>(2,2,2),4|5=>(3,1,op-3),0|1=>(4,1,op+1),
+                    _=>return Err(err),
+                }
+            };
+            if d+regs+(fields-1)*stride>32 {return Err(err);}
+            let lanes=if single {1} else {8>>size};
+            let len=(fields*regs*lanes)<<size;
+            base.checked_add(len as u32-1).ok_or(Error::Memory{address:base,write:!read})?;
+            for i in 0..fields*regs*lanes {
+            let a=base+((i<<size) as u32);
+            let d=d+i/(fields*lanes)+(i%fields)*stride;
+            let off=if !single {i/fields%lanes*bits} else if replicate {0} else {(w>>(5+size)&(7>>size))*bits};
             let v=dreg(s,d);
             if read {
                 let x=match size {
@@ -54,7 +72,7 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
                     _=>return Err(err),
                 };
                 if replicate {
-                    let count=1+(w>>5&1);
+                    let count=if fields==1 {stride} else {1};
                     if d+count>32 {return Err(err);}
                     for i in d..d+count {put(s,i,x*(u64::MAX/mask));}
                 } else {put(s,d,(v&!(mask<<off)) | x<<off);}
@@ -66,7 +84,8 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
                     _=>return Err(err),
                 }
             } else {return Err(err);}
-            s.r[n]=a.wrapping_add(match m {15=>0,13=>1<<size,_=>s.r[m]});
+            }
+            s.r[n]=base.wrapping_add(match m {15=>0,13=>len as u32,_=>s.r[m]});
             return Ok(());
         }
         let regs = match op { 7=>1,10=>2,6=>3,2=>4,_=>return Err(err) };
@@ -91,6 +110,22 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
     if w&0x800000!=0 && (w&0x300000!=0x300000 && w&0x50==0
         || w&16!=0 && w&0xb80090!=0x800010) {
         return integer::execute(s,word,d,n|(w>>3&16),m|(w>>1&16));
+    }
+    if w&0xffb30f10==0xf3b20200 {
+        return integer::narrow(s,word,d,m|(w>>1&16));
+    }
+    if w&0xffb00c10==0xf3b00800 {
+        let n=n|(w>>3&16);
+        let len=1+(op&3);
+        if n+len>32 {return Err(err);}
+        let indices=dreg(s,m|(w>>1&16)).to_le_bytes();
+        let mut result=if w&64==0 {[0;8]} else {dreg(s,d).to_le_bytes()};
+        for (out,index) in result.iter_mut().zip(indices) {
+            let index=index as usize;
+            if index<len*8 {*out=dreg(s,n+index/8).to_le_bytes()[index%8];}
+        }
+        put(s,d,u64::from_le_bytes(result));
+        return Ok(());
     }
     if count==2 && d&1!=0 { return Err(err); }
     if w & 0xb80090 == 0x800010 {

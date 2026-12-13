@@ -51,22 +51,51 @@ impl Mapped {
     fn span(&self, addr: u32, n: usize, write: bool) -> Option<usize> {
         if !run::mapped(addr, u32::try_from(n).ok()?, write) { return None; }
         let a = addr as u64;
+        if !self.allowed(a,n as u64,write) {return None;}
+        Some(host_of(a) as usize)
+    }
+
+    fn allowed(&self,a:u64,n:u64,write:bool)->bool {
         // The standard A32 tables cover the entire reservation. Restrict dynamic
         // regions to active mappings; the heap commits on demand via lazy_fault.
-        for i in (a>>12)..(a+n as u64).div_ceil(4096) {
+        for i in (a>>12)..(a+n).div_ceil(4096) {
             let perm=self.permissions[i as usize].load(Acquire);
-            if perm&4!=0 || perm&(1<<write as u8)==0 {return None;}
+            if perm&4!=0 || perm&(1<<write as u8)==0 {return false;}
         }
         if a >= regions::HEAP_BASE {
-            if a+n as u64>self.heap_end.load(Acquire) { return None; }
+            if a+n>self.heap_end.load(Acquire) { return false; }
         } else if a >= regions::STACK_BASE {
             #[cfg(target_vendor="apple")]
-            let valid=crate::macos::guest_pages(a,n as u64,write);
+            let valid=crate::macos::guest_pages(a,n,write);
             #[cfg(not(target_vendor="apple"))]
-            let valid=crate::mem::readable(a,n as u64);
-            if !valid {return None;}
+            let valid=crate::mem::readable(a,n);
+            if !valid {return false;}
         }
-        Some(host_of(a) as usize)
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn heap_lending_and_permission_changes_cover_the_whole_span() {
+        let m=Mapped::new(&[]);
+        let a=regions::HEAP_BASE;
+        assert!(!m.allowed(a,1,false));
+        m.resize(8192);
+        assert!(m.allowed(a,8192,true));
+        assert!(!m.allowed(a+8191,2,false));
+        m.mark(a+4096,4096,Some(1),false);
+        assert!(!m.allowed(a+4095,2,true));
+        assert!(m.allowed(a+4095,2,false));
+        m.mark(a+4096,4096,None,true);
+        assert!(!m.allowed(a+4095,2,false));
+        m.mark(a+4096,4096,None,false);
+        assert!(!m.allowed(a+4096,1,true));
+        assert!(m.allowed(a+4096,1,false));
+        m.resize(0);
+        assert!(!m.allowed(a,1,false));
     }
 }
 

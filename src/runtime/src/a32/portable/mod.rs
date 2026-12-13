@@ -24,6 +24,7 @@ pub struct State {
     pub z: bool,
     pub c: bool,
     pub v: bool,
+    pub saturated: bool,
     /// q0..q15, least significant u32 first.
     pub q: [[u32; 4]; 16],
     /// TPIDRURO: guest TLS address installed by the host.
@@ -120,6 +121,11 @@ pub(crate) struct Cache(Vec<Option<(u32,Op)>>);
 
 impl Cache {
     pub(crate) fn run(&mut self,s:&mut State,mut mem:&Mapped,special:impl Fn(u32)->bool) -> Result<Option<u32>,Error> {
+        let text=mem;
+        self.dispatch(s,&mut mem,|pc|text.fetch(pc),special)
+    }
+
+    fn dispatch(&mut self,s:&mut State,mem:&mut impl Memory,mut fetch:impl FnMut(u32)->Option<u32>,special:impl Fn(u32)->bool) -> Result<Option<u32>,Error> {
         const WORDS:usize=8192;
         if self.0.is_empty() {self.0.resize(WORDS,None);}
         for i in 0..16384 {
@@ -130,14 +136,14 @@ impl Cache {
                 _=>{
                     let host=special(pc);
                     if i!=0 && host {break;}
-                    let op=lower(pc,mem.fetch(pc).ok_or(Error::Target(pc))?);
+                    let op=lower(pc,fetch(pc).ok_or(Error::Target(pc))?);
                     // The first instruction may be an explicit call of an original
                     // taken-over function. Never cache a bypass of that boundary.
                     if !host {*slot=Some((pc,op));}
                     op
                 }
             };
-            if let Some(id)=step(s,&mut mem,&op,|_|Ok(()))? {return Ok(Some(id));}
+            if let Some(id)=step(s,mem,&op,|_|Ok(()))? {return Ok(Some(id));}
         }
         Ok(None)
     }

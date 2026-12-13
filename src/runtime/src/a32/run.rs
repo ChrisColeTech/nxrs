@@ -622,7 +622,7 @@ impl Thread32 {
         use super::portable::State;
         let c = &self.s.ctx;
         let mut state = State {
-            r: c.r, n: c.n != 0, z: c.z != 0, c: c.c != 0, v: c.v != 0,
+            r: c.r, n: c.n != 0, z: c.z != 0, c: c.c != 0, v: c.v != 0, saturated:c.q!=0,
             q: std::array::from_fn(|i| std::array::from_fn(|j| self.vfp[4*i+j])),
             tls: c.tls, tpidrurw: self.s.tpidrurw, fpscr: self.fpscr, exclusive: self.reservation,
         };
@@ -630,6 +630,7 @@ impl Thread32 {
         let stop=self.decoded.run(&mut state,mem,|at| at >= HOSTFN_BASE as u32 || p.special.contains_key(&at));
         let c = &mut self.s.ctx;
         c.r = state.r;
+        c.q = state.saturated as u8;
         [c.n, c.z, c.c, c.v] = [state.n as u8, state.z as u8, state.c as u8, state.v as u8];
         self.vfp.copy_from_slice(state.q.as_flattened());
         self.s.tpidrurw = state.tpidrurw;

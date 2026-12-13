@@ -54,6 +54,18 @@ pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result
         s.r[d] = if w & 0x400000 == 0 { imm } else { s.r[d] & 65535 | imm << 16 };
     } else if w & 0x0fff0ff0 == 0x016f0f10 && d != 15 {
         s.r[d] = s.r[m].leading_zeros();
+    } else if w&0x0fa00030==0x06a00010 && d!=15 {
+        let unsigned=w&0x400000!=0;
+        let value=shift(s.r[m],w>>5&2,w>>7&31,false,s.c).0 as i32 as i64;
+        let bound=1i64<<(w>>16&31);
+        let v=value.clamp(if unsigned {0} else {-bound},bound-1);
+        s.saturated|=v!=value;
+        s.r[d]=v as u32;
+    } else if w&0x0ff00030==0x06800010 && d!=15 {
+        let top=w&64!=0;
+        let x=shift(s.r[m],if top {2} else {0},w>>7&31,false,s.c).0;
+        let mask=if top {65535} else {0xffff0000};
+        s.r[d]=(s.r[n]&!mask)|(x&mask);
     } else if w & 0x0fe00070 == 0x07c00010 && d != 15 {
         let (hi,lo) = (w>>16 & 31,w>>7 & 31);
         if hi < lo { return Err(err); }

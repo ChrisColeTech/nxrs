@@ -10,6 +10,52 @@ fn entry() -> State {
 }
 
 #[test]
+fn cached_dispatch_respects_host_takeovers_and_service_boundaries() {
+    let mut s=entry();
+    let mut mem=Window::new(DATA,&mut []).unwrap();
+    let mut cache=Cache::default();
+    let callback=PC+16;
+    let mut fetched=vec![];
+    let mut fetch=|pc| {
+        fetched.push(pc);
+        match pc-PC {
+            0=>Some(0xeb000002), // BL callback
+            4=>Some(0xef000029), // SVC GetInfo
+            8=>Some(0xe12fff13), // BX r3
+            16=>Some(0xe12fff1e), // BX lr in the original definition
+            _=>None,
+        }
+    };
+    let host=|pc|pc==callback;
+    for _ in 0..2 {
+        s.r[15]=PC;
+        assert_eq!(cache.dispatch(&mut s,&mut mem,&mut fetch,host),Ok(None));
+        assert_eq!((s.r[15],s.r[14]),(callback,PC+4));
+        assert_eq!(cache.dispatch(&mut s,&mut mem,&mut fetch,host),Ok(Some(0x29)));
+        assert_eq!(s.r[15],PC+8);
+    }
+    s.r[3]=PC+1;
+    assert_eq!(cache.dispatch(&mut s,&mut mem,&mut fetch,host),Err(Error::Target(PC+1)));
+    assert_eq!(fetched,[PC,callback,PC+4,callback,PC+8,PC+1]);
+}
+
+#[test]
+fn signed_mix_and_sticky_saturation() {
+    let mut s=entry();
+    let mut mem=Window::new(DATA,&mut []).unwrap();
+    s.q[8]=[(-7i32) as u32,3,2,(-9i32) as u32];
+    execute(&mut s,&mut mem,0xf2e04ca1).unwrap(); // vmull.s32 q10,d16,d17
+    assert_eq!(s.q[10],[(-14i32) as u32,u32::MAX,(-27i32) as u32,u32::MAX]);
+    s.q[8]=[1,2,i32::MAX as u32,3];
+    execute(&mut s,&mut mem,0xf26220b0).unwrap(); // vqadd.s32 d18,d18,d16
+    assert_eq!(s.q[9][..2],[1,2]);
+    s.r[5]=0x12345678;
+    execute(&mut s,&mut mem,0xe6af5015).unwrap();
+    assert_eq!(s.r[5],32767);
+    assert!(s.saturated);
+}
+
+#[test]
 fn lazy_call_stack_literals_and_fault() {
     let mut s = entry();
     let mut bytes = [0u8;32];

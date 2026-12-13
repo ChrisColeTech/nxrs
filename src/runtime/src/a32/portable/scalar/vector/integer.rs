@@ -13,6 +13,22 @@ fn clip(s:&mut State,x:i128,bits:usize,unsigned:bool)->i128 {
     clipped
 }
 
+pub(super) fn narrow(s:&mut State,word:u32,d:usize,m:usize)->Result<(),Error>{
+    let size=word>>18&3;
+    if size==3 || m&1!=0 {return Err(Error::Unsupported{pc:s.r[15],word});}
+    let bits=8<<size;
+    let kind=word>>6&3;
+    let src=dreg(s,m) as u128 | (dreg(s,m+1) as u128)<<64;
+    let mut out=0;
+    for i in 0..64/bits {
+        let v=lane(src,bits*2,i,kind==3);
+        let v=if kind==0 {v} else {clip(s,v,bits,kind!=2)};
+        out|=(v as u64 & ((1<<bits)-1))<<(bits*i);
+    }
+    put(s,d,out);
+    Ok(())
+}
+
 pub(super) fn same(s:&mut State,word:u32,a:u64,b:u64,c:u64)->Result<u64,Error> {
     let w=word as usize;
     let err=Error::Unsupported{pc:s.r[15],word};
