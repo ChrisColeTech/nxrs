@@ -47,12 +47,15 @@ nxrs/<title>.nxrsgame/
   checksums.sha256   complete file inventory except itself
 ```
 
-The Mac should reuse the translator's decoding and address analysis to emit compact operations,
-operands and guest branch targets instead of C compiled into Mach-O. The installed player interprets
-those records using built-in handlers. Start with basic blocks; fuse frequent sequences only if
-measurements justify it. Include a defined path for indirect targets missed by static analysis
-(decode guest bytes as data or reject unsupported targets explicitly). No host pointers in the
-format. Version the operations independently of the folder. Validate paths, sizes, indices, guest
+**First build contract:** retain original NSOs in `data/exefs/` and decode guest bytes into
+compact operations in RAM. `program/a32.tsv` is UTF-8, one LF-terminated row per guest module
+in native layout order, two tab-separated fields: simple module basename and `0x` hex guest base.
+No library column. Reuse the format-1 game.json metadata with `format: 2`, `interface: 2`,
+`platform: "ios"`, `arch: "a32"`, `programVersion: 1`, `entry: "program/a32.tsv"`,
+`requiredFeatures: ["a32-nso"]`; omit `code` and `signing`. Hosted kind 33 uses the existing
+host struct, `code` directory pointing to `program/`, data to `data/`, and no dynamic loader.
+The new statically linked entry is `nxfront_hosted_start(host, 33)`; existing native ABI stays
+unchanged. Validate paths, sizes, indices, guest
 memory accesses and jump targets; checksums detect corruption, not trustworthiness.
 
 ## Implementation order and stop conditions
