@@ -9,6 +9,20 @@ not done at the first smaller bundle, successful link, menu, simulator boot or d
 
 ### Review disposition and subgates (supersede initial plan below)
 
+**W3 send-back from `2cc221e`.** Exclusive Sonic/GPU 0 and temporary shared
+audio/timing ownership while NSMBU-RT idle; 2 h investigation, 4 h implementation.
+Compare `085556` with `101438` and Dec 11→`ed9d431` sink, AudioOut, audren,
+scheduling and front changes, including NSMBU-RT through `0bd2e0a`. Establish
+actual producer, release and device clocks, queue, CPU, focus, environment and
+movie divergence. Reproduce before correcting in `src/os/src/media/sink.rs`
+or the evidenced caller; preserve renderer semantics. No control toggles.
+Test recovery/concurrent locks in `cli/src/mac_publish.rs`, launcher tracking
+in `launcher/tests/programs_mac.rs`, extend Shadow coverage and protected
+generation verification in `scripts/{scenarios.toml,play_programs.py}`.
+Rebuild W3 from original NSP only, retain both inventories and rollback,
+>35 GiB free, no W4 publication. Run release suites and both protected M
+routes against frozen checks. Defer foreground activation only until unlocked.
+
 CPU tranche ≤30 GiB. Lead confirmed S/O/E. No game run, output mutation, device access
 or Mac portable testing. No user library creation/edits. Merge `ed9d431` before code:
 `IOS-FIRST.md` reports two physical Start menus after the shared font fix, not gameplay.
