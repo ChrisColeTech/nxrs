@@ -74,6 +74,34 @@ Restart notes from source at `8440520` and mobile `3fff1e4`:
   descheduling. Neither alone gives CPU time inside guest DSP. Compare only
   complete in-course periods and distinguish 400-append reports from renders.
 
+## 13 December, wave restart: host preparation while the iPad is held
+
+Odyssey has the iPad first. No install, launch or device query until the
+lead releases it. No Mac game.
+
+1. Installed-vs-linked identity. The app container API cannot read an
+   installed binary back and the engine logs no revision, so a run log
+   cannot prove which link ran. Log the Mach-O UUID of the image holding
+   the engine at the hosted start (`src/front/src/identity.rs`, one line in
+   `hosted.rs`), Apple only, with a host test against the test executable's
+   own header. After a link, record git SHA, archive SHA-256 and the
+   `NxrsMobile.debug.dylib` UUID (`dwarfdump --uuid`). A device run counts
+   only if its log prints that UUID.
+2. Rerun release `front` tests, the opt-in restore fixture and
+   `scripts.test_play` at the tip.
+3. Release `front` for `aarch64-apple-ios` from this tree, Debug mobile
+   link into a new `build/dd-wave2`, personal team only, strict deep
+   signature check. `nxrs-mobile` is read only.
+4. Recheck the master save manifest and the disposable seed hash. Device
+   order once released: backup, identity, `device_menu` Handheld
+   calibration (five landmarks), Docked, course route, then the seeded save.
+   The iOS write watch is on by default and never ran in the merged tree on
+   a device: any crash or corrupt picture is first attributed with
+   `NXRS_WRITE_WATCH=0`.
+5. No throughput or audio source change before the course is measured on
+   this tree; the ranked candidates are in
+   `nxrs/docs/NSMBU-HANDOFF-2026-12-13.md`.
+
 ## Save recovered and protected; cold gameplay pending
 
 Master: `/Users/chris/Projects/nxrs/build/saves/NSMBU-RT-COURSE/Acorn-Plains-Quick-Save-1.0.2.6HPpdaKe/master/`.

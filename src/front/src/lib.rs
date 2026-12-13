@@ -17,6 +17,9 @@ pub mod help;
 // plain functions, tested on every host
 #[cfg(any(target_os = "ios", test))]
 pub mod hosted;
+// the linked build's own UUID in a device's run log
+#[cfg(any(target_os = "ios", all(test, target_vendor = "apple")))]
+mod identity;
 pub mod keys;
 pub mod lsfg;
 // the Frame Rate rows and their setter: the menu bar's on macOS, the on-screen pad's gear on iOS
