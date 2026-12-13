@@ -44,7 +44,7 @@ fn stop_tracks_sibling_and_nested_successors_only_at_the_expected_path() {
 #[test]
 fn import_only_the_primary_and_keep_recovery_out_of_cleanup() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
+    let dir = tmp.path().join("SwitchRecomp Builds/Game [nxrs]");
     let mac = dir.join("Game.app/Contents/MacOS");
     let res = dir.join("Game.app/Contents/Resources");
     fs::create_dir_all(&mac).unwrap();
@@ -91,6 +91,13 @@ fn import_only_the_primary_and_keep_recovery_out_of_cleanup() {
         ));
     }
     assert!(kept_saves::delete_build(&game).is_err());
+    let mut lib = crate::model::library::Library::new("test.json");
+    lib.games.push(game.clone());
+    let result = crate::services::build_move::migrate(&mut lib, &Default::default(), None);
+    assert_eq!(result.skipped, 1);
+    assert!(!result.changed);
+    assert_eq!(lib.games[0].build_dir, game.build_dir);
+    assert!(dir.join(".nxrs/old/rollback/Contents/MacOS/Game").is_file());
     fs::write(res.join("Game_p2_data/generation"), "wrong").unwrap();
     assert!(load("Game").is_err());
     assert!(mac.join("Game").is_file());

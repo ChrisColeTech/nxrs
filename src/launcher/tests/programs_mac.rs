@@ -6,6 +6,32 @@ use nxrs_launcher::services::{ini_file, jobs::noop, platform, save_home};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+fn control(pid: u32, command: &str) -> String {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| "/tmp".into());
+    let mut socket = UnixStream::connect(dir.join(format!("nxrs_ctl_{pid}"))).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    writeln!(socket, "{command}").unwrap();
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    println!("{pid} {command}: {reply}");
+    reply
+}
+
+fn locked(path: &Path) {
+    let f = std::fs::File::open(path).unwrap();
+    assert!(matches!(
+        f.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+}
+
 #[test]
 #[ignore = "real managed Mac build, isolated home and exclusive GPU required"]
 fn play_stop_and_reopen() {
@@ -39,6 +65,35 @@ fn play_stop_and_reopen() {
     std::thread::sleep(Duration::from_secs(12));
     app.tick();
     assert_eq!(app.running.get(&game.id), Some(&pid));
+    let track = std::env::var_os("NXRS_TEST_SXSG_HANDOFF").is_some();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let check = || {
+            locked(Path::new(&bundle).parent().unwrap());
+            locked(Path::new(&save).parent().unwrap());
+        };
+        check();
+        if track {
+            assert_eq!(std::env::var("NXRS_TEST_RUN").as_deref(), Ok("1"));
+            std::thread::sleep(Duration::from_secs(153));
+            for wait in [8, 6] {
+                assert!(control(pid, "press A").contains("pressed"));
+                std::thread::sleep(Duration::from_secs(wait));
+            }
+            app.tick();
+            let next = app.running[&game.id];
+            assert_ne!(next, pid);
+            for wait in [12, 26] {
+                std::thread::sleep(Duration::from_secs(wait));
+                app.tick();
+                assert_eq!(app.running.get(&game.id), Some(&next));
+                check();
+                assert!(control(next, "status").contains("shown "));
+            }
+            assert_eq!(open().running.get(&game.id), Some(&next));
+            println!("Tracked {pid} -> {next} including reopen; both locks retained");
+        }
+    }));
+    app.tick();
     app.stop();
     let start = Instant::now();
     while !platform::find_running_games(&app.lib.games).is_empty() {
@@ -47,6 +102,9 @@ fn play_stop_and_reopen() {
             "Stop timed out: {pid}"
         );
         std::thread::sleep(Duration::from_millis(100));
+    }
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
     }
     let docked = ini_file::read_docked(&game.ini_path());
     ini_file::write_docked(&game.ini_path(), !docked).unwrap();
