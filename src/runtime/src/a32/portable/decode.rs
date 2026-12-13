@@ -1,0 +1,149 @@
+use super::{arm, Error, Program};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Mov,
+    Add,
+    AddReg,
+    Sub,
+    Subs,
+    Cmp,
+    Load,
+    Store,
+    Vload,
+    Vstore,
+    Vadd,
+    Branch,
+    Bx,
+    Svc,
+    ReadTls,
+    ReadThread,
+    WriteThread,
+    Frequency,
+    Counter,
+}
+
+pub(super) struct Op {
+    pub kind: Kind,
+    pub cond: u8,
+    pub d: u8,
+    pub n: u8,
+    pub arg: u32,
+}
+
+impl Program {
+    /// Decode a contiguous region of ARM words (convert little-endian bytes first).
+    /// All direct targets must be in this region, even for conditional branches.
+    pub fn decode(base: u32, words: &[u32]) -> Result<Self, Error> {
+        if base & 3 != 0 || words.is_empty() || words.len() as u64 > ((1u64 << 32) - base as u64) / 4 {
+            return Err(Error::CodeRange);
+        }
+        let mut ops = Vec::new();
+        let mut ends = Vec::new();
+        ops.try_reserve_exact(words.len()).map_err(|_| Error::CodeRange)?;
+        ends.try_reserve_exact(words.len()).map_err(|_| Error::CodeRange)?;
+        ends.resize(words.len(), 0);
+        for (i, &word) in words.iter().enumerate() {
+            let pc = base + i as u32 * 4;
+            let op = lower(pc, word).ok_or(Error::Unsupported { pc, word })?;
+            if matches!(op.kind, Kind::Branch | Kind::Bx | Kind::Svc) {
+                ends[i] = i as u32 + 1;
+            }
+            ops.push(op);
+        }
+        let mut program = Self { base, ops, ends };
+        for op in &program.ops {
+            if op.kind == Kind::Branch {
+                let target = program.index(op.arg)?;
+                if target != 0 {
+                    program.ends[target - 1] = target as u32;
+                }
+            }
+        }
+        let mut end = words.len() as u32;
+        for slot in program.ends.iter_mut().rev() {
+            if *slot != 0 {
+                end = *slot;
+            }
+            *slot = end;
+        }
+        Ok(program)
+    }
+}
+
+fn lower(pc: u32, word: u32) -> Option<Op> {
+    use Kind::*;
+    let bits = word & 0x0fff_ffff;
+    let cond = (word >> 28) as u8;
+    let d = (word >> 12 & 15) as u8;
+    let n = (word >> 16 & 15) as u8;
+    let m = word & 15;
+    if cond == 15 {
+        // VLD1/VST1.32 {Dd,Dd+1}, [Rn]{!}, no explicit alignment.
+        if word & 0xff90_1ffd == 0xf400_0a8d && n != 15 {
+            return Some(Op {
+                kind: if word & (1 << 21) != 0 { Vload } else { Vstore },
+                cond: arm::ALWAYS as u8,
+                d: d / 2 | (word >> 19 & 8) as u8,
+                n,
+                arg: if m == 13 { 16 } else { 0 },
+            });
+        }
+        // VADD.I32 Qd,Qn,Qm: D:N:M extension bits and even D-register pairs
+        // (translator3ds/codegen/neon.rs fields, count and three_same).
+        return (word & 0xffb1_1f51 == 0xf220_0840).then_some(Op {
+            kind: Vadd,
+            cond: arm::ALWAYS as u8,
+            d: d / 2 | (word >> 19 & 8) as u8,
+            n: n / 2 | (word >> 4 & 8) as u8,
+            arg: m / 2 | (word >> 2 & 8),
+        });
+    }
+    // Only feed branch classes to the discovery decoder: its literal-pool
+    // arithmetic assumes trusted image addresses. BX LR is classified as Return.
+    if bits & 0x0e00_0000 == 0x0a00_0000 || bits & 0x0fff_ffd0 == 0x012f_ff10 {
+        let (kind, link, arg) = match arm::decode(word, pc).flow {
+            arm::Flow::Branch { target, link } => (Branch, link, target),
+            arm::Flow::BranchRegister { link, .. } if m != 15 => (Bx, link, 0),
+            arm::Flow::Return => (Bx, false, 0),
+            _ => return None,
+        };
+        return Some(Op { kind, cond, d: link as u8, n: m as u8, arg });
+    }
+    if bits >> 24 == 15 {
+        return Some(Op { kind: Svc, cond, d, n, arg: bits & 0xff_ffff });
+    }
+    if d == 15 || n == 15 {
+        return None;
+    }
+    // Switch32 EL0 cp15 subset (translator3ds/tests/switch32.rs).
+    if bits >> 24 == 14 {
+        let kind = match bits & !0xf000 {
+            0x0e1d_0f70 => ReadTls,
+            0x0e1d_0f50 => ReadThread,
+            0x0e0d_0f50 => WriteThread,
+            0x0e1e_0f10 => Frequency,
+            _ => return None,
+        };
+        return Some(Op { kind, cond, d, n, arg: 0 });
+    }
+    if bits & 0x0ff0_0fef == 0x0c50_0f0e && d != n {
+        return Some(Op { kind: Counter, cond, d, n, arg: 0 });
+    }
+    let imm = (word & 255).rotate_right((word >> 8 & 15) * 2);
+    let offset = word & 4095;
+    let (kind, arg) = match bits >> 20 {
+        0x3a if n == 0 => (Mov, imm),
+        0x28 => (Add, imm),
+        0x08 if word & 0xff0 == 0 && m != 15 => (AddReg, m),
+        0x24 => (Sub, imm),
+        0x25 => (Subs, imm),
+        0x35 if d == 0 => (Cmp, imm),
+        0x59 => (Load, offset),
+        0x58 => (Store, offset),
+        0x51 => (Load, offset.wrapping_neg()),
+        0x50 => (Store, offset.wrapping_neg()),
+        _ => return None,
+    };
+    Some(Op { kind, cond, d, n, arg })
+}

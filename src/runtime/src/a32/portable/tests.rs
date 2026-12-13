@@ -1,0 +1,191 @@
+use super::*;
+
+const PC: u32 = 0x20_0000;
+const DATA: u32 = 0x5000;
+
+fn entry() -> State {
+    let mut s = State::default();
+    s.r[15] = PC;
+    s
+}
+
+#[test]
+fn switch32_thread_and_counter_service() {
+    use crate::{a32::svc, rt};
+    // translator3ds/tests/switch32.rs 0x9c prefix, then GetSystemTick and store r1:r0.
+    let words = [
+        0xee1d_0f70, 0xee0d_1f50, 0xee1d_2f50, 0xee1e_3f10, 0xec55_4f0e, 0xec57_6f1e,
+        0xef00_001e, 0xe508_0008, 0xe508_1004, 0xe518_9008, 0xef00_000a,
+    ];
+    let p = Program::decode(PC, &words).unwrap();
+    let mut s = entry();
+    s.tls = 0x0abc_0000;
+    s.r[1] = 0x1234_5678;
+    s.r[8] = DATA + 8;
+    let mut bytes = [0; 8];
+    let mut mem = Window::new(DATA, &mut bytes).unwrap();
+    let start = rt::rt_ticks();
+    let (Stop::Svc(number), 7) = p.run(&mut s, &mut mem, 100).unwrap() else {
+        panic!("missing service");
+    };
+    assert_eq!(number, 0x1e);
+    assert_eq!(s.r[..4], [s.tls, 0x1234_5678, 0x1234_5678, rt::tick_hz()]);
+    assert_eq!(s.tpidrurw, s.r[1]);
+    let physical = s.r[4] as u64 | (s.r[5] as u64) << 32;
+    let virtual_count = s.r[6] as u64 | (s.r[7] as u64) << 32;
+    let ticks = rt::rt_ticks();
+    assert!(start <= physical && physical <= virtual_count && virtual_count <= ticks);
+    svc::dispatch(number, &mut s.r, &mut |x| x[0] = ticks).unwrap();
+    assert_eq!(p.run(&mut s, &mut mem, 4), Ok((Stop::Svc(10), 4)));
+    assert_eq!(s.r[9], ticks as u32);
+    assert_eq!(bytes, ticks.to_le_bytes());
+}
+
+#[test]
+fn transform_matches_native_at_service_boundaries() {
+    // VLD1/VST1 from translator3ds/tests/neon.rs; VADD aliases its first input.
+    let code = [
+        0xe590_3000, // ldr r3,[r0]
+        0xe084_4003, // add r4,r4,r3
+        0xf420_0a8f, // vld1.32 {d0,d1},[r0]
+        0xf220_0842, // vadd.i32 q0,q0,q1
+        0xf400_0a8d, // vst1.32 {d0,d1},[r0]!
+        0xe582_4004, // str r4,[r2,#4]
+        0xe251_1001, // subs r1,r1,#1
+        0x1aff_fff7, // bne start
+        0xef00_1234, // fixture service: population count of checksum
+        0xe280_0001, // add r0,r0,#1
+        0xef00_0007, // ExitProcess
+    ];
+    let program = Program::decode(PC, &code).unwrap();
+    for count in [1usize, 2, 7, 33] {
+        let mut bytes: Vec<u8> = (0..count * 16 + 9).map(|i| (i * 173 + 67) as u8).collect();
+        let mut s = entry();
+        s.r[0] = DATA + 1;
+        s.r[1] = count as u32;
+        s.r[2] = DATA + 1 + count as u32 * 16;
+        s.q[1] = [u32::MAX, 0x8000_0000, 37, 0xeeee_eeee];
+        let mut expected = s.clone();
+        let mut output = bytes.clone();
+        let mut sum = 0u64;
+        for vector in output[1..1 + count * 16].chunks_exact_mut(16) {
+            for (i, lane) in vector.chunks_exact_mut(4).enumerate() {
+                let value = u32::from_le_bytes(lane.try_into().unwrap());
+                if i == 0 {
+                    sum += value as u64;
+                    expected.r[3] = value;
+                }
+                let result = (value as u64 + expected.q[1][i] as u64) as u32;
+                lane.copy_from_slice(&result.to_le_bytes());
+                expected.q[0][i] = result;
+            }
+        }
+        output[5 + count * 16..].copy_from_slice(&(sum as u32).to_le_bytes());
+        expected.r[0] = s.r[2];
+        expected.r[1] = 0;
+        expected.r[4] = sum as u32;
+        expected.r[15] = PC + 36;
+        expected.z = true;
+        expected.c = true;
+        let run = program.run(&mut s, &mut Window::new(DATA, &mut bytes).unwrap(), 1000);
+        assert_eq!(run, Ok((Stop::Svc(0x1234), count as u64 * 8 + 1)));
+        assert_eq!(bytes, output);
+        assert_eq!(s, expected);
+        s.r[0] = s.r[4].count_ones();
+        expected.r[0] = (sum as u32).count_ones() + 1;
+        expected.r[15] += 8;
+        let run = program.run(&mut s, &mut Window::new(DATA, &mut bytes).unwrap(), 2);
+        assert_eq!(run, Ok((Stop::Svc(7), 2)));
+        assert_eq!(s, expected);
+        assert_eq!(bytes, output);
+    }
+}
+
+#[test]
+fn predicates_match_signed_and_unsigned_comparisons() {
+    let mut code = vec![0xe350_0001]; // cmp r0,#1
+    for cond in 0..15 {
+        code.push(cond << 28 | 0x0281_1001); // add{cond} r1,r1,#1
+    }
+    let program = Program::decode(PC, &code).unwrap();
+    for a in [0u32, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+        let b = a as i32;
+        let diff = b as i64 - 1;
+        let overflow = diff < i32::MIN as i64;
+        let negative = (diff as i32) < 0;
+        let cases = [
+            a == 1, a != 1, a >= 1, a < 1, negative, !negative, overflow, !overflow,
+            a > 1, a <= 1, b >= 1, b < 1, b > 1, b <= 1, true,
+        ];
+        let mut s = entry();
+        s.r[0] = a;
+        let mut mem = Window::new(0, &mut []).unwrap();
+        assert_eq!(program.run(&mut s, &mut mem, 0), Ok((Stop::Budget, 0)));
+        assert_eq!(s.r[15], PC);
+        program.run(&mut s, &mut mem, 1).unwrap();
+        for (i, yes) in cases.into_iter().enumerate() {
+            s.r[1] = 0;
+            assert_eq!(program.run(&mut s, &mut mem, 1), Ok((Stop::Budget, 1)));
+            assert_eq!(s.r[1], yes as u32, "{a:#x} cond {i}");
+        }
+    }
+}
+
+#[test]
+fn link_return_backedge_and_budget() {
+    let p = Program::decode(PC, &[
+        0xeb00_0000, // bl PC+8
+        0xeaff_fffe, // b .
+        0xe3a0_0102, // mov r0,#0x80000000
+        0xe240_0001, // sub r0,r0,#1
+        0xe12f_ff1e, // bx lr
+    ]).unwrap();
+    let mut s = entry();
+    let mut mem = Window::new(0, &mut []).unwrap();
+    assert_eq!(p.run(&mut s, &mut mem, 91), Ok((Stop::Budget, 91)));
+    assert_eq!((s.r[0], s.r[14], s.r[15]), (0x7fff_ffff, PC + 4, PC + 4));
+}
+
+#[test]
+fn invalid_code_and_targets() {
+    for (base, words) in [(PC + 1, &[0u32][..]), (PC, &[]), (u32::MAX - 3, &[0, 0])] {
+        assert!(matches!(Program::decode(base, words), Err(Error::CodeRange)));
+    }
+    for word in [
+        0xf222_0845, 0xf42f_0a8f, 0xe590_f000, 0xe080_0011, 0xfa00_0000, 0xffff_ffff,
+        0xec51_0f2e, 0xee01_0f10, 0xec50_0f0e,
+    ] {
+        assert_eq!(Program::decode(PC, &[word]).err(), Some(Error::Unsupported { pc: PC, word }));
+    }
+    assert_eq!(Program::decode(PC, &[0x0a00_0000]).err(), Some(Error::Target(PC + 8)));
+    let p = Program::decode(PC, &[0xe12f_ff3e]).unwrap(); // blx lr
+    let mut mem = Window::new(0, &mut []).unwrap();
+    for address in [PC - 4, PC + 1, PC + 2, PC + 4, u32::MAX] {
+        let mut s = entry();
+        s.r[14] = address;
+        let before = s.clone();
+        assert_eq!(p.run(&mut s, &mut mem, 1), Err(Error::Target(address)));
+        assert_eq!(s, before);
+        s.r[15] = address;
+        assert_eq!(p.run(&mut s, &mut mem, 1), Err(Error::Target(address)));
+    }
+}
+
+#[test]
+fn memory_errors_are_precise() {
+    assert!(matches!(Window::new(u32::MAX, &mut [0; 2]), Err(Error::DataRange)));
+    for (word, write) in [(0xe590_1000, false), (0xe580_1000, true),
+                          (0xf420_0a8d, false), (0xf400_0a8d, true)] {
+        let p = Program::decode(PC, &[word]).unwrap();
+        for address in [DATA - 1, DATA + 13, u32::MAX - 1] {
+            let mut bytes = [123; 16];
+            let mut s = entry();
+            s.r[0] = address;
+            let before = s.clone();
+            let run = p.run(&mut s, &mut Window::new(DATA, &mut bytes).unwrap(), 1);
+            assert_eq!(run, Err(Error::Memory { address, write }));
+            assert_eq!(s, before);
+            assert_eq!(bytes, [123; 16]);
+        }
+    }
+}
