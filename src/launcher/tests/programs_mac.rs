@@ -6,14 +6,18 @@ use nxrs_launcher::services::{ini_file, jobs::noop, platform, save_home};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-fn control(pid: u32, command: &str) -> String {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
+fn socket_path(pid: u32) -> std::path::PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| "/tmp".into());
-    let mut socket = UnixStream::connect(dir.join(format!("nxrs_ctl_{pid}"))).unwrap();
+    dir.join(format!("nxrs_ctl_{pid}"))
+}
+
+fn control(pid: u32, command: &str) -> String {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let mut socket = UnixStream::connect(socket_path(pid)).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -26,10 +30,11 @@ fn control(pid: u32, command: &str) -> String {
 
 fn locked(path: &Path) {
     let f = std::fs::File::open(path).unwrap();
-    assert!(matches!(
-        f.try_lock(),
-        Err(std::fs::TryLockError::WouldBlock)
-    ));
+    assert!(
+        matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "unlocked {}",
+        path.display()
+    );
 }
 
 fn registration(pid: u32) {
@@ -72,11 +77,22 @@ fn play_stop_and_reopen() {
     app.play();
     let pid = app.running[&game.id];
     println!("Play: {pid}, save: {save}, ini: {}", game.ini_path());
-    std::thread::sleep(Duration::from_secs(12));
-    app.tick();
-    assert_eq!(app.running.get(&game.id), Some(&pid));
     let track = std::env::var_os("NXRS_TEST_SXSG_HANDOFF").is_some();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // A cold macOS launch can spend >20 seconds before main. A PID
+        // alone doesn't prove that the loader has entered its locked region.
+        let start = Instant::now();
+        while !socket_path(pid).exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(90),
+                "no control socket"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("Ready after {:?}", start.elapsed());
+        std::thread::sleep(Duration::from_secs(12));
+        app.tick();
+        assert_eq!(app.running.get(&game.id), Some(&pid));
         let check = || {
             locked(Path::new(&bundle).parent().unwrap());
             locked(Path::new(&save).parent().unwrap());
