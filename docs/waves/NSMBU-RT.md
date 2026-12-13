@@ -631,6 +631,34 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   before installing in place. Neither device performance nor launch proven
   for the new artifacts. No USB or listening request yet.
 
+### CPU-only continuation from 694ec8c
+
+* Device held until explicit release; Mac GPU still assigned elsewhere.
+  Lead reports all 11721 files verified on Mac USB; no device USB evidence.
+* [ ] RT3 `batch-hh/trace32.log`: 12501 capped `0x5f` calls at 010c0944,
+  current process, zero high halves, all inside the active heap, no adjacent
+  identical ranges; 8329 × 64 and 4055 × 1920 bytes, 9076288 total bytes.
+  Generated SDK wrapper 01099bcc calls 010c0938 and restores stack/returns
+  at 01099bd0 without branching on the result. Full log: 3161483 gaps.
+  Check CPU-only cost of fallback and already-capped trace formatting.
+  `trace-before.log` → `trace-after.log`: 100000 release Mac register-only
+  A32 dispatches through `host_svc` after line cap 50.139 → 1.618 ms.
+  Moved register formatting and second trace lock off the capped path;
+  no SVC or count skipped. Both pass high-half ABI, exact one remaining
+  line, result and 100001 count assertions; 120 runtime pass, one ignored.
+  At 4373 calls/s this host delta is ~2.1 ms/s, too small to explain the
+  producer deficit. Not iPad timing, excludes the actual kernel operation.
+* [ ] Follow Atmosphère `libmesosphere/source/svc/kern_svc_cache.cpp`
+  FlushProcessDataCache and `libvapours/.../svc_results.hpp`: zero size,
+  process handle, address-space bounds, current-process data clean and
+  invalidate. Apple `libkern/OSCacheControl.h` operation 2, translated
+  committed A32 heap only. Pin against resize and loans; verify permissions,
+  no address truncation or caller-supplied host pointers. Leave unsupported
+  paths explicitly unimplemented. No invented device or GPU synchronization.
+* [ ] RT2/8 exercise callback burst integrity, timeline discontinuities,
+  route changes and accounting. Differential CPU tests only. Physical
+  fidelity, cadence, route matching and instrumentation cost stay open.
+
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
 does not retime inputs. `$GAME` is the verified configured absolute portable

@@ -995,9 +995,14 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
         t.stop_with(format!("invalid OutputDebugString span {:#x}+{:#x} at {}", before[0], before[1], named(pc)));
         return;
     }
-    *trace().counts.entry(number).or_insert(0) += 1;
-    let name = super::svc::row(number).map_or("UNKNOWN", |r| r.name);
-    let args = format!("r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x} r4 {:#x}", before[0], before[1], before[2], before[3], before[4]);
+    // The cap is monotonic. Count every call, but once full don't format
+    // registers or take the trace lock again. Never hold it across the SVC.
+    let room = {
+        let mut t = trace();
+        *t.counts.entry(number).or_insert(0) += 1;
+        t.lines < TRACE_LINES
+    };
+    let args = || format!("r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x} r4 {:#x}", before[0], before[1], before[2], before[3], before[4]);
     match number {
         0x0A => {
             note(&format!("[t{:x}] svc 0x0a ExitThread at {pc:#010x}", t.handle));
@@ -1019,7 +1024,7 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
             } else {
                 0
             };
-            note(&format!("[t{:x}] svc 0x26 Break at {pc:#010x} {args} (result {res:#x})", t.handle));
+            note(&format!("[t{:x}] svc 0x26 Break at {pc:#010x} {} (result {res:#x})", t.handle, args()));
             t.stop_with(format!("svcBreak reason {:#x} result {res:#x} at {} (lr {})", before[0], named(pc), named(before[14])));
             return;
         }
@@ -1039,12 +1044,17 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
         crate::svc::nxrt_svc_impl(c, number, pc as u64);
         x.copy_from_slice(&c.x[..8]);
     });
-    if row.is_none() {
-        note(&format!("[t{:x}] svc {number:#04x} UNKNOWN at {pc:#010x} {args}", t.handle));
+    let Some(row) = row else {
+        note(&format!("[t{:x}] svc {number:#04x} UNKNOWN at {pc:#010x} {}", t.handle, args()));
         t.stop_with(format!("unknown svc {number:#x} at {pc:#010x}"));
+        return;
+    };
+    if !room {
         return;
     }
     if number != 0x27 {
+        let name = row.name;
+        let args = args();
         let r = &t.s.ctx.r;
         note(&format!(
             "[t{:x}] svc {number:#04x} {name} at {pc:#010x} ({args}) -> r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x}",
@@ -1062,6 +1072,53 @@ mod mapped_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_svc_trace_keeps_abi_results_and_counts() {
+        const CHILD: &str = "NXRS_TEST_TRACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["capped_svc_trace_keeps_abi_results_and_counts", "--nocapture"])
+                .env(CHILD, "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        // Isolate the trace and handler globals. Measure the ABI and trace,
+        // not a kernel operation, guest execution, or a device deadline.
+        crate::svc::set_handler(0x5f, |c, _| {
+            assert_eq!(&c.x[..3], &[0xffff8001, 0x1_80001000, 0x2_00000780]);
+            c.x[0] = 0xd401;
+            true
+        });
+        let mut cpu = Cpu::new_boxed();
+        let mut t = Thread32::new(std::ptr::null(), std::ptr::null(), 0);
+        t.cpu = &mut *cpu;
+        t.s.ctx.r[15] = 0x1004;
+        let path = std::env::temp_dir().join(format!("nxrt-svc-{}.log", std::process::id()));
+        set_trace_file(&path).unwrap();
+        trace().lines = TRACE_LINES - 1;
+        let mut call = || {
+            t.s.ctx.r[..5].copy_from_slice(&[0xffff8001, 0x780, 0x80001000, 1, 2]);
+            // SAFETY: this context belongs to t, cpu stays live, and this
+            // register-only handler never accesses guest memory.
+            unsafe { host_svc(&mut t.s.ctx, 0x5f) };
+            assert_eq!(&t.s.ctx.r[..5], &[0xd401, 0x780, 0x80001000, 1, 2]);
+        };
+        call();
+        let start = std::time::Instant::now();
+        for _ in 0..100_000 {
+            call();
+        }
+        eprintln!("100000 capped A32 SVC dispatches: {:?}", start.elapsed());
+        trace().file.take();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("FlushProcessDataCache at 0x00001000"));
+        assert!(text.contains("r3 0x1 r4 0x2) -> r0 0xd401"));
+        assert_eq!(summary().0, [(0x5f, 100_001)]);
+    }
 
     // the two page-tables tests below set and restore the process-wide `BACKING`: they take the runtime's test lock
     // so they never run against each other
