@@ -165,6 +165,55 @@ def verify(info):
         print(path, len(after), 'entries,', sum(r.get('bytes', 0) for r in after.values()), 'bytes')
 
 
+def audit_generation(output, manifest, records):
+    """Compare the signed selection against actual objects, code and resources."""
+    generation = manifest['generation']
+    app = output / (output.name + '.app')
+    resources = app / 'Contents/Resources'
+    mac = app / 'Contents/MacOS'
+    if manifest['name'] != output.name or manifest['format'] != 1:
+        raise ValueError('wrong active application')
+
+    def check(path, digest):
+        if records[str(path.relative_to(output))]['sha256'] != digest:
+            raise ValueError(f'fingerprint mismatch: {path}')
+
+    expected = set()
+    for row in manifest['programs']:
+        stem = output.name + (f"_p{row['index']}" if row['index'] else '')
+        expected.update([stem, stem + '_code.dylib'])
+        if row['loader'] != stem or row['code'] != stem + '_code.dylib' or row['data'] != stem + '_data':
+            raise ValueError('unexpected code or resource name')
+        if Path(row['cache']).name != row['cache'] or not row['cache'].startswith(stem + '_build'):
+            raise ValueError('unexpected cache family')
+        cache = output / '.nxrs' / generation / row['cache']
+        data = resources / row['data']
+        for key, name in [('link', 'nxrs.link.json'), ('layout', 'gen/layout.json'),
+                          ('objects', 'objects.json'), ('resources', 'resources.json'),
+                          ('source', 'romfs.source')]:
+            check(cache / name, row[key])
+        for name, digest in json.loads((cache / 'objects.json').read_text()):
+            check(cache / 'obj' / name, digest)
+        files = json.loads((cache / 'resources.json').read_text())
+        for name, digest in files:
+            check(data / name, digest)
+        if (data / 'generation').read_text() != generation:
+            raise ValueError('stale resource generation')
+        if any((data / n).exists() for n in ['save', 'romfs.source', 'pipeline-cache.bin', 'astc_bc7.pack']):
+            raise ValueError('private state inside app')
+        shaders = (data / 'shaders/manifest.tsv').read_text().splitlines()
+        keys = {s.split('\t', 1)[0] for s in shaders if '\t' in s and not s.startswith(('#', 'key\t'))}
+        if not keys:
+            raise ValueError('empty shader manifest')
+        for key in keys:
+            for ext in ['.json', '.spv']:
+                if not (data / 'shaders/spv' / (key + ext)).is_file():
+                    raise ValueError(f'incomplete shader record: {key}')
+        print(stem, len(files), 'resources,', len(keys), 'shader keys,', row['main'])
+    if set(p.name for p in mac.iterdir()) != expected or any(app.rglob('*.app')):
+        raise ValueError('unexpected code or nested app')
+
+
 def managed_snapshot(pre, home, backup):
     """Freeze the published inventory and prove the displaced W0 app is intact."""
     output = Path(pre['output'])
@@ -178,6 +227,7 @@ def managed_snapshot(pre, home, backup):
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(bundle)], check=True)
     before = pre['records'][str(output)]
     after = inventory(output)
+    audit_generation(output, manifest, after)
     for path, value in before.items():
         parts = Path(path).parts
         if parts and parts[0] == bundle.name:
