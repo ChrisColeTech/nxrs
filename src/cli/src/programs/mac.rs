@@ -57,23 +57,42 @@ fn share_equal(data: &Path, entries: &[(String, String)], seen: &mut std::collec
     Ok(())
 }
 
-/// Bound staging space before the next program is built. The writer has
-/// already extracted the NSP, and final verification still reads it in full.
-/// Never trust a cache key or an old manifest as evidence of byte equality.
-fn share_previous(active: &Path, data: &Path) -> Result<()> {
+/// Bound staging to one source file at a time. Only the NSP determines
+/// paths and bytes. Replace each completed file by a verified equal clone
+/// before writing the next one; never mark an incomplete tree as current.
+fn share_previous(active: &Path, data: &Path, romfs: &package::romfs::RomFs) -> Result<bool> {
     let leaf = data.file_name().context("missing staged data name")?;
     let prior = active.join("Contents/Resources").join(leaf).join("romfs");
     if !prior.try_exists()? {
-        return Ok(());
+        return Ok(false);
     }
     ensure!(prior.symlink_metadata()?.is_dir(), "unexpected prior RomFS link");
     let mut old = Vec::new();
     inventory(&prior, "", &mut old)?;
     let mut seen = old.into_iter().map(|(name, key)| (key, prior.join(name))).collect();
-    let mut fresh = Vec::new();
-    let romfs = data.join("romfs");
-    inventory(&romfs, "", &mut fresh)?;
-    share_equal(&romfs, &fresh, &mut seen)
+    let staged = data.join("romfs");
+    fs::create_dir(data)?;
+    fs::create_dir(&staged)?;
+    let files = romfs.walk();
+    program_state::check_names(files.iter().map(|(name,_)| name.as_str()))?;
+    for (name, size) in files {
+        use std::io::Write;
+        let path = staged.join(&name);
+        fs::create_dir_all(path.parent().context("no staging parent")?)?;
+        let mut file = File::create_new(&path)?;
+        let mut digest = Sha256::new();
+        let mut pos = 0;
+        while pos < size {
+            let chunk = romfs.read(&name, pos, 4 << 20)?;
+            ensure!(!chunk.is_empty(), "short RomFS read {name}");
+            file.write_all(&chunk)?;
+            digest.update(&chunk);
+            pos += chunk.len() as u64;
+        }
+        drop(file);
+        share_equal(&staged, &[(name, format!("{:x}", digest.finalize()))], &mut seen)?;
+    }
+    Ok(true)
 }
 
 fn verify_resources(game: &Game, data: &Path, record: &Path) -> Result<String> {
@@ -138,11 +157,15 @@ pub(super) fn build(programs: &[Program], out: &Out) -> Result<Built> {
     }
     out.say(&format!("Preparing managed generation {}", tx.id));
     let built = prepare(programs, &tx.root, |args, game, product| {
-        let artifact = pipeline::build(args, out, Some(game), product)?;
         if managed {
-            share_previous(&tx.active, &artifact.data)?;
+            let stem = args.name.as_deref().context("missing program name")?;
+            let data = tx.root.join(format!("{stem}_data"));
+            if share_previous(&tx.active, &data, &game.romfs)? {
+                fs::write(data.join(package::marker::SOURCE), game.romfs_record(package::marker::FOLDER))?;
+                out.say(&format!("Staged {stem} RomFS from source with verified equality clones"));
+            }
         }
-        Ok(artifact)
+        pipeline::build(args, out, Some(game), product)
     })?;
     let mac = tx.stage.join("Contents/MacOS");
     let resources = tx.stage.join("Contents/Resources");
@@ -202,13 +225,16 @@ fn sharing_never_replaces_new_bytes_or_links_old_writes() -> Result<()> {
     let old = root.join("Contents/Resources/G_data/romfs");
     let data = root.join("G_data");
     let new = data.join("romfs");
-    for dir in [&old, &new] {
+    let source = root.join("source");
+    for dir in [&old, &source] {
         fs::create_dir_all(dir)?;
         fs::write(dir.join("same"), "identical")?;
     }
     fs::write(old.join("changed"), "old")?;
-    fs::write(new.join("changed"), "new")?;
-    share_previous(&root, &data)?;
+    fs::write(source.join("changed"), "new")?;
+    let romfs = package::romfs::RomFs::from_folder(&source)?;
+    assert!(share_previous(&root, &data, &romfs)?);
+    assert_eq!(fs::read(new.join("same"))?, b"identical");
     fs::write(new.join("same"), "edited")?;
     assert_eq!(fs::read(old.join("same"))?, b"identical");
     assert_eq!(fs::read(new.join("changed"))?, b"new");
