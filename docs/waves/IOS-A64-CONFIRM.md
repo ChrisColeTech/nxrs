@@ -41,3 +41,20 @@ HID `player_input` merges it with KEYS/PADS. `fill` traces button changes
 after style selection, before writing buttons and direction bits. Axes alone
 do not trigger that trace. Scripted confirmation cannot verify UIKit hit
 testing or physical controller mapping. No Odyssey scenario in `play.py`.
+
+## Persistent gameplay checkpoint (owner addition)
+
+Keep the full empty-save startup regression separate from the short route.
+After allocation, advance through Start and opening cutscenes into player
+control and use the game's save or autosave. Fully exit before extracting
+committed data (`src/os/src/services/fs.rs`: `user1`, not `user1.work`,
+`.new` or `.old`). Preserve a verified, read-only master with a hash inventory
+in a unique directory under `/Users/chris/Projects/nxrs/build/saves/IOS-A64-CONFIRM/`
+outside this worktree. If unavailable, stage under wave `build/saves/` for
+lead transfer. Use only copies for subsequent launches.
+
+Restore a verified copy into a fresh isolated tmp save root. Cold launch,
+select Continue, capture the loaded scene and movement, and check the master
+again. Record the shortest demonstrated route, unavoidable menus and timings,
+title version, save location, logs and captures. If blocked, identify the
+last verified milestone and pursue the nearest persistent gameplay checkpoint.
