@@ -130,6 +130,10 @@ impl Drop for Publication {
 
 impl Publication {
     pub fn begin(output: &Path, name: &str, home: &Path) -> Result<Self> {
+        Self::resume(output, name, home, verify)
+    }
+
+    fn resume(output: &Path, name: &str, home: &Path, verify_active: impl Fn(&Path) -> Result<()>) -> Result<Self> {
         ensure!(crate::pipeline::output_name(name) == name, "unsafe app name");
         let lock = |dir: &Path| -> Result<File> {
             fs::create_dir_all(dir)?;
@@ -144,7 +148,7 @@ impl Publication {
         idle(&active)?;
         let store = output.join(".nxrs");
         directory(&store)?;
-        recover(&active, &store)?;
+        recover(&active, &store, verify_active)?;
         let old = identity(&active)?;
         let id = format!("{:032x}", std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?.as_nanos());
@@ -182,15 +186,16 @@ impl Publication {
             ensure!(identity(&self.active)? == Some(new) && identity(&self.stage)? == self.old,
                     "publication changed; manual recovery required");
             rename(&self.active, &self.stage, mode)?;
-            recover(&self.active, store)?;
+            recover(&self.active, store, verify)?;
             return Err(err.context("verification failed; publication reversed"));
         }
         checkpoint("verified")?;
-        recover(&self.active, store)
+        // The active signature and manifest were checked just above.
+        recover(&self.active, store, |_| Ok(()))
     }
 }
 
-fn recover(active: &Path, store: &Path) -> Result<()> {
+fn recover(active: &Path, store: &Path, verify_active: impl Fn(&Path) -> Result<()>) -> Result<()> {
     let journal = store.join("publishing");
     let meta = match journal.symlink_metadata() {
         Ok(meta) => meta,
@@ -203,14 +208,19 @@ fn recover(active: &Path, store: &Path) -> Result<()> {
     ensure!(valid_id(id) && r["format"] == 1 && r["app"].as_str() == active.file_name().and_then(|s| s.to_str()),
             "foreign publication journal");
     let root = store.join(id);
-    ensure!(root.symlink_metadata()?.is_dir() && root.join("transition.json").symlink_metadata()?.ino() == meta.ino(),
+    ensure!(root.symlink_metadata()?.is_dir() && root.join("transition.json").symlink_metadata()?.ino() == meta.ino()
+            && meta.nlink() == 2,
             "stale publication journal");
+    ensure!(r.get("old").is_some(), "missing previous identity");
     let old: Option<u64> = serde_json::from_value(r["old"].clone())?;
     let new = Some(r["new"].as_u64().context("no candidate identity")?);
     let stage = root.join("candidate.app");
     let rollback = root.join("rollback");
     let current = identity(active)?;
     if current == new {
+        // A crash after exchange can precede the post-exchange signature check.
+        // Keep both identities and the journal if validation cannot finish.
+        verify_active(active)?;
         let m: serde_json::Value = serde_json::from_slice(&fs::read(active.join("Contents/Resources/programs.json"))?)?;
         ensure!(m["generation"] == id, "wrong active generation");
         if old.is_some() && identity(&stage)? == old {
@@ -218,7 +228,8 @@ fn recover(active: &Path, store: &Path) -> Result<()> {
         }
         ensure!(identity(&rollback)? == old && identity(&stage)?.is_none(), "rollback mismatch");
     } else {
-        ensure!(current == old && identity(&stage)? == new, "ambiguous publication; kept both");
+        ensure!(current == old && identity(&stage)? == new && identity(&rollback)?.is_none(),
+                "ambiguous publication; kept both");
     }
     File::open(&root)?.sync_all()?;
     File::open(active.parent().context("missing output")?)?.sync_all()?;
@@ -296,9 +307,12 @@ int nxrs_game_main(int argc, char **argv) {
                 assert_eq!(String::from_utf8(result.stdout)?.trim(),
                     resources.join(format!("{stem}_data/exefs")).to_str().unwrap());
             }
-            let lock = File::open(&root)?;
-            lock.try_lock()?;
-            assert!(!run.output()?.status.success());
+            for path in [root.clone(), root.join("home/games/0000000000002000")] {
+                let lock = File::open(path)?;
+                lock.try_lock()?;
+                assert!(!run.output()?.status.success());
+                lock.unlock()?;
+            }
         }
         verify(&app)?;
         fs::write(resources.join("programs.json"), "changed")?;
@@ -327,7 +341,12 @@ int nxrs_game_main(int argc, char **argv) {
             };
             assert!(p.exchange(|_| Ok(()), fail).is_err());
             drop(p);
-            let next = Publication::begin(&dir, "Game", &dir.join("home"))?;
+            if matches!(stop, "exchanged" | "verified") {
+                assert!(Publication::begin(&dir, "Game", &dir.join("home")).is_err());
+                assert!(dir.join(".nxrs/publishing").is_file());
+                assert!(!rollback.exists());
+            }
+            let next = Publication::resume(&dir, "Game", &dir.join("home"), |_| Ok(()))?;
             let prior = if matches!(stop, "exchanged" | "verified") { &rollback } else { &app };
             assert_eq!(fs::read(prior.join("player"))?, b"retained");
             assert!(app.is_dir());
@@ -369,9 +388,11 @@ int nxrs_game_main(int argc, char **argv) {
         assert_eq!(identity(&last.root.join("rollback"))?, before);
         let store = last.root.parent().unwrap();
         fs::hard_link(last.root.join("transition.json"), store.join("publishing"))?;
-        recover(&last.active, store)?;
+        recover(&last.active, store, |_| Ok(()))?;
+        fs::copy(last.root.join("transition.json"), store.join("publishing"))?;
+        assert!(recover(&last.active, store, |_| Ok(())).is_err());
         fs::write(store.join("publishing"), b"{}")?;
-        assert!(recover(&last.active, store).is_err());
+        assert!(recover(&last.active, store, |_| Ok(())).is_err());
         assert_eq!(identity(&last.root.join("rollback"))?, before);
         fs::remove_dir_all(dir)?;
         Ok(())
