@@ -1,4 +1,5 @@
 use super::*;
+mod blocks;
 
 const PC: u32 = 0x20_0000;
 const DATA: u32 = 0x5000;
