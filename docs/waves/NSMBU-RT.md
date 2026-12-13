@@ -452,6 +452,17 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   FIFO rotation **only** on full interpreted quanta when an eligible
   equal waiter has waited ≥2 ms. Preserve strict better preemption and
   SVC rules, no steal threshold change. Verify queue order and real captures.
+* `f15801a`, PID 9835 Handheld: still off route (black 851/1241).
+  `fifo-loader.log`: loader 0x1005 polls 51–52/s, ~23 ms max core wait
+  after load, but the file worker it wakes, 0x1011 (priority 50 core 0,
+  ReadFile in `fix-hh/threads.txt`), sees 965–1043 ms/s core wait, up to
+  3919 ms. Baseline same worker reached 90% CPU during load. Equal rotation
+  alone insufficient. Next: at interpreted checkpoints, donate directly to
+  a waiting lower peer overdue under the existing steal-any policy; ensure
+  requeue can't barge. Let it run through at most the existing worse-holder
+  allowance against the donor only, not against newly ready better threads.
+  Keep SVC, displacement and native-only rules. Recheck worker progress,
+  load landmarks, priority, affinity, and disable semantics in tests.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

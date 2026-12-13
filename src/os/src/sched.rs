@@ -37,6 +37,8 @@ struct Th {
     waiting: bool,
     wseq: u64,
     ready_since: Option<Instant>,
+    /// Donor thread ID and deadline for a cooperative starvation handoff.
+    borrowed: Option<(u64, Instant)>,
     /// A waiter took its core: it gives up the claim at its next checkpoint.
     displaced: bool,
     /// The kernel's thread ID (unique in the run): what the kernel names the thread by. The handle is for logs only
@@ -166,6 +168,7 @@ fn new_thread(st: &mut State, prio: i32, ideal: i32, mask: u64, id: u64, handle:
         waiting: false,
         wseq: 0,
         ready_since: None,
+        borrowed: None,
         displaced: false,
         id,
         handle,
@@ -237,6 +240,7 @@ fn acquire(i: usize) {
             return;
         }
         t.core = None;
+        t.borrowed = None;
         t.waiting = true;
         t.wseq = s;
     }
@@ -266,6 +270,17 @@ fn acquire(i: usize) {
     }
     let _acct = Acct(t0);
     loop {
+        // A yielding interpreter can transfer ownership while we sleep.
+        // A steal before we woke invalidates the grant; rejoin the queue.
+        if st.threads[i].core.is_some() {
+            if !st.threads[i].displaced {
+                return;
+            }
+            let t = &mut st.threads[i];
+            t.core = None;
+            t.borrowed = None;
+            t.waiting = true;
+        }
         if try_take(&mut st, i) {
             return;
         }
@@ -401,12 +416,50 @@ fn offer_core(to_any: bool, quantum: bool) {
         return;
     }
     // Drop ST before either release or the potentially blocking acquire.
-    let yield_now = should_yield(&ST.lock().unwrap(), i, to_any, quantum);
+    let (yield_now, donated) = {
+        let mut st = ST.lock().unwrap();
+        let offer = should_yield(&st, i, to_any, quantum);
+        let donated = !offer && quantum && donate(&mut st, i, steal_any());
+        (offer, donated)
+    };
+    if donated {
+        CV.notify_all();
+        HANDOFFS.fetch_add(1, Ordering::Relaxed);
+        acquire(i);
+        return;
+    }
     if yield_now {
         HANDOFFS.fetch_add(1, Ordering::Relaxed);
         release(i);
         acquire(i);
     }
+}
+
+// A busy guest that misses vsync may never block long enough for background
+// I/O. At the existing any-holder timeout give the best waiter the core
+// directly instead of racing our own higher-priority requeue. Unlike a
+// timeout steal, the old owner has already stopped executing guest code.
+fn donate(st: &mut State, i: usize, threshold: Option<Duration>) -> bool {
+    let Some(limit) = threshold else { return false };
+    let owner = &st.threads[i];
+    let Some(c) = owner.core else { return false };
+    let Some(w) = best_waiter(st, c) else { return false };
+    let peer = &st.threads[w];
+    if owner.displaced || st.owner[c] != Some(i) || peer.prio <= owner.prio
+        || !peer.ready_since.is_some_and(|start| start.elapsed() >= limit)
+    {
+        return false;
+    }
+    let id = owner.id;
+    st.threads[i].core = None;
+    st.owner[c] = Some(w);
+    let t = &mut st.threads[w];
+    t.core = Some(c);
+    t.waiting = false;
+    t.displaced = false;
+    t.disp.store(false, Ordering::SeqCst);
+    t.borrowed = Some((id, Instant::now() + STEAL_WORSE));
+    true
 }
 
 fn should_yield(st: &State, i: usize, to_any: bool, quantum: bool) -> bool {
@@ -416,6 +469,9 @@ fn should_yield(st: &State, i: usize, to_any: bool, quantum: bool) -> bool {
         None => true,
         Some(c) => best_waiter(st, c).is_some_and(|w| {
             let waiter = &st.threads[w];
+            if quantum && t.borrowed.is_some_and(|(id, end)| id == waiter.id && Instant::now() < end) {
+                return false;
+            }
             // A busy interpreted main loop can otherwise make progress
             // indefinitely while its equal-priority loader cannot. Rotate
             // by FIFO only at a full slice, never at every SVC or host exit.
@@ -692,6 +748,36 @@ mod tests {
         st.threads[higher].waiting = false;
         st.threads[main].displaced = true;
         assert!(should_yield(&st, main, false, true));
+    }
+
+    #[test]
+    fn overdue_background_peer_owns_one_core_before_donor_requeues() {
+        let mut st = empty();
+        let main = new_thread(&mut st, 44, 0, 1, 1, 1);
+        let io = new_thread(&mut st, 50, 0, 1, 2, 2);
+        let audio = new_thread(&mut st, 37, 1, 2, 3, 3);
+        st.threads[main].waiting = true;
+        assert!(try_take(&mut st, main));
+        st.threads[io].waiting = true;
+        st.threads[audio].waiting = true;
+        assert!(!donate(&mut st, main, Some(STEAL_ANY)));
+        st.threads[io].ready_since = Some(Instant::now() - STEAL_ANY);
+        assert!(!donate(&mut st, main, None));
+        assert!(donate(&mut st, main, Some(STEAL_ANY)));
+        assert_eq!(st.owner[0], Some(io));
+        assert_eq!(st.threads[main].core, None);
+        assert!(!st.threads[io].waiting);
+        st.threads[main].waiting = true;
+        assert!(!try_take(&mut st, main));
+        let (id, _) = st.threads[io].borrowed.unwrap();
+        st.threads[io].borrowed = Some((id, Instant::now() + Duration::from_secs(10)));
+        assert!(!should_yield(&st, io, false, true));
+        assert!(should_yield(&st, io, false, false));
+        st.threads[audio].mask = 1;
+        assert!(should_yield(&st, io, false, true));
+        st.threads[audio].waiting = false;
+        st.threads[io].borrowed = Some((id, Instant::now()));
+        assert!(should_yield(&st, io, false, true));
     }
 
     #[test]
