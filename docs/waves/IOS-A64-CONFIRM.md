@@ -79,3 +79,14 @@ original personal identity, byte-identical provisioning profile and matching
 mobile entitlements. Deep strict verification passed. Executable UUID
 `6F4B53F1-34F6-35CD-BF72-EB37DC0BBFDA`, previously
 `264E3432-1A66-3A5D-92B8-707EA2B87D65`. See `engine.sha256` and `signed.sha256`.
+`unzip -tq` passed.
+
+## Physical preflight — blocked, slot released
+
+2026-12-13 17:24 local: read-only `devicectl device info` found an existing
+SuperMarioOdyssey process (9984) at the installed 1.0.0 bundle path, as well
+as NSMBU (9884) and NxrsMobile (9983). None belongs to this wave. The process
+listing gives no foreground or ownership verdict. No install, launch, process
+change or container access. See `preflight-{processes,odyssey,lock}.json`.
+Resume only after owner confirmation that Odyssey has been closed and the
+device is free, lead reallocation, and fresh preflight. Never reuse these PIDs.
