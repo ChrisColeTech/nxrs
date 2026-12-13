@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import play  # noqa: E402
+import play_device  # noqa: E402
 import play_events  # noqa: E402
 import play_report  # noqa: E402
 import play_sim  # noqa: E402
@@ -285,6 +286,32 @@ class Steps(unittest.TestCase):
                 self.assertLessEqual(set(sc.get('checks', {})), shots)
                 for value in sc.get('checks', {}).values():
                     play_route.spec(value)  # every check is a valid whole-frame or region check
+
+
+class Device(unittest.TestCase):
+    def test_present_boundaries_exclude_prior_interval_and_reject_gaps(self):
+        data = [dict({'#present': p}, guest_s=t, frame_ms=dt, gpu_ms=3, replay_ms=1,
+                     prep_ms=1, descriptor_ms=1, acquire_wait_ms=0, draws=30, draws_skipped=0)
+                for p, t, dt in [(100, 1, 999), (101, 1.01, 10), (102, 1.05, 40)]]
+        window = play_device.window(data, 100, 102)
+        self.assertEqual((window['present_hz'], window['frame_ms']['max'], window['over_33']), (40, 40, 1))
+        for bad in [data[1:], data[::2], data + data[-1:], data[::-1]]:
+            with self.assertRaises(ValueError):
+                play_device.window(bad, 100, 102)
+        data[2]['guest_s'] = 1.2
+        with self.assertRaises(ValueError):
+            play_device.window(data, 100, 102)
+
+    def test_old_capture_without_current_shot_log_is_not_a_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            (folder / 'captures').mkdir()
+            png(folder / 'captures/route-10.png', 16, 16, [255, 0, 0])
+            (folder / 'run.log').write_text('exit: device test route completed\n')
+            sc = dict(checks={'course': 'course'}, device=dict(route='10:shot,11:end', checks={'course': 10}))
+            result = play_device.report(folder, 't', sc)
+            self.assertIn('missing capture', result['errors'])
+            self.assertNotIn('window', result)
 
 
 class Report(unittest.TestCase):

@@ -759,6 +759,12 @@ steps = ["wait 15", "shot title", "press L+R ; 6", "shot after start", "press A 
          "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
          "press Right+A~0.8 ; 0.2 * 4", "shot course end"]
 
+[nsmbu.device]
+# NXRS_TEST_ROUTE: fresh test save, only in a developer launch environment.
+route = "850:shot,900:L+R:9,1240:shot,1270:A:8,1510:A:8,1764:A:8,2006:A:8,2257:A:8,2522:A:8,2786:A:8,3062:A:8,3328:A:8,3591:shot,6015:A:8,6495:A:8,6983:A:8,7467:A:8,7960:A:8,8440:A:8,8930:A:8,9410:A:8,9850:shot,9900:Right:45,9960:shot,9990:A:8,10460:shot,10520:shot,10550:Right:30,10578:shot,10586:A:18,10600:shot,10610:Right+A:48,10670:Right+A:48,10730:shot,10731:Right+A:48,10791:Right+A:48,10851:Right+A:48,10911:Right+A:48,10960:shot,10980:end"
+checks = { title = 850, after_start = 1240, map = 9850, course = 10520, hop_1 = 10960 }
+window = ["course", "hop_1"]
+
 [nsmbu.checks]
 # A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)
 title = "the title screen: the New Super Mario Bros. U Deluxe logo, 'Press L + R to start', Toadette, Toad, Luigi and Mario on the flower field"
