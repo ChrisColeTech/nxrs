@@ -96,11 +96,22 @@ pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result
         }
     } else if w & 0x0f8003f0 == 0x06800070 && d != 15 {
         let x = s.r[m].rotate_right((w>>10 & 3)*8);
-        let v = match w>>20 & 7 {
+        let kind=w>>20&7;
+        if matches!(kind,0|4) {
+            let acc=if n==15 {0} else {s.r[n]};
+            let lane=|i:u32| {
+                let a=(acc>>i) as u16;
+                let b=if kind==0 {(x>>i) as i8 as u16} else {(x>>i) as u8 as u16};
+                a.wrapping_add(b) as u32
+            };
+            s.r[d]=lane(0)|lane(16)<<16;
+        } else {
+        let v = match kind {
             2 => x as i8 as u32, 3 => x as i16 as u32,
             6 => x & 255, 7 => x & 65535, _ => return Err(err),
         };
         s.r[d] = if n == 15 { v } else { s.r[n].wrapping_add(v) };
+        }
     } else if w & 0x0fbf0f70 == 0x06bf0f30 && d != 15 {
         s.r[d] = match w & 0x400080 {
             0 => s.r[m].swap_bytes(), 0x80 => s.r[m].swap_bytes().rotate_left(16),

@@ -16,7 +16,7 @@ typedef struct nxrs_mobile_host {
     uint32_t interface;            /* NXRS_MOBILE_INTERFACE as the caller compiled it */
     void *view;                    /* UIView *: in a window, full screen, landscape; kept until the process ends */
     const char *data_dir;          /* the folder's data/ (on the drive, or in the container): readable for the whole run */
-    const char *code_dir;          /* where the code libraries were brought to: a32.tsv and the modules */
+    const char *code_dir;          /* native: staged code/; portable: read-only program/ containing a32.tsv */
     const char *home_dir;          /* the per-user root: the save is <home_dir>/games/<program id>/save */
     const char *settings_file;     /* the game's .ini (created complete by the engine if missing) */
     const char *log_file;          /* the run's log; the engine keeps the previous one as <name>.prev.log */
@@ -27,6 +27,11 @@ typedef struct nxrs_mobile_host {
     void (*ended)(void *context, int32_t code, const char *reason);
     void *context;
 } nxrs_mobile_host;
+
+/* Standalone player (docs/48A): linked directly, no engine or module dylibs.
+   The folder is format 2; the host structure still uses interface 1. */
+#define NXFRONT_PORTABLE_A32 33
+int32_t nxfront_hosted_start(const nxrs_mobile_host *h, int32_t kind);
 
 /* The three names an engine library exports. */
 uint32_t nxrs_mobile_interface(void);                   /* the interface this library speaks */

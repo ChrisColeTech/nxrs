@@ -104,14 +104,41 @@ impl Program {
     }
 }
 
-/// Module text may contain literal pools. Decode only the current word.
-pub(crate) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result<Option<u32>, Error> {
-    let pc = s.r[15];
-    if let Some(op) = decode::lower(pc, word) {
-        // The dispatch loop validates every next address against text or a host entry.
-        step(s, mem, &op, |_| Ok(()))
-    } else {
-        scalar::execute(s, mem, word)?;
+fn lower(pc:u32,word:u32) -> Op {
+    decode::lower(pc,word).unwrap_or(Op {kind:Kind::Extended,cond:14,d:0,n:0,arg:word})
+}
+
+#[cfg(test)]
+fn execute(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<Option<u32>,Error> {
+    step(s,mem,&lower(s.r[15],word),|_|Ok(()))
+}
+
+/// A bounded thread-local decode cache. Only executed words are decoded (text
+/// contains literal pools). No invalidation: NSO text and takeovers are immutable.
+#[derive(Default)]
+pub(crate) struct Cache(Vec<Option<(u32,Op)>>);
+
+impl Cache {
+    pub(crate) fn run(&mut self,s:&mut State,mut mem:&Mapped,special:impl Fn(u32)->bool) -> Result<Option<u32>,Error> {
+        const WORDS:usize=8192;
+        if self.0.is_empty() {self.0.resize(WORDS,None);}
+        for i in 0..16384 {
+            let pc=s.r[15];
+            let slot=&mut self.0[(pc as usize>>2)&(WORDS-1)];
+            let op=match *slot {
+                Some((at,op)) if at==pc => op,
+                _=>{
+                    let host=special(pc);
+                    if i!=0 && host {break;}
+                    let op=lower(pc,mem.fetch(pc).ok_or(Error::Target(pc))?);
+                    // The first instruction may be an explicit call of an original
+                    // taken-over function. Never cache a bypass of that boundary.
+                    if !host {*slot=Some((pc,op));}
+                    op
+                }
+            };
+            if let Some(id)=step(s,&mut mem,&op,|_|Ok(()))? {return Ok(Some(id));}
+        }
         Ok(None)
     }
 }
@@ -126,6 +153,10 @@ fn step(s: &mut State, mem: &mut impl Memory, op: &Op, check: impl Fn(u32) -> Re
                 let n = op.n as usize;
                 let x = op.arg;
                 match op.kind {
+                    Kind::Extended => {
+                        scalar::execute(s,mem,x)?;
+                        return Ok(None);
+                    }
                     Kind::ReadTls => s.r[d] = s.tls,
                     Kind::ReadThread => s.r[d] = s.tpidrurw,
                     Kind::WriteThread => s.tpidrurw = s.r[d],

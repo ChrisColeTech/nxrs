@@ -3,6 +3,7 @@ use super::{reg,Error,Memory,State};
 use super::super::memory::{load,store};
 mod fp;
 mod shuffle;
+mod integer;
 
 fn words(s: &mut State, mem: &mut impl Memory, start: u32, first: usize, count: usize, read: bool, word:u32) -> Result<(),Error> {
     if count == 0 || first+count>64 { return Err(Error::Unsupported { pc:s.r[15],word }); }
@@ -86,6 +87,10 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
             r[2*d+i]=match op {1=>acc+x,5=>acc-x,_=>x}.to_bits();
         }
         return Ok(());
+    }
+    if w&0x800000!=0 && (w&0x300000!=0x300000 && w&0x50==0
+        || w&16!=0 && w&0xb80090!=0x800010) {
+        return integer::execute(s,word,d,n|(w>>3&16),m|(w>>1&16));
     }
     if count==2 && d&1!=0 { return Err(err); }
     if w & 0xb80090 == 0x800010 {
@@ -185,6 +190,7 @@ pub(super) fn neon(s:&mut State,mem:&mut impl Memory,word:u32) -> Result<(),Erro
                 }
                 v
             }
+            (0..=11,_)=>integer::same(s,word,a,b,c)?,
             _=>return Err(err),
         };
         put(s,d+i,v);

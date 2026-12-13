@@ -1,4 +1,6 @@
-//! The hosted start (docs/48 §4.3): the engine as a guest in a process whose application another program owns.
+//! The hosted start (docs/48 §4.3 and 48A): the engine inside a host application.
+//! A standalone player links nxfront_hosted_start directly (kind 33), points
+//! code_dir at program/ and reads original NSOs from data/exefs.
 //!
 //! A game folder for the mobile launcher carries its engine as `code/engine.dylib`. The launcher (a SwiftUI app)
 //! loads it and calls three functions, all on the main thread: `nxrs_mobile_interface`, `nxrs_mobile_start` with a
@@ -368,6 +370,13 @@ mod entry {
         for (k, v) in environment(&paths) {
             std::env::set_var(&k, &v);
             eprintln!("boot: {k}={v} (the host)");
+        }
+        if kind == KIND_PORTABLE {
+            // The host owns the data and save roots. Desktop overrides cannot
+            // redirect them or attach an on-disk pipeline cache.
+            for key in ["NXOS_DATA", "NXOS_SAVE", "NXGFX_CACHE"] {
+                std::env::remove_var(key);
+            }
         }
         let _ = std::env::set_current_dir(&paths.files);
         CONTEXT.store(h.context as usize, Ordering::Release);

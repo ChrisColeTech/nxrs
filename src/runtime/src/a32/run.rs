@@ -403,6 +403,7 @@ pub struct Thread32 {
     /// entries into generated code since the stall watch last read the clock (`STALL_EVERY`)
     entries: u32,
     reservation: Option<(u32, usize, u64)>,
+    decoded: super::portable::Cache,
 }
 
 /// The stall watch reads the clock once in this many entries into generated code: the read at every entry was a
@@ -486,6 +487,7 @@ impl Thread32 {
             eventful: true,
             entries: 0,
             reservation: None,
+            decoded: Default::default(),
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -616,8 +618,8 @@ impl Thread32 {
 }
 
 impl Thread32 {
-    fn portable_slice(&mut self, p: &Process32, mut mem: &super::portable::Mapped, pc: u32) {
-        use super::portable::{execute, Error, State};
+    fn portable_slice(&mut self, p: &Process32, mem: &super::portable::Mapped, pc: u32) {
+        use super::portable::State;
         let c = &self.s.ctx;
         let mut state = State {
             r: c.r, n: c.n != 0, z: c.z != 0, c: c.c != 0, v: c.v != 0,
@@ -625,13 +627,7 @@ impl Thread32 {
             tls: c.tls, tpidrurw: self.s.tpidrurw, fpscr: self.fpscr, exclusive: self.reservation,
         };
         state.r[15] = pc;
-        let mut stop = Ok(None);
-        for i in 0..16384 {
-            let at = state.r[15];
-            if i != 0 && (at >= HOSTFN_BASE as u32 || p.special.contains_key(&at)) { break; }
-            stop = mem.fetch(at).ok_or(Error::Target(at)).and_then(|w| execute(&mut state, &mut mem, w));
-            if !matches!(stop, Ok(None)) { break; }
-        }
+        let stop=self.decoded.run(&mut state,mem,|at| at >= HOSTFN_BASE as u32 || p.special.contains_key(&at));
         let c = &mut self.s.ctx;
         c.r = state.r;
         [c.n, c.z, c.c, c.v] = [state.n as u8, state.z as u8, state.c as u8, state.v as u8];

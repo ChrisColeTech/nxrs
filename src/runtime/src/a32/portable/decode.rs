@@ -2,6 +2,7 @@ use super::{arm, Error, Program};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
+    Extended,
     Mov,
     Add,
     AddReg,
@@ -23,6 +24,7 @@ pub(super) enum Kind {
     Counter,
 }
 
+#[derive(Clone,Copy)]
 pub(super) struct Op {
     pub kind: Kind,
     pub cond: u8,
