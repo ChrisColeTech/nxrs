@@ -347,7 +347,8 @@ pub fn commit(addr: u64, n: u64) -> bool {
     let off = crate::a32::BACKING.load(Ordering::Relaxed);
     let guest = off != 0 && addr < 1 << 32;
     let addr = if guest { addr + off } else { addr };
-    if !guest {
+    let in_place = guest || crate::guestfile::contains(addr, n);
+    if !in_place {
         // SAFETY: inside a reservation of ours; FREE_REUSE undoes the FREE_REUSABLE state, then the protection rises
         unsafe {
             libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSE);
@@ -356,7 +357,7 @@ pub fn commit(addr: u64, n: u64) -> bool {
     let ok = set_prot(addr, n, VM_PROT_READ | VM_PROT_WRITE);
     if ok {
         ps_set(addr, n, PS_RW);
-        if guest {
+        if in_place {
             crate::guestfile::committed(addr, n);
         }
     }
@@ -370,7 +371,8 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     let off = crate::a32::BACKING.load(Ordering::Relaxed);
     let guest = off != 0 && addr < 1 << 32;
     let addr = if guest { addr + off } else { addr };
-    if !guest {
+    let in_place = guest || crate::guestfile::contains(addr, n);
+    if !in_place {
         // SAFETY: inside a reservation of ours; FREE_REUSABLE is Darwin's release for anonymous pages
         unsafe {
             libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSABLE);
@@ -379,7 +381,7 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     let ok = set_prot(addr, n, VM_PROT_NONE);
     if ok {
         ps_set(addr, n, PS_RESERVED);
-        if guest {
+        if in_place {
             // in files: what the game gives back leaves the files too (anonymous: it stays, as it always has)
             crate::guestfile::decommitted(addr, n);
         }

@@ -46,8 +46,10 @@ pub const ADDRESS_LIMIT: u64 = if cfg!(target_vendor = "apple") {
 /// start died with "the kernel region is taken" (SONIC-P1). Up here nothing of the system's is mapped (XNU keeps
 /// its own ranges at 0x61 TiB and above), and the order modules < kernel region < host functions < stack and heap
 /// stays as it was.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub const KERNEL_BASE: u64 = 0x0FFF_0000_0000;
+#[cfg(target_os = "ios")]
+pub const KERNEL_BASE: u64 = crate::ios_layout::kernel(cfg!(target_abi = "sim"));
 #[cfg(not(target_vendor = "apple"))]
 pub const KERNEL_BASE: u64 = 0x7F_0000_0000;
 pub const KERNEL_SIZE: u64 = 0x1000_0000;
@@ -77,6 +79,10 @@ const COMPACT_HEAP: u64 = 512 << 20;
 const COMPACT_SLACK: u64 = 256 << 20;
 
 fn compact() -> bool {
+    // iOS has a fixed compact layout of its own, independent of desktop overrides.
+    if cfg!(target_os = "ios") {
+        return false;
+    }
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // the web build always uses it: its guest window must fit the linear memory (docs/35 W2)
     *C.get_or_init(|| {
@@ -141,6 +147,15 @@ fn kernel_base_for(w: Range) -> u64 {
     } else {
         KERNEL_BASE
     }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn ios_regions(pool: u64, vam: bool) -> Result<(u64, u64), String> {
+    let block = crate::ios_layout::LOW_SIZE - COMPACT_STACK;
+    if pool == 0 || pool > block - COMPACT_HEAP {
+        return Err(format!("iOS A64: application pool {pool:#x} does not fit the guest window"));
+    }
+    Ok(compact_regions(pool, vam, None, block - COMPACT_HEAP))
 }
 
 // Horizon memory states and permissions (QueryMemory).
@@ -522,6 +537,8 @@ pub fn claim_fixed(mods: Range) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (a, n) in [
+        #[cfg(target_os = "ios")]
+        (crate::ios_layout::low(cfg!(target_abi = "sim")), crate::ios_layout::LOW_SIZE),
         (w.base, w.size),
         (kernel_base_for(w), KERNEL_SIZE),
         (crate::hostfn::HOSTFN_BASE, crate::hostfn::HOSTFN_SIZE),
@@ -653,6 +670,8 @@ impl Space {
     /// `kernel_base` is `KERNEL_BASE` in a game process (tests pass their own).
     pub fn new(mods: Range, kernel_base: u64, reserve_hostfn: bool) -> Result<Space, String> {
         let mods = module_window(mods);
+        #[cfg(target_os = "ios")]
+        crate::ios_layout::check(cfg!(target_abi = "sim"), mods.base, mods.end())?;
         let kernel_base = if kernel_base == KERNEL_BASE {
             kernel_base_for(mods)
         } else {
@@ -684,6 +703,37 @@ impl Space {
                 "memory: the host-function window is taken{}",
                 describe_taken(crate::hostfn::HOSTFN_BASE)
             ));
+        }
+        if cfg!(target_os = "ios") {
+            #[cfg(target_os = "ios")]
+            {
+                use crate::ios_layout::{low, LOW_SIZE};
+                let base = low(cfg!(target_abi = "sim"));
+                let pool = COMPACT_POOL.load(Ordering::Relaxed);
+                let (heap, alias) = ios_regions(pool, COMPACT_VAM.load(Ordering::Relaxed))?;
+                // Darwin tracks writes by address, without a reservation flag. Only replace
+                // a complete, untouched reservation of ours with the file mappings.
+                if !reserve_fixed(base, LOW_SIZE) {
+                    return Err(format!(
+                        "iOS A64: stack/heap/alias {base:#x}+{LOW_SIZE:#x} is taken{}",
+                        describe_taken(base)
+                    ));
+                }
+                crate::guestfile::init(base, LOW_SIZE, pool);
+                eprintln!(
+                    "[mem] iOS A64: stack {base:#x}, heap {heap:#x}, alias {alias:#x}, modules {:#x}+{:#x}, kernel {kernel_base:#x}, host functions {:#x}",
+                    mods.base, mods.size, crate::hostfn::HOSTFN_BASE
+                );
+                return Ok(Space::with(
+                    mods,
+                    Range { base, size: kernel_base + KERNEL_SIZE - base },
+                    Range { base, size: COMPACT_STACK },
+                    Range { base: base + COMPACT_STACK, size: heap },
+                    Range { base: mods.base - alias, size: alias },
+                    kernel_base,
+                    COMPACT_STACK + heap,
+                ));
+            }
         }
         if compact() {
             let (heap_size, alias_size) = compact_alias();
@@ -1330,6 +1380,19 @@ pub fn align_up(v: u64, a: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ios_pool_fits_heap_or_alias_and_leaves_host_calls_inside_probe() {
+        use crate::ios_layout as ios;
+        let pool = 0xcd50_0000;
+        for vam in [false, true] {
+            let (heap, alias) = ios_regions(pool, vam).unwrap();
+            assert!((if vam { alias } else { heap }) >= pool);
+            assert_eq!(COMPACT_STACK + heap + alias, ios::LOW_SIZE);
+        }
+        assert!(ios_regions(9 * GIB, false).is_err());
+        assert_eq!(ios::low(false), 12 * GIB);
+        assert!(ios::kernel(false) + KERNEL_SIZE + crate::hostfn::HOSTFN_SIZE <= 17 * GIB);
+    }
     use super::*;
 
     /// WEB-W10-MK8D: the compact block below the modules keeps its size; a title without virtual address memory gets

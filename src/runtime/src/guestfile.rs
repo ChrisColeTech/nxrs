@@ -140,6 +140,11 @@ pub fn on() -> bool {
     FILES.get().is_some()
 }
 
+/// File-backed A64 pages have no A32 offset to distinguish them from anonymous memory.
+pub fn contains(addr: u64, n: u64) -> bool {
+    FILES.get().is_some_and(|f| addr >= f.base && addr.saturating_add(n) <= f.base + f.size)
+}
+
 #[repr(C)]
 struct PunchHole {
     flags: u32,

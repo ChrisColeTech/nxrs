@@ -27,6 +27,8 @@ pub use linux as sys;
 #[cfg(target_vendor = "apple")]
 pub use macos as sys;
 pub mod loader;
+#[cfg(any(target_os = "ios", test))]
+mod ios_layout;
 pub mod mem;
 pub mod patchset;
 pub mod process;
