@@ -383,7 +383,8 @@ mod entry {
         ENDED_FN.store(ended_fn as usize, Ordering::Release);
         nxrt::process::set_ender(ender);
         let name = name_of(&paths.settings);
-        let probe = kind == KIND_PROBE || (kind == KIND_A32 && std::env::var_os("NXRS_IOS_PROBE").is_some());
+        let probe = kind == KIND_PROBE
+            || (kind == KIND_A32 && std::env::var_os("NXRS_IOS_PROBE").is_some());
         // the 32-bit program's address space first, before the window and the GPU driver take any
         let space = if probe {
             None
@@ -455,10 +456,19 @@ mod tests {
     #[test]
     fn kind_33_uses_interface_one_and_only_the_portable_table() {
         assert_eq!(check(HOST_SIZE_V1, 1), Ok(()));
-        assert!(matches!(execution(33), Some(nxos::boot32::Execution::Portable)));
-        assert!(matches!(execution(32), Some(nxos::boot32::Execution::Native)));
+        assert!(matches!(
+            execution(33),
+            Some(nxos::boot32::Execution::Portable)
+        ));
+        assert!(matches!(
+            execution(32),
+            Some(nxos::boot32::Execution::Native)
+        ));
         assert!(execution(34).is_none());
-        assert_eq!(table_path(Path::new("/g/data"),Some("/g/program")),Path::new("/g/program/a32.tsv"));
+        assert_eq!(
+            table_path(Path::new("/g/data"), Some("/g/program")),
+            Path::new("/g/program/a32.tsv")
+        );
     }
 
     fn paths() -> Paths {

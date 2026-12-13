@@ -774,14 +774,14 @@ pub fn portable_game(root: &Path, mut args: Vec<String>) -> i32 {
     }
     args.insert(1, root.join("data").display().to_string());
     let mode = if root.join("program").exists() {
-        std::env::set_var("NXRS_CODE_DIR",root.join("program"));
+        std::env::set_var("NXRS_CODE_DIR", root.join("program"));
         nxos::boot32::Execution::Portable
     } else {
-        std::env::set_var("NXRS_CODE_DIR",root.join("code"));
+        std::env::set_var("NXRS_CODE_DIR", root.join("code"));
         nxos::boot32::Execution::PortableLegacyTable
     };
     std::env::remove_var("NXGFX_CACHE");
-    start32(args,mode)
+    start32(args, mode)
 }
 
 fn start32(args: Vec<String>, mode: nxos::boot32::Execution) -> i32 {
@@ -829,13 +829,26 @@ fn boot32_game(space: nxrt::mem::Space, mode: nxos::boot32::Execution) {
     #[cfg(not(target_os = "ios"))]
     let table = if portable {
         PathBuf::from(std::env::var_os("NXRS_CODE_DIR").unwrap_or_default()).join("a32.tsv")
-    } else { data.join("a32.tsv") };
+    } else {
+        data.join("a32.tsv")
+    };
     let save = if portable {
-        std::env::var_os("NXOS_SAVE").filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| {
-            let root = PathBuf::from(std::env::var_os("NXRS_DATA_DIR")?);
-            Some(nxos::savehome::home_save(&root, nxos::savehome::program_id(&data)?))
-        }).unwrap_or_else(|| nxrt::rt::fatal("portable boot needs a local save root and program id"))
-    } else { nxos::savehome::resolve(&data) };
+        std::env::var_os("NXOS_SAVE")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let root = PathBuf::from(std::env::var_os("NXRS_DATA_DIR")?);
+                Some(nxos::savehome::home_save(
+                    &root,
+                    nxos::savehome::program_id(&data)?,
+                ))
+            })
+            .unwrap_or_else(|| {
+                nxrt::rt::fatal("portable boot needs a local save root and program id")
+            })
+    } else {
+        nxos::savehome::resolve(&data)
+    };
     let layout = nxos::boot32::Layout {
         table,
         exefs: data.join("exefs"),

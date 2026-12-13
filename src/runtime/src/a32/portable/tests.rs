@@ -11,57 +11,66 @@ fn entry() -> State {
 
 #[test]
 fn cached_dispatch_respects_host_takeovers_and_service_boundaries() {
-    let mut s=entry();
-    let mut mem=Window::new(DATA,&mut []).unwrap();
-    let mut cache=Cache::default();
-    let callback=PC+16;
-    let mut fetched=vec![];
-    let mut fetch=|pc| {
+    let mut s = entry();
+    let mut mem = Window::new(DATA, &mut []).unwrap();
+    let mut cache = Cache::default();
+    let callback = PC + 16;
+    let mut fetched = vec![];
+    let mut fetch = |pc| {
         fetched.push(pc);
-        match pc-PC {
-            0=>Some(0xeb000002), // BL callback
-            4=>Some(0xef000029), // SVC GetInfo
-            8=>Some(0xe12fff13), // BX r3
-            16=>Some(0xe12fff1e), // BX lr in the original definition
-            _=>None,
+        match pc - PC {
+            0 => Some(0xeb000002),  // BL callback
+            4 => Some(0xef000029),  // SVC GetInfo
+            8 => Some(0xe12fff13),  // BX r3
+            16 => Some(0xe12fff1e), // BX lr in the original definition
+            _ => None,
         }
     };
-    let host=|pc|pc==callback;
+    let host = |pc| pc == callback;
     for _ in 0..2 {
-        s.r[15]=PC;
-        assert_eq!(cache.dispatch(&mut s,&mut mem,&mut fetch,host),Ok(None));
-        assert_eq!((s.r[15],s.r[14]),(callback,PC+4));
-        assert_eq!(cache.dispatch(&mut s,&mut mem,&mut fetch,host),Ok(Some(0x29)));
-        assert_eq!(s.r[15],PC+8);
+        s.r[15] = PC;
+        assert_eq!(cache.dispatch(&mut s, &mut mem, &mut fetch, host), Ok(None));
+        assert_eq!((s.r[15], s.r[14]), (callback, PC + 4));
+        assert_eq!(
+            cache.dispatch(&mut s, &mut mem, &mut fetch, host),
+            Ok(Some(0x29))
+        );
+        assert_eq!(s.r[15], PC + 8);
     }
-    s.r[3]=PC+1;
-    assert_eq!(cache.dispatch(&mut s,&mut mem,&mut fetch,host),Err(Error::Target(PC+1)));
-    assert_eq!(fetched,[PC,callback,PC+4,callback,PC+8,PC+1]);
+    s.r[3] = PC + 1;
+    assert_eq!(
+        cache.dispatch(&mut s, &mut mem, &mut fetch, host),
+        Err(Error::Target(PC + 1))
+    );
+    assert_eq!(fetched, [PC, callback, PC + 4, callback, PC + 8, PC + 1]);
 }
 
 #[test]
 fn signed_mix_and_sticky_saturation() {
-    let mut s=entry();
-    let mut mem=Window::new(DATA,&mut []).unwrap();
-    s.q[8]=[(-7i32) as u32,3,2,(-9i32) as u32];
-    execute(&mut s,&mut mem,0xf2e04ca1).unwrap(); // vmull.s32 q10,d16,d17
-    assert_eq!(s.q[10],[(-14i32) as u32,u32::MAX,(-27i32) as u32,u32::MAX]);
-    s.q[8]=[1,2,i32::MAX as u32,3];
-    execute(&mut s,&mut mem,0xf26220b0).unwrap(); // vqadd.s32 d18,d18,d16
-    assert_eq!(s.q[9][..2],[1,2]);
-    s.r[5]=0x12345678;
-    execute(&mut s,&mut mem,0xe6af5015).unwrap();
-    assert_eq!(s.r[5],32767);
+    let mut s = entry();
+    let mut mem = Window::new(DATA, &mut []).unwrap();
+    s.q[8] = [(-7i32) as u32, 3, 2, (-9i32) as u32];
+    execute(&mut s, &mut mem, 0xf2e04ca1).unwrap(); // vmull.s32 q10,d16,d17
+    assert_eq!(
+        s.q[10],
+        [(-14i32) as u32, u32::MAX, (-27i32) as u32, u32::MAX]
+    );
+    s.q[8] = [1, 2, i32::MAX as u32, 3];
+    execute(&mut s, &mut mem, 0xf26220b0).unwrap(); // vqadd.s32 d18,d18,d16
+    assert_eq!(s.q[9][..2], [1, 2]);
+    s.r[5] = 0x12345678;
+    execute(&mut s, &mut mem, 0xe6af5015).unwrap();
+    assert_eq!(s.r[5], 32767);
     assert!(s.saturated);
 }
 
 #[test]
 fn lazy_call_stack_literals_and_fault() {
     let mut s = entry();
-    let mut bytes = [0u8;32];
+    let mut bytes = [0u8; 32];
     bytes[24..28].copy_from_slice(&0x12345678u32.to_le_bytes());
-    let mut mem = Window::new(PC,&mut bytes).unwrap();
-    s.r[13] = PC+16;
+    let mut mem = Window::new(PC, &mut bytes).unwrap();
+    s.r[13] = PC + 16;
     s.r[14] = 0x7e000000;
     s.r[4] = 0xabcd;
     for w in [
@@ -69,58 +78,66 @@ fn lazy_call_stack_literals_and_fault() {
         0xe59f400c, // ldr r4,[pc,#12]
         0xe1a00104, // mov r0,r4,lsl #2
         0xe8bd8010, // pop {r4,pc}
-    ] { assert_eq!(execute(&mut s,&mut mem,w),Ok(None)); }
-    assert_eq!(s.r[0],0x48d159e0);
-    assert_eq!((s.r[4],s.r[13],s.r[15]),(0xabcd,PC+16,0x7e000000));
-    let bad=0xe7f000f0;
-    assert_eq!(execute(&mut s,&mut mem,bad),Err(Error::Unsupported{pc:0x7e000000,word:bad}));
-    assert_eq!(s.r[15],0x7e000000);
+    ] {
+        assert_eq!(execute(&mut s, &mut mem, w), Ok(None));
+    }
+    assert_eq!(s.r[0], 0x48d159e0);
+    assert_eq!((s.r[4], s.r[13], s.r[15]), (0xabcd, PC + 16, 0x7e000000));
+    let bad = 0xe7f000f0;
+    assert_eq!(
+        execute(&mut s, &mut mem, bad),
+        Err(Error::Unsupported {
+            pc: 0x7e000000,
+            word: bad
+        })
+    );
+    assert_eq!(s.r[15], 0x7e000000);
 }
 
 #[test]
 fn media_and_vector_boot_words() {
     let mut s = entry();
-    let mut bytes = [0u8;16];
-    let mut mem = Window::new(DATA,&mut bytes).unwrap();
-    s.r[6]=7;
-    execute(&mut s,&mut mem,0xe7c1601f).unwrap();
-    assert_eq!(s.r[6],4);
-    s.r[4]=0xfffe;
-    s.r[9]=10;
-    execute(&mut s,&mut mem,0xe1039684).unwrap();
-    assert_eq!(s.r[3],2);
-    s.q[8]=[1;4];
-    execute(&mut s,&mut mem,0xf2c00050).unwrap();
-    assert_eq!(s.q[8],[0;4]);
-    s.q[0]=[0,0,2.0f32.to_bits(),(-2.0f32).to_bits()];
-    s.q[1]=[1.0f32.to_bits(),0,0,0];
-    execute(&mut s,&mut mem,0xf2224f01).unwrap();
-    assert_eq!(s.q[2][..2],[1.0f32.to_bits(),(-2.0f32).to_bits()]);
-    s.q[0][0]=17;
-    s.q[4][2]=22;
-    for (z,want) in [(true,22),(false,17)] {
-        s.z=z;
-        execute(&mut s,&mut mem,0xfe301a09).unwrap();
-        assert_eq!(s.q[0][2],want);
+    let mut bytes = [0u8; 16];
+    let mut mem = Window::new(DATA, &mut bytes).unwrap();
+    s.r[6] = 7;
+    execute(&mut s, &mut mem, 0xe7c1601f).unwrap();
+    assert_eq!(s.r[6], 4);
+    s.r[4] = 0xfffe;
+    s.r[9] = 10;
+    execute(&mut s, &mut mem, 0xe1039684).unwrap();
+    assert_eq!(s.r[3], 2);
+    s.q[8] = [1; 4];
+    execute(&mut s, &mut mem, 0xf2c00050).unwrap();
+    assert_eq!(s.q[8], [0; 4]);
+    s.q[0] = [0, 0, 2.0f32.to_bits(), (-2.0f32).to_bits()];
+    s.q[1] = [1.0f32.to_bits(), 0, 0, 0];
+    execute(&mut s, &mut mem, 0xf2224f01).unwrap();
+    assert_eq!(s.q[2][..2], [1.0f32.to_bits(), (-2.0f32).to_bits()]);
+    s.q[0][0] = 17;
+    s.q[4][2] = 22;
+    for (z, want) in [(true, 22), (false, 17)] {
+        s.z = z;
+        execute(&mut s, &mut mem, 0xfe301a09).unwrap();
+        assert_eq!(s.q[0][2], want);
     }
 }
 
 #[test]
 fn exclusives_fail_on_interference_and_clear_after_store() {
     let mut s = entry();
-    let mut bytes = [0u8;4];
-    let mut mem = Window::new(DATA,&mut bytes).unwrap();
-    s.r[0]=DATA;
-    s.r[3]=123;
-    execute(&mut s,&mut mem,0xe1901f9f).unwrap();
-    mem.write(DATA,9u32.to_le_bytes()).unwrap();
-    execute(&mut s,&mut mem,0xe1802f93).unwrap();
-    assert_eq!(s.r[2],1);
-    execute(&mut s,&mut mem,0xe1901f9f).unwrap();
-    assert_eq!(s.r[1],9);
-    execute(&mut s,&mut mem,0xe1802f93).unwrap();
-    assert_eq!(s.r[2],0);
-    assert_eq!(mem.read(DATA),Some(123u32.to_le_bytes()));
+    let mut bytes = [0u8; 4];
+    let mut mem = Window::new(DATA, &mut bytes).unwrap();
+    s.r[0] = DATA;
+    s.r[3] = 123;
+    execute(&mut s, &mut mem, 0xe1901f9f).unwrap();
+    mem.write(DATA, 9u32.to_le_bytes()).unwrap();
+    execute(&mut s, &mut mem, 0xe1802f93).unwrap();
+    assert_eq!(s.r[2], 1);
+    execute(&mut s, &mut mem, 0xe1901f9f).unwrap();
+    assert_eq!(s.r[1], 9);
+    execute(&mut s, &mut mem, 0xe1802f93).unwrap();
+    assert_eq!(s.r[2], 0);
+    assert_eq!(mem.read(DATA), Some(123u32.to_le_bytes()));
     assert!(s.exclusive.is_none());
 }
 
@@ -129,8 +146,17 @@ fn switch32_thread_and_counter_service() {
     use crate::{a32::svc, rt};
     // translator3ds/tests/switch32.rs 0x9c prefix, then GetSystemTick and store r1:r0.
     let words = [
-        0xee1d_0f70, 0xee0d_1f50, 0xee1d_2f50, 0xee1e_3f10, 0xec55_4f0e, 0xec57_6f1e,
-        0xef00_001e, 0xe508_0008, 0xe508_1004, 0xe518_9008, 0xef00_000a,
+        0xee1d_0f70,
+        0xee0d_1f50,
+        0xee1d_2f50,
+        0xee1e_3f10,
+        0xec55_4f0e,
+        0xec57_6f1e,
+        0xef00_001e,
+        0xe508_0008,
+        0xe508_1004,
+        0xe518_9008,
+        0xef00_000a,
     ];
     let p = Program::decode(PC, &words).unwrap();
     let mut s = entry();
@@ -229,8 +255,21 @@ fn predicates_match_signed_and_unsigned_comparisons() {
         let overflow = diff < i32::MIN as i64;
         let negative = (diff as i32) < 0;
         let cases = [
-            a == 1, a != 1, a >= 1, a < 1, negative, !negative, overflow, !overflow,
-            a > 1, a <= 1, b >= 1, b < 1, b > 1, b <= 1, true,
+            a == 1,
+            a != 1,
+            a >= 1,
+            a < 1,
+            negative,
+            !negative,
+            overflow,
+            !overflow,
+            a > 1,
+            a <= 1,
+            b >= 1,
+            b < 1,
+            b > 1,
+            b <= 1,
+            true,
         ];
         let mut s = entry();
         s.r[0] = a;
@@ -248,13 +287,17 @@ fn predicates_match_signed_and_unsigned_comparisons() {
 
 #[test]
 fn link_return_backedge_and_budget() {
-    let p = Program::decode(PC, &[
-        0xeb00_0000, // bl PC+8
-        0xeaff_fffe, // b .
-        0xe3a0_0102, // mov r0,#0x80000000
-        0xe240_0001, // sub r0,r0,#1
-        0xe12f_ff1e, // bx lr
-    ]).unwrap();
+    let p = Program::decode(
+        PC,
+        &[
+            0xeb00_0000, // bl PC+8
+            0xeaff_fffe, // b .
+            0xe3a0_0102, // mov r0,#0x80000000
+            0xe240_0001, // sub r0,r0,#1
+            0xe12f_ff1e, // bx lr
+        ],
+    )
+    .unwrap();
     let mut s = entry();
     let mut mem = Window::new(0, &mut []).unwrap();
     assert_eq!(p.run(&mut s, &mut mem, 91), Ok((Stop::Budget, 91)));
@@ -264,15 +307,31 @@ fn link_return_backedge_and_budget() {
 #[test]
 fn invalid_code_and_targets() {
     for (base, words) in [(PC + 1, &[0u32][..]), (PC, &[]), (u32::MAX - 3, &[0, 0])] {
-        assert!(matches!(Program::decode(base, words), Err(Error::CodeRange)));
+        assert!(matches!(
+            Program::decode(base, words),
+            Err(Error::CodeRange)
+        ));
     }
     for word in [
-        0xf222_0845, 0xf42f_0a8f, 0xe590_f000, 0xe080_0011, 0xfa00_0000, 0xffff_ffff,
-        0xec51_0f2e, 0xee01_0f10, 0xec50_0f0e,
+        0xf222_0845,
+        0xf42f_0a8f,
+        0xe590_f000,
+        0xe080_0011,
+        0xfa00_0000,
+        0xffff_ffff,
+        0xec51_0f2e,
+        0xee01_0f10,
+        0xec50_0f0e,
     ] {
-        assert_eq!(Program::decode(PC, &[word]).err(), Some(Error::Unsupported { pc: PC, word }));
+        assert_eq!(
+            Program::decode(PC, &[word]).err(),
+            Some(Error::Unsupported { pc: PC, word })
+        );
     }
-    assert_eq!(Program::decode(PC, &[0x0a00_0000]).err(), Some(Error::Target(PC + 8)));
+    assert_eq!(
+        Program::decode(PC, &[0x0a00_0000]).err(),
+        Some(Error::Target(PC + 8))
+    );
     let p = Program::decode(PC, &[0xe12f_ff3e]).unwrap(); // blx lr
     let mut mem = Window::new(0, &mut []).unwrap();
     for address in [PC - 4, PC + 1, PC + 2, PC + 4, u32::MAX] {
@@ -288,9 +347,16 @@ fn invalid_code_and_targets() {
 
 #[test]
 fn memory_errors_are_precise() {
-    assert!(matches!(Window::new(u32::MAX, &mut [0; 2]), Err(Error::DataRange)));
-    for (word, write) in [(0xe590_1000, false), (0xe580_1000, true),
-                          (0xf420_0a8d, false), (0xf400_0a8d, true)] {
+    assert!(matches!(
+        Window::new(u32::MAX, &mut [0; 2]),
+        Err(Error::DataRange)
+    ));
+    for (word, write) in [
+        (0xe590_1000, false),
+        (0xe580_1000, true),
+        (0xf420_0a8d, false),
+        (0xf400_0a8d, true),
+    ] {
         let p = Program::decode(PC, &[word]).unwrap();
         for address in [DATA - 1, DATA + 13, u32::MAX - 1] {
             let mut bytes = [123; 16];
