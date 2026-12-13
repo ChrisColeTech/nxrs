@@ -366,18 +366,20 @@ fn slot_file(dir: &std::path::Path, name: &str) -> Option<(Vec<u8>, std::path::P
     std::fs::read(&t).ok().map(|d| (d, t))
 }
 
+#[cfg(any(target_os = "emscripten", target_os = "ios", test))]
+fn bundled_font() -> (Vec<u8>, std::path::PathBuf) {
+    static HIND: &[u8] = include_bytes!("../../third_party/fonts/Hind-Regular.ttf");
+    (HIND.to_vec(), "Hind-Regular.ttf (built in)".into())
+}
+
 fn fallback_ttf() -> Option<(Vec<u8>, std::path::PathBuf)> {
     if let Ok(p) = std::env::var("NXOS_FONT") {
         return std::fs::read(&p).ok().map(|d| (d, p.into()));
     }
-    // the web: a page sees no system fonts (without one the game waited for its shared font for ever at Anime Girls'
-    // first level load), and a system font may not be redistributed in a web build: the repository's own OFL font
-    // (Hind, LICENSES/hind-ofl.txt, which the web build carries beside the page)
-    #[cfg(target_os = "emscripten")]
-    {
-        static HIND: &[u8] = include_bytes!("../../third_party/fonts/Hind-Regular.ttf");
-        return Some((HIND.to_vec(), "Hind-Regular.ttf (built in)".into()));
-    }
+    // Web and iOS cannot use the Windows font directory. Games including Odyssey
+    // poll until the backing bytes exist. Both packages carry Hind's OFL notice.
+    #[cfg(any(target_os = "emscripten", target_os = "ios"))]
+    return Some(bundled_font());
     #[allow(unreachable_code)]
     let w = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     ["arial.ttf", "segoeui.ttf", "tahoma.ttf"]
@@ -816,6 +818,20 @@ pub fn register(r: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packaged_fallback_has_a_unicode_map_and_truetype_outlines() {
+        let (font, _) = super::bundled_font();
+        assert_eq!(&font[..4], &[0, 1, 0, 0]);
+        let count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let tables = font[12..12 + count * 16].chunks_exact(16);
+        for tag in [b"cmap", b"glyf", b"loca", b"head"] {
+            let t = tables.clone().find(|t| &t[..4] == tag).unwrap();
+            let offset = u32::from_be_bytes(t[8..12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(t[12..16].try_into().unwrap()) as usize;
+            assert!(len > 0 && offset + len <= font.len());
+        }
+    }
+
     /// A BFTTF the player put in `fonts\` decrypts to its TTF (the key from the first word).
     #[test]
     fn bfttf_decrypts() {
