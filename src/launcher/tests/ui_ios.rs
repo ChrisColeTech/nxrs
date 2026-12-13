@@ -191,10 +191,16 @@ fn never_use_hides_an_identity_until_use_again() {
     assert!(draft(&h).hidden.is_empty() && !sees(&h, "Hidden ("));
     h.get_by_role_and_label(Role::Button, &never).click();
     h.run_steps(4);
+    // marking it removes nothing from the list the engine answered with (read before Apply: Apply
+    // asks the engine again in the background, and the fake one here has no answer to give)
+    assert_eq!(
+        h.state().app.tools.ios.identities.len(),
+        2,
+        "still in the keychain"
+    );
     h.get_by_role_and_label(Role::Button, "Apply").click();
     h.run_steps(4);
     let app = &h.state().app;
     assert_eq!(app.lib.ios.hidden, [COMPANY]);
     assert_eq!(app.lib.ios.signing, Signing::Unsigned);
-    assert_eq!(app.tools.ios.identities.len(), 2, "still in the keychain");
 }

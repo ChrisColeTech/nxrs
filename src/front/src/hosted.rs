@@ -527,7 +527,9 @@ mod tests {
             Some("/app/Documents/games/0100/My Game.ini")
         );
         assert_eq!(get("NXRS_DATA"), Some("/drive/G.nxrsgame/data"));
-        assert_eq!(get("NXRT_EXEFS"), Some("/drive/G.nxrsgame/data/exefs"));
+        // joined with the host's separator
+        let exefs = Path::new("/drive/G.nxrsgame/data").join("exefs");
+        assert_eq!(get("NXRT_EXEFS"), exefs.to_str());
         assert_eq!(get("NXRS_CODE_DIR"), Some("/app/tmp/code/0100"));
         assert_eq!(get("NXRS_FILES_DIR"), Some("/app/Documents/games/0100"));
         assert_eq!(get("NXRS_CACHE_DIR"), Some("/app/Library/Caches/nxrs/0100"));

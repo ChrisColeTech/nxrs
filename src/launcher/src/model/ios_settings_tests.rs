@@ -122,17 +122,19 @@ fn the_status_line_says_only_what_is_known() {
 
 #[test]
 fn an_ios_build_goes_beside_the_native_one_and_names_its_signing_last() {
+    // an absolute path has a drive on Windows
+    let at = |path: &str| format!("{}{path}", if cfg!(windows) { "P:" } else { "" });
     let g = Game {
         output_name: "Kart".into(),
-        source: "/games/Kart.nsp".into(),
-        build_dir: "/games/nxrs/Kart".into(),
+        source: at("/games/Kart.nsp"),
+        build_dir: at("/games/nxrs/Kart"),
         ..Game::default()
     };
-    assert_eq!(ios_build::ios_dir(&g), "/games/nxrs-ios/Kart");
-    assert_eq!(ios_build::ipa(&g), "/games/nxrs-ios/Kart/Kart.ipa");
+    assert_eq!(ios_build::ios_dir(&g), at("/games/nxrs-ios/Kart"));
+    assert_eq!(ios_build::ipa(&g), at("/games/nxrs-ios/Kart/Kart.ipa"));
     assert_eq!(
         ios_build::build_log(&g),
-        "/games/nxrs-ios/Kart/Kart.build.log"
+        at("/games/nxrs-ios/Kart/Kart.build.log")
     );
     let args = ios_build::args(&g, ("", false), 4, PERSONAL, Form::App);
     let n = args.len();
@@ -164,8 +166,9 @@ fn an_ios_build_goes_beside_the_native_one_and_names_its_signing_last() {
     ];
     assert_eq!(folder[n - 6..], last);
     assert_eq!(folder[..n - 6], args[..args.len() - 4]);
-    assert_eq!(ios_build::folder(&g), "/games/nxrs-ios/Kart/Kart.nxrsgame");
-    let json = "/games/nxrs-ios/Kart/Kart.nxrsgame/game.json";
+    let built = at("/games/nxrs-ios/Kart/Kart.nxrsgame");
+    assert_eq!(ios_build::folder(&g), built);
+    let json = at("/games/nxrs-ios/Kart/Kart.nxrsgame/game.json");
     assert_eq!(ios_build::game_json(&g), json);
     let on_drive = ios_build::on_drive(&ios_build::folder(&g), "/Volumes/DRIVE/nxrs");
     assert_eq!(on_drive, "/Volumes/DRIVE/nxrs/Kart.nxrsgame");
