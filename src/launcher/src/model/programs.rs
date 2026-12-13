@@ -12,6 +12,11 @@ pub struct Programs {
 }
 
 impl Game {
+    pub fn runtime_log(&self) -> String {
+        let dir = self.programs.as_ref().map_or(&self.build_dir, |p| &p.state);
+        join(dir, &format!("{}.log", self.output_name))
+    }
+
     pub fn resources(&self) -> String {
         let bundle = join(&self.build_dir, &format!("{}.app", self.output_name));
         join(&bundle, e::PROGRAM_RESOURCES)

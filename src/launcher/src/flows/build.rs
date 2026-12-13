@@ -55,7 +55,12 @@ impl App {
         }
         // a web or iOS build leaves the native one as it is
         let native = to == Target::Native;
-        if let Some(g) = self.lib.find_mut(&id).filter(|_| native) {
+        // A transactional rebuild cannot invalidate the still-active generation.
+        if let Some(g) = self
+            .lib
+            .find_mut(&id)
+            .filter(|g| native && g.programs.is_none())
+        {
             g.build_incomplete = true;
         }
         self.save();

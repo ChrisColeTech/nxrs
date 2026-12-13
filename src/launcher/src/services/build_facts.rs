@@ -84,5 +84,5 @@ pub fn version(g: &Game) -> String {
 
 /// The game's own `<name>.log` is there.
 pub fn has_log(g: &Game) -> bool {
-    super::files::exists(&join(&g.build_dir, &format!("{}.log", g.output_name)))
+    super::files::exists(&g.runtime_log())
 }
