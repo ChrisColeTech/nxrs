@@ -31,6 +31,13 @@ fn in_use(game: &Game) -> bool {
 
 /// Why this entry's folder cannot move now; None: it can.
 fn blocked(game: &Game, to: &str, running: &BTreeSet<String>) -> Option<String> {
+    if super::programs::protected(game) {
+        return Some(format!(
+            "{}{}",
+            crate::constants::engine::PROGRAM_PROTECTED,
+            game.build_dir
+        ));
+    }
     if running.contains(&game.id) {
         return Some(w::MOVE_RUNNING.into());
     }

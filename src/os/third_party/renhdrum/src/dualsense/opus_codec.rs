@@ -32,7 +32,7 @@ const ENCODER_STATE_WORDS: usize = 6400; // 51,200 bytes, >= opus_encoder_get_si
 
 // macOS does not link the bundled libopus (docs/43 D-M11: rumble is GameController/IOHID, not the BT output path);
 // the encoder stays unready there and `encode_source_tick` returns the silence frame without touching libopus.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 extern "C" {
     fn opus_encoder_get_size(channels: c_int) -> c_int;
     fn opus_encoder_init(st: *mut c_void, fs: i32, channels: c_int, application: c_int) -> c_int;
@@ -66,7 +66,7 @@ impl BtOpusEncoder {
             was_active: false,
             ready: false,
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         unsafe {
             let needed = opus_encoder_get_size(BT_OPUS_CHANNELS as c_int);
             if needed <= 0 || (needed as usize) > std::mem::size_of_val(&enc.state) {
@@ -112,14 +112,14 @@ impl BtOpusEncoder {
             *out200 = SPEAKER_OPUS_SILENCE;
             return false;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             // no libopus on macOS: the encoder is never ready, so this is unreachable; silence either way
             let _ = mono512;
             *out200 = SPEAKER_OPUS_SILENCE;
             return false;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         {
             let silent = mono512.iter().all(|&s| !s.is_finite() || s.abs() <= 1e-6);
             if silent {

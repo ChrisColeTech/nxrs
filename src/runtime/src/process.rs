@@ -219,7 +219,7 @@ pub fn memory_cap(pool: u64) {
 pub fn memory_cap(_pool: u64) {}
 
 /// The same cap on Linux (`linux::memory_cap`: a cgroup with memory.max, else a watchdog on the resident size).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn memory_cap(pool: u64) {
     if MEMORY_CAP.get().is_some() {
         return;
@@ -265,12 +265,30 @@ pub fn run_exit_hook() {
     }
 }
 
+/// Who ends the process when the engine is a guest in another program's process (the hosted start on iOS,
+/// docs/48 §4.3: the engine reports the end and the host ends the process): set once, by the front end.
+static ENDER: OnceLock<fn(i32, &str) -> !> = OnceLock::new();
+
+/// Installs the function that takes over every end the engine can report (`end`); a second one is ignored.
+pub fn set_ender(f: fn(i32, &str) -> !) {
+    let _ = ENDER.set(f);
+}
+
+/// The last step of an end the engine reports itself (guest ExitProcess, `rt::fatal`, `rt::guest_fatal`): the
+/// ender when one is installed, else the process exits with `code`. The exit hook has run by now.
+pub fn end(code: i32, why: &str) -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    if let Some(f) = ENDER.get() {
+        f(code, why)
+    }
+    std::process::exit(code);
+}
+
 /// Ends the process: flushes the guest's output, exits with `code`.
 pub fn exit(code: i32) -> ! {
     run_exit_hook();
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    std::process::exit(code);
+    end(code, "the program ended itself")
 }
 
 /// Host functions every process has: the fiber API, and two bridge probes the homebrew tests import.

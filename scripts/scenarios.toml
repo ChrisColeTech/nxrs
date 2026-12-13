@@ -555,21 +555,22 @@ steps = ["wait 40", "shot title", "press R ; 5", "press R ; 3", "press Right ; 3
 # ~91 s, not before 40 s: `shadow`'s presses land in the loading screens, the selection is still on Sonic
 # Generations when its later A presses arrive, and the game starts program 1 (Sonic Generations) instead
 # (build/play/20261211-100904-shadow). Shadow Generations itself runs in program 0. The stage's music starts ~71 s
-# after New Game is confirmed (the intro movie is not decoded on macOS: black until then). Same presses, same
-# replays, same shots (plus one of Shadow's Story menu), longer waits; the window is `shadow`'s (rail to end).
+# after New Game is confirmed. Allow for a slow logo sequence as in sonic-mac.
+# Window shifted by the same 70 s as the title wait; dash catches the rail after slow loads.
 [shadow-mac]
 title = "SONIC X SHADOW GENERATIONS"
 about = "shadow with macOS waits: Shadow Generations, New Game, intro skipped, boost through Space Colony ARK"
-seconds = 390
-window = [278, 350]
+seconds = 460
+window = [348, 420]
 fps = 30
-steps = ["wait 95", "shot title", "press R ; 12", "press R ; 3", "press Right ; 3", "shot shadow",
+checks = { title = "Combined title", shadow = "Shadow selected", story_menu = "Shadow's Story menu", dash = "Space Colony ARK rail and HUD", ledge = "ARK side view and HUD" }
+steps = ["wait 165", "shot title", "press R ; 12", "press R ; 3", "press Right ; 3", "shot shadow",
          "press A ; 60", "shot story menu", "press Down ; 3", "press A ; 30", "press A ; 40", "shot new game",
-         "replay skip_hold.txt ; 32", "shot rail", "wait 8", "replay shadow_boost.txt ; 12", "shot run 1",
+         "replay skip_hold.txt ; 32", "shot rail", "wait 8", "shot dash", "replay shadow_boost.txt ; 12", "shot run 1",
          "replay shadow_boost.txt ; 12", "shot run 2", "replay shadow_boost.txt ; 4", "shot ledge",
-         "replay shadow_side.txt ; 2.6", "shot road", "replay shadow_rail.txt ; 7", "shot edge",
+         "replay shadow_side.txt ; 1", "shot step right", "wait 1.5", "shot road", "replay shadow_rail.txt ; 7", "shot edge",
          "replay shadow_boost.txt ; 1.6", "replay shadow_rail.txt ; 12", "shot restart rail", "replay shadow_boost.txt ; 12",
-         "shot end"]
+         "shot end", "replay shadow_boost.txt ; 12", "shot continued", "replay shadow_boost.txt ; 12", "shot finish"]
 
 # MAC-MOVIES: `shadow-mac` up to New Game, then the intro movie is left to play instead of being skipped (VP9
 # through movie::Decoder: its decoder is made ~22 s after New Game is confirmed), with shots through it and one
@@ -636,18 +637,22 @@ steps = ["wait 40", "shot boot", "press A ; 8 * 7", "wait 3", "shot character se
 # and plays it again: shots through the first play, one of the title between, one in the second play, then A
 # (leaves the movie), A (the menu) and `sonic`'s own way on: hold_a through the menus, classic_run_jump.
 # The window is in program 1's own seconds, as `sonic`'s (each program's metrics start at 0; program 0 ends at
-# ~106 s): Green Hill, after hold_a. The movie plays at ~64-102 s of program 1, which program 0's seconds overlap,
+# ~176 s): Green Hill, after hold_a. The movie plays at ~64-102 s of program 1, which program 0's seconds overlap,
 # so its frame rate is read from program 1's metrics-*.csv (the second one), not from a window.
 [sonic-mac]
 title = "SONIC X SHADOW GENERATIONS"
 about = "Sonic Generations (program 1) with macOS waits: its title's movie left to play, then A and on as sonic"
-seconds = 420
+# Protected SXSG baseline: P0 can still be showing middleware logos at 103 s.
+# Its title is interactive by 164 s; keep P0 out of P1's measurement window.
+seconds = 500
 window = [226, 270]
 fps = 30
-steps = ["wait 95", "shot title", "press A ; 8", "shot select", "press A ; 60", "shot program 1",
+checks = { title = "Combined title", select = "Sonic selected", program_1 = "Sonic Generations title", slots = "Save slot selection", after_hold = "Green Hill gameplay", run_2 = "Green Hill run and HUD" }
+steps = ["wait 165", "shot title", "press A ; 8", "shot select", "press A ; 60", "shot program 1",
          "wait 22", "shot movie 1", "wait 6", "shot movie 2", "wait 7", "shot movie 3", "wait 7", "shot movie 4",
          "wait 8", "shot movie 5", "wait 14", "shot title again", "wait 25", "shot movie again",
-         "press A ; 6", "shot after A", "press A ; 6", "shot menu", "replay hold_a.txt ; 8 * 8", "shot after hold",
+         "press A ; 6", "shot after A", "press A ; 6", "shot menu", "replay hold_a.txt ; 6", "shot slots",
+         "wait 1.8", "replay hold_a.txt ; 8 * 7", "shot after hold",
          "replay classic_run_jump.txt ; 12", "shot run 1", "replay classic_run_jump.txt ; 12", "shot run 2",
          "replay classic_run_jump.txt ; 12", "shot run 3", "replay classic_run_jump.txt ; 12", "shot end"]
 
@@ -758,6 +763,26 @@ steps = ["wait 15", "shot title", "press L+R ; 6", "shot after start", "press A 
          "press Right+A~0.8 ; 0.2 * 4", "shot hop 5", "press Right+A~0.8 ; 0.2 * 4", "shot hop 6",
          "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
          "press Right+A~0.8 ; 0.2 * 4", "shot course end"]
+
+[nsmbu.device]
+# NXRS_TEST_ROUTE: fresh test save, only in a developer launch environment.
+route = "850:shot,900:L+R:9,1240:shot,1270:A:8,1510:A:8,1764:A:8,2006:A:8,2257:A:8,2522:A:8,2786:A:8,3062:A:8,3328:A:8,3591:shot,6015:A:8,6495:A:8,6983:A:8,7467:A:8,7960:A:8,8440:A:8,8930:A:8,9410:A:8,9850:shot,9900:Right:45,9960:shot,9990:A:8,10460:shot,10520:shot,10550:Right:30,10578:shot,10586:A:18,10600:shot,10610:Right+A:48,10670:Right+A:48,10730:shot,10731:Right+A:48,10791:Right+A:48,10851:Right+A:48,10911:Right+A:48,10960:shot,10980:end"
+checks = { title = 850, after_start = 1240, map = 9850, course = 10520, hop_1 = 10960 }
+window = ["course", "hop_1"]
+
+[nsmbu.device_load]
+# Allow for asynchronous loading before title/file/map/course. Keep the
+# complete course window and all gameplay inputs identical relative to it.
+route = "850:shot,1600:shot,1950:shot,2000:L+R:9,2600:shot,3240:shot,3270:A:8,3510:A:8,3764:A:8,4006:A:8,4257:A:8,4522:A:8,4786:A:8,5062:A:8,5328:A:8,5591:shot,8015:A:8,8495:A:8,8983:A:8,9467:A:8,9960:A:8,10440:A:8,10930:A:8,11410:A:8,11850:shot,12850:shot,13850:shot,13900:Right:45,13960:shot,13990:A:8,14460:shot,14800:shot,15160:shot,15220:shot,15250:Right:30,15278:shot,15286:A:18,15300:shot,15310:Right+A:48,15370:Right+A:48,15430:shot,15431:Right+A:48,15491:Right+A:48,15551:Right+A:48,15611:Right+A:48,15660:shot,15680:end"
+checks = { title = 1950, after_start = 3240, map = 13850, course = 15220, hop_1 = 15660 }
+window = ["course", "hop_1"]
+
+[nsmbu.device_menu]
+# The lower-priority I/O worker can still be loading at 3240. Confirm
+# through the character prompt before allowing the full intro and map load.
+route = "850:shot,1600:shot,1950:shot,2000:L+R:9,3240:shot,3900:shot,4500:shot,4600:A:8,4850:A:8,5100:A:8,5350:A:8,5600:A:8,5850:A:8,6100:A:8,6350:A:8,6600:A:8,6850:A:8,7100:A:8,7350:A:8,7600:A:8,7850:A:8,8000:shot,8330:A:8,8810:A:8,9290:A:8,9770:A:8,10250:A:8,10730:A:8,11210:A:8,11690:A:8,12170:A:8,12650:A:8,13130:A:8,13610:A:8,13850:shot,14090:A:8,14570:A:8,15050:A:8,15300:shot,15530:A:8,16010:A:8,16850:shot,16900:Right:45,16960:shot,16990:A:8,17460:shot,17800:shot,18200:shot,18660:shot,18720:shot,18750:Right:30,18778:shot,18786:A:18,18800:shot,18810:Right+A:48,18870:Right+A:48,18930:shot,18931:Right+A:48,18991:Right+A:48,19051:Right+A:48,19111:Right+A:48,19160:shot,19180:end"
+checks = { title = 1950, after_start = 4500, map = 16850, course = 18720, hop_1 = 19160 }
+window = ["course", "hop_1"]
 
 [nsmbu.checks]
 # A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)

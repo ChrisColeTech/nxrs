@@ -29,6 +29,21 @@ pub fn guard<R>(what: &str, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// A callback executes guest instructions even when entered through an HLE
+/// function. Per-core guest state cannot be shared with a thread that would
+/// be allowed to take our core during host work. Restore the host section
+/// for every guest exit, including a failed call before its first instruction.
+pub(crate) fn in_guest<T>(sc: &dyn crate::kernel::Scheduler, call: impl FnOnce() -> T) -> T {
+    struct Resume<'a>(&'a dyn crate::kernel::Scheduler);
+    impl Drop for Resume<'_> {
+        fn drop(&mut self) {
+            self.0.host_enter();
+        }
+    }
+    let _resume = sc.host_suspend().then(|| Resume(sc));
+    call()
+}
+
 /// How a host -> guest call ended.
 #[must_use = "a host function must return at once when a guest call does not return"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,12 +72,7 @@ pub unsafe fn call_guest(c: *mut Cpu, addr: u64) -> GuestCall {
     (*c).sync_mxcsr();
     // guest code from inside a host function: the thread holds its core again for the call (the scheduler takes a
     // core only from a thread inside a host function, so it must not see this one as one meanwhile)
-    let sc = crate::kernel::sched();
-    let inside = sc.host_suspend();
-    let r = asm::nxrt_call_guest(c);
-    if inside {
-        sc.host_enter();
-    }
+    let r = in_guest(crate::kernel::sched(), || asm::nxrt_call_guest(c));
     match r {
         0 => GuestCall::Returned,
         1 => {
@@ -128,6 +138,36 @@ pub unsafe extern "C" fn nxrt_host_invoke(c: *mut Cpu) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reentrant_guest_callbacks_balance_host_ownership() {
+        use crate::kernel::Scheduler;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        struct Host(AtomicBool);
+        impl Scheduler for Host {
+            fn host_enter(&self) {
+                assert!(!self.0.swap(true, SeqCst));
+            }
+            fn host_suspend(&self) -> bool {
+                self.0.swap(false, SeqCst)
+            }
+        }
+        let sc = Host(AtomicBool::new(false));
+        super::in_guest(&sc, || assert!(!sc.0.load(SeqCst)));
+        assert!(!sc.0.load(SeqCst), "a thread entry has no host to resume");
+        sc.host_enter();
+        let stopped = super::in_guest(&sc, || {
+            sc.host_enter();
+            let result = super::in_guest(&sc, || {
+                assert!(!sc.0.load(SeqCst));
+                Err::<(), _>("guest stopped")
+            });
+            assert!(sc.host_suspend());
+            result
+        });
+        assert_eq!(stopped, Err("guest stopped"));
+        assert!(sc.0.load(SeqCst));
+    }
+
     use super::*;
     use crate::cpu::GuestFn;
     use crate::dispatch::{Module, Table};
@@ -231,7 +271,7 @@ mod tests {
         "str x9, [x0, #264]",
         "b rt_dispatch",
     );
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     core::arch::global_asm!(
         ".section __TEXT,__text,regular,pure_instructions",
         ".globl _nxrt_test_owner_body",

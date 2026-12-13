@@ -505,20 +505,20 @@ fn describe_node(node: &str) -> Option<HidInfo> {
 
 /// The web/macOS: a page sees no HID interfaces, and the macOS IOHID backend is not written yet; browser gamepads
 /// come through the page's input block (docs/35 W3).
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 pub fn enumerate() -> Vec<HidInfo> {
     vec![]
 }
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 pub struct HidDev {
     pub writable: bool,
     pub info: HidInfo,
     pub open_error: u32,
 }
 /// ERROR_DEVICE_NOT_CONNECTED: nothing opens on the web (or before the IOHID backend).
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 const NOT_CONNECTED: u32 = 1167;
-#[cfg(any(target_os = "emscripten", target_os = "macos"))]
+#[cfg(any(target_os = "emscripten", target_vendor = "apple"))]
 impl HidDev {
     pub fn open(_info: &HidInfo, _write: bool) -> Option<HidDev> {
         None

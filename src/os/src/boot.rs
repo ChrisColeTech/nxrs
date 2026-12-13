@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 
 pub struct Process {
     pub data_dir: PathBuf,
+    pub apple: Option<translator::package::apple::Paths>,
     pub save_dir: PathBuf,
     /// The application's display version (control.nacp +0x3060).
     pub display_version: String,
@@ -126,6 +127,11 @@ pub fn nacp_version(nacp: &[u8]) -> Option<String> {
     s.starts_with(|c: char| c.is_ascii_digit()).then_some(s)
 }
 
+fn ios_vam(npdm: Option<&[u8]>, fallback: bool) -> bool {
+    npdm.filter(|n| n.starts_with(b"META") && n.len() >= 24)
+        .map_or(fallback, |meta| meta[0x14..0x18] != [0; 4])
+}
+
 fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), String> {
     crate::log::secs();
     if let Some(n) = std::env::var("NXOS_HOST_CPUS")
@@ -141,14 +147,14 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
             let mask = (1usize << n) - 1;
             unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) != 0 }
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         let ok = nxrt::sys::limit_cpus(n);
         // a page cannot pin its workers to CPUs
         #[cfg(target_os = "emscripten")]
         let ok = false;
         if ok {
             crate::log!("host CPUs limited to {n} (NXOS_HOST_CPUS)");
-        } else if cfg!(target_os = "macos") {
+        } else if cfg!(target_vendor = "apple") {
             // Darwin has no CPU affinity (docs/46 F18): said as it is, not as a limit
             crate::log!("host CPUs not pinned (NXOS_HOST_CPUS={n}): unsupported on macOS, the run continues unpinned");
         } else {
@@ -181,8 +187,15 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
 
     let lo = modules.iter().map(|m| m.base).min().unwrap();
     let hi = modules.iter().map(|m| m.base + m.size).max().unwrap();
-    // the compact map (the web) splits its heap and alias block by these
-    nxrt::mem::set_compact_process(prof.pool, prof.sys_resource != 0);
+    // A title-only profile may supply a default SystemResourceSize even for an older
+    // program with no virtual address memory. Size the iOS heap for the actual NPDM.
+    let profile_vam = prof.sys_resource != 0;
+    let vam = if cfg!(target_os = "ios") {
+        ios_vam(npdm.as_deref(), profile_vam)
+    } else {
+        profile_vam
+    };
+    nxrt::mem::set_compact_process(prof.pool, vam);
     let mut space = Space::new(
         Range {
             base: lo,
@@ -229,7 +242,15 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
     )?;
 
     // NXOS_SAVE, else <data>/save; on macOS the per-user save folder, a save inside the build moved there (savehome)
-    let save = crate::savehome::resolve(data);
+    let apple = translator::package::apple::locate(data).map_err(|e| e.to_string())?;
+    let save = match &apple {
+        Some(paths) => {
+            let save = paths.save_dir(std::env::var_os("NXOS_SAVE"));
+            crate::log!("save: program {:016x}, owner {:016x}: {}", paths.program, paths.owner, save.display());
+            save
+        }
+        None => crate::savehome::resolve(data),
+    };
     let mods_info = files
         .iter()
         .map(|(name, base, size, raw)| {
@@ -251,17 +272,30 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
     let display_version = version.unwrap_or_else(|| "1.0.0".into());
     let _ = PROCESS.set(Process {
         data_dir: data.to_path_buf(),
+        apple,
         save_dir: save,
         display_version,
         modules: mods_info,
     });
-    // code the build missed runs in the interpreter and is written to <data>\discovered.tsv for the next build
-    nxrt::interp::set_data_dir(data);
+    // Code the build missed is recorded for the next build. iOS signs the whole
+    // data folder; the app stub gives us Documents for per-run output.
+    if let Some(paths) = &process().apple {
+        nxrt::interp::set_data_dir(&paths.state);
+    } else {
+        #[cfg(target_os = "ios")]
+        if let Some(root) = std::env::var_os("NXRS_DATA_DIR") {
+            nxrt::interp::set_data_dir(Path::new(&root));
+        }
+        #[cfg(not(target_os = "ios"))]
+        nxrt::interp::set_data_dir(data);
+    }
 
     // the host's side, bound before relocation
     nxrt::fiber::register();
     let mut reg = crate::hle::Registry::default();
     crate::services::register(&mut reg);
+    #[cfg(target_os = "ios")]
+    crate::services::oe::ios_recording(&mut reg);
     if let Some(h) = hook {
         unsafe { h() };
     }
@@ -345,7 +379,7 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
 
     // the main thread at its host function (the runtime's start request 4); before it exists: the profile's counter
     // rate over the runtime start-up's, and the virtual cores
-    nxrt::process::start_main(
+    let start = || nxrt::process::start_main(
         space,
         npdm.as_deref(),
         nxrt::process::Entry::Host(boot_main),
@@ -360,7 +394,8 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
                 m.stack_size
             );
         },
-    )?;
+    );
+    nxrt::profile::with_output_dir(process().apple.as_ref().map(|p| p.state.as_path()), start)?;
     crate::options::watch();
     std::thread::spawn(|| {
         let _ = std::panic::catch_unwind(crate::watch::run);
@@ -427,6 +462,17 @@ unsafe fn boot_main(c: *mut Cpu) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ios_uses_the_programs_resource_size_before_profile_defaults() {
+        let mut meta = [0; 24];
+        meta[..4].copy_from_slice(b"META");
+        assert!(!super::ios_vam(Some(&meta), true));
+        meta[23] = 2;
+        assert!(super::ios_vam(Some(&meta), false));
+        assert!(super::ios_vam(Some(&meta[..20]), true));
+        assert!(!super::ios_vam(None, false));
+    }
+
     /// control.nacp's display version at +0x3060, logged when it starts with a digit.
     #[test]
     fn title_version_from_control_nacp() {

@@ -4,7 +4,7 @@
 
 use super::surface::{Ask, Choice, Surface};
 use super::{Action, App};
-use crate::constants::{menus as m, words_contexts as c, words_target as w};
+use crate::constants::{menus as m, words_contexts as c, words_ios as wi, words_target as w};
 use crate::model::fill::fill;
 
 impl App {
@@ -40,6 +40,7 @@ impl App {
         [false, true]
             .into_iter()
             .any(|web| self.why_not(id, build, web).is_none())
+            || (build && self.ios_shown() && self.why_not_ios(id).is_none())
     }
 
     /// Play or Build of the selected game. Play runs the one version that can play, and asks Native
@@ -68,11 +69,15 @@ impl App {
     }
 
     /// The Choices box: the game in its heading, Native then Web as equal buttons, one that
-    /// cannot run disabled with its reason.
+    /// cannot run disabled with its reason. Build has iOS as a third when the engine builds for it.
     fn target_choices(&self, id: &str, build: bool) -> Surface {
         let game = self.lib.find(id).map_or("", |g| g.title.as_str());
         let browser = self.tools.browser.as_ref().map_or("", |b| b.name.as_str());
-        let (title, heading, text) = if build {
+        let ios = self.ios_choice(id).filter(|_| build);
+        let (title, heading, text) = if ios.is_some() {
+            let text = format!("{}{}", w::BUILD_TEXT, wi::BUILD_TEXT);
+            (c::BUILD, wi::BUILD_HEADING, text)
+        } else if build {
             (c::BUILD, w::BUILD_HEADING, w::BUILD_TEXT.to_string())
         } else {
             (c::PLAY, w::PLAY_HEADING, fill(w::PLAY_TEXT, &[browser]))
@@ -82,9 +87,11 @@ impl App {
             action: answer(build, web),
             why_not: self.why_not(id, build, web).unwrap_or_default(),
         };
+        let mut options = vec![option(false, w::NATIVE), option(true, w::WEB)];
+        options.extend(ios);
         Surface::Choices {
             ask: Ask::new(title, &fill(heading, &[game]), &text, ""),
-            options: vec![option(false, w::NATIVE), option(true, w::WEB)],
+            options,
         }
     }
 

@@ -10,9 +10,9 @@ use super::yuv::Picture;
 use std::ffi::{c_char, c_int, c_void, CStr};
 
 // DAV1D_ERR(EAGAIN): the C library's own EAGAIN, negated (11 on Windows and Linux, 35 on macOS)
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 const EAGAIN: c_int = -11;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const EAGAIN: c_int = -35;
 
 // Dav1dSettings is filled by dav1d_default_settings; the host sets three of its fields.
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn opens() {
         // the vendored dav1d 1.5 on Windows and macOS; the system's (1.x, the same API and structs) on Linux
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_vendor = "apple"))]
         assert!(super::version().starts_with("1.5"), "{}", super::version());
         #[cfg(target_os = "linux")]
         assert!(super::version().starts_with("1."), "{}", super::version());

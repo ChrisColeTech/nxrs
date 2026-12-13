@@ -1646,7 +1646,7 @@ pub(crate) mod tests {
         check(Kind::Av1, "clip_av1.ivf", ivf_frames(&clip("clip_av1.ivf")));
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn h264_clip_decodes_as_ffmpeg() {
         check(

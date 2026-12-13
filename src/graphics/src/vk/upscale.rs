@@ -6,7 +6,7 @@
 use super::queue::Sub;
 use super::Gpu;
 use ash::vk;
-use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
 use gpu_allocator::MemoryLocation;
 use std::sync::Mutex;
 
@@ -35,11 +35,25 @@ struct Up {
 static UP: Mutex<Option<Up>> = Mutex::new(None);
 static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Sharp (the default) or standard (the linear blit).
+/// Sharp (the default but on iOS) or standard (the linear blit).
 pub fn sharp() -> bool {
-    match std::env::var("NXGFX_UPSCALE") {
-        Ok(v) => v != "standard",
-        Err(_) => nxconfig::string("upscale") != "standard",
+    sharp_choice(
+        std::env::var("NXGFX_UPSCALE").ok().as_deref(),
+        &nxconfig::string("upscale"),
+        cfg!(target_os = "ios"),
+    )
+}
+
+/// The choice: the switch when set (`standard`, anything else is sharp), else the ini's `upscale` (`standard` or
+/// `sharp`), else the default. On iOS the default is standard: the sharp pass into a 2360x1640 window cost an A14
+/// 6.4 ms of GPU time a frame (22.6 ms a frame with it, 16.2 without, New Super Mario Bros. U Deluxe on an iPad
+/// 10th generation, docs/waves/IOS-IPA.md §8j) and its three images 72 MB; `upscale=sharp` asks for it there.
+pub fn sharp_choice(switch: Option<&str>, ini: &str, ios: bool) -> bool {
+    match (switch, ini) {
+        (Some(v), _) => v != "standard",
+        (None, "standard") => false,
+        (None, "sharp") => true,
+        (None, _) => !ios,
     }
 }
 
@@ -159,7 +173,7 @@ fn make_target(g: &Gpu, w: u32, h: u32) -> Result<Target, String> {
             requirements: req,
             location: MemoryLocation::GpuOnly,
             linear: false,
-            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: super::image_scheme(image),
         })
         .map_err(|e| e.to_string())?;
     unsafe { dev.bind_image_memory(image, a.memory(), a.offset()) }.map_err(|e| e.to_string())?;
@@ -358,6 +372,22 @@ pub fn record(
 
 #[cfg(test)]
 mod tests {
+    /// Sharp is the default everywhere but on iOS; the switch and the ini's word decide either way on both.
+    #[test]
+    fn the_sharp_upscale_is_the_default_but_on_ios() {
+        use super::sharp_choice as c;
+        for ios in [false, true] {
+            assert!(!c(Some("standard"), "sharp", ios));
+            assert!(c(Some("sharp"), "standard", ios));
+            assert!(c(Some("1"), "", ios));
+            assert!(!c(None, "standard", ios));
+            assert!(c(None, "sharp", ios));
+        }
+        assert!(c(None, "", false));
+        assert!(!c(None, "", true));
+        assert!(c(None, "other", false));
+    }
+
     /// The web device converts every SPIR-V module to WGSL (`shaders::wgsl`) at vkCreateShaderModule; the present's
     /// sharp upscale must convert too, or the web build falls back to the linear blit (WEB-W8: naga refused it).
     #[test]

@@ -746,7 +746,7 @@ impl Mem for GuestMem {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn writable(a: u64, n: u64) -> bool {
     nxrt::sys::writable(a, n)
 }
@@ -825,7 +825,7 @@ fn folder() -> std::path::PathBuf {
         .map(Into::into)
         .unwrap_or_else(|_| {
             crate::boot::try_process()
-                .map(|p| p.data_dir.join("cheats"))
+                .map(|p| p.apple.as_ref().map_or(&p.data_dir, |a| &a.state).join("cheats"))
                 .unwrap_or_default()
         })
 }

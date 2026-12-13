@@ -19,6 +19,10 @@ on:
         description: 'Oracle cases per instruction class (2000 = the default run; 1000000 = the nightly size)'
         type: string
         default: '2000'
+      apple:
+        description: 'Also check the macOS and iOS builds on a macOS runner (billed at a higher rate: on request only)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -347,6 +351,65 @@ jobs:
           cargo build --locked --release --jobs 4 --target x86_64-pc-windows-gnullvm -p front -p front3ds -p runtime
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Item target\x86_64-pc-windows-gnullvm\release\libnxfront.a, target\x86_64-pc-windows-gnullvm\release\libnxfront3ds.a, target\x86_64-pc-windows-gnullvm\release\libnxrt.a
+
+  # docs/47 P9: the engine compiles for macOS, an iOS device and the iOS simulator, and the build tool's iOS
+  # packaging tests pass (the bundle, the plist and icon keys, the .ipa, every --sign refusal; they sign ad-hoc only
+  # and read no keychain identity). Compile-only for iOS: no signing, no simulator run, no game. A hosted macOS
+  # runner is billed at a higher rate than a Linux one, so this runs only when asked for (Actions > CI > Run workflow
+  # > apple); whether it runs on pushes is the owner's decision.
+  apple:
+    name: macOS + iOS check (on request)
+    if: github.event_name == 'workflow_dispatch' && inputs.apple
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust ${{ env.RUST_VERSION }} with the iOS targets
+        run: |
+          rustup toolchain install $RUST_VERSION --profile minimal
+          rustup default $RUST_VERSION
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: glslangValidator (Homebrew) and the Xcode in use
+        run: |
+          brew install glslang
+          glslangValidator --version
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphonesimulator --show-sdk-version
+      - name: cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-apple-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-apple-${{ env.RUST_VERSION }}-
+      - name: cargo check (macOS; front, runtime and the build tool)
+        run: cargo check --locked --jobs 4 -p front -p runtime -p nxrs-cli
+      - name: cargo check (iOS device)
+        run: cargo check --locked --jobs 4 -p front -p runtime --target aarch64-apple-ios
+      - name: cargo check (iOS simulator)
+        run: cargo check --locked --jobs 4 -p front -p runtime --target aarch64-apple-ios-sim
+      - name: The build tool's iOS tests (packaging, plist, icon, .ipa, the --sign refusals)
+        run: cargo test --locked --jobs 4 -p nxrs-cli ios
+      - name: The controller mapping and the pad's hold rules (macOS)
+        run: |
+          cargo test --locked --jobs 4 -p os gc_apple
+          cargo test --locked --jobs 4 -p front window
+      # docs/48 N5: the game folder (game.json, the checksum list, the refusals, signing again; `ios` above takes
+      # `ios_folder` and `ios_host` with it), the hosted start's path rules, and the reference host, which is one
+      # Objective-C file that needs no engine library: compiled for the simulator and its link line read back
+      - name: The hosted start's rules (the run's folders from a host's structure)
+        run: cargo test --locked --jobs 4 -p front hosted
+      - name: The reference host of a game folder builds for the simulator
+        run: |
+          cargo run --locked --jobs 4 -p nxrs-cli --bin nxrs-build -- ios-host --target ios-sim --outdir target/ios-host
+          test -x target/ios-host/NxrsHost.app/nxrshost
+          plutil -lint target/ios-host/NxrsHost.app/Info.plist
+          codesign --verify target/ios-host/NxrsHost.app
+          ! otool -L target/ios-host/NxrsHost.app/nxrshost | grep -i -E "nxfront|MoltenVK"
 
   oracle:
     name: dynarmic oracle (T-lane, on request)

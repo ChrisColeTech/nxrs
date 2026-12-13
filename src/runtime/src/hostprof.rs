@@ -233,6 +233,9 @@ pub fn start() {
 }
 
 fn default_path() -> std::path::PathBuf {
+    if let Some(path) = crate::profile::output_path("hostprof.txt") {
+        return path;
+    }
     let exe = std::env::current_exe().unwrap_or_else(|_| "game.exe".into());
     exe.with_extension("hostprof.txt")
 }

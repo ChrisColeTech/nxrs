@@ -441,7 +441,7 @@ pub fn start() {
 
 /// `lossless_scaling=1` on Linux/macOS: the Lossless Scaling app is a Windows program that captures a Windows window;
 /// here frame generation runs its shaders inside the engine instead (`lsfg=1`, found in the same Steam install).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn launch_app() {
     if nxconfig::flag("lossless_scaling") {
         crate::flog!("lossless scaling: the app captures Windows windows only; on Linux use lsfg=1 (the engine runs its frame generation shaders from {})", find_dll().map(|p| p.display().to_string()).unwrap_or_else(|| "Lossless.dll, not found".into()));

@@ -48,6 +48,7 @@ from pathlib import Path
 import play_events
 import play_report
 import play_route
+import play_sim
 
 WINDOWS = sys.platform == 'win32'
 MACOS = sys.platform == 'darwin'
@@ -388,8 +389,9 @@ def copy_save(real, folder):
 
 
 class Run:
-    def __init__(self, folder, exe, steps, seconds, stall):
+    def __init__(self, folder, exe, steps, seconds, stall, present_waits=False):
         self.folder, self.exe, self.steps = folder, exe, steps
+        self.present_waits = present_waits
         self.seconds, self.stall = seconds, stall
         self.pid = self.root = None
         self.log_at = 0
@@ -442,6 +444,23 @@ class Run:
             self.pid = int(m.group(2))
             self.note(successor=m.group(1).strip(), pid=self.pid)
 
+    def settle(self, seconds):
+        """Long scenario waits at 60 game frames/s. Keep actual presses on the wall clock."""
+        if not self.present_waits or seconds < 4:
+            return self.done.wait(seconds)
+        goal = None
+        while not self.done.wait(.05):
+            status = self.ctl('status', timeout=1, quiet=True) or ''
+            match = re.search(r'^frame (\d+)', status, re.M)
+            if match:
+                now = int(match.group(1))
+                if goal is None:
+                    goal = now + round(seconds * 60)
+                    self.note(wait_for_frame=goal)
+                if now >= goal:
+                    return False
+        return True
+
     def run_steps(self):
         try:
             for i, (step, settle) in enumerate(self.steps):
@@ -459,7 +478,7 @@ class Run:
                 else:
                     self.ctl(step)
                 self.steps_done = i + 1
-                if self.done.wait(settle):
+                if self.settle(settle):
                     return
         except Exception as e:  # a broken step ends the scenario, never the watchdog
             self.step_error = '%s: %s' % (type(e).__name__, e)
@@ -509,9 +528,23 @@ class Run:
 
 
 def start(a, sc, name):
-    exe = Path(a.exe) if a.exe else library_exe(sc['title'])
-    if not exe.is_file():
-        raise SystemExit('no game executable at %s (build it first)' % exe)
+    sim = getattr(a, 'ios_sim', None)
+    host = getattr(a, 'host', None)
+    if host or getattr(a, 'folder', None):
+        # a game folder in a host (play_sim.py): the host's .app is what is launched, the folder what it runs
+        if not (sim and host and a.folder):
+            raise SystemExit('--host and --folder go together, with --ios-sim <device>')
+        exe = play_sim.check_host(host)
+        play_sim.game_of(a.folder)
+    elif sim:
+        # an iOS simulator build (play_sim.py): its .app folder, installed and launched in that simulator
+        if not a.exe:
+            raise SystemExit('--ios-sim needs --exe <the simulator build\'s .app folder>')
+        exe = play_sim.check_app(a.exe)
+    else:
+        exe = Path(a.exe) if a.exe else library_exe(sc['title'])
+        if not exe.is_file():
+            raise SystemExit('no game executable at %s (build it first)' % exe)
     stamp = time.strftime('%Y%m%d-%H%M%S')
     folder = RUNS / ('%s-%s' % (stamp, a.label or name))
     folder.mkdir(parents=True)
@@ -529,7 +562,17 @@ def start(a, sc, name):
         # fault-triggered captures: the presented frame (and the one before) at every anomaly / image-check trip
         (folder / 'faults').mkdir()
         env['NXGFX_FAULT_SHOTS'] = str(folder / 'faults')
-    if not a.real_save:
+    program_backup = env.pop('NXRS_TEST_PROGRAM_SAVES', None) if MACOS and not sim else None
+    managed = None
+    if MACOS and not sim and not program_backup and not a.real_save and not sc.get('save'):
+        import play_programs
+        managed = play_programs.managed_homes(exe, env, program_id)
+    if sim:
+        save_from = 'the simulator container\'s own save (no copy: it is never the Mac\'s)'
+    elif program_backup or managed:
+        if a.real_save or sc.get('save'):
+            raise SystemExit('program saves require an isolated run without a scenario save')
+    elif not a.real_save:
         # a scenario's `save` (a folder under the repo, e.g. build/saves/...) starts from that save instead
         real = ROOT / sc['save'] if sc.get('save') else real_save(exe)
         if sc.get('save') and not real.is_dir():
@@ -537,6 +580,10 @@ def start(a, sc, name):
         env['NXOS_SAVE'] = str(copy_save(real, folder))
         save_from = str(real)
     env.update(dict(kv.split('=', 1) for kv in [*sc.get('env', []), *a.env]))
+    if program_backup or managed:
+        import play_programs
+        snapshot = managed or json.loads((Path(program_backup) / 'inventory.json').read_text(encoding='utf-8'))
+        save_from = str(play_programs.isolated_home(snapshot, folder, env))
     args = ['--fullscreen=0', '--metrics=1'] + ['--' + o for o in [*sc.get('options', []), *a.option]]
     seconds = a.seconds or sc['seconds']
     meta = dict(scenario=name, exe=str(exe), args=args, seconds=seconds, stall=a.stall,
@@ -545,19 +592,31 @@ def start(a, sc, name):
                 steps=sc['steps'], checks=sc.get('checks', {}), started=stamp)
     if sc.get('route'):
         meta['route'] = sc['route']  # the scenario whose references this run's shots are held to
-    if not a.real_save:
+    if sim:
+        meta['ios_sim'] = sim
+    if host:
+        # the host takes the folder and the game's variables as launch arguments; the engine has no command line
+        args = play_sim.host_args(play_sim.bundle_id(exe), a.folder, {k: v for k, v in env.items() if k.startswith('NX')})
+        meta.update(host=str(exe), folder=str(a.folder), args=args)
+    if sim or not a.real_save:
         meta['save_from'] = save_from  # the folder this run's save is a copy of
     (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
     print(folder, flush=True)
-    run = Run(folder, exe, expand(sc['steps']), seconds, a.stall)
+    run = Run(folder, exe, expand(sc['steps']), seconds, a.stall, getattr(a, 'present_waits', False))
     with (folder / 'run.log').open('wb') as log:
         # Linux / macOS: a session (and process group) of its own, so `kill` ends the game with what it started
-        proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent, env=env,
-                                start_new_session=not WINDOWS)
+        if sim:
+            # `simctl launch` lives as long as the app and carries its output; the app itself is a process of this
+            # Mac with a PID of its own, which the control socket and the kill go by
+            proc, app_pid = play_sim.launch(sim, exe, args, dict(os.environ, **play_sim.child_env(env)), log)
+        else:
+            proc = subprocess.Popen([str(exe), *args], stdout=log, stderr=subprocess.STDOUT, cwd=exe.parent,
+                                    env=env, start_new_session=not WINDOWS)
+            app_pid = proc.pid
     CHILDREN[proc.pid] = proc
-    run.pid = run.root = proc.pid
-    run.job = bind_to_harness(proc.pid)  # kept open until this process ends: the game cannot outlive the harness
-    run.note(started=str(exe), pid=proc.pid, bound_to_harness=run.job is not None)
+    run.pid = run.root = app_pid
+    run.job = bind_to_harness(app_pid)  # kept open until this process ends: the game cannot outlive the harness
+    run.note(started=str(exe), pid=app_pid, bound_to_harness=run.job is not None)
     try:
         outcome, code = run.watch(proc)
     except KeyboardInterrupt:
@@ -579,6 +638,25 @@ def start(a, sc, name):
     result = dict(outcome=outcome, exit_code=code, seconds=round(time.monotonic() - run.t0, 1),
                   steps_done=run.steps_done, steps=len(run.steps), step_error=run.step_error)
     (folder / 'result.json').write_text(json.dumps(result, indent=1), encoding='utf-8')
+    if host:
+        # what the host and the engine wrote in the simulator's container, kept beside the run
+        files = play_sim.hosted_files(sim, play_sim.bundle_id(exe), play_sim.game_of(a.folder)[0])
+        for src, name in ((files / 'run.log', 'hosted-run.log'), (files.parent.parent / 'host.log', 'host.log')) if files else ():
+            if src.is_file():
+                shutil.copyfile(src, folder / name)
+    if run.present_waits:
+        meta['present_waits'] = True
+        meta['window'] = None  # the scenario's launch-time window is no longer meaningful
+        if a.shot_window:
+            _, actual = play_events.from_log(folder / 'run.log')
+            by_name = {play_route.shot_name(k): t for k, (t, _) in actual.items()}
+            lo, hi = (by_name.get(k) for k in a.shot_window)
+            if lo is not None and hi is not None and lo < hi:
+                meta['window'] = [lo, hi]
+            else:
+                result['window_error'] = 'missing shot window'
+                (folder / 'result.json').write_text(json.dumps(result, indent=1), encoding='utf-8')
+        (folder / 'run.json').write_text(json.dumps(meta, indent=1), encoding='utf-8')
     print(play_report.write(folder))
     return folder
 
@@ -659,6 +737,10 @@ def main():
     ap.add_argument('scenario', nargs='?', choices=sorted(scenarios))
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--exe')
+    ap.add_argument('--present-waits', action='store_true',
+                    help='time waits of 4 s or longer by guest presents at 60 per scenario second')
+    ap.add_argument('--shot-window', nargs=2, metavar=('FIRST', 'LAST'),
+                    help='with --present-waits, measure between two named screenshot presents')
     ap.add_argument('--seconds', type=int, help='time limit (default: the scenario\'s)')
     ap.add_argument('--stall', type=int, default=30, help='seconds without a presented frame that count as hung')
     ap.add_argument('--diag', choices=['none', 'pipeline', 'render'], default='none',
@@ -675,8 +757,19 @@ def main():
     ap.add_argument('--ab-lanes', action='store_true',
                     help='run twice, NXGFX_TRANSLATE_THREADS=0 then the default lanes; ab.md compares anomaly '
                          'counts, route checks and FPS')
+    ap.add_argument('--ios-sim', metavar='DEVICE',
+                    help='macOS: run an iOS simulator build (--exe its .app folder) in that booted simulator, by '
+                         'name or UDID (play_sim.py); a Switch title stops at the renderer\'s device check there')
+    ap.add_argument('--host', metavar='APP',
+                    help='with --ios-sim and --folder: the host that runs a game folder, as its simulator .app: the '
+                         'reference host (nxrs-build ios-host --target ios-sim) or the mobile launcher\'s debug build')
+    ap.add_argument('--folder', metavar='FOLDER',
+                    help='with --ios-sim and --host: the game folder (<name>.nxrsgame, built with --target ios-sim '
+                         '--ios-layout folder) the host runs')
     ap.add_argument('--label')
     a = ap.parse_args()
+    if a.shot_window and not a.present_waits:
+        ap.error('--shot-window requires --present-waits')
     if a.list or not a.scenario:
         for name, sc in sorted(scenarios.items()):
             print('%-14s %-38s %4d s  %s' % (name, sc['title'], sc['seconds'], sc.get('about', '')))

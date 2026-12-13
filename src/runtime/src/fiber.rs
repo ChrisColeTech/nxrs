@@ -10,7 +10,7 @@
 #[allow(unused_imports)]
 use crate::boundary;
 use crate::cpu::Cpu;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use host::{ConvertThreadToFiberEx, CreateFiberEx, DeleteFiber, SwitchToFiber};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const FIBER_FLAG_FLOAT_SWITCH: u32 = 1;
-const HOST_STACK: usize = 256 << 20;
+// (iOS: the kernel's smaller host stack, for the same reason: `kernel::HOST_STACK`)
+const HOST_STACK: usize = if cfg!(target_os = "ios") { crate::kernel::HOST_STACK } else { 256 << 20 };
 
 pub const SYM_INITIALIZE: &str = "_ZN2nn2os15InitializeFiberEPNS0_9FiberTypeEPFS2_PvES3_S3_mi";
 pub const SYM_FINALIZE: &str = "_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE";
@@ -264,7 +265,7 @@ unsafe fn initialize(c: *mut Cpu) {
     #[cfg(windows)]
     let entry: unsafe extern "system" fn(*mut core::ffi::c_void) =
         core::mem::transmute(crate::asm::nxrt_fiber_entry as *const () as usize);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     let entry: unsafe extern "C" fn(*mut core::ffi::c_void) = crate::asm::nxrt_fiber_entry;
     #[cfg(target_os = "emscripten")]
     let entry: unsafe extern "C" fn(*mut core::ffi::c_void) = host::never_entered;
@@ -445,14 +446,14 @@ mod host {
 /// Host fibers on Linux, with the Win32 calls' shape: a fiber is a stack of its own (mmap, a guard page below it) and
 /// the stack pointer it was left at; `nxrt_ctx_switch` (asm.rs) saves the callee-saved registers and the FP control
 /// state (FIBER_FLAG_FLOAT_SWITCH's: x86-64 MXCSR and the x87 control word, AArch64 FPCR) on the stack it leaves.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[allow(non_snake_case)]
 mod host {
     use std::cell::Cell;
 
     #[cfg(target_os = "linux")]
     const MAP_STACK: i32 = libc::MAP_STACK;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const MAP_STACK: i32 = 0;
 
     pub struct HostFiber {
@@ -580,7 +581,7 @@ mod host {
             "call nxrt_test_fiber_body",
             "ud2",
         );
-        #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+        #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
         core::arch::global_asm!(
             ".globl nxrt_test_fiber_tramp",
             ".p2align 4",
@@ -589,7 +590,7 @@ mod host {
             "bl nxrt_test_fiber_body",
             "brk #0",
         );
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
         core::arch::global_asm!(
             ".section __TEXT,__text,regular,pure_instructions",
             ".globl _nxrt_test_fiber_tramp",

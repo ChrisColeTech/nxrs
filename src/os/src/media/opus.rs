@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn decodes_a_packet() {
         // the vendored libopus 1.5 on Windows and macOS; the system's 1.x on Linux
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_vendor = "apple"))]
         assert!(version().starts_with("libopus 1.5"), "{}", version());
         #[cfg(target_os = "linux")]
         assert!(version().starts_with("libopus 1."), "{}", version());

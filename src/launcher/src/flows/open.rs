@@ -3,7 +3,6 @@
 
 use super::App;
 use crate::constants::{words_contexts as c, words_play as w};
-use crate::model::path_text::join;
 use crate::services::{files, save_home, shell_open};
 
 impl App {
@@ -33,7 +32,7 @@ impl App {
         let Some(g) = self.selected_game() else {
             return;
         };
-        let path = join(&g.build_dir, &format!("{}.log", g.output_name));
+        let path = g.runtime_log();
         if files::exists(&path) {
             shell_open::open(&path);
         } else {

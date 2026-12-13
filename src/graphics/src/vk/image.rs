@@ -13,7 +13,7 @@ use crate::nvn::types::{target, tex_flags, NVNcopyRegion};
 use crate::tex::format::{self, Kind, TexFormat};
 use crate::tex::{deswizzle, layout};
 use ash::vk;
-use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
 use gpu_allocator::MemoryLocation;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -884,6 +884,7 @@ mod decode_in_tests {
             levels: 3,
             astc: false,
             expand3: 0,
+            bcdec: None,
         };
         let parts = decode_parts_of(&inp, &storage);
         assert_eq!(parts.len(), 3);
@@ -1270,13 +1271,16 @@ mod released_slot_tests {
 }
 
 /// Whether a texture's upload from its storage goes through the GPU deswizzle: block-linear, not ASTC (its blocks are
-/// decoded on the GPU from CPU-deswizzled rows), no 3-byte expansion, big enough, every level in whole words.
+/// decoded on the GPU from CPU-deswizzled rows), no 3-byte expansion, no BC decode on the CPU (`tex::bcdec`: the
+/// image is RGBA8, and the GPU path would copy the deswizzled blocks into it as if they were its texels), big
+/// enough, every level in whole words.
 fn gpu_deswizzle_ok(im: &Image) -> bool {
     let t = im.tex;
     let linear = t.d.flags as u32 & (tex_flags::LINEAR | tex_flags::LINEAR_RENDER_TARGET) != 0;
     !linear
         && im.tf.astc.is_none()
         && im.tf.expand3 == 0
+        && im.tf.bcdec.is_none()
         && t.l.size >= crate::tex::deswizzle_gpu::MIN_BYTES
         && t.l.size < (1 << 31)
         && crate::tex::deswizzle_gpu::fits(
@@ -1288,6 +1292,21 @@ fn gpu_deswizzle_ok(im: &Image) -> bool {
             },
             im.levels,
         )
+}
+
+/// One log line per NVN format the device does not have and what its images are made as instead, at the first
+/// texture of that format (`format substituted: …`): a device's log then says by itself which formats of the
+/// title it lacks.
+fn note_substitute(nvn: i32, want: vk::Format, made: vk::Format, how: &str) {
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let mut s = SEEN.lock().unwrap();
+    if s.contains(&nvn) {
+        return;
+    }
+    s.push(nvn);
+    crate::vklog!(
+        "format substituted: NVN {nvn:#x} {want:?} is not a format of this device (or is switched off): its images are {made:?} ({how})"
+    );
 }
 
 fn decode_parts(im: &Image, storage: &[u8]) -> Vec<Part> {
@@ -1302,6 +1321,8 @@ struct DecodeIn {
     levels: u32,
     astc: bool,
     expand3: u32,
+    /// the image is RGBA8 and its BC blocks are decoded here (`tex::bcdec`)
+    bcdec: Option<crate::tex::bcdec::Bc>,
 }
 
 impl DecodeIn {
@@ -1312,6 +1333,7 @@ impl DecodeIn {
             levels: im.levels,
             astc: im.tf.astc.is_some(),
             expand3: im.tf.expand3,
+            bcdec: im.tf.bcdec,
         }
     }
 }
@@ -1373,7 +1395,15 @@ fn decode_parts_of(im: &DecodeIn, storage: &[u8]) -> Vec<Part> {
                 }
                 (v, g.slices)
             };
-            let data = if !im.astc && im.expand3 != 0 {
+            let data = if let Some(bc) = im.bcdec {
+                // block rows (`ceil(lw / 4)` blocks each) into RGBA8 rows, slice by slice
+                let rb = lw.div_ceil(bw) as usize * bpb as usize;
+                let slice = rb * lh.div_ceil(bh) as usize;
+                rows_data
+                    .chunks(slice.max(1))
+                    .flat_map(|s| crate::tex::bcdec::decode_packed(bc, s, rb, lw, lh))
+                    .collect()
+            } else if !im.astc && im.expand3 != 0 {
                 expand3(&rows_data, im.expand3 as usize)
             } else {
                 rows_data
@@ -1643,7 +1673,7 @@ pub(super) fn ahead_decode(t: &tex_t, bc7: bool) -> Option<AheadDone> {
     if t.mem.is_null() || size < UNLOCKED_MIN || crate::nvn::vpool::is_sparse(lo) {
         return None;
     }
-    let inp = DecodeIn { tex: *t, layers: shape(t).2, levels: t.d.levels.max(1), astc: true, expand3: tf.expand3 };
+    let inp = DecodeIn { tex: *t, layers: shape(t).2, levels: t.d.levels.max(1), astc: true, expand3: tf.expand3, bcdec: None };
     let hashes = page_hashes(lo, lo + size);
     super::lazy::touch(lo, size);
     let mut parts = decode_parts_of(&inp, &super::mem::guest_bytes(lo, size));
@@ -2667,8 +2697,39 @@ impl Gpu {
                 _ => None,
             };
             if let Some(f) = fallback.filter(|f| !self.d.format_features(*f).is_empty()) {
+                note_substitute(t.d.format, tf.vk, f, "the device's own depth format");
                 tf.vk = f;
                 feat = self.d.format_features(tf.vk);
+            }
+        }
+        // A BC format the device does not have (an iPhone or iPad GPU below the A17 Pro / M1: ASTC and ETC only):
+        // the image is RGBA8 and each level is decoded on the CPU when it is uploaded (`tex::bcdec`, as a
+        // 3-component format is expanded). `NXGFX_BC=decode` does the same on a device that has BC (to see the
+        // decoded picture on a Mac). 4 to 8 times the block format's memory.
+        let bc_forced = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("NXGFX_BC").as_deref() == Ok("decode"))
+        };
+        if !bc7 && tf.astc.is_none() && (feat.is_empty() || bc_forced) {
+            if let (Some(bc), Some(f)) = (
+                crate::tex::bcdec::Bc::of(tf.vk),
+                crate::tex::bcdec::Bc::decoded_format(tf.vk),
+            ) {
+                if !self.d.format_features(f).is_empty() {
+                    note_substitute(
+                        t.d.format,
+                        tf.vk,
+                        f,
+                        if bc_forced {
+                            "decoded on the CPU at upload, NXGFX_BC=decode"
+                        } else {
+                            "decoded on the CPU at upload"
+                        },
+                    );
+                    tf.vk = f;
+                    tf.bcdec = Some(bc);
+                    feat = self.d.format_features(f);
+                }
             }
         }
         if feat.is_empty() {
@@ -2722,7 +2783,8 @@ impl Gpu {
         if ty == vk::ImageType::TYPE_3D && usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
-        let compressed = tf.astc.is_none() && layout::fmt_bpb(t.d.format).1 > 1 || bc7;
+        let compressed =
+            tf.astc.is_none() && tf.bcdec.is_none() && layout::fmt_bpb(t.d.format).1 > 1 || bc7;
         if !compressed
             && tf.kind != Kind::Depth
             && tf.kind != Kind::DepthStencil
@@ -2812,7 +2874,7 @@ impl Gpu {
                     requirements: req,
                     location: MemoryLocation::GpuOnly,
                     linear: false,
-                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                    allocation_scheme: super::image_scheme(image),
                 });
                 match a {
                     Ok(a) => a,
@@ -3471,7 +3533,7 @@ impl Gpu {
             requirements: req,
             location: MemoryLocation::GpuOnly,
             linear: false,
-            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: super::image_scheme(image),
         });
         let Ok(a) = a else {
             unsafe { self.dev().destroy_image(image, None) };
@@ -3589,7 +3651,8 @@ impl Gpu {
         let f = self.raw_view_format(im, v);
         // a compressed image keeps its own format in views (an uncompressed view of its blocks is a render target's
         // block alias, exec::attach_view)
-        let compressed = im.bc7 || layout::fmt_bpb(im.tex.d.format).1 > 1;
+        let compressed =
+            im.bc7 || layout::fmt_bpb(im.tex.d.format).1 > 1 && im.tf.bcdec.is_none();
         if compressed && f != im.format {
             im.format
         } else {
@@ -3608,6 +3671,12 @@ impl Gpu {
                         || !matches!(f.kind, Kind::Depth | Kind::DepthStencil | Kind::Stencil)
                     {
                         fmt = f.vk;
+                    }
+                    // a BC texture decoded into RGBA8 (`tex::bcdec`): the view names the block format (every
+                    // model texture of NSMBU is sampled through such a view), which this image is not and the
+                    // device does not have; the view is of the decoded format, sRGB as the view asked
+                    if im.tf.bcdec.is_some() {
+                        fmt = crate::tex::bcdec::Bc::decoded_view_format(im.format, f.vk);
                     }
                 }
             }
@@ -4397,7 +4466,7 @@ impl Gpu {
                 requirements: req,
                 location: MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                allocation_scheme: super::image_scheme(image),
             }) else {
                 unsafe { self.dev().destroy_image(image, None) };
                 continue;
@@ -5533,7 +5602,7 @@ impl Gpu {
             requirements: req,
             location: MemoryLocation::GpuOnly,
             linear: false,
-            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            allocation_scheme: super::image_scheme(image),
         });
         let Ok(a) = a else {
             unsafe { self.dev().destroy_image(image, None) };
@@ -6287,8 +6356,10 @@ impl Gpu {
             };
             // defined content (zero) for what no upload covers
             let is_ds = matches!(im.tf.kind, Kind::Depth | Kind::DepthStencil | Kind::Stencil);
-            let compressed =
-                im.bc7 || layout::fmt_bpb(im.tex.d.format).1 > 1 && im.tf.astc.is_none();
+            let compressed = im.bc7
+                || layout::fmt_bpb(im.tex.d.format).1 > 1
+                    && im.tf.astc.is_none()
+                    && im.tf.bcdec.is_none();
             if !compressed {
                 if is_ds {
                     let v = vk::ClearDepthStencilValue {

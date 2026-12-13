@@ -428,3 +428,30 @@ During a wave, a title still belongs to one wave at a time (docs/31 §2). The le
 macOS merge includes a regression run of both titles on the merged `macos`. No push until both pass: Sonic
 reaches its route without regression, and NSMBU boots and presents frames with no new faults (non-black only
 once F9 lands).
+
+## 12. The iOS lane (wave IOS-IPA, 2026-12-11; plan and evidence: docs/47, docs/waves/IOS-IPA.md)
+
+| # | Decision | Why |
+|---|---|---|
+| I1 | An iOS app is one static executable (the engine, MoltenVK and the codecs inside it), built by nxrs-build with Xcode's clang; no Xcode project, no Swift | An app runs only code inside its signed bundle; one executable is the simplest form of that and what nxnative does. The macOS loader-and-library pair has nothing to load from |
+| I2 | A 32-bit title's module libraries stay dynamic libraries, in `<app>/Frameworks`, each signed | Every module exports the same names, so they cannot be linked into one image; `Frameworks` is where signing tools look for nested code |
+| I3 | The renderer stays NVN on Vulkan, through MoltenVK 1.4.2 linked statically | One renderer on every platform; nxnative's NVN on Metal would be a second one |
+| I4 | The window is winit's iOS backend, shared with macOS (`window_macos.rs`), with a UIKit Metal-layer view inside its view | It gives the life-cycle events and the safe area; the fallback is an own shell shaped like nxnative's |
+| I5 | Nothing is written into the bundle: log, settings, save, captures in `Documents`; caches in `Library/Caches` | A device's bundle is read-only and signed; `Documents` is what the Files app shows |
+| I6 | A64 apps use a fixed 4609 MiB map from 12 GiB on device, 448 GiB in the simulator (IOS-A64, docs/47 §B2 option 1) | The lead's iPad probe found 5 GiB free at 12 GiB; macOS reserves that range. Keep absolute addresses in translated code and fail on a collision. Simulator startup through `nnMain`; device startup unverified |
+| I7 | The iOS simulator is a vehicle for everything before the renderer, never for a picture | Its GPU's descriptor limits are under the shared pipeline layout's (docs/47 C2.6) |
+| I8 | Unsigned is the default output; `--sign <sha1>` signs with exactly that identity or fails | The launcher's contract (docs/LAUNCHER_CONTRACT.md, iOS builds); no team or fingerprint is in source |
+| I9 | Deployment target iOS 17.0, compiled for `-mcpu=apple-m1` | MoltenVK asks 15.0; the device floor (A17 Pro, M1) runs 17; a newer CPU target makes dav1d use instructions an M1 lacks |
+
+### 12.1 The game folder and the hosted start (wave IOS-LAUNCHER, 2026-12-12; plan: docs/48 §3 and §4)
+
+| # | Decision | Why |
+|---|---|---|
+| I10 | A second form of an iOS build, the game folder `<name>.nxrsgame`, carries the game's own engine as `code/engine.dylib`; the mobile launcher holds no engine (docs/48 option 3A) | A build then never meets an engine other than the one it was built and tested with, so there is no engine-version rule to invent; the cost is one engine library per folder (52 MB after `strip -x`) |
+| I11 | Inside a host the engine does not use winit: `nxfront_hosted_start` takes a view of the host's and makes the window from it (`hosted_window`, sharing `attach_view` with the winit path); the winit path stays for the per-game app and for macOS | winit refuses to start in a process whose UIKit application already runs (measured), and what the engine takes from it on iOS is little: the view, active and inactive, touches, the size |
+| I12 | The run's folders reach the engine as the process's environment, set by the hosted start from the host's structure (`NXRS_DATA`, `NXRT_EXEFS`, `NXRS_INI`, `NXRS_DATA_DIR`, `NXRS_NAME`, and three names of this wave: `NXRS_CODE_DIR`, `NXRS_FILES_DIR`, `NXRS_CACHE_DIR`) | The engine already reads its folders from the environment on every host; a second way to hand them over would be a second thing to keep right |
+| I13 | One game per process life: the engine reports the end through the host's `ended` and the host ends the process; an engine is never unloaded or started twice | `dlopen` handles are never closed and statics hold the game; a second engine library in one process registers every Objective-C class twice (measured) |
+| I14 | Two numbers version the folder and the entry, `format` and `interface`, both 1; the host structure carries its own size, so trailing fields can be added within an interface | A reader runs a folder only when it knows both; nothing else is compared, because no folder meets an engine but its own |
+| I15 | A device folder's code is signed library by library with the chosen identity, with no provisioning profile; `--sign none` is refused for it; `ios-resign` signs a folder again without rebuilding | A device loads a library from an app's storage only when the same team signed it (measured); whether a library signed with an expired certificate still loads cannot be shown today, so the design does not depend on it |
+| I16 | `checksums.sha256` (every file's SHA-256, `shasum` lines) is an optional file of format 1 that the builder writes | A copy to a drive can be verified on the Mac and in the launcher without anything else knowing the folder; a reader that does not know the file ignores it |
+| I17 | The reference host (`nxrs-build ios-host`) is one Objective-C file compiled where it is asked for, with nothing of the engine linked in | The contract has a proof in this repository that does not depend on the Swift app; it is also the smallest example of a host |

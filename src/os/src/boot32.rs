@@ -13,6 +13,31 @@ use nxrt::a32::{self, code::CodeMap, run};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+mod portable;
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn read_only_data() -> bool {
+    READ_ONLY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Execution {
+    Native,
+    Portable,
+    /// Developer runner only: ignore the library column in an existing Mac export.
+    PortableLegacyTable,
+}
+
+impl Execution {
+    /// Reserve before graphics starts. Portable boots must never create a
+    /// file-backed guest window, including under iOS memory pressure.
+    pub fn space(self) -> Result<nxrt::mem::Space, String> {
+        match self {
+            Self::Native => a32::space(),
+            Self::Portable | Self::PortableLegacyTable => a32::portable_space(),
+        }
+    }
+}
 
 /// Where a 32-bit program's files are.
 pub struct Layout {
@@ -307,15 +332,31 @@ unsafe fn guard_check(k: Guarded, obj: u32, name: &str, lr: u32) {
 /// Boots the program on `space` (reserved by the caller, before anything else took the low 4 GiB): installs the
 /// process and starts its main thread; returns once it runs.
 pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
+    start(space, l, Execution::Native)
+}
+
+pub fn start(space: nxrt::mem::Space, l: &Layout, execution: Execution) -> Result<(), String> {
     crate::log::secs();
-    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
-    let table = String::from_utf8_lossy(&read(l.table.clone())?).into_owned();
+    let portable = execution != Execution::Native;
+    READ_ONLY.store(portable, std::sync::atomic::Ordering::Release);
+    let read = |p: PathBuf| {
+        if portable {
+            portable::read(&p, 1 << 20)
+        } else {
+            std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+        }
+    };
+    let table = if portable {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&read(l.table.clone())?).into_owned()
+    };
     let libs = l.table.parent().map(PathBuf::from).unwrap_or_default();
     // main.npdm (a game's; the fixture has none: program 0, the default main thread)
     let npdm = read(l.exefs.join("main.npdm")).ok();
     let id = npdm.as_deref().and_then(nxrt::process::npdm_program_id).unwrap_or(0);
     nxrt::process::set_program(nxrt::process::Program { program_id: id });
-    let over = std::fs::read_to_string(l.data.join("profile.tsv")).ok();
+    let over = read(l.data.join("profile.tsv")).ok().and_then(|b| String::from_utf8(b).ok());
     let prof = crate::profile::set(crate::profile::Profile::load(npdm.as_deref(), over.as_deref()));
     crate::svc::install();
     crate::log!(
@@ -344,6 +385,10 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
     // the modules and their code
     let (mut files, mut raws) = (vec![], vec![]);
     let mut code = CodeMap::default();
+    if portable {
+        files = portable::files(l, execution == Execution::PortableLegacyTable)?;
+        crate::log!("a32: portable execution from {} (original NSOs)", l.table.display());
+    }
     for line in table.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = line.split('\t').collect();
         let (name, base, lib, raw) = match f[..] {
@@ -374,12 +419,13 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
             }
         }
     }
-    let version = std::fs::read(l.data.join("control.nacp")).ok().and_then(|n| crate::boot::nacp_version(&n));
+    let version = read(l.data.join("control.nacp")).ok().and_then(|n| crate::boot::nacp_version(&n));
     match &version {
         Some(v) => crate::log!("title: version {v} (control.nacp)"),
         None => crate::log!("title: no version (no control.nacp in {})", l.data.display()),
     }
     crate::boot::set_process(crate::boot::Process {
+        apple: None,
         data_dir: l.data.clone(),
         save_dir: l.save.clone(),
         display_version: version.unwrap_or_else(|| "1.0.0".into()),
@@ -401,6 +447,9 @@ pub fn boot(space: nxrt::mem::Space, l: &Layout) -> Result<(), String> {
         slots.entry(n).or_insert_with(|| run::host_slot(next));
     }
     let mut loaded = a32::load_with(space, &files, &|s| slots.get(&s.name).copied())?;
+    if portable {
+        code = CodeMap::portable(&loaded.modules);
+    }
     for (name, base, bytes) in &raws {
         loaded.modules.push(a32::load_raw(space, name, *base, bytes)?);
     }

@@ -610,6 +610,12 @@ pub fn build_from_scan(
         write_lists(&rows, &report)?;
         return Ok(report);
     }
+    // nothing to translate needs no translator: a title without shaders builds on a machine without it
+    if scan.shaders.is_empty() {
+        report.total_seconds = t0.elapsed().as_secs_f64();
+        write_lists(&[], &report)?;
+        return Ok(report);
+    }
     let tools = Tools::find()?;
     let chain = tools.identity()?;
     report.chain = chain.clone();

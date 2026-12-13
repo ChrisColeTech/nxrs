@@ -36,6 +36,9 @@ struct Th {
     core: Option<usize>,
     waiting: bool,
     wseq: u64,
+    ready_since: Option<Instant>,
+    /// Donor thread ID and deadline for a cooperative starvation handoff.
+    borrowed: Option<(u64, Instant)>,
     /// A waiter took its core: it gives up the claim at its next checkpoint.
     displaced: bool,
     /// The kernel's thread ID (unique in the run): what the kernel names the thread by. The handle is for logs only
@@ -121,6 +124,8 @@ fn off() -> bool {
 
 /// Configures the core count from the process core mask and installs the scheduler (before any thread starts).
 pub fn init(core_mask: u64) {
+    // Resolve environment-backed policy before taking the scheduler lock.
+    let _ = (steal_any(), steal_worse());
     // `NXOS_CORES=<n>` (debugging): fewer virtual cores than the process mask gives (1 = every guest thread in turn)
     let want = std::env::var("NXOS_CORES")
         .ok()
@@ -164,6 +169,8 @@ fn new_thread(st: &mut State, prio: i32, ideal: i32, mask: u64, id: u64, handle:
         core: None,
         waiting: false,
         wseq: 0,
+        ready_since: None,
+        borrowed: None,
         displaced: false,
         id,
         handle,
@@ -235,6 +242,7 @@ fn acquire(i: usize) {
             return;
         }
         t.core = None;
+        t.borrowed = None;
         t.waiting = true;
         t.wseq = s;
     }
@@ -247,6 +255,7 @@ fn acquire(i: usize) {
     }
     let _mark = Mark(nxrt::profile::mark(nxrt::profile::W_CORE));
     let t0 = Instant::now();
+    st.threads[i].ready_since = Some(t0);
     // wait accounting: the time until a core is taken (any return below)
     struct Acct(Instant);
     impl Drop for Acct {
@@ -261,9 +270,22 @@ fn acquire(i: usize) {
             }
         }
     }
-    let _acct = Acct(t0);
+    let acct = Acct(t0);
     loop {
+        // A yielding interpreter can transfer ownership while we sleep.
+        // A steal before we woke invalidates the grant; rejoin the queue.
+        if st.threads[i].core.is_some() {
+            if !st.threads[i].displaced {
+                drop(st);
+                return;
+            }
+            let t = &mut st.threads[i];
+            t.core = None;
+            t.borrowed = None;
+            t.waiting = true;
+        }
         if try_take(&mut st, i) {
+            drop(st);
             return;
         }
         let waited = t0.elapsed();
@@ -296,32 +318,14 @@ fn acquire(i: usize) {
                 ok
             });
             if let Some(c) = pick {
-                if let Some(o) = st.owner[c] {
-                    st.threads[o].displaced = true;
-                    st.threads[o].disp.store(true, Ordering::SeqCst);
-                    if st.threads[o].host.load(Ordering::Relaxed) == 0
-                        && STEALS_GUEST.fetch_add(1, Ordering::Relaxed) < 16
-                    {
-                        crate::log!(
-                            "scheduler: thread {:#x} took core {c} from thread {:#x}, which ran guest code with no checkpoint for {:.0} ms",
-                            me.handle,
-                            st.threads[o].handle,
-                            waited.as_secs_f64() * 1e3
-                        );
-                    }
-                    if st.threads[o].prio <= me.prio
-                        && STEALS_ANY.fetch_add(1, Ordering::Relaxed) < 16
-                    {
-                        crate::log!(
-                            "scheduler: thread {:#x} (priority {}) took core {c} from thread {:#x} (priority {}) after {:.1} ms: the holder runs on until its next checkpoint",
-                            me.handle,
-                            me.prio,
-                            st.threads[o].handle,
-                            st.threads[o].prio,
-                            waited.as_secs_f64() * 1e3
-                        );
-                    }
-                }
+                let o = st.owner[c].unwrap(); // validated under this same guard
+                let old = &mut st.threads[o];
+                old.displaced = true;
+                old.disp.store(true, Ordering::SeqCst);
+                let (handle, prio) = (old.handle, old.prio);
+                let log_guest = old.host.load(Ordering::Relaxed) == 0
+                    && STEALS_GUEST.fetch_add(1, Ordering::Relaxed) < 16;
+                let log_any = prio <= me.prio && STEALS_ANY.fetch_add(1, Ordering::Relaxed) < 16;
                 st.owner[c] = Some(i);
                 let t = &mut st.threads[i];
                 t.core = Some(c);
@@ -329,6 +333,20 @@ fn acquire(i: usize) {
                 t.displaced = false;
                 t.disp.store(false, Ordering::SeqCst);
                 STEALS.fetch_add(1, Ordering::Relaxed);
+                drop(st);
+                drop(acct);
+                if log_guest {
+                    crate::log!(
+                        "scheduler: thread {:#x} took core {c} from thread {handle:#x}, which ran guest code with no checkpoint for {:.0} ms",
+                        me.handle, waited.as_secs_f64() * 1e3
+                    );
+                }
+                if log_any {
+                    crate::log!(
+                        "scheduler: thread {:#x} (priority {}) took core {c} from thread {handle:#x} (priority {prio}) after {:.1} ms: the holder runs on until its next checkpoint",
+                        me.handle, me.prio, waited.as_secs_f64() * 1e3
+                    );
+                }
                 return;
             }
         }
@@ -389,24 +407,82 @@ fn host_wait_done(t0: Option<Instant>) {
 
 /// A checkpoint: hand the core to a better waiter (or anyone, with `to_any`), or take a core back after a steal.
 pub fn checkpoint(to_any: bool) {
+    offer_core(to_any, false);
+}
+
+fn offer_core(to_any: bool, quantum: bool) {
     let Some(i) = ME.get() else { return };
     if off() {
         return;
     }
-    let yield_now = {
-        let st = ST.lock().unwrap();
-        let t = &st.threads[i];
-        match t.core {
-            _ if t.displaced => true,
-            None => true,
-            Some(c) => best_waiter(&st, c).is_some_and(|w| to_any || st.threads[w].prio < t.prio),
-        }
+    // Drop ST before either release or the potentially blocking acquire.
+    let (yield_now, donated) = {
+        let mut st = ST.lock().unwrap();
+        let offer = should_yield(&st, i, to_any, quantum);
+        let donated = !offer && quantum && donate(&mut st, i, steal_any());
+        (offer, donated)
     };
+    if donated {
+        CV.notify_all();
+        HANDOFFS.fetch_add(1, Ordering::Relaxed);
+        acquire(i);
+        return;
+    }
     if yield_now {
         HANDOFFS.fetch_add(1, Ordering::Relaxed);
         release(i);
         acquire(i);
     }
+}
+
+// A busy guest that misses vsync may never block long enough for background
+// I/O. At the existing any-holder timeout give the best waiter the core
+// directly instead of racing our own higher-priority requeue. Unlike a
+// timeout steal, the old owner has already stopped executing guest code.
+fn donate(st: &mut State, i: usize, threshold: Option<Duration>) -> bool {
+    let Some(limit) = threshold else { return false };
+    let owner = &st.threads[i];
+    let Some(c) = owner.core else { return false };
+    let Some(w) = best_waiter(st, c) else { return false };
+    let peer = &st.threads[w];
+    if owner.displaced || st.owner[c] != Some(i) || peer.prio <= owner.prio
+        || !peer.ready_since.is_some_and(|start| start.elapsed() >= limit)
+    {
+        return false;
+    }
+    let id = owner.id;
+    st.threads[i].core = None;
+    st.owner[c] = Some(w);
+    let t = &mut st.threads[w];
+    t.core = Some(c);
+    t.waiting = false;
+    t.displaced = false;
+    t.disp.store(false, Ordering::SeqCst);
+    t.borrowed = Some((id, Instant::now() + STEAL_WORSE));
+    true
+}
+
+fn should_yield(st: &State, i: usize, to_any: bool, quantum: bool) -> bool {
+    let t = &st.threads[i];
+    match t.core {
+        _ if t.displaced => true,
+        None => true,
+        Some(c) => best_waiter(st, c).is_some_and(|w| {
+            let waiter = &st.threads[w];
+            if quantum && t.borrowed.is_some_and(|(id, end)| id == waiter.id && Instant::now() < end) {
+                return false;
+            }
+            // A busy interpreted main loop can otherwise make progress
+            // indefinitely while its equal-priority loader cannot. Rotate
+            // by FIFO at bounded interpreter safe points, not every SVC or host exit.
+            to_any || waiter.prio < t.prio || (quantum && waiter.prio == t.prio
+                && waiter.ready_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(2)))
+        }),
+    }
+}
+
+pub(crate) fn core_count() -> usize {
+    ST.lock().unwrap().ncores
 }
 
 /// The core the calling thread holds (GetCurrentProcessorNumber).
@@ -513,6 +589,9 @@ impl nxrt::kernel::Scheduler for Cores {
     fn spin_pass(&self) {
         checkpoint(true);
     }
+    fn guest_quantum(&self) {
+        offer_core(false, true);
+    }
     fn host_enter(&self) {
         ME_HOST.with(|m| {
             if let Some((h, _)) = m.borrow().as_ref() {
@@ -597,6 +676,232 @@ pub fn stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_acquire_observes_rotation_and_background_grant() {
+        use nxrt::kernel::Scheduler;
+        // Exercise the real process-global core table without racing
+        // other tests that install their own scheduler or create threads.
+        const CHILD: &str = "NXRS_TEST_HANDOFF_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["blocked_acquire_observes_rotation_and_background_grant", "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("NXOS_FREE_CORES")
+                .env_remove("NXOS_STEAL_ANY_MS")
+                .env_remove("NXOS_CORES")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        init(1);
+        created(1, 1, 44, 0);
+        start(1, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workers = [(2, 50), (3, 44)].map(|(id, priority)| {
+            created(id as u32, id, priority, 0);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                start(id as u32, id);
+                {
+                    let st = ST.lock().unwrap();
+                    assert_eq!(st.owner[0], me());
+                    assert_eq!(st.threads.iter().filter(|t| t.core == Some(0)).count(), 1);
+                }
+                tx.send(id).unwrap();
+                Cores.thread_exit(id);
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut st = ST.lock().unwrap();
+            if st.threads.iter().filter(|t| t.waiting).count() == 2 {
+                for t in st.threads.iter_mut().filter(|t| t.waiting) {
+                    t.ready_since = Some(Instant::now() - STEAL_ANY);
+                }
+                break;
+            }
+            drop(st);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        for expected in [3, 2] {
+            Cores.guest_quantum();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), expected);
+            assert_eq!(ST.lock().unwrap().owner[0], me());
+        }
+        Cores.thread_exit(1);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(STEALS_GUEST.load(Ordering::Relaxed), 0);
+        assert_eq!(ST.lock().unwrap().owner[0], None);
+    }
+
+    #[test]
+    fn a64_callback_reclaims_displaced_core_before_guest_entry() {
+        use nxrt::boundary::{call_guest, GuestCall};
+        use nxrt::cpu::Cpu;
+        use nxrt::dispatch::{Module, Table};
+        use nxrt::kernel::Scheduler;
+        const CHILD: &str = "NXRS_TEST_A64_CORE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a64_callback_reclaims_displaced_core_before_guest_entry", "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("NXRS_INTERP_ONLY")
+                .env_remove("NXOS_FREE_CORES")
+                .env_remove("NXOS_CORES")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        const ENTRY: u64 = 0x7A00_0000_0200;
+        fn owns_core(depth: u64) -> bool {
+            let i = me().unwrap();
+            let st = ST.lock().unwrap();
+            let t = &st.threads[i];
+            st.owner[0] == Some(i) && !t.displaced && t.host.load(Ordering::SeqCst) == depth
+        }
+        unsafe extern "C" fn guest(c: *mut Cpu) {
+            (*c).x[0] = u64::from(owns_core(0));
+        }
+        unsafe fn host(c: *mut Cpu) {
+            assert!(owns_core(1));
+            {
+                // A peer took the core while we were in HLE and has released it.
+                let i = me().unwrap();
+                let mut st = ST.lock().unwrap();
+                st.threads[i].disp.store(true, Ordering::SeqCst);
+                st.threads[i].displaced = true;
+                st.owner[0] = None;
+            }
+            assert_eq!(call_guest(c, ENTRY), GuestCall::Returned);
+            assert!(owns_core(1));
+        }
+        init(1);
+        created(1, 1, 44, 0);
+        start(1, 1);
+        nxrt::dispatch::install(Table::build(vec![Module {
+            name: "callback".into(),
+            base: ENTRY,
+            size: 0x1000,
+            addrs: &[ENTRY],
+            fns: &[guest],
+        }]).unwrap()).unwrap();
+        let entry = nxrt::hostfn::register("displaced_callback", host);
+        let mut c = Cpu::new_boxed();
+        for _ in 0..128 {
+            c.x[0] = 0;
+            assert_eq!(unsafe { call_guest(&mut *c, entry) }, GuestCall::Returned);
+            assert_eq!(c.x[0], 1);
+            assert!(c.sj.is_null() && owns_core(0));
+        }
+        Cores.thread_exit(1);
+    }
+
+    #[test]
+    fn displaced_host_reacquires_before_reentrant_guest_code() {
+        use nxrt::kernel::Scheduler;
+        if off() {
+            return;
+        }
+        // Exercise the real TLS/atomics and blocking acquire, without
+        // depending on a platform timer to win a racing steal.
+        std::thread::spawn(|| {
+            let id = u64::MAX - 1;
+            created(0xfffe, id, 44, 0);
+            start(0xfffe, id);
+            let i = me().unwrap();
+            Cores.host_enter();
+            {
+                let mut st = ST.lock().unwrap();
+                let core = st.threads[i].core.unwrap();
+                assert_eq!(st.owner[core], Some(i));
+                st.threads[i].disp.store(true, Ordering::SeqCst);
+                st.threads[i].displaced = true;
+                // The taker has since released it.
+                st.owner[core] = None;
+            }
+            assert!(Cores.host_suspend());
+            {
+                let st = ST.lock().unwrap();
+                let t = &st.threads[i];
+                assert_eq!(t.host.load(Ordering::SeqCst), 0);
+                assert!(!t.displaced && !t.disp.load(Ordering::SeqCst));
+                assert_eq!(st.owner[t.core.unwrap()], Some(i));
+            }
+            assert!(!Cores.host_suspend());
+            Cores.host_enter();
+            Cores.host_leave();
+            Cores.thread_exit(id);
+            assert!(me().is_none());
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn quantum_preempts_better_and_rotates_only_waiting_equals() {
+        let mut st = empty();
+        let main = new_thread(&mut st, 44, 0, 1, 1, 1);
+        st.threads[main].waiting = true;
+        assert!(try_take(&mut st, main));
+        let equal = new_thread(&mut st, 44, 0, 1, 2, 2);
+        let higher = new_thread(&mut st, 37, 1, 2, 3, 3);
+        st.threads[equal].waiting = true;
+        st.threads[higher].waiting = true;
+        assert!(!should_yield(&st, main, false, true));
+        assert!(should_yield(&st, main, true, false));
+        st.threads[equal].ready_since = Some(Instant::now() - Duration::from_millis(3));
+        assert!(should_yield(&st, main, false, true));
+        assert!(!should_yield(&st, main, false, false));
+        // After the owner requeues, its earlier table slot must not let
+        // it reclaim the core ahead of the peer it just yielded to.
+        st.owner[0] = None;
+        st.threads[main].core = None;
+        st.threads[main].waiting = true;
+        st.threads[main].wseq = 2;
+        st.threads[equal].wseq = 1;
+        assert!(!try_take(&mut st, main));
+        assert_eq!(best_waiter(&st, 0), Some(equal));
+        st.threads[equal].prio = 45;
+        assert!(try_take(&mut st, main));
+        assert!(!should_yield(&st, main, false, true));
+        st.threads[higher].mask = 1;
+        assert!(should_yield(&st, main, false, true));
+        st.threads[higher].waiting = false;
+        st.threads[main].displaced = true;
+        assert!(should_yield(&st, main, false, true));
+    }
+
+    #[test]
+    fn overdue_background_peer_owns_one_core_before_donor_requeues() {
+        let mut st = empty();
+        let main = new_thread(&mut st, 44, 0, 1, 1, 1);
+        let io = new_thread(&mut st, 50, 0, 1, 2, 2);
+        let audio = new_thread(&mut st, 37, 1, 2, 3, 3);
+        st.threads[main].waiting = true;
+        assert!(try_take(&mut st, main));
+        st.threads[io].waiting = true;
+        st.threads[audio].waiting = true;
+        assert!(!donate(&mut st, main, Some(STEAL_ANY)));
+        st.threads[io].ready_since = Some(Instant::now() - STEAL_ANY);
+        assert!(!donate(&mut st, main, None));
+        assert!(donate(&mut st, main, Some(STEAL_ANY)));
+        assert_eq!(st.owner[0], Some(io));
+        assert_eq!(st.threads[main].core, None);
+        assert!(!st.threads[io].waiting);
+        st.threads[main].waiting = true;
+        assert!(!try_take(&mut st, main));
+        let (id, _) = st.threads[io].borrowed.unwrap();
+        st.threads[io].borrowed = Some((id, Instant::now() + Duration::from_secs(10)));
+        assert!(!should_yield(&st, io, false, true));
+        assert!(should_yield(&st, io, false, false));
+        st.threads[audio].mask = 1;
+        assert!(should_yield(&st, io, false, true));
+        st.threads[audio].waiting = false;
+        st.threads[io].borrowed = Some((id, Instant::now()));
+        assert!(should_yield(&st, io, false, true));
+    }
 
     #[test]
     fn best_waiter_and_take() {

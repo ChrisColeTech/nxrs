@@ -28,7 +28,7 @@ const WRITE_WATCH_FLAG_RESET: u32 = 1;
 
 pub const PAGE: u64 = 0x1000;
 pub const GIB: u64 = 1 << 30;
-pub const ADDRESS_LIMIT: u64 = if cfg!(target_os = "macos") {
+pub const ADDRESS_LIMIT: u64 = if cfg!(target_vendor = "apple") {
     // macOS reserves 63 GiB..448 GiB below the 39-bit line for the system; the guest's stack, heap and alias
     // block go above the module window instead (docs/43 P2-M2). Guest pointers are 64-bit, so this is safe.
     1 << 47
@@ -46,15 +46,17 @@ pub const ADDRESS_LIMIT: u64 = if cfg!(target_os = "macos") {
 /// start died with "the kernel region is taken" (SONIC-P1). Up here nothing of the system's is mapped (XNU keeps
 /// its own ranges at 0x61 TiB and above), and the order modules < kernel region < host functions < stack and heap
 /// stays as it was.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub const KERNEL_BASE: u64 = 0x0FFF_0000_0000;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+pub const KERNEL_BASE: u64 = crate::ios_layout::kernel(cfg!(target_abi = "sim"));
+#[cfg(not(target_vendor = "apple"))]
 pub const KERNEL_BASE: u64 = 0x7F_0000_0000;
 pub const KERNEL_SIZE: u64 = 0x1000_0000;
 /// macOS: where the search for the stack, heap and alias block starts (16 TiB).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const MACOS_LOW_FROM: u64 = 0x1000_0000_0000;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 const LOW_SEARCH_FROM: u64 = 0x1_0000_0000;
 const LOW_SIZE: u64 = 12 * GIB;
 const STACK_OFF: u64 = 0x1000_0000;
@@ -77,6 +79,10 @@ const COMPACT_HEAP: u64 = 512 << 20;
 const COMPACT_SLACK: u64 = 256 << 20;
 
 fn compact() -> bool {
+    // iOS has a fixed compact layout of its own, independent of desktop overrides.
+    if cfg!(target_os = "ios") {
+        return false;
+    }
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // the web build always uses it: its guest window must fit the linear memory (docs/35 W2)
     *C.get_or_init(|| {
@@ -141,6 +147,15 @@ fn kernel_base_for(w: Range) -> u64 {
     } else {
         KERNEL_BASE
     }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn ios_regions(pool: u64, vam: bool) -> Result<(u64, u64), String> {
+    let block = crate::ios_layout::LOW_SIZE - COMPACT_STACK;
+    if pool == 0 || pool > block - COMPACT_HEAP {
+        return Err(format!("iOS A64: application pool {pool:#x} does not fit the guest window"));
+    }
+    Ok(compact_regions(pool, vam, None, block - COMPACT_HEAP))
 }
 
 // Horizon memory states and permissions (QueryMemory).
@@ -318,27 +333,27 @@ pub fn written_pages(addr: u64, n: u64, reset: bool) -> Option<Vec<u64>> {
 }
 
 // The same layer on Linux and macOS (`linux.rs` / `macos.rs`: mmap or Mach VM, mprotect or Mach protection).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn reserve(addr: u64, n: u64, watch: bool) -> bool {
     crate::sys::reserve(addr, n, watch)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn reserve_anywhere(n: u64, watch: bool) -> Option<u64> {
     crate::sys::reserve_anywhere(n, watch)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn release(addr: u64) {
     crate::sys::release(addr)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn commit(addr: u64, n: u64) -> bool {
     crate::sys::commit(addr, n)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn decommit(addr: u64, n: u64) -> bool {
     crate::sys::decommit(addr, n)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn protect(addr: u64, n: u64, p: Prot) -> bool {
     crate::sys::protect(
         addr,
@@ -350,24 +365,37 @@ pub fn protect(addr: u64, n: u64, p: Prot) -> bool {
         },
     )
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn host_alloc(n: u64) -> Option<*mut u8> {
     crate::sys::host_alloc(n)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn host_protect_readonly(addr: u64, n: u64) {
     if !protect(addr, n, Prot::Read) {
         crate::rt::fatal("memory: sealing a host table failed");
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn readable(addr: u64, n: u64) -> bool {
     crate::sys::readable(addr, n)
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn written_pages(addr: u64, n: u64, reset: bool) -> Option<Vec<u64>> {
     crate::sys::written_pages(addr, n, reset)
 }
+
+/// Before host code hands guest [addr, addr+n) to a system call that stores into it. Apple's write watch is page
+/// protection, and the kernel fails a call whose own store meets a protected page (EFAULT) instead of faulting:
+/// the watched pages of the range are marked written and opened first (`macos::watch_open`). Nothing to do on the
+/// other hosts, whose watches see the kernel's stores.
+#[cfg(target_vendor = "apple")]
+pub fn open_for_write(addr: u64, n: u64) {
+    if n != 0 {
+        crate::sys::watch_open(crate::a32::host_of(addr), n);
+    }
+}
+#[cfg(not(target_vendor = "apple"))]
+pub fn open_for_write(_addr: u64, _n: u64) {}
 
 // The same layer on the web (`web.rs`: the one linear memory, a page table for commit and protection, no write watch).
 #[cfg(target_os = "emscripten")]
@@ -512,6 +540,18 @@ fn module_window(mods: Range) -> Range {
     }
 }
 
+// Claim the complete window in one call: even the first reservation's own page-state
+// map can otherwise land where the next one must go. The unused module slot is for
+// shared views; only actual modules count towards the application's memory use.
+#[cfg(any(target_os = "ios", test))]
+fn ios_window(sim: bool) -> Range {
+    Range {
+        base: crate::ios_layout::low(sim),
+        size: crate::ios_layout::LOW_SIZE + crate::ios_layout::MODULE_SIZE
+            + KERNEL_SIZE + crate::hostfn::HOSTFN_SIZE,
+    }
+}
+
 /// Reserves the regions of the guest map that cannot move (the module window for `mods`, the kernel region, the
 /// host-function window) at once, at the very start of the process: the front end creates the window and the Vulkan
 /// device before the space is built, and a GPU driver's own reservations can land there (a start died with "the kernel
@@ -521,11 +561,22 @@ pub fn claim_fixed(mods: Range) {
     let mut e = EARLY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (a, n) in [
+    #[cfg(target_os = "ios")]
+    let fixed = {
+        let sim = cfg!(target_abi = "sim");
+        if crate::ios_layout::check(sim, w.base, w.end()).is_err() {
+            return;
+        }
+        let all = ios_window(sim);
+        [(all.base, all.size)]
+    };
+    #[cfg(not(target_os = "ios"))]
+    let fixed = [
         (w.base, w.size),
         (kernel_base_for(w), KERNEL_SIZE),
         (crate::hostfn::HOSTFN_BASE, crate::hostfn::HOSTFN_SIZE),
-    ] {
+    ];
+    for (a, n) in fixed {
         if !e.contains(&(a, n)) && reserve(a, n, false) {
             e.push((a, n));
         }
@@ -621,7 +672,7 @@ pub fn describe_taken(addr: u64) -> String {
 
 /// What holds the address: this layer's own reservation, or else the first mapping the kernel has in the
 /// `KERNEL_SIZE` from it, which is someone else's (the system allocator's, a thread stack, a library).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn describe_taken(addr: u64) -> String {
     let access = |prot: u32| match prot & 3 {
         0 => "no access",
@@ -648,11 +699,34 @@ pub fn describe_taken(addr: u64) -> String {
 }
 
 impl Space {
+    #[cfg(any(target_os = "ios", test))]
+    fn ios_space(mods: Range, pool: u64, vam: bool) -> Result<Self, String> {
+        use crate::ios_layout::{LOW_SIZE, MODULE_SIZE};
+        let base = mods.base - LOW_SIZE;
+        let kernel = mods.base + MODULE_SIZE;
+        let (heap, alias) = ios_regions(pool, vam)?;
+        let mut space = Space::with(
+            mods,
+            Range { base, size: kernel - base },
+            Range { base, size: COMPACT_STACK },
+            Range { base: base + COMPACT_STACK, size: heap },
+            Range { base: mods.base - alias, size: alias },
+            kernel,
+            COMPACT_STACK + heap,
+        );
+        // GetInfo(13) and QueryMemory use `limit`, not just `aslr.size`.
+        // Never offer the SDK the kernel, host calls or the host's remaining VA.
+        space.limit = kernel;
+        Ok(space)
+    }
+
     /// Claims the address map: the module window [mods.base, mods.end), the kernel region, the host-function window,
     /// then a stack+heap block searched from 4 GiB up below the modules, and the alias region above it.
     /// `kernel_base` is `KERNEL_BASE` in a game process (tests pass their own).
     pub fn new(mods: Range, kernel_base: u64, reserve_hostfn: bool) -> Result<Space, String> {
         let mods = module_window(mods);
+        #[cfg(target_os = "ios")]
+        crate::ios_layout::check(cfg!(target_abi = "sim"), mods.base, mods.end())?;
         let kernel_base = if kernel_base == KERNEL_BASE {
             kernel_base_for(mods)
         } else {
@@ -663,6 +737,27 @@ impl Space {
                 "memory: modules end at {:#x}, inside the kernel region",
                 mods.end()
             ));
+        }
+        #[cfg(target_os = "ios")]
+        if kernel_base == KERNEL_BASE {
+            let pool = COMPACT_POOL.load(Ordering::Relaxed);
+            let space = Self::ios_space(mods, pool, COMPACT_VAM.load(Ordering::Relaxed))?;
+            let all = ios_window(cfg!(target_abi = "sim"));
+            let base = all.base;
+            if !reserve_fixed(base, all.size) {
+                return Err(format!(
+                    "iOS A64: fixed window {base:#x}+{:#x} is taken{}",
+                    all.size, describe_taken(base)
+                ));
+            }
+            // Darwin uses snapshots without a reservation flag. Only remap our
+            // untouched low block; the module, kernel and host-call spans stay anonymous.
+            crate::guestfile::init(base, crate::ios_layout::LOW_SIZE, pool);
+            eprintln!(
+                "[mem] iOS A64: stack {base:#x}, heap {:#x}, alias {:#x}, modules {:#x}+{:#x}, kernel {kernel_base:#x}, host functions {:#x}",
+                space.heap.size, space.alias.size, mods.base, mods.size, crate::hostfn::HOSTFN_BASE
+            );
+            return Ok(space);
         }
         if !reserve_fixed(mods.base, mods.size) {
             return Err(format!(
@@ -722,7 +817,7 @@ impl Space {
         // macOS reserves 63 GiB..448 GiB (below the module window) for the system, so the stack, heap and alias
         // block live above the kernel region instead (16 TiB, the kernel region and the host-function window right
         // under it: `KERNEL_BASE`); the guest's pointers are 64-bit. docs/43 P2-M2.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             let mut low = MACOS_LOW_FROM;
             let mut alias = 0;
@@ -762,7 +857,7 @@ impl Space {
                 LOW_SIZE,
             ));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         {
             let mut low = 0;
             let mut at = LOW_SEARCH_FROM;
@@ -1076,7 +1171,7 @@ impl Space {
     }
 
     /// Committed bytes of [a, a+n).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     fn committed_in(a: u64, n: u64) -> u64 {
         crate::sys::committed_in(a, n)
     }
@@ -1330,6 +1425,30 @@ pub fn align_up(v: u64, a: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ios_pool_fits_heap_or_alias_and_leaves_host_calls_inside_probe() {
+        use crate::ios_layout as ios;
+        let pool = 0xcd50_0000;
+        for vam in [false, true] {
+            let mods = Range { base: ios::first(false), size: 0x382_0000 };
+            let s = Space::ios_space(mods, pool, vam).unwrap();
+            assert!((if vam { s.alias.size } else { s.heap.size }) >= pool);
+            assert_eq!(s.stack.base, ios::low(false));
+            assert_eq!(s.stack.end(), s.heap.base);
+            assert_eq!(s.heap.end(), s.alias.base);
+            assert_eq!(s.alias.end(), s.modules.base);
+            assert_eq!(s.address_limit(), ios::kernel(false));
+            assert_eq!(s.aslr.end(), s.address_limit());
+            assert_eq!(s.kernel.base, s.address_limit());
+        }
+        assert!(ios_regions(9 * GIB, false).is_err());
+        assert_eq!(ios::low(false), 12 * GIB);
+        for sim in [false, true] {
+            let whole = ios_window(sim);
+            assert_eq!(whole.end(), ios::kernel(sim) + KERNEL_SIZE + crate::hostfn::HOSTFN_SIZE);
+            assert!(whole.size <= 5 * GIB);
+        }
+    }
     use super::*;
 
     /// WEB-W10-MK8D: the compact block below the modules keeps its size; a title without virtual address memory gets
@@ -1363,7 +1482,7 @@ mod tests {
     /// libmalloc's (a 24 GiB reservation at a random place there at every start, SONIC-P1: the kernel region at
     /// 508 GiB was under it in about one start in eight), 64 GiB..448 GiB the GPU carve-out; they sit together right
     /// under the stack, heap and alias block, above any module window.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn macos_fixed_regions_are_outside_the_system_allocators_window() {
         use crate::hostfn::{HOSTFN_BASE, HOSTFN_SIZE};
@@ -1379,7 +1498,7 @@ mod tests {
 
     /// macOS: both fixed regions can be reserved in this process whatever the system allocator chose at its start
     /// (at 508 GiB this failed in about one process in eight).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn macos_fixed_regions_are_free() {
         use crate::hostfn::{HOSTFN_BASE, HOSTFN_SIZE};
@@ -1399,7 +1518,7 @@ mod tests {
 
     /// macOS: a "taken" error names a mapping this layer did not make (the allocator's reservation, which the
     /// reservation table does not know and `vmmap` does not list), with its range and its access.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn a_foreign_mapping_is_named() {
         let n = 1usize << 20;
@@ -1495,7 +1614,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(MemoryInfo, perm), 0x18);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn write_watch_reports_exactly_the_written_pages() {
         let n = 64 * PAGE;
@@ -1523,17 +1642,9 @@ mod tests {
         release(a);
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn write_watch_has_no_push_model_yet() {
-        let n = 16 * PAGE;
-        let a = reserve_anywhere(n, true).unwrap();
-        assert!(commit(a, n));
-        assert_eq!(written_pages(a, n, true), None);
-        release(a);
-    }
+    // (Apple's write watch is page protection: its tests are in `macos.rs`.)
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn space_layout_heap_query_info() {
         let _space = crate::SPACE_TEST_LOCK
@@ -1541,14 +1652,14 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         // A module window and kernel region of the test's own, high in the 39-bit space.
         let mods = Range {
-            base: if cfg!(target_os = "macos") {
+            base: if cfg!(target_vendor = "apple") {
                 0x70_3000_0000
             } else {
                 0x7C_0000_0000
             },
             size: 0x30_0000,
         };
-        let kernel = if cfg!(target_os = "macos") {
+        let kernel = if cfg!(target_vendor = "apple") {
             0x70_A000_0000
         } else {
             0x7D_0000_0000

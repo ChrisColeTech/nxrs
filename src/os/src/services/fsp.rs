@@ -32,7 +32,13 @@ impl Service for Fsp {
         match ctx.cmd() {
             1 => 0,
             18 => {
-                let root = crate::services::fs::data_dir().join("sdmc");
+                let root = if crate::boot32::read_only_data() {
+                    crate::services::fs::save_dir()
+                } else if let Some(paths) = crate::boot::try_process().and_then(|p| p.apple.as_ref()) {
+                    paths.state.clone()
+                } else {
+                    crate::services::fs::data_dir()
+                }.join("sdmc");
                 if let Err(e) = fs::create_dir_all(&root) {
                     crate::log!("[RED] fsp-srv: the SD card folder {}: {e}", root.display());
                     return R_NOT_FOUND;
@@ -45,7 +51,7 @@ impl Service for Fsp {
                 let space = ctx.u8(0);
                 let all = saves(
                     &crate::services::fs::save_dir(),
-                    crate::profile::get().program_id,
+                    crate::services::fs::save_owner(),
                 );
                 let v = match ctx.cmd() {
                     60 => all,
@@ -251,7 +257,7 @@ fn free_space(p: &Path) -> (u64, u64) {
         let _ = p;
         (0, 0)
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap_or_default();

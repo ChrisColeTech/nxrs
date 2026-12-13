@@ -33,7 +33,50 @@ mod shim {
         pub fn nxrs_ds_present(view: *mut c_void, rgba: *const u8, w: u32, h: u32);
         /// Marks the app's window-state restoration secure, so a crashed run's saved state does not
         /// bring up the modal restore prompt on the main thread (docs/43 R19).
+        #[cfg(target_os = "macos")]
         pub fn nxrs_secure_restorable_state();
+
+        /// iOS (adapter/ios_pad.m): the on-screen pad over the view, with its gear menu (the Frame Rate rows and
+        /// their setter, `menu_macos`; Quit); then the pad's state each tick (buttons as `keys::HELD`'s low 16
+        /// bits, sticks -32767..32767, up positive); returns the number of controllers connected (their own
+        /// input is the input layer's, `nxos::input::gc_apple`).
+        /// iOS: the game's frames a second for the pad view's FPS counter (the gear menu's row), and the counter
+        /// shown or hidden as that row does.
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_set_fps(fps: f64);
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_show_fps(on: i32);
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_install(
+            view: *mut c_void,
+            items: Option<extern "C" fn(*mut crate::menu_macos::Row, i32) -> i32>,
+            pick: Option<extern "C" fn(i32)>,
+            quit: Option<extern "C" fn()>,
+        );
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_pad_state(buttons: *mut u64, axes: *mut i32) -> i32;
+        /// iOS (adapter/ios_app.m): the audio session set up, and the app's moves to the background and back,
+        /// the thermal state and the audio interruptions reported from then on; 1 when the session is active.
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_app_install(
+            background: extern "C" fn(i32),
+            thermal: extern "C" fn(i32),
+            audio: extern "C" fn(i32),
+        ) -> i32;
+        /// iOS, the hosted start (adapter/ios_view.m): a view of the engine's own filling the host's view, which
+        /// takes the touches the pad leaves (`touch(down, x, y)` in pixels) and reports its size in pixels when
+        /// it is laid out (`layout(w, h)`); the Metal view and the pad go inside it. Null without a view.
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_host_view(
+            host_view: *mut c_void,
+            touch: extern "C" fn(i32, f64, f64),
+            layout: extern "C" fn(f64, f64),
+            size: *mut f64,
+        ) -> *mut c_void;
+        /// iOS, the hosted start (adapter/ios_app.m): `active(1)` at "did become active", `active(0)` at "will
+        /// resign active" (what winit's `resumed` / `suspended` are); returns 1 when the app is active now.
+        #[cfg(target_os = "ios")]
+        pub fn nxrs_ios_app_active_install(active: extern "C" fn(i32)) -> i32;
     }
 }
 
@@ -83,6 +126,19 @@ pub fn set_state(slot: usize, text: &str) {
 pub fn set_fps(fps: f64) {
     *FPS.lock().unwrap() = format!("{fps:.1} FPS");
     refresh_title();
+    // iOS has no title bar: the gear menu's FPS Counter row shows the same figure over the game
+    #[cfg(target_os = "ios")]
+    // SAFETY: a plain value; the shim updates its label on the main thread
+    unsafe {
+        shim::nxrs_ios_pad_set_fps(fps)
+    };
+}
+
+/// iOS: the FPS counter shown or hidden, as the gear menu's row does (the control command `fpscounter`).
+#[cfg(target_os = "ios")]
+pub fn show_fps_counter(on: bool) {
+    // SAFETY: a plain value; the shim works on the main thread
+    unsafe { shim::nxrs_ios_pad_show_fps(on as i32) };
 }
 
 fn title_text() -> String {
@@ -195,6 +251,11 @@ pub fn ns_view() -> usize {
     *METAL_VIEW.get().unwrap_or(&0)
 }
 
+/// The window's `CAMetalLayer` (what graphics presents to); 0 until the window exists.
+pub fn metal_layer() -> usize {
+    *METAL_LAYER.get().unwrap_or(&0)
+}
+
 /// From the front-end loop: player 1's keyboard and mouse, and the focus.
 pub fn poll_input() {
     static MOUSE: Mutex<keys::Mouse> = Mutex::new(keys::Mouse::new());
@@ -226,6 +287,25 @@ pub fn poll_input() {
         None
     };
     let (b, a) = keys::state(held, m);
+    // iOS: the on-screen pad is player 1's buttons and sticks beside a hardware keyboard's; a stick the pad
+    // deflects replaces the keys' (docs/47 P5). Controllers are the input layer's own (`input::gc_apple`)
+    #[cfg(target_os = "ios")]
+    let (b, a) = {
+        let (mut pb, mut pa) = (0u64, [0i32; 4]);
+        // SAFETY: two out-parameters of the shim's own sizes
+        unsafe { shim::nxrs_ios_pad_state(&mut pb, pa.as_mut_ptr()) };
+        if !f {
+            pb = 0;
+            pa = [0; 4];
+        }
+        let mut a = a;
+        for i in 0..4 {
+            if pa[i] != 0 {
+                a[i] = pa[i];
+            }
+        }
+        (b | (pb & 0xffff), a)
+    };
     nxos::input::set_keyboard(b | crate::script_now(), a);
     home_quit();
     cheat_combo();
@@ -552,19 +632,18 @@ impl App {
         }
         // the Metal surface: the CAMetalLayer on the winit view, handed to graphics as the window
         use raw_window_handle::HasWindowHandle;
-        match w.window_handle().ok().map(|h| h.as_raw()) {
-            Some(raw_window_handle::RawWindowHandle::AppKit(h)) => {
-                let view = h.ns_view.as_ptr();
-                let layer = unsafe { shim::nxrs_metal_layer_for_view(view) };
-                if layer.is_null() {
-                    crate::flog!("[RED] window: no CAMetalLayer");
-                } else {
-                    let _ = METAL_VIEW.set(view as usize);
-                    let _ = METAL_LAYER.set(layer as usize);
-                    nxgfx::set_window(layer as isize, 0);
-                }
+        // AppKit: winit's NSView. UIKit (iOS, docs/47 P5): winit's UIView, a plain view, so the shim puts a
+        // CAMetalLayer-backed view inside it (adapter/ios_view.m)
+        let view = match w.window_handle().ok().map(|h| h.as_raw()) {
+            Some(raw_window_handle::RawWindowHandle::AppKit(h)) => Ok(h.ns_view.as_ptr()),
+            Some(raw_window_handle::RawWindowHandle::UiKit(h)) => Ok(h.ui_view.as_ptr()),
+            other => Err(other),
+        };
+        match view {
+            Ok(view) => {
+                attach_view(view);
             }
-            other => {
+            Err(other) => {
                 crate::flog!("[RED] window: unexpected handle ({other:?})");
             }
         }
@@ -594,14 +673,258 @@ impl App {
     }
 }
 
+/// The second half of a window's making, shared by winit's window and the hosted start's view: the Metal layer
+/// on `view` handed to graphics, and on iOS the on-screen pad, the controllers' count, the audio session and the
+/// app's notices. Main thread. False when the view got no layer.
+fn attach_view(view: *mut c_void) -> bool {
+    // SAFETY: a live NSView / UIView, on the main thread
+    let layer = unsafe { shim::nxrs_metal_layer_for_view(view) };
+    if layer.is_null() {
+        crate::flog!("[RED] window: no CAMetalLayer");
+        return false;
+    }
+    let _ = METAL_VIEW.set(view as usize);
+    let _ = METAL_LAYER.set(layer as usize);
+    nxgfx::set_window(layer as isize, 0);
+    // iOS: the on-screen pad above the picture, and the controllers
+    #[cfg(target_os = "ios")]
+    {
+        let (mut b, mut a) = (0u64, [0i32; 4]);
+        // SAFETY: the view, on the main thread; two out-parameters of the shim's sizes
+        // a 3DS title has none of the rate machinery: no Frame Rate rows in its menu
+        let switch = !crate::NO_SWITCH_GRAPHICS.load(Ordering::Acquire);
+        let pads = unsafe {
+            shim::nxrs_ios_pad_install(
+                view,
+                switch.then_some(crate::menu_macos::items as _),
+                switch.then_some(crate::menu_macos::pick as _),
+                Some(ios_menu_quit),
+            );
+            shim::nxrs_ios_pad_state(&mut b, a.as_mut_ptr())
+        };
+        // the audio session before the game's sound opens its output; the background, the
+        // thermal state and audio interruptions from here on
+        // SAFETY: plain functions that live as long as the process, on the main thread
+        let session = unsafe {
+            shim::nxrs_ios_app_install(ios_app::background, ios_app::thermal, ios_app::audio)
+        };
+        if session == 0 {
+            crate::flog!(
+                "[RED] audio session: not set up; the sound uses the system's default session"
+            );
+        }
+        crate::flog!(
+            "controls: the on-screen pad is {}; {pads} controller(s) connected",
+            if pads > 0 {
+                "hidden (a controller is connected)"
+            } else {
+                "shown"
+            }
+        );
+    }
+    true
+}
+
+/// iOS, the hosted start (docs/48 §3.3): the window is a view the host made. What winit's window gave comes
+/// from a view of the engine's own inside it (touches, the size at each layout) and from the application's
+/// active / inactive notices; nothing of winit runs (its event loop refuses a process whose application already
+/// runs). Main thread; false when the view could not be given a picture.
+#[cfg(target_os = "ios")]
+pub fn hosted_window(host_view: *mut c_void, title: &str) -> bool {
+    extern "C" fn on_touch(down: i32, x: f64, y: f64) {
+        *CURSOR.lock().unwrap() = (x, y);
+        touch(down != 0);
+    }
+    extern "C" fn on_layout(w: f64, h: f64) {
+        let (w, h) = (w as u32, h as u32);
+        MINIMISED.store(w == 0 || h == 0, Ordering::Release);
+        CLIENT.store(w.min(0xffff) << 16 | h.min(0xffff), Ordering::Relaxed);
+        if let (Some(view), Some(layer)) = (METAL_VIEW.get(), METAL_LAYER.get()) {
+            // SAFETY: the engine's own view and its layer, on the main thread (UIKit's layout)
+            unsafe { shim::nxrs_metal_layer_resize(*view as *mut c_void, *layer as *mut c_void) };
+            nxgfx::vk::present::window_resized();
+        }
+    }
+    extern "C" fn on_active(on: i32) {
+        ios_app::active(on != 0);
+    }
+    crate::flog!("window: hosted, in the host's view (no event loop of the engine's)");
+    *TITLE.lock().unwrap() = format!("{title} - nxrs");
+    // [0..2] the view in pixels, [2..4] its screen in pixels
+    let mut size = [0f64; 4];
+    // SAFETY: the host's UIView, on the main thread; callbacks that live as long as the process
+    let view =
+        unsafe { shim::nxrs_ios_host_view(host_view, on_touch, on_layout, size.as_mut_ptr()) };
+    if view.is_null() {
+        crate::flog!("[RED] window: the host gave no view");
+        return false;
+    }
+    nxos::services::vi::HOST_SCREEN.store(
+        (size[2] as u64) << 32 | size[3] as u32 as u64,
+        Ordering::Release,
+    );
+    CLIENT.store(
+        (size[0] as u32).min(0xffff) << 16 | (size[1] as u32).min(0xffff),
+        Ordering::Relaxed,
+    );
+    if !attach_view(view) {
+        return false;
+    }
+    // SAFETY: a function that lives as long as the process, on the main thread
+    let active = unsafe { shim::nxrs_ios_app_active_install(on_active) } != 0;
+    ios_app::active(active);
+    crate::flog!(
+        "window: {}x{} client (hosted; the screen {}x{}; the app is {})",
+        size[0] as u32,
+        size[1] as u32,
+        size[2] as u32,
+        size[3] as u32,
+        if active { "active" } else { "not active" }
+    );
+    true
+}
+
+/// What follows from the app's being active or not (winit's `resumed` / `suspended`; the hosted start's
+/// notices): whether the game has the focus, and whether its held keys are dropped.
+#[cfg(any(target_os = "ios", test))]
+fn active_change(active: bool) -> (bool, bool) {
+    (active, !active)
+}
+
+/// iOS: Quit in the pad's menu (main thread): the game ends as the control command `quit` ends it, from a thread
+/// of its own (the exit waits for a screenshot's writer and the caches, and never returns).
+#[cfg(target_os = "ios")]
+extern "C" fn ios_menu_quit() {
+    std::thread::spawn(|| crate::quit("Quit in the on-screen pad's menu"));
+}
+
+/// What the log says of a thermal state (`NSProcessInfo.thermalState`: 0 nominal, 1 fair, 2 serious, 3 critical).
+#[cfg(any(target_os = "ios", test))]
+fn thermal_line(state: i32) -> String {
+    match state {
+        0 => "thermal state: nominal".into(),
+        1 => "thermal state: fair".into(),
+        2 => "thermal state: serious (the system is lowering the device's speed; frame rates below this point are the heat's)".into(),
+        3 => "[RED] thermal state: critical (the system may dim the screen and stop the app)".into(),
+        n => format!("thermal state: {n} (not a state this build knows)"),
+    }
+}
+
+/// Whether the game is held: while the app is not active (the app switcher, the control centre, a system alert)
+/// or in the background. Held, the game stops at its next present, its clock stands still and its sound is silent
+/// (`nxos::clock::set_hold`, the web build's pause): it goes on where it stopped, and nothing is drawn in the
+/// background, where iOS ends an app that uses the GPU.
+#[cfg(any(target_os = "ios", test))]
+fn hold_wanted(inactive: bool, background: bool) -> bool {
+    inactive || background
+}
+
+/// iOS: the app's state from `adapter/ios_app.m` and winit, and the hold that follows from it.
+#[cfg(target_os = "ios")]
+mod ios_app {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub static INACTIVE: AtomicBool = AtomicBool::new(false);
+    static BACKGROUND: AtomicBool = AtomicBool::new(false);
+    static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// The hold brought in line with the two states; `why` for the log.
+    pub fn apply(why: &str) {
+        let on = super::hold_wanted(
+            INACTIVE.load(Ordering::Acquire),
+            BACKGROUND.load(Ordering::Acquire),
+        );
+        if HELD.swap(on, Ordering::AcqRel) != on {
+            nxos::clock::set_hold(on);
+            nxgfx::nvn::window::set_held(on);
+            crate::flog!(
+                "app: {why}: the game {}",
+                if on {
+                    "is held (its clock stands, it stops at its next present, its sound is silent)"
+                } else {
+                    "runs again"
+                }
+            );
+        }
+    }
+
+    /// The app became active or stopped being so (the hosted start's notices; winit's path sets the same cells
+    /// in `resumed` / `suspended`): the focus, the held keys, the hold.
+    pub fn active(on: bool) {
+        let (focus, drop_keys) = super::active_change(on);
+        super::FOCUSED.store(focus, Ordering::Release);
+        if drop_keys {
+            crate::keys::HELD.store(0, Ordering::Release);
+        }
+        INACTIVE.store(!on, Ordering::Release);
+        apply(if on {
+            "active again"
+        } else {
+            "no longer active"
+        });
+    }
+
+    pub extern "C" fn background(on: i32) {
+        BACKGROUND.store(on != 0, Ordering::Release);
+        crate::flog!(
+            "app: {}",
+            if on != 0 {
+                "in the background (the system suspends it shortly)"
+            } else {
+                "coming to the foreground"
+            }
+        );
+        apply(if on != 0 {
+            "in the background"
+        } else {
+            "coming to the foreground"
+        });
+    }
+
+    pub extern "C" fn thermal(state: i32) {
+        crate::flog!("{}", super::thermal_line(state));
+    }
+
+    pub extern "C" fn audio(on: i32) {
+        if on == 0 {
+            crate::flog!("audio session: interrupted by the system (a call, an alarm)");
+        } else {
+            crate::flog!("audio session: active again; the output is opened again");
+            nxos::media::sink::reopen_output();
+        }
+    }
+}
+
 impl ApplicationHandler<Task> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         crate::flog!("window: resumed");
         self.make_window(el);
+        // iOS: the app is in front again (`suspended` took the focus away; UIKit sends no other word of it), and
+        // the game it held runs
+        #[cfg(target_os = "ios")]
+        {
+            FOCUSED.store(true, Ordering::Release);
+            ios_app::INACTIVE.store(false, Ordering::Release);
+            ios_app::apply("active again");
+        }
         // the Frame Rate menu, for a Switch title (the application has finished launching: winit's own menu is in
         // place). A 3DS title has none of the rate machinery, and a menu that does nothing is not shown
+        // (the menu bar is macOS's; iOS's settings surface is the pad's menu, docs/47 P5)
+        #[cfg(target_os = "macos")]
         if !crate::NO_SWITCH_GRAPHICS.load(Ordering::Acquire) {
             crate::menu_macos::install();
+        }
+    }
+
+    /// iOS: the app left the foreground (winit: `applicationWillResignActive`); `resumed` is its return.
+    fn suspended(&mut self, _el: &ActiveEventLoop) {
+        crate::flog!("window: suspended");
+        FOCUSED.store(false, Ordering::Release);
+        keys::HELD.store(0, Ordering::Release);
+        #[cfg(target_os = "ios")]
+        {
+            ios_app::INACTIVE.store(true, Ordering::Release);
+            ios_app::apply("no longer active");
         }
     }
 
@@ -610,6 +933,14 @@ impl ApplicationHandler<Task> for App {
             Task::Title => apply_title(),
             Task::Cursor => apply_cursor(),
             Task::Fullscreen(on) => apply_fullscreen(on),
+            // UIKit's run loop never returns (winit's `run_app` is `UIApplicationMain`): the process ends here
+            #[cfg(target_os = "ios")]
+            Task::Quit => {
+                let _ = el;
+                crate::flog!("window: the guest ended; the app exits");
+                std::process::exit(GUEST_EXIT.load(Ordering::Acquire));
+            }
+            #[cfg(not(target_os = "ios"))]
             Task::Quit => el.exit(),
         }
     }
@@ -681,6 +1012,14 @@ impl ApplicationHandler<Task> for App {
                 LBUTTON.store(down, Ordering::Relaxed);
                 touch(down);
             }
+            // a finger on the view (iOS): the game's touch screen, one point, as the mouse's left button is
+            WindowEvent::Touch(t) => {
+                *CURSOR.lock().unwrap() = (t.location.x, t.location.y);
+                touch(matches!(
+                    t.phase,
+                    winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved
+                ));
+            }
             _ => {}
         }
     }
@@ -715,7 +1054,10 @@ pub fn run_main(title: String, ready: std::sync::mpsc::SyncSender<()>) -> i32 {
         }
     };
     // SAFETY: the shim only adds a delegate method (idempotent, the ObjC runtime's own locking)
-    unsafe { shim::nxrs_secure_restorable_state() };
+    #[cfg(target_os = "macos")]
+    unsafe {
+        shim::nxrs_secure_restorable_state()
+    };
     // the proxy workers post through; stored before the loop so `post`/`quit_with` never see an unset cell
     let _ = PROXY.set(el.create_proxy());
     let mut app = App {
@@ -735,10 +1077,54 @@ pub fn quit_with(code: i32) {
     if let Some(p) = PROXY.get() {
         let _ = p.send_event(Task::Quit);
     }
+    // hosted: no event loop of the engine's to end; the game's end is reported to the host
+    #[cfg(target_os = "ios")]
+    if crate::hosted::active() {
+        crate::hosted::ended(code, "the game's main returned");
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    /// iOS: the game is held whenever the app is not the active one in front, and runs only when it is both.
+    #[test]
+    fn the_game_is_held_unless_the_app_is_active_and_in_front() {
+        assert!(!super::hold_wanted(false, false));
+        assert!(
+            super::hold_wanted(true, false),
+            "the app switcher, the control centre"
+        );
+        assert!(super::hold_wanted(false, true));
+        assert!(super::hold_wanted(true, true), "the home screen: both");
+    }
+
+    /// iOS: each thermal state has its own line; only the critical one is red.
+    #[test]
+    fn thermal_states_are_named_and_only_critical_is_red() {
+        let lines: Vec<String> = (0..4).map(super::thermal_line).collect();
+        for (l, name) in lines.iter().zip(["nominal", "fair", "serious", "critical"]) {
+            assert!(l.contains(name), "{l}");
+        }
+        assert_eq!(lines.iter().filter(|l| l.starts_with("[RED]")).count(), 1);
+        assert!(lines[3].starts_with("[RED]"));
+        assert!(super::thermal_line(9).contains('9'));
+    }
+
+    /// The hosted start's active / inactive notices: active gives the focus and keeps the keys; inactive takes
+    /// the focus and drops them; and the hold follows the same rule as under winit.
+    #[test]
+    fn the_hosted_notices_move_the_focus_the_keys_and_the_hold() {
+        assert_eq!(super::active_change(true), (true, false));
+        assert_eq!(super::active_change(false), (false, true));
+        for (active, background) in [(true, false), (false, false), (false, true), (true, true)] {
+            let (focus, _) = super::active_change(active);
+            assert_eq!(
+                super::hold_wanted(!focus, background),
+                !active || background
+            );
+        }
+    }
+
     #[test]
     fn keys_by_position_are_virtual_key_codes() {
         use winit::keyboard::KeyCode as K;

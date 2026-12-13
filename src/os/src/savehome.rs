@@ -26,6 +26,8 @@ pub const GAMES: &str = "games";
 /// The save root's name, in the data folder and in a title's home folder.
 pub const SAVE: &str = "save";
 
+pub use translator::package::apple::locate as program_paths;
+
 /// The program id in `<data>/exefs/main.npdm` (META -> ACI0 + 0x10).
 pub fn program_id(data: &Path) -> Option<u64> {
     let npdm = std::fs::read(data.join("exefs").join("main.npdm")).ok()?;
@@ -378,7 +380,7 @@ pub fn resolve(data: &Path) -> PathBuf {
         std::env::var("NXRS_DATA_DIR").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
     );
-    match place(given, cfg!(target_os = "macos"), root, data) {
+    match place(given, cfg!(target_vendor = "apple"), root, data) {
         Place::Given(save) => save,
         Place::InBuild { save, why } => {
             if let Some(why) = why {

@@ -23,6 +23,9 @@ pub struct TexFormat {
     pub expand3: u32,
     /// ASTC block footprint and sRGB, decoded on the GPU
     pub astc: Option<(u32, u32, bool)>,
+    /// A BC format the device does not have, decoded on the CPU at upload into this (RGBA8) format (`tex::bcdec`).
+    /// Never set by `tex_format`: an image's own copy gets it when the image is made (`vk::image`), by the device.
+    pub bcdec: Option<super::bcdec::Bc>,
     pub srgb: bool,
 }
 
@@ -33,6 +36,7 @@ const fn t(vk: vk::Format, kind: Kind) -> TexFormat {
         alpha_one: false,
         expand3: 0,
         astc: None,
+        bcdec: None,
         srgb: false,
     }
 }
@@ -43,6 +47,7 @@ const fn x(vk: vk::Format, kind: Kind) -> TexFormat {
         alpha_one: true,
         expand3: 0,
         astc: None,
+        bcdec: None,
         srgb: false,
     }
 }
@@ -53,6 +58,7 @@ const fn e3(vk: vk::Format, kind: Kind, comp: u32) -> TexFormat {
         alpha_one: true,
         expand3: comp,
         astc: None,
+        bcdec: None,
         srgb: false,
     }
 }
@@ -63,6 +69,7 @@ const fn s(vk: vk::Format) -> TexFormat {
         alpha_one: false,
         expand3: 0,
         astc: None,
+        bcdec: None,
         srgb: true,
     }
 }
@@ -100,6 +107,7 @@ pub fn tex_format(f: i32) -> Option<TexFormat> {
             alpha_one: false,
             expand3: 0,
             astc: Some((ASTC[k][0], ASTC[k][1], srgb)),
+            bcdec: None,
             srgb,
         });
     }

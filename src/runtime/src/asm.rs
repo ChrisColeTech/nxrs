@@ -698,7 +698,7 @@ core::arch::global_asm!(
 
 // The same boundary for AArch64 macOS (AAPCS64, Mach-O): the instructions are the Linux block's, with the Mach-O
 // spelling (a `_` on every symbol, no `.type`/`.size`, `__TEXT,__text`). The ABI is the same.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 macro_rules! frame_asm_macho_a64 {
     (prologue $name:literal) => {
         concat!(
@@ -731,7 +731,7 @@ macro_rules! frame_asm_macho_a64 {
     };
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 core::arch::global_asm!(
     ".section __TEXT,__text,regular,pure_instructions",
     // void rt_dispatch(Cpu *c): jump to the lifted function for c->pc.
@@ -935,7 +935,7 @@ extern "C" {
     pub fn nxrt_fiber_entry(param: *mut core::ffi::c_void);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 extern "C" {
     /// Saves the callee-saved registers and the FP control state (MXCSR and the x87 control word; AArch64: FPCR) on
     /// the current stack, stores the stack pointer in `*save`, and resumes the context whose stack pointer is `to` (a

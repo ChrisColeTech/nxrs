@@ -32,7 +32,13 @@ mod web_par;
 
 /// Where the game's translated shaders are (`<key>.spv` + `<key>.json`, lane C's output).
 pub fn set_shader_dir(p: std::path::PathBuf) {
-    vk::live::set_dir(p.join("live"));
+    let live = p.join("live");
+    set_shader_paths(p, live);
+}
+
+/// Signed apps keep prepared modules immutable and write live translations outside the seal.
+pub fn set_shader_paths(p: std::path::PathBuf, live: std::path::PathBuf) {
+    vk::live::set_dir(live);
     if let Ok(g) = vk::Gpu::get() {
         g.shaders.set_dir(p);
     }
@@ -69,11 +75,17 @@ pub fn diag_dump() -> String {
 
 /// Where the pipeline key file and pipeline cache live (the game's `_data`).
 pub fn set_cache_dir(p: std::path::PathBuf) {
+    set_cache_paths(p.clone(), p);
+}
+
+/// Keep compile/crash records and their pipeline keys on durable storage even if
+/// the platform purges its regenerable pipeline and texture caches.
+pub fn set_cache_paths(p: std::path::PathBuf, records: std::path::PathBuf) {
     tex::astc_cache::set_dir(&p);
     vk::shader::set_recipe_dir(&p);
     if let Ok(g) = vk::Gpu::get() {
         vk::pcache::attach(g, &p);
-        g.pipes.set_dir(p);
+        g.pipes.set_dir(records);
     }
 }
 
@@ -86,6 +98,15 @@ pub fn prewarm(threads: usize) -> vk::pipe::PrewarmReport {
     }
     match vk::Gpu::get() {
         Ok(g) => {
+            if !vk::pipe::prewarm_possible(g) {
+                // seen on an A14 iPad: 267 keys, 267 `Render pipeline compile failed ... Function requires
+                // stage_in attributes but no descriptor was set` from Metal over 16 s, and no pipeline a draw
+                // could use
+                crate::vklog!(
+                    "prewarm: not run: this driver has the vertex input or the blend state inside each pipeline, and the key file records neither"
+                );
+                return Default::default();
+            }
             let r = vk::pipe::prewarm(g, threads);
             vk::pipe::prewarm_profile(g, r.keys);
             r

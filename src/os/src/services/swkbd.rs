@@ -375,7 +375,7 @@ mod window {
 }
 
 /// The keyboard on macOS: the desktop's text box (`desk::entry`, osascript), as on Linux.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod window {
     pub fn input(title: &str, default: &str, max: usize) -> Option<String> {
         let prompt = if max > 0 {

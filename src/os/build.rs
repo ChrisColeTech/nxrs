@@ -25,7 +25,19 @@ fn main() {
         return;
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        macos();
+        apple("macos-arm64", "scripts/build/macos-deps.sh codecs");
+        gc_shim();
+        return;
+    }
+    // iOS (docs/47 P4): the same three archives built for a device (`ios-arm64`) and for the simulator
+    // (`ios-arm64-sim`, the target's ABI is "sim") by scripts/build/ios-deps.sh (third_party/IOS-ARCHIVES.md)
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        let sim = std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim");
+        apple(
+            if sim { "ios-arm64-sim" } else { "ios-arm64" },
+            "scripts/build/ios-deps.sh codecs",
+        );
+        gc_shim();
         return;
     }
     // the web (docs/35): the archives here are x86-64 objects; wasm builds of libopus, libvpx and dav1d come with the
@@ -63,11 +75,13 @@ fn main() {
 /// macOS: the arm64 archives of third_party/{opus,vpx,dav1d}/macos-arm64, linked `static=` under names of their own
 /// (so no Homebrew libopus / libvpx / libdav1d on the linker's path can be taken for them) and bundled by rustc into
 /// the engine's staticlib. No pkg-config, nothing of the system but libSystem. A missing archive stops the build.
-fn macos() {
+///
+/// iOS: the same from `ios-arm64` or `ios-arm64-sim` (`folder`); `rebuild` is the command that makes the archives.
+fn apple(folder: &str, rebuild: &str) {
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     assert!(
         arch == "aarch64",
-        "nxos on macOS: the codec archives in src/os/third_party/*/macos-arm64 are arm64 only (target arch {arch}; docs/DECISIONS.md §11: no x86-64 build)"
+        "nxos on Apple targets: the codec archives in src/os/third_party/*/{folder} are arm64 only (target arch {arch}; docs/DECISIONS.md §11: no x86-64 build)"
     );
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let here =
@@ -77,12 +91,12 @@ fn macos() {
         ("vpx", "libvpx.a", "nxvpx"),
         ("dav1d", "libdav1d.a", "nxdav1d"),
     ] {
-        let src = here.join(dir).join("macos-arm64").join(lib);
+        let src = here.join(dir).join(folder).join(lib);
         println!("cargo:rerun-if-changed={}", src.display());
         let dst = out.join(format!("lib{name}.a"));
         std::fs::copy(&src, &dst).unwrap_or_else(|e| {
             panic!(
-                "{}: {e} (the macOS codec archives are committed there; scripts/build/macos-deps.sh codecs rebuilds them)",
+                "{}: {e} (the codec archives are committed there; {rebuild} rebuilds them)",
                 src.display()
             )
         });
@@ -126,6 +140,34 @@ fn linux() {
         .chain(avutil.include_paths)
         .collect();
     ffdec(&includes);
+}
+
+/// macOS and iOS: src/input/gc_apple.m, the GameController and CoreHaptics shim of `input/gc_apple.rs`, compiled
+/// for the target and bundled into the staticlib. A game's link names the two frameworks (cc.rs, ios.rs); the
+/// crate's own tests and tools get them from here.
+fn gc_shim() {
+    let src = "src/input/gc_apple.m";
+    println!("cargo:rerun-if-changed={src}");
+    cc::Build::new()
+        .file(src)
+        .opt_level(2)
+        .flag("-fobjc-arc")
+        .flag("-Wno-unguarded-availability-new")
+        .compile("nxrs_gc");
+    for f in ["GameController", "CoreHaptics", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={f}");
+    }
+    // iOS: src/desk_ios.m, the UIKit alerts of `desk_ios.rs` (dialogs, the text prompt)
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        let src = "src/desk_ios.m";
+        println!("cargo:rerun-if-changed={src}");
+        cc::Build::new()
+            .file(src)
+            .opt_level(2)
+            .flag("-fobjc-arc")
+            .compile("nxrs_desk_ios");
+        println!("cargo:rustc-link-lib=framework=UIKit");
+    }
 }
 
 /// src/media/ffdec.c, the H.264 / AAC decoder over libavcodec, compiled against `includes`.

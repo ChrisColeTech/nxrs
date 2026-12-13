@@ -13,7 +13,7 @@
 //!   written to the trace; an SVC with no row stops the thread as unknown.
 
 use super::abi::*;
-use super::code::CodeMap;
+use super::code::{AddrMap, CodeMap};
 use super::regions::{HOSTFN_BASE, HOSTFN_END};
 use crate::cpu::Cpu;
 use std::collections::HashMap;
@@ -89,6 +89,7 @@ pub fn mapped(a: u32, n: u32, write: bool) -> bool {
     }
     let Some(last) = a.checked_add(n - 1) else { return false };
     (a >> 12..=last >> 12).all(|pg| pages[pg as usize] != 0)
+        && p.code.portable.as_ref().is_none_or(|m| m.allowed(a as u64, n as u64, write))
 }
 
 /// A host function the guest reaches: a taken-over function's start or a host slot.
@@ -119,6 +120,10 @@ pub fn call_current(addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     if t.is_null() {
         return None;
     }
+    crate::boundary::in_guest(crate::kernel::sched(), || call_on_thread(t, addr, args))
+}
+
+fn call_on_thread(t: *mut Thread32, addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     // SAFETY: the thread's own state; the host function that calls holds no reference into it (Frame32)
     let t = unsafe { &mut *t };
     let p = process();
@@ -137,6 +142,11 @@ pub fn call_current(addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     };
     match ended {
         Ended::Returned => Some((t.s.ctx.r[0], t.s.ctx.r[1])),
+        Ended::Stopped(why) if p.code.portable.is_some() => {
+            // Stack validation can fail before the nested run loop starts.
+            t.stop_with(why);
+            None
+        }
         _ => None,
     }
 }
@@ -203,14 +213,31 @@ pub struct Process32 {
     read_pages: Box<[usize]>,
     write_pages: Box<[usize]>,
     boot: Boot,
-    watch: HashMap<u32, String>,
-    returns: HashMap<u32, String>,
-    hosts: HashMap<u32, HostEntry>,
+    watch: AddrMap<String>,
+    returns: AddrMap<String>,
+    hosts: AddrMap<HostEntry>,
+    /// every address `watch`, `returns` or `hosts` holds: the run loop asks this one table at each entry into
+    /// generated code, and the three only where it answers yes
+    special: AddrMap<()>,
     /// calls per host entry address (the first is traced)
-    host_calls: Mutex<HashMap<u32, u64>>,
+    host_calls: Mutex<AddrMap<u64>>,
 }
 
 static PROCESS: OnceLock<Process32> = OnceLock::new();
+
+/// Mirror the OS memory table while its writer holds the map lock. A guest
+/// load need not enter the kernel or lock against another core's loads.
+pub fn portable_heap(size: u64) {
+    if let Some(m) = PROCESS.get().and_then(|p| p.code.portable.as_ref()) {
+        m.resize(size);
+    }
+}
+
+pub fn portable_permission(a: u64, n: u64, perm: Option<u32>, lent: bool) {
+    if let Some(m) = PROCESS.get().and_then(|p| p.code.portable.as_ref()) {
+        m.mark(a, n, perm, lent);
+    }
+}
 
 fn process() -> &'static Process32 {
     PROCESS.get().unwrap_or_else(|| crate::rt::fatal("a32: the process is not installed"))
@@ -239,16 +266,19 @@ pub fn page_tables(readable: &[(u64, u64)], writable: &[(u64, u64)]) -> (Box<[us
 /// host calls: one at a host slot is reached by address, one at a module's function takes that function over.
 /// Returns the takeovers no generated function starts at (they cannot apply).
 pub fn install(
-    code: CodeMap,
+    mut code: CodeMap,
     readable: &[(u64, u64)],
     writable: &[(u64, u64)],
     boot: Boot,
     hosts: Vec<HostEntry>,
 ) -> Vec<String> {
     let (read_pages, write_pages) = page_tables(readable, writable);
-    let watch = boot.watch.iter().map(|(n, a)| (*a, n.clone())).collect();
+    if let Some(mem) = &mut code.portable {
+        mem.bind_pages(&read_pages, &write_pages);
+    }
+    let watch: AddrMap<String> = boot.watch.iter().map(|(n, a)| (*a, n.clone())).collect();
     let mut missed = vec![];
-    let mut returns = HashMap::new();
+    let mut returns = AddrMap::default();
     for (name, a) in &boot.returns {
         if code.take_over(*a) {
             returns.insert(*a, name.clone());
@@ -256,7 +286,7 @@ pub fn install(
             missed.push(name.clone());
         }
     }
-    let mut by_address = HashMap::new();
+    let mut by_address = AddrMap::default();
     for h in hosts {
         let in_window = (HOSTFN_BASE..HOSTFN_END).contains(&(h.address as u64));
         if in_window || code.take_over(h.address) {
@@ -265,7 +295,9 @@ pub fn install(
             missed.push(h.name);
         }
     }
+    let special = watch.keys().chain(returns.keys()).chain(by_address.keys()).map(|a| (*a, ())).collect();
     let process = Process32 {
+        special,
         code,
         read_pages,
         write_pages,
@@ -273,7 +305,7 @@ pub fn install(
         watch,
         returns,
         hosts: by_address,
-        host_calls: Mutex::new(HashMap::new()),
+        host_calls: Mutex::new(AddrMap::default()),
     };
     if PROCESS.set(process).is_err() {
         crate::rt::fatal("a32: the process is installed twice");
@@ -379,7 +411,18 @@ pub struct Thread32 {
     last_event: u64,
     /// wall-ms the stall was last dumped at (one line a second at most)
     stall_dump: u64,
+    /// an SVC or a host call ran since the stall watch last read the clock: `last_event` is that reading
+    eventful: bool,
+    /// entries into generated code since the stall watch last read the clock (`STALL_EVERY`)
+    entries: u32,
+    portable_entries: u8,
+    reservation: Option<(u32, usize, u64)>,
+    sampler: Option<Box<super::portable::Sampler>>,
 }
+
+/// The stall watch reads the clock once in this many entries into generated code: the read at every entry was a
+/// fifth of the main guest thread's CPU time (docs/waves/IOS-IPA.md §8j), and the watch counts seconds.
+const STALL_EVERY: u32 = 64;
 
 /// Wall-ms since the process started (the stall watch's clock).
 fn guest_ms() -> u64 {
@@ -414,7 +457,16 @@ static HOST32: Switch32Host = Switch32Host { svc: host_svc, counter: host_counte
 
 /// Names a thread's guest-only stretch in the trace (the spin's pc and lr, once a second at most).
 fn stall_watch(t: &mut Thread32) {
+    t.entries += 1;
+    if t.entries < STALL_EVERY {
+        return;
+    }
+    t.entries = 0;
     let now = guest_ms();
+    if t.eventful {
+        t.eventful = false;
+        t.last_event = now;
+    }
     if now.saturating_sub(t.last_event) > STALL_MS && now.saturating_sub(t.stall_dump) > 1000 {
         t.stall_dump = now;
         let (pc, lr, sp) = (t.s.ctx.r[15] & !1, t.s.ctx.r[14], t.s.ctx.r[13]);
@@ -446,6 +498,11 @@ impl Thread32 {
             original: 0,
             last_event: 0,
             stall_dump: 0,
+            eventful: true,
+            entries: 0,
+            portable_entries: 0,
+            reservation: None,
+            sampler: None,
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -483,7 +540,16 @@ impl Thread32 {
         let (saved, flags) = (ctx.r, [ctx.n, ctx.z, ctx.c, ctx.v, ctx.q, ctx.thumb, ctx.ge]);
         let mut sp = ctx.r[13];
         if args.len() > 4 {
-            sp = (sp - 4 * (args.len() as u32 - 4)) & !7;
+            let Some(bytes) = u32::try_from(args.len() - 4).ok().and_then(|n| n.checked_mul(4)) else {
+                return Ended::Stopped("callback argument span overflow".into());
+            };
+            let Some(base) = sp.checked_sub(bytes) else {
+                return Ended::Stopped("callback stack underflow".into());
+            };
+            sp = base & !7;
+            if !mapped(sp, bytes, true) || !crate::mem::readable(sp as u64, bytes as u64) {
+                return Ended::Stopped(format!("unmapped callback stack {sp:#x}"));
+            }
             for (i, a) in args[4..].iter().enumerate() {
                 // SAFETY: the thread's own stack, mapped in the write table (the host address via `host_of`, R19).
                 unsafe { (super::host_of((sp + 4 * i as u32) as u64) as *mut u32).write_unaligned(*a) };
@@ -525,13 +591,15 @@ impl Thread32 {
                 // the host's call of the original: its code, once (a later entry is the host's again)
                 self.original = 0;
             }
-            if let Some(name) = p.returns.get(&pc).filter(|_| !own) {
+            // the three tables of addresses that are not plain code, asked only where one of them holds this one
+            let special = p.special.contains_key(&pc);
+            if let Some(name) = p.returns.get(&pc).filter(|_| special && !own) {
                 // a function the host took over: it unwound to here at its start, with lr its caller's
                 note(&format!("[t{:x}] takeover {name} ({pc:#010x}): returns at once", self.handle));
                 return_to_lr(ctx);
                 continue;
             }
-            if let Some(h) = p.hosts.get(&pc).filter(|_| !own) {
+            if let Some(h) = p.hosts.get(&pc).filter(|_| special && !own) {
                 self.host_call(p, h);
                 continue;
             }
@@ -539,7 +607,22 @@ impl Thread32 {
                 self.host64(at);
                 continue;
             }
-            let Some(code) = lookup(p, pc) else {
+            let code = lookup(p, pc);
+            if let Some(mem) = &p.code.portable {
+                if code.is_none() {
+                    // Short calls and SVCs each end a slice early. Bound
+                    // the number of consecutive entries between offers
+                    // even when no single call exhausts its op budget.
+                    self.portable_entries = self.portable_entries.wrapping_add(1);
+                    if self.portable_entries == 0 {
+                        crate::kernel::sched().guest_quantum();
+                    }
+                    self.portable_slice(p, mem, pc);
+                    stall_watch(self);
+                    continue;
+                }
+            }
+            let Some(code) = code else {
                 let lr = ctx.r[14];
                 self.stop_with(format!("no code at {} (lr {})", named(pc), named(lr)));
                 continue;
@@ -559,13 +642,57 @@ impl Thread32 {
 }
 
 impl Thread32 {
+    fn portable_slice(&mut self, p: &Process32, mem: &super::portable::Mapped, pc: u32) {
+        use super::portable::State;
+        let c = &self.s.ctx;
+        let mut state = State {
+            r: c.r,
+            n: c.n != 0,
+            z: c.z != 0,
+            c: c.c != 0,
+            v: c.v != 0,
+            saturated: c.q != 0,
+            q: std::array::from_fn(|i| std::array::from_fn(|j| self.vfp[4 * i + j])),
+            tls: c.tls,
+            tpidrurw: self.s.tpidrurw,
+            fpscr: self.fpscr,
+            exclusive: self.reservation,
+        };
+        state.r[15] = pc;
+        let special = |at| at >= HOSTFN_BASE as u32 || p.special.contains_key(&at);
+        let stop = if super::portable::Sampler::enabled() {
+            let sampler = self.sampler.get_or_insert_with(|| super::portable::Sampler::new(self.handle));
+            mem.sampled(&mut state, special, sampler)
+        } else {
+            mem.run(&mut state, special)
+        };
+        let c = &mut self.s.ctx;
+        c.r = state.r;
+        c.q = state.saturated as u8;
+        [c.n, c.z, c.c, c.v] = [state.n as u8, state.z as u8, state.c as u8, state.v as u8];
+        self.vfp.copy_from_slice(state.q.as_flattened());
+        self.s.tpidrurw = state.tpidrurw;
+        self.fpscr = state.fpscr;
+        self.reservation = state.exclusive;
+        match stop {
+            Ok(None) => {}
+            // SAFETY: this is the same live Thread32 context as the native SVC callback.
+            Ok(Some(id)) => unsafe { host_svc(c, id) },
+            Err(e) => {
+                let at = state.r[15];
+                self.stop_with(format!("portable {e:?} at {} word {:08x?} lr {} regs {:08x?}",
+                    named(at), mem.fetch(at), named(state.r[14]), state.r));
+            }
+        }
+    }
+
     /// Runs a host call where the guest entered it (lr = its caller), as `nxrt_host_invoke` runs a 64-bit host
     /// function (panic guard, the scheduler's host section), then returns to lr unless a guest call it made ended
     /// the thread.
     fn host_call(&mut self, p: &Process32, h: &HostEntry) {
         let pc = h.address;
         let lr = self.s.ctx.r[14];
-        self.last_event = guest_ms();
+        self.eventful = true;
         let first = {
             let mut calls = p.host_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let n = calls.entry(pc).or_insert(0);
@@ -623,10 +750,10 @@ impl Thread32 {
         for i in 0..8 {
             c.x[i] = if i < 4 {
                 r[i] as u64
-            } else if mapped(sp + 4 * (i as u32 - 4), 4, false) {
+            } else if let Some(a) = sp.checked_add(4 * (i as u32 - 4)).filter(|&a| mapped(a, 4, false)) {
                 // SAFETY: a mapped page of the read table (the host address via its entry, R19)
                 unsafe {
-                    ((process().read_pages[(sp >> 12) as usize] + (sp & 0xFFF) as usize)
+                    ((process().read_pages[(a >> 12) as usize] + (a & 0xFFF) as usize)
                         as *const u32)
                         .read_unaligned() as u64
                 }
@@ -757,7 +884,7 @@ pub fn run_thread(cpu: &mut Cpu, entry: u64, main: bool) {
         eprintln!("[a32] thread {:#x} ends: {why}", t.handle);
     }
     CURRENT.set(core::ptr::null_mut());
-    if main {
+    if main || (p.code.portable.is_some() && matches!(ended, Ended::Stopped(_))) {
         finish(why);
     }
 }
@@ -862,9 +989,20 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
     let t = Thread32::of(ctx);
     let pc = t.s.ctx.r[15].wrapping_sub(if t.s.ctx.thumb != 0 { 2 } else { 4 });
     let before = t.s.ctx.r;
-    *trace().counts.entry(number).or_insert(0) += 1;
-    let name = super::svc::row(number).map_or("UNKNOWN", |r| r.name);
-    let args = format!("r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x} r4 {:#x}", before[0], before[1], before[2], before[3], before[4]);
+    if number == 0x27 && process().code.portable.is_some()
+        && (before[0] == 0 || !mapped(before[0], before[1], false))
+    {
+        t.stop_with(format!("invalid OutputDebugString span {:#x}+{:#x} at {}", before[0], before[1], named(pc)));
+        return;
+    }
+    // The cap is monotonic. Count every call, but once full don't format
+    // registers or take the trace lock again. Never hold it across the SVC.
+    let room = {
+        let mut t = trace();
+        *t.counts.entry(number).or_insert(0) += 1;
+        t.lines < TRACE_LINES
+    };
+    let args = || format!("r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x} r4 {:#x}", before[0], before[1], before[2], before[3], before[4]);
     match number {
         0x0A => {
             note(&format!("[t{:x}] svc 0x0a ExitThread at {pc:#010x}", t.handle));
@@ -886,7 +1024,7 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
             } else {
                 0
             };
-            note(&format!("[t{:x}] svc 0x26 Break at {pc:#010x} {args} (result {res:#x})", t.handle));
+            note(&format!("[t{:x}] svc 0x26 Break at {pc:#010x} {} (result {res:#x})", t.handle, args()));
             t.stop_with(format!("svcBreak reason {:#x} result {res:#x} at {} (lr {})", before[0], named(pc), named(before[14])));
             return;
         }
@@ -896,7 +1034,7 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
     // the TLS for the 64-bit handlers (the IPC layer reads the command buffer through it): its host address where
     // the map is backed (docs/43 R19); the context's own TLS stays the guest value (TPIDRURO)
     let tls = super::host_of(t.s.ctx.tls as u64);
-    t.last_event = guest_ms();
+    t.eventful = true;
     let row = super::svc::dispatch(number, &mut t.s.ctx.r, &mut |x| {
         // SAFETY: this thread's own kernel state, only it uses it
         let c = &mut *cpu;
@@ -906,12 +1044,17 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
         crate::svc::nxrt_svc_impl(c, number, pc as u64);
         x.copy_from_slice(&c.x[..8]);
     });
-    if row.is_none() {
-        note(&format!("[t{:x}] svc {number:#04x} UNKNOWN at {pc:#010x} {args}", t.handle));
+    let Some(row) = row else {
+        note(&format!("[t{:x}] svc {number:#04x} UNKNOWN at {pc:#010x} {}", t.handle, args()));
         t.stop_with(format!("unknown svc {number:#x} at {pc:#010x}"));
+        return;
+    };
+    if !room {
         return;
     }
     if number != 0x27 {
+        let name = row.name;
+        let args = args();
         let r = &t.s.ctx.r;
         note(&format!(
             "[t{:x}] svc {number:#04x} {name} at {pc:#010x} ({args}) -> r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x}",
@@ -923,9 +1066,59 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
     };
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod mapped_test;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_svc_trace_keeps_abi_results_and_counts() {
+        const CHILD: &str = "NXRS_TEST_TRACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["capped_svc_trace_keeps_abi_results_and_counts", "--nocapture"])
+                .env(CHILD, "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        // Isolate the trace and handler globals. Measure the ABI and trace,
+        // not a kernel operation, guest execution, or a device deadline.
+        crate::svc::set_handler(0x5f, |c, _| {
+            assert_eq!(&c.x[..3], &[0xffff8001, 0x1_80001000, 0x2_00000780]);
+            c.x[0] = 0xd401;
+            true
+        });
+        let mut cpu = Cpu::new_boxed();
+        let mut t = Thread32::new(std::ptr::null(), std::ptr::null(), 0);
+        t.cpu = &mut *cpu;
+        t.s.ctx.r[15] = 0x1004;
+        let path = std::env::temp_dir().join(format!("nxrt-svc-{}.log", std::process::id()));
+        set_trace_file(&path).unwrap();
+        trace().lines = TRACE_LINES - 1;
+        let mut call = || {
+            t.s.ctx.r[..5].copy_from_slice(&[0xffff8001, 0x780, 0x80001000, 1, 2]);
+            // SAFETY: this context belongs to t, cpu stays live, and this
+            // register-only handler never accesses guest memory.
+            unsafe { host_svc(&mut t.s.ctx, 0x5f) };
+            assert_eq!(&t.s.ctx.r[..5], &[0xd401, 0x780, 0x80001000, 1, 2]);
+        };
+        call();
+        let start = std::time::Instant::now();
+        for _ in 0..100_000 {
+            call();
+        }
+        eprintln!("100000 capped A32 SVC dispatches: {:?}", start.elapsed());
+        trace().file.take();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("FlushProcessDataCache at 0x00001000"));
+        assert!(text.contains("r3 0x1 r4 0x2) -> r0 0xd401"));
+        assert_eq!(summary().0, [(0x5f, 100_001)]);
+    }
 
     // the two page-tables tests below set and restore the process-wide `BACKING`: they take the runtime's test lock
     // so they never run against each other

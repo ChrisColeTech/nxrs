@@ -148,24 +148,38 @@ fn guard(_page: u64) -> bool {
 #[cfg(target_os = "emscripten")]
 fn unguard(_page: u64) {}
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn guard(page: u64) -> bool {
-    // committed read-write pages only (a read-only page faults on writes by itself)
-    matches!(nxrt::sys::query(page), Some((true, 2, _, _)))
-        && nxrt::mem::protect(page, PAGE, nxrt::mem::Prot::Read)
+    // committed read-write pages only (a read-only page faults on writes by itself); the page states are kept at
+    // the host address (the backed 32-bit map, docs/43 R19), the protection call takes the guest's
+    matches!(
+        nxrt::sys::query(nxrt::a32::host_of(page)),
+        Some((true, 2, _, _))
+    ) && nxrt::mem::protect(page, PAGE, nxrt::mem::Prot::Read)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn unguard(page: u64) {
-    if matches!(nxrt::sys::query(page), Some((true, 1, _, _))) {
+    if matches!(
+        nxrt::sys::query(nxrt::a32::host_of(page)),
+        Some((true, 1, _, _))
+    ) {
         nxrt::mem::protect(page, PAGE, nxrt::mem::Prot::ReadWrite);
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The signal a store into a read-only page raises: SIGSEGV on Linux, SIGBUS on Darwin (a protection failure is a
+/// bus error there; the hook tested SIGSEGV alone and never saw a write on a Mac).
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn protection_fault(sig: i32) -> bool {
+    sig == libc::SIGSEGV || (cfg!(target_vendor = "apple") && sig == libc::SIGBUS)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe fn hook(f: &mut nxrt::sys::Fault) -> bool {
-    if f.sig == libc::SIGSEGV && (f.write || f.addr != 0) {
-        let a = f.addr;
+    if protection_fault(f.sig) && (f.write || f.addr != 0) {
+        // the fault's address is the host's; the watched ranges are the guest's
+        let a = nxrt::a32::guest_of(f.addr);
         if !watched(a) {
             return false;
         }
@@ -285,10 +299,18 @@ pub fn arm(lo: u64, hi: u64) -> String {
     HANDLER.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(veh));
     });
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     HANDLER.call_once(|| nxrt::sys::add_fault_hook(hook));
     let (from, to) = (lo, hi.max(lo + 1));
-    let (lo, hi) = (lo & !(PAGE - 1), (hi + PAGE - 1) & !(PAGE - 1));
+    // Apple hosts protect whole 16 KiB host pages: the watched range is widened to them, so a store into a
+    // neighbour on the same host page opens it (unlogged: only the asked bytes are) instead of reaching the crash
+    // reporter as a fault nobody owns
+    let unit = if cfg!(target_vendor = "apple") {
+        0x4000
+    } else {
+        PAGE
+    };
+    let (lo, hi) = (lo & !(unit - 1), (hi + unit - 1) & !(unit - 1));
     if hi <= lo || hi - lo > 64 << 20 {
         return "wwatch: a range of 1 page to 64 MB\n".into();
     }
@@ -313,7 +335,7 @@ pub fn disarm() -> String {
     for (lo, hi) in ranges {
         let mut p = lo;
         while p < hi {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             unguard(p);
             #[cfg(windows)]
             unsafe {
@@ -337,7 +359,7 @@ pub fn disarm() -> String {
 #[cfg(test)]
 mod tests {
     /// A watched page reports a write, keeps working and stays watched for the next one.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn writes_are_seen_and_the_page_rearmed() {
         // a page of its own (a heap page would be shared with other tests' allocations)
@@ -355,7 +377,7 @@ mod tests {
                 ) as u64
             }
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         let base = {
             let a = nxrt::mem::reserve_anywhere(0x1000, false).unwrap();
             assert!(nxrt::mem::commit(a, 0x1000));
@@ -385,5 +407,35 @@ mod tests {
         super::disarm();
         assert_eq!(unsafe { std::ptr::read_volatile(base as *const u64) }, 1);
         assert_eq!(after, before + 1, "one write inside the range");
+    }
+
+    /// Apple hosts (no single step: a page logs its first write and stays open): the write is seen at all, which
+    /// it was not while the hook tested SIGSEGV (arm64 Darwin raises SIGBUS for a store into a read-only page),
+    /// and the fault says it was a write.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_write_is_seen_on_darwin_and_the_page_opens() {
+        assert!(super::protection_fault(libc::SIGBUS));
+        // four guest pages: one host page of its own
+        let base = nxrt::mem::reserve_anywhere(0x4000, false).unwrap();
+        assert!(nxrt::mem::commit(base, 0x4000));
+        super::arm(base, base + 0x1000);
+        let before = super::LINES.load(super::Ordering::Relaxed);
+        unsafe {
+            std::ptr::write_volatile(base as *mut u64, 7);
+            std::ptr::write_volatile((base + 8) as *mut u64, 9);
+        }
+        let after = super::LINES.load(super::Ordering::Relaxed);
+        assert_eq!(unsafe { std::ptr::read_volatile(base as *const u64) }, 7);
+        assert_eq!(
+            unsafe { std::ptr::read_volatile((base + 8) as *const u64) },
+            9
+        );
+        super::disarm();
+        assert_eq!(
+            after,
+            before + 1,
+            "the first write is logged, then the page is open: {before} -> {after}"
+        );
     }
 }

@@ -42,9 +42,36 @@ static UNCACHED: AtomicU64 = AtomicU64::new(0);
 /// Held shared by a pipeline's creation with the live cache, alone by a save while the driver reads the cache.
 static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Whether the driver's pipeline cache is used at all (`NXGFX_PCACHE=0` / `=1`; default: everywhere but iOS).
+///
+/// On iOS it is not. MoltenVK's cache is the generated Metal source of every shader of every pipeline, in memory
+/// for as long as the cache lives and again in the file: NSMBU's was 247 MB after one run on an A14 iPad and
+/// 419 MB after the second, all of it loaded at the next start into a process whose whole limit is 2.8 GB, which
+/// then ran out of memory (the device refused every new 256 MiB block: render targets, pools and textures were
+/// not made). And it bought nothing: with the file loaded, that run still spent 26.5 s making 197 pipelines,
+/// because the time is Metal's own compile, which Metal caches itself. So no file, and pipelines made without a
+/// cache object.
+pub fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| kept(std::env::var("NXGFX_PCACHE").ok().as_deref(), cfg!(target_os = "ios")))
+}
+
+/// `on` from the switch's value and the target.
+fn kept(switch: Option<&str>, ios: bool) -> bool {
+    match switch.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !ios,
+    }
+}
+
 /// For a pipeline's creation: the hold under which it uses the live cache, or None while a save reads the cache (or
-/// waits to): the pipeline is then made without the cache instead of waiting for the save.
+/// waits to): the pipeline is then made without the cache instead of waiting for the save. None too where the
+/// cache is not used (`on`).
 pub fn shared() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    if !on() {
+        return None;
+    }
     let hold = GATE.try_read().ok();
     if hold.is_none() {
         UNCACHED.fetch_add(1, Ordering::Relaxed);
@@ -89,6 +116,17 @@ pub fn header_ok(data: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
 /// The file in `dir` merged into the live cache, and the saver started for it.
 pub fn attach(g: &'static Gpu, dir: &Path) {
     let path = dir.join(FILE);
+    if !on() {
+        // a file an earlier build left is only weight in the caches folder now
+        let old = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+        crate::vklog!(
+            "pipeline cache: not used and not kept on disk here (NXGFX_PCACHE=1: as elsewhere); pipelines are made without one{}",
+            if old > 0 { format!("; the {} MB file of an earlier run is removed", old >> 20) } else { String::new() }
+        );
+        return;
+    }
     let first = PATH.lock().unwrap().replace(path.clone()).is_none();
     let data = std::fs::read(&path).unwrap_or_default();
     let mut loaded = 0;
@@ -447,6 +485,20 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_millis(100), "it did not wait");
         drop(alone);
         assert!(super::shared().is_some());
+    }
+
+    /// The driver's cache is used everywhere but iOS (MoltenVK's was 419 MB of a 2.8 GB process there); the switch
+    /// says otherwise either way.
+    #[test]
+    fn the_cache_is_not_used_on_ios_unless_asked_for() {
+        use super::kept;
+        assert!(kept(None, false));
+        assert!(!kept(None, true));
+        assert!(kept(Some("1"), true));
+        assert!(!kept(Some("0"), false));
+        assert!(!kept(Some(" 0 "), false));
+        assert!(kept(Some("yes"), false), "any other value: the target's default");
+        assert!(!kept(Some(""), true));
     }
 
     /// A save waits sixty times what the last one took, 15 s to 120 s, after that one's end; the first save and a

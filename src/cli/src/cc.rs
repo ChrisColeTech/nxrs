@@ -95,6 +95,10 @@ impl Clang {
         if unix {
             v.push("-fPIC".into());
         }
+        // an iOS target: its SDK, and the oldest supported chip as the macOS game code has it
+        if let Some((_, sdk)) = &self.ios {
+            v.extend(["-isysroot".into(), sdk.display().to_string(), MARCH_MACOS.into()]);
+        }
         v
     }
 }
@@ -183,6 +187,8 @@ pub struct Clang {
     pub gnu: bool,
     /// `--target web`: Emscripten's compiler driver instead of clang (`path` is then emsdk's Python).
     pub web: Option<Emsdk>,
+    /// `--target ios` / `ios-sim` (docs/47 P6): Xcode's clang for that triple, with the SDK it compiles against.
+    pub ios: Option<(crate::ios::Target, PathBuf)>,
 }
 
 /// A pinned Emscripten SDK (docs/35): emcc.py run by the SDK's own Python with its own config file, so nothing from
@@ -250,8 +256,24 @@ impl Clang {
         c
     }
 
+    /// This compiler for an iOS target: Xcode's own clang and the target's SDK; objects are keyed by the triple.
+    pub fn for_ios(&self, t: crate::ios::Target) -> Result<Clang> {
+        let (path, sdk) = crate::ios::toolchain(t)?;
+        let (version, id) = version_of(&path)?;
+        Ok(Clang {
+            path,
+            version,
+            id: format!("{id}\ntarget {}", t.triple()),
+            gnu: false,
+            web: None,
+            ios: Some((t, sdk)),
+        })
+    }
+
     pub fn target(&self) -> &'static str {
-        if self.web.is_some() {
+        if let Some((t, _)) = &self.ios {
+            t.triple()
+        } else if self.web.is_some() {
             "wasm64-unknown-emscripten"
         } else if cfg!(target_os = "linux") {
             TARGET_LINUX
@@ -295,6 +317,9 @@ impl Clang {
         if macos {
             v.push(MARCH_MACOS.into());
             v.push("-fPIC".into());
+            if let Some((_, sdk)) = &self.ios {
+                v.extend(["-isysroot".into(), sdk.display().to_string()]);
+            }
         } else if linux {
             v.push("-fPIC".into());
         }
@@ -518,6 +543,7 @@ pub fn find_clang(cc_hint: Option<&str>) -> Result<Clang> {
             id: format!("{id}\ntarget {TARGET_GNU}"),
             gnu: true,
             web: None,
+            ios: None,
         });
     }
     let tried = candidates(cc_hint);
@@ -537,6 +563,7 @@ pub fn find_clang(cc_hint: Option<&str>) -> Result<Clang> {
                 id: format!("{id}\ntarget {target}"),
                 gnu: false,
                 web: None,
+                ios: None,
             });
         }
     }
@@ -602,6 +629,7 @@ pub fn find_emcc() -> Result<Clang> {
             id: String::new(),
             gnu: false,
             web: Some(web),
+            ios: None,
         };
         let o = c.command().arg("--version").output().context("running emcc --version")?;
         let first = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string();
@@ -946,8 +974,13 @@ pub fn response_file(objs: &[PathBuf]) -> String {
 }
 
 fn run_link(clang: &Clang, args: &[String], cwd: &Path) -> Result<()> {
+    let sysroot: Vec<String> = match &clang.ios {
+        Some((_, sdk)) => vec!["-isysroot".into(), sdk.display().to_string()],
+        None => vec![],
+    };
     let out = Command::new(&clang.path)
         .arg(format!("--target={}", clang.target()))
+        .args(&sysroot)
         .args(args)
         .current_dir(cwd)
         .output()
@@ -1069,6 +1102,11 @@ const MACOS_ENGINE_LIBS: &[&str] = &[
     // winit's keyboard layout and key mapping (Carbon's HIToolbox)
     "-framework",
     "Carbon",
+    // controllers and their rumble (os/src/input/gc_apple.m)
+    "-framework",
+    "GameController",
+    "-framework",
+    "CoreHaptics",
 ];
 
 /// Whether this engine was built with the codecs inside it (`NXRS_CODECS` when nxrs-build and the engine libraries
@@ -1382,6 +1420,98 @@ pub const STUB_C_MACOS: &str = r#"#include <dlfcn.h>
 #include <string.h>
 #include <unistd.h>
 
+#ifdef NXRS_PROGRAM
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <errno.h>
+// Inherit the open descriptions across ExecuteProgram. Verify the inode and
+// take the lock even for inherited descriptors, so env alone cannot bypass it.
+static int lock_dir(const char *path, const char *key, int inherited) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    if (inherited) {
+        const char *v = getenv(key);
+        int old = v ? atoi(v) : -1;
+        struct stat a, b;
+        if (old < 3 || old == fd || fstat(old, &a) || fstat(fd, &b) ||
+            a.st_dev != b.st_dev || a.st_ino != b.st_ino) return -1;
+        close(fd);
+        fd = old;
+    }
+    char value[32];
+    snprintf(value, sizeof value, "%d", fd);
+    return flock(fd, LOCK_EX | LOCK_NB) || setenv(key, value, 1) ? -1 : 0;
+}
+static int managed(char *self, char *data, char *lib, int argc, char **argv) {
+    char dir[PATH_MAX], output[PATH_MAX], root[PATH_MAX], state[PATH_MAX], mods[PATH_MAX];
+    if (strlcpy(dir, self, sizeof dir) >= sizeof dir) return -1;
+    char *name = strrchr(dir, '/');
+    if (!name) return -1;
+    *name++ = 0;
+    const char *parent = getenv("NXRS_HANDOFF_PID");
+    int inherited = parent != NULL;
+    if (parent) {
+        int pid = atoi(parent);
+        if (pid <= 1) return -1;
+        for (int i = 0; i < 1500 && getppid() == pid; i++) usleep(10000);
+        if (getppid() == pid) return -1;
+        unsetenv("NXRS_HANDOFF_PID");
+    }
+    if (snprintf(output, sizeof output, "%s/../../..", dir) >= sizeof output ||
+        lock_dir(output, "NXRS_OUTPUT_FD", inherited)) return -1;
+    // The parent checked the manifest, NPDM and generation of both programs.
+    // Accept only a canonical decimal index on an inherited primary launch;
+    // never take a pathname from the environment.
+    unsigned long long program = NXRS_PROGRAM;
+    const char *index = getenv("NXRS_HANDOFF_INDEX");
+    char selected[PATH_MAX];
+    if (index) {
+        if (!inherited || (program & 8191ULL) || !*index || strlen(index) > 3 ||
+            (index[0] == '0' && index[1]) || strspn(index, "0123456789") != strlen(index)) return -1;
+        unsigned n = (unsigned)atoi(index);
+        if (n > 255) return -1;
+        if (n) {
+            if (snprintf(selected, sizeof selected, "%s_p%u", name, n) >= sizeof selected) return -1;
+            name = selected;
+            program += n;
+        }
+        unsetenv("NXRS_HANDOFF_INDEX");
+    }
+    if (snprintf(lib, PATH_MAX, "%s/%s_code.dylib", dir, name) >= PATH_MAX) return -1;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/../Resources/%s_data", dir, name) >= sizeof path ||
+        !realpath(path, data)) return -1;
+    if (snprintf(path, sizeof path, "%s/../Resources/programs.json", dir) >= sizeof path ||
+        access(path, R_OK)) return -1;
+    const char *given = getenv("NXRS_DATA_DIR"), *home = getenv("HOME");
+    if (given && *given) {
+        if (strlcpy(root, given, sizeof root) >= sizeof root) return -1;
+    } else if (!home || snprintf(root, sizeof root, "%s/Library/Application Support/nxrs", home) >= sizeof root) return -1;
+    if (root[0] != '/') return -1;
+    if (snprintf(path, sizeof path, "%s/games/%016llx", root, NXRS_PROGRAM & ~8191ULL) >= sizeof path) return -1;
+    for (char *p = path + 1; ; p++) {
+        if (*p && *p != '/') continue;
+        char c = *p;
+        *p = 0;
+        if (mkdir(path, 0700) && errno != EEXIST) return -1;
+        *p = c;
+        if (!c) break;
+    }
+    if (lock_dir(path, "NXRS_HOME_FD", inherited)) return -1;
+    if (snprintf(state, sizeof state, "%s/games/%016llx", root, program) >= sizeof state ||
+        snprintf(mods, sizeof mods, "%s/mods", state) >= sizeof mods) return -1;
+    if (getenv("NXRS_DEFAULT_MODS") || !getenv("NXRS_MODS")) {
+        if (setenv("NXRS_MODS", mods, 1) || setenv("NXRS_DEFAULT_MODS", "1", 1)) return -1;
+    }
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] != '-') { argv[i] = data; break; }
+    }
+    unsetenv("NXOS_DATA");
+    if (setenv("NXRS_NAME", name, 1)) return -1;
+    return setenv("NXRS_DATA", data, 1);
+}
+#endif
+
 typedef int (*nxrs_entry)(int argc, char **argv);
 
 int main(int argc, char **argv) {
@@ -1392,10 +1522,19 @@ int main(int argc, char **argv) {
         return 1;
     }
     snprintf(lib, sizeof lib, "%s_code.dylib", self);
+#ifdef NXRS_PROGRAM
+    if (managed(self, data, lib, argc, argv)) {
+        fprintf(stderr, "cannot open managed program (invalid layout or game/build in use): %s\n", self);
+        return 1;
+    }
+    snprintf(exefs, sizeof exefs, "%s/exefs", data);
+    setenv("NXRT_EXEFS", exefs, 1);
+#else
     snprintf(data, sizeof data, "%s_data", self);
     snprintf(exefs, sizeof exefs, "%s_data/exefs", self);
     setenv("NXRS_DATA", data, 0);
     setenv("NXRT_EXEFS", exefs, 0);
+#endif
     void *code = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
     if (!code) { fprintf(stderr, "cannot load the game code: %s (%s)\n", lib, dlerror()); return 1; }
     nxrs_entry entry = (nxrs_entry)dlsym(code, "nxrs_game_main");
@@ -1644,9 +1783,17 @@ pub fn link_web(
 }
 
 pub fn link_exe(clang: &Clang, obj_dir: &Path, exe: &Path) -> Result<()> {
+    link_program(clang, obj_dir, exe, None)
+}
+
+pub fn link_program(clang: &Clang, obj_dir: &Path, exe: &Path, program: Option<u64>) -> Result<()> {
     if cfg!(any(target_os = "linux", target_os = "macos")) {
         let src = obj_dir.join("nxrs_loader.c");
-        let stub = if cfg!(target_os = "macos") {
+        let managed;
+        let stub = if let Some(id) = program {
+            managed = format!("#define NXRS_PROGRAM 0x{id:016x}ULL\n{STUB_C_MACOS}");
+            managed.as_str()
+        } else if cfg!(target_os = "macos") {
             STUB_C_MACOS
         } else {
             STUB_C_LINUX
@@ -1794,6 +1941,19 @@ mod tests {
             id: "clang version 0\ntarget x".into(),
             gnu: false,
             web: None,
+            ios: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ios_a64_objects_use_the_selected_sdk_and_triple() {
+        let mut clang = fake_clang();
+        assert!(!clang.gen_flags().iter().any(|s| s == "-isysroot"));
+        for t in [crate::ios::Target::Device, crate::ios::Target::Sim] {
+            clang.ios = Some((t, PathBuf::from("SDK with spaces")));
+            assert_eq!(clang.target(), t.triple());
+            assert!(clang.gen_flags().windows(2).any(|w| w == ["-isysroot", "SDK with spaces"]));
         }
     }
 

@@ -118,12 +118,12 @@ pub fn install_fault_handler() {
 pub fn install_fault_handler() {}
 
 /// The same on Linux and macOS: a fault hook in the runtime's SIGSEGV handler, newest first.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn install_fault_handler() {
     nxrt::sys::add_fault_hook(lazy_hook);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe fn lazy_hook(f: &mut nxrt::sys::Fault) -> bool {
     (f.sig == libc::SIGSEGV || f.sig == libc::SIGBUS) && first_touch(f.addr)
 }
@@ -136,7 +136,7 @@ pub fn try_get() -> Option<&'static Memory> {
     MEM.get()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn commit_rw(a: u64, n: u64) -> bool {
     if n == 0 {
         return true;
@@ -173,6 +173,9 @@ fn commit_rw(a: u64, n: u64) -> bool {
 /// Commits the heap pages of [a, a+n) that are inside the heap's current size (a no-op elsewhere): host code calls
 /// it before an OS call writes guest memory, since a kernel write to an uncommitted page fails instead of faulting.
 pub fn prepare(a: u64, n: u64) {
+    // Apple's write watch protects pages, and the kernel fails a call whose own store meets one (EFAULT): the
+    // watched pages of the range, in the heap or not, are opened and marked written first
+    rmem::open_for_write(a, n);
     let Some(m) = MEM.get() else { return };
     let (hb, hs) = (m.space.heap.base, m.st.lock().unwrap().heap_size);
     let lo = a.max(hb) & !(PAGE - 1);
@@ -276,9 +279,11 @@ impl Memory {
             {
                 return Err(R_INVALID_STATE);
             }
+            nxrt::a32::run::portable_heap(size);
             rmem::decommit(b + size, st.heap_size - size);
         }
         if size > st.heap_size {
+            nxrt::a32::run::portable_heap(size);
             crate::log!(
                 "heap {:.2} GB (lazily committed; region {:.2} GB)",
                 size as f64 / 1e9,
@@ -292,6 +297,40 @@ impl Memory {
 
     pub fn heap_size(&self) -> u64 {
         self.st.lock().unwrap().heap_size
+    }
+
+    /// Current-process A32 heap only. None leaves unsupported regions and
+    /// host failures to the normal NotImplemented path with gap accounting.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn flush_process_data_cache(&self, handle: u32, a: u64, size: u64) -> Option<u64> {
+        if self.space.address_limit() > 1 << 32 {
+            return None;
+        }
+        if size == 0 {
+            return Some(R_INVALID_SIZE);
+        }
+        // This kernel issues no real process handles, only the pseudo-handle.
+        if handle != 0xffff_8001 {
+            return Some(nxrt::kernel::R_BAD_HANDLE);
+        }
+        let Some(end) = a.checked_add(size).filter(|&e| e <= self.space.address_limit()) else {
+            return Some(R_INVALID_STATE);
+        };
+        if a < self.space.heap.base {
+            return None;
+        }
+        let st = self.st.lock().unwrap();
+        if !self.in_heap(&st, a, size)
+            || st.maps.iter().any(|m| m.src < end && a < m.src + m.size)
+            || st.marks.iter().any(|m| {
+                m.base < end && a < m.base + m.size && m.perm.is_some_and(|p| p & 1 == 0)
+            })
+        {
+            return Some(R_INVALID_STATE);
+        }
+        // SAFETY: the entire guest range is readable heap. State excludes
+        // shrink, loans and permission changes through the platform call.
+        unsafe { nxrt::sys::flush_a32_data(a, size) }.then_some(0)
     }
 
     /// Whether [a, a+n) is wholly guest memory this layer keeps mapped: the heap within its size (an uncommitted
@@ -376,6 +415,7 @@ impl Memory {
             )
         };
         st.maps.push(Mapping { dst, src, size });
+        nxrt::a32::run::portable_permission(src, size, None, true);
         0
     }
 
@@ -399,6 +439,7 @@ impl Memory {
         };
         rmem::decommit(dst, size);
         st.maps.remove(i);
+        nxrt::a32::run::portable_permission(src, size, None, false);
         0
     }
 
@@ -542,6 +583,9 @@ impl Memory {
         out.retain(|m| m.size > 0 && (m.perm.is_some() || m.attr_mask != 0));
         out.sort_by_key(|m| m.base);
         st.marks = out;
+        if perm.is_some() {
+            nxrt::a32::run::portable_permission(a, n, perm, false);
+        }
     }
 
     /// svcSetMemoryPermission: the permission is recorded (the host's protection stays read-write).
@@ -772,14 +816,14 @@ pub(crate) mod tests {
         static M: OnceLock<&'static Memory> = OnceLock::new();
         M.get_or_init(|| {
             let mods = Range {
-                base: if cfg!(target_os = "macos") {
+                base: if cfg!(target_vendor = "apple") {
                     0x1000_0000_0000
                 } else {
                     0x6C_0000_0000
                 },
                 size: 0x10_0000,
             };
-            let kernel = if cfg!(target_os = "macos") {
+            let kernel = if cfg!(target_vendor = "apple") {
                 0x1000_8000_0000
             } else {
                 0x6D_0000_0000

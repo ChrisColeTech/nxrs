@@ -89,7 +89,7 @@ impl App {
             game,
             play: self.lib.play(),
             holds_dlc: false,
-            web: false,
+            target: super::runs::Target::Native,
             relink: true,
         });
         self.set_progress(e::STARTING, 0, 0);

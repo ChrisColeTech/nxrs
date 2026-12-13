@@ -9,6 +9,7 @@
 
 pub mod abi;
 pub mod code;
+pub mod portable;
 pub mod run;
 pub mod svc;
 
@@ -85,7 +86,7 @@ pub fn offset() -> Option<u64> {
 /// The platform layer's address for a guest address below 4 GiB while the 32-bit space is backed (`a + BACKING`),
 /// None otherwise (the identity map, or a 64-bit host address). Linux's and Windows' `reserve/commit/decommit/
 /// protect/readable` go through it, as macOS's own `backed` does, so `NXRS_A32_BACKED=1` (docs/46 F1) works there.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) fn platform_addr(a: u64) -> Option<u64> {
     let off = BACKING.load(std::sync::atomic::Ordering::Relaxed);
     (off != 0 && a < 1 << 32).then(|| a + off)
@@ -96,11 +97,20 @@ pub(crate) fn platform_addr(a: u64) -> Option<u64> {
 /// the macOS map on a host that renders NSMBU with the identity map, to tell a backed-map cause from the rest).
 /// Default off: Windows and Linux keep the identity map.
 fn back_the_space() -> bool {
-    cfg!(target_os = "macos") || std::env::var("NXRS_A32_BACKED").as_deref() == Ok("1")
+    cfg!(target_vendor = "apple") || std::env::var("NXRS_A32_BACKED").as_deref() == Ok("1")
 }
 
 /// The a32 regions as the runtime's space (`Space::a32`).
 pub fn space() -> Result<Space, String> {
+    reserve_space(true)
+}
+
+/// Portable games use anonymous working memory even on a memory-limited host.
+pub fn portable_space() -> Result<Space, String> {
+    reserve_space(false)
+}
+
+fn reserve_space(_allow_files: bool) -> Result<Space, String> {
     use regions::*;
     let r = |a: u64, b: u64| Range { base: a, size: b - a };
     // macOS cannot reserve the regions at the guest addresses (R15: every fixed mapping below 4 GiB refuses), so
@@ -115,10 +125,19 @@ pub fn space() -> Result<Space, String> {
         if off < 1 << 32 {
             return Err(format!("memory: the 32-bit space's backing window landed at {off:#x}, below 4 GiB"));
         }
+        // Apple: the window in files where its pages would not fit the app's memory limit (docs/47 A3, P11); the
+        // most the guest may touch is its heap region and what is in use beside it, the rest of the window is
+        // address space
+        #[cfg(target_vendor = "apple")]
+        if _allow_files {
+            crate::guestfile::init(off, regions::SPACE_END, HEAP_END - HEAP_BASE + (CODE_END - CODE_BASE).min(64 << 20));
+        }
         BACKING.store(off, std::sync::atomic::Ordering::Relaxed);
         eprintln!(
             "[a32] the guest map is backed at {off:#x} (a 32-bit guest address is guest + {off:#x}){}",
-            if cfg!(target_os = "macos") {
+            if cfg!(target_os = "ios") {
+                "; the low 4 GiB is not reservable on iOS (as on macOS, docs/43 R15/R19)"
+            } else if cfg!(target_vendor = "apple") {
                 "; the low 4 GiB is not reservable on macOS (docs/43 R15/R19)"
             } else {
                 "; NXRS_A32_BACKED=1 (docs/46 F1: the macOS map, off-identity)"
@@ -331,7 +350,7 @@ mod tests {
 mod space_tests {
     /// The backed map: `space()` on macOS reserves a host window and the regions' reserves are no-ops over it.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn space_backs_the_map_on_macos() {
         let s = super::space().expect("space");
         let off = super::BACKING.load(std::sync::atomic::Ordering::Relaxed);

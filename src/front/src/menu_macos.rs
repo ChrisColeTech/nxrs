@@ -23,6 +23,10 @@ impl Row {
     };
 }
 
+// iOS has no menu bar: the same rows and the same setter are behind the on-screen pad's gear (`adapter/ios_pad.m`,
+// installed by the window module), so `Row`, `fill`, `items` and `pick` are built there too, and the AppKit menu
+// below is macOS's alone.
+#[cfg(target_os = "macos")]
 extern "C" {
     fn nxrs_fps_menu_install(
         items: extern "C" fn(*mut Row, i32) -> i32,
@@ -48,8 +52,8 @@ pub fn fill(rows: &[nxos::fps::MenuItem], out: &mut [Row]) -> usize {
     n
 }
 
-/// AppKit asks for the rows at every open of the menu (main thread).
-extern "C" fn items(out: *mut Row, cap: i32) -> i32 {
+/// AppKit (UIKit on iOS) asks for the rows at every open of the menu (main thread).
+pub extern "C" fn items(out: *mut Row, cap: i32) -> i32 {
     if out.is_null() || cap <= 0 {
         return 0;
     }
@@ -59,13 +63,35 @@ extern "C" fn items(out: *mut Row, cap: i32) -> i32 {
 }
 
 /// A row was clicked (main thread): its target goes to the setter.
-extern "C" fn pick(target: i32) {
+pub extern "C" fn pick(target: i32) {
     crate::flog!("menu: Frame Rate: {}", nxos::fps::name(target as u32));
     let _ = nxos::fps::set_target(target as i64);
 }
 
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn nxrs_ios_display_mode() -> i32 {
+    nxos::services::oe::opmode()
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn nxrs_ios_pick_display_mode(mode: i32) {
+    let value = match mode {
+        0 => "0",
+        1 => "1",
+        _ => return,
+    };
+    nxconfig::set("docked", value);
+    // A32 boot does not install options::watch. This is a no-op if the watcher already ran.
+    nxos::services::oe::set_opmode(mode);
+    nxconfig::flush();
+    crate::flog!("menu: Display Mode: docked={mode}");
+}
+
 /// Appends the menu to the app's main menu. Main thread, once the application has finished launching (winit's
 /// `resumed`: its default menu is there by then).
+#[cfg(target_os = "macos")]
 pub fn install() {
     // SAFETY: called on the main thread; the callbacks are plain functions that live as long as the process
     match unsafe { nxrs_fps_menu_install(items, pick) } {
@@ -78,6 +104,7 @@ pub fn install() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn describe() -> String {
     let mut buf = vec![0u8; 2048];
     // SAFETY: the shim writes at most `cap` bytes, NUL-terminated
@@ -91,6 +118,7 @@ fn describe() -> String {
 /// it does (the row's action sent to its target); `menu hold <seconds>` opens the menu on the main thread for that
 /// long (AppKit's menu tracking loop, as for a menu opened from the bar) and closes it, answering at once: with
 /// `status` before and after it shows whether the game presents while a menu is open.
+#[cfg(target_os = "macos")]
 pub fn command(args: &[&str]) -> String {
     const USAGE: &str = "usage: menu [click <0|native|30|60|120> | hold <seconds>]\n";
     match args {
@@ -158,6 +186,7 @@ mod tests {
         assert_eq!((out[0].target, out[0].checked), (0, 1));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_menu_commands_usage() {
         assert!(command(&["click"]).starts_with("usage"));

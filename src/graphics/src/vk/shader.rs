@@ -501,6 +501,124 @@ pub fn reflect(words: &[u32]) -> Result<Refl, String> {
     })
 }
 
+/// The bytes of each uniform block a module can read, by the block's binding: the end of the furthest array element
+/// it names with a constant index. The translated shaders declare every constant bank as one 64 KiB array
+/// (`vec4[4096]`), whatever they read of it, so the declared size says nothing; a copy made of a block for one draw
+/// (`exec::ub_scratch`) is this long instead. A block is left out (read: all of it) when the module reads it through
+/// an index that is not a constant, uses the variable in any other way, or declares a shape other than a structure
+/// whose member is an array with a stride.
+pub fn cbuf_used(words: &[u32]) -> Vec<(u32, u64)> {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return Vec::new();
+    }
+    let mut binding: HashMap<u32, u32> = HashMap::new();
+    let mut stride: HashMap<u32, u32> = HashMap::new();
+    let mut offset: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut consts: HashMap<u32, u32> = HashMap::new();
+    let mut ptrs: HashMap<u32, u32> = HashMap::new();
+    let mut structs: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut arrays: HashMap<u32, u32> = HashMap::new();
+    // uniform variables: id -> its pointer type
+    let mut vars: HashMap<u32, u32> = HashMap::new();
+    let each = |f: &mut dyn FnMut(u32, &[u32])| {
+        let mut i = 5;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            if n == 0 || i + n > words.len() {
+                break;
+            }
+            f(words[i] & 0xffff, &words[i + 1..i + n]);
+            i += n;
+        }
+    };
+    each(&mut |op, a| match op {
+        71 if a.len() >= 3 && a[1] == 33 => {
+            binding.insert(a[0], a[2]);
+        }
+        71 if a.len() >= 3 && a[1] == 6 => {
+            stride.insert(a[0], a[2]);
+        }
+        72 if a.len() >= 4 && a[2] == 35 => {
+            offset.insert((a[0], a[1]), a[3]);
+        }
+        43 if a.len() == 3 => {
+            consts.insert(a[1], a[2]);
+        }
+        32 if a.len() >= 3 => {
+            ptrs.insert(a[0], a[2]);
+        }
+        30 if !a.is_empty() => {
+            structs.insert(a[0], a[1..].to_vec());
+        }
+        28 if a.len() >= 3 => {
+            arrays.insert(a[0], a[2]);
+        }
+        59 if a.len() >= 3 && a[2] == 2 => {
+            vars.insert(a[1], a[0]);
+        }
+        _ => {}
+    });
+    // per variable: the furthest byte read so far, None once it is read in a way this cannot bound
+    let mut used: HashMap<u32, Option<u64>> = vars.keys().map(|&v| (v, Some(0))).collect();
+    each(&mut |op, a| match op {
+        // names, decorations, the entry point's interface, constants and the variable's own declaration
+        3..=8 | 15..=17 | 43 | 59 | 71 | 72 => {}
+        // a load of one element through a chain is the chain's; a load names the chain's result, not the variable
+        65 | 66 if a.len() >= 3 && used.contains_key(&a[2]) => {
+            let v = a[2];
+            let end = (|| {
+                let st = *ptrs.get(vars.get(&v)?)?;
+                let member = *consts.get(a.get(3)?)?;
+                let arr = *structs.get(&st)?.get(member as usize)?;
+                arrays.get(&arr)?;
+                let stride = *stride.get(&arr)? as u64;
+                let index = *consts.get(a.get(4)?)? as u64;
+                let off = *offset.get(&(st, member))? as u64;
+                Some(off + (index + 1) * stride)
+            })();
+            let u = used.get_mut(&v).unwrap();
+            *u = match (*u, end) {
+                (Some(x), Some(e)) => Some(x.max(e)),
+                _ => None,
+            };
+            // an index of the chain that is itself a uniform variable cannot be: the base alone names one
+            for w in &a[3..] {
+                if let Some(u) = used.get_mut(w) {
+                    *u = None;
+                }
+            }
+        }
+        _ => {
+            // every other instruction that names the variable reads it whole, as far as this knows. Words that
+            // are numbers and not ids are left out where the instruction is a common one (a number that happens
+            // to equal the variable's id would only make the block count as read whole)
+            let ids: &[u32] = match op {
+                // extensions, the memory model, types
+                10 | 11 | 14 | 19..=33 => &[],
+                // an extended instruction's number
+                12 if a.len() > 4 => &a[4..],
+                // a shuffle's components, an extract's and an insert's indexes
+                79 | 82 => &a[..a.len().min(4)],
+                81 => &a[..a.len().min(3)],
+                // a merge's control mask, a switch's literals (its labels are no variables)
+                246 | 247 | 251 => &a[..a.len().min(2)],
+                _ => a,
+            };
+            for w in ids {
+                if let Some(u) = used.get_mut(w) {
+                    *u = None;
+                }
+            }
+        }
+    });
+    let mut out: Vec<(u32, u64)> = used
+        .into_iter()
+        .filter_map(|(v, u)| Some((*binding.get(&v)?, u?)))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// Rewrites the DescriptorSet / Binding decorations of variable `id`.
 fn redecorate(words: &mut [u32], id: u32, set: u32, binding: u32) {
     let mut i = 5;
@@ -2022,6 +2140,83 @@ mod vertex_input_tests {
                 String::from_utf8_lossy(&result.stderr)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cbuf_used_tests {
+    use super::*;
+
+    fn ins(w: &mut Vec<u32>, op: u32, a: &[u32]) {
+        w.push(((a.len() as u32 + 1) << 16) | op);
+        w.extend_from_slice(a);
+    }
+
+    /// A module with three uniform blocks of the translator's shape (a structure of one `vec4[4096]`, stride 16):
+    /// ids 20, 21, 22 at bindings 1, 2, 3; `body` is the function's instructions. Constants: id 30 + k is int k
+    /// (k < 8), id 40 is int 100.
+    fn module(body: &[(u32, Vec<u32>)]) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x10300, 0, 100, 0];
+        ins(&mut w, 15, &[0, 50, 0x6e69_616d, 0]);
+        ins(&mut w, 71, &[12, 6, 16]);
+        ins(&mut w, 72, &[13, 0, 35, 0]);
+        for (k, v) in [20u32, 21, 22].into_iter().enumerate() {
+            ins(&mut w, 71, &[v, 34, 0]);
+            ins(&mut w, 71, &[v, 33, 1 + k as u32]);
+        }
+        ins(&mut w, 22, &[10, 32]);
+        ins(&mut w, 23, &[11, 10, 4]);
+        ins(&mut w, 21, &[9, 32, 1]);
+        ins(&mut w, 43, &[9, 8, 4096]);
+        ins(&mut w, 28, &[12, 11, 8]);
+        ins(&mut w, 30, &[13, 12]);
+        ins(&mut w, 32, &[14, 2, 13]);
+        ins(&mut w, 32, &[15, 2, 10]);
+        ins(&mut w, 32, &[16, 2, 11]);
+        for v in [20, 21, 22] {
+            ins(&mut w, 59, &[14, v, 2]);
+        }
+        for k in 0..8 {
+            ins(&mut w, 43, &[9, 30 + k, k]);
+        }
+        ins(&mut w, 43, &[9, 40, 100]);
+        for (op, a) in body {
+            ins(&mut w, *op, a);
+        }
+        w
+    }
+
+    #[test]
+    fn a_block_is_as_long_as_the_furthest_constant_element() {
+        // block 20: elements 3 (one component) and 100 (the vector); block 21: element 0; block 22: not read
+        let w = module(&[
+            (65, vec![15, 60, 20, 30, 33, 31]),
+            (61, vec![10, 61, 60]),
+            (65, vec![16, 62, 20, 30, 40]),
+            (61, vec![11, 63, 62]),
+            (66, vec![16, 64, 21, 30, 30]),
+        ]);
+        assert_eq!(cbuf_used(&w), vec![(1, 101 * 16), (2, 16), (3, 0)]);
+    }
+
+    #[test]
+    fn a_block_read_in_a_way_that_has_no_bound_is_left_out() {
+        // block 20 through an index that is a loaded value (id 70), block 21 loaded whole through its array, block
+        // 22 handed to a function
+        let w = module(&[
+            (65, vec![16, 60, 20, 30, 70]),
+            (65, vec![17, 61, 21, 30]),
+            (57, vec![10, 62, 80, 22]),
+        ]);
+        assert_eq!(cbuf_used(&w), vec![]);
+        // an extract's index and an extended instruction's number that equal a variable's id do not count
+        let w = module(&[
+            (65, vec![16, 60, 20, 30, 31]),
+            (81, vec![10, 61, 60, 20]),
+            (12, vec![10, 62, 1, 21, 61]),
+        ]);
+        assert_eq!(cbuf_used(&w), vec![(1, 32), (2, 0), (3, 0)]);
+        assert_eq!(cbuf_used(&[1, 2, 3]), vec![]);
     }
 }
 

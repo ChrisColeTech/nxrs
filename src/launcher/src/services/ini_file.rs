@@ -94,6 +94,20 @@ pub fn write_game_settings(
     launcher_layout: &str,
     play: &PlaySettings,
 ) -> Result<(), String> {
+    // Block a stale launcher snapshot from creating an INI in a newly sealed
+    // bundle. Use the same directory as the loader and CLI during settings I/O.
+    let _lock = if cfg!(target_os = "macos") && super::programs::protected(game) {
+        let f = std::fs::File::open(&game.build_dir).map_err(|e| e.to_string())?;
+        f.try_lock().map_err(|e| e.to_string())?;
+        let mut current = game.clone();
+        super::programs::refresh(&mut current);
+        if current.programs != game.programs {
+            return Err(crate::constants::engine::PROGRAM_PROTECTED.into());
+        }
+        Some(f)
+    } else {
+        None
+    };
     write_renderer(&game.ini_path(), &game.renderer)?;
     write_button_layout(
         &game.ini_path(),

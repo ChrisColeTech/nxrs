@@ -52,6 +52,14 @@ pub struct BuildArgs {
     pub web: bool,
     /// `--shaders-from <data folder>`: another build's translated shaders imported (`shaderimport`)
     pub shaders_from: Option<PathBuf>,
+    /// `--target ios` / `ios-sim` (docs/47 P6): an app for a device (an unsigned `.ipa`) or for the simulator, into
+    /// `<input folder>/nxrs-ios/<name>` or `nxrs-ios-sim/<name>` by default
+    pub ios: Option<crate::ios::Target>,
+    /// `--sign <sha1>|none` with `--target ios` (docs/LAUNCHER_CONTRACT.md, iOS builds): None or `none`, unsigned
+    pub sign: Option<String>,
+    /// `--ios-layout app|folder|portable` (docs/48 and 48A).
+    pub ios_layout: crate::ios_folder::Layout,
+    pub portable_dlc: Vec<PathBuf>,
 }
 
 /// What the build produced.
@@ -97,7 +105,7 @@ pub fn npdm_is_32bit(npdm: &[u8]) -> Option<bool> {
 }
 
 /// A folder keeps its whole name ("Game v1.0" keeps ".0"), a file loses its extension.
-fn source_name(input: &Path) -> String {
+pub(crate) fn source_name(input: &Path) -> String {
     let base = if input.is_file() {
         input.file_stem()
     } else {
@@ -127,6 +135,36 @@ pub fn default_web_outdir(input: &Path, name: &str) -> PathBuf {
         .unwrap_or(Path::new("."))
         .join(WEB_BUILDS_FOLDER)
         .join(name)
+}
+
+/// The folder beside the input that holds its iOS builds (`--target ios` / `ios-sim`, docs/47 P6):
+/// `<the input's folder>/nxrs-ios/<name>` for a device, `nxrs-ios-sim/<name>` for the simulator.
+pub fn default_ios_outdir(input: &Path, name: &str, t: crate::ios::Target) -> PathBuf {
+    let abs = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+    abs.parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("nxrs-{}", t.folder()))
+        .join(name)
+}
+
+/// The title's name in `<data>/control.nacp` (the first language entry that has one).
+pub(crate) fn title_of_control(data: &Path) -> Option<String> {
+    let n = std::fs::read(data.join("control.nacp")).ok()?;
+    (0..16).find_map(|i| {
+        let b = n.get(i * 0x300..i * 0x300 + 0x200)?;
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        (end > 0).then(|| String::from_utf8_lossy(&b[..end]).into_owned())
+    })
+}
+
+/// The title's display version in `<data>/control.nacp` (16 bytes at 0x3060), when it is digits and dots (what a
+/// bundle's version may be).
+pub(crate) fn control_version(data: &Path) -> Option<String> {
+    let n = std::fs::read(data.join("control.nacp")).ok()?;
+    let b = n.get(0x3060..0x3070)?;
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    let v = String::from_utf8_lossy(&b[..end]).into_owned();
+    (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(v)
 }
 
 /// The web build's entry (`int (int argc, char **argv, const RtModule *mods, int count)`), the web front's
@@ -516,18 +554,32 @@ pub fn units(
 /// (`shaders::prebuild_data`: the ExeFS, the RomFS the marker names and the add-on content installed there), and the
 /// profile's shader tables (nxnative's prewarm seed, pairs and translation answers) into `<data>\shaders\profile\`.
 /// A rebuild reuses every translated shader whose inputs and tools are unchanged. It runs beside the compile
-/// (at most 4 translators so the compile keeps the CPU) and is never fatal:
-/// a failure is a warning, the game's live translator covers what the build did not translate.
-fn shaders_step(
+/// (at most 4 translators so the compile keeps the CPU). Native builds warn and can translate live.
+/// Portable exports must report a failed prebuild or requested import to the caller.
+pub(crate) fn shaders_step(
     out: &Out,
     data: &Path,
     profile: Option<&str>,
     exact_profile_build: bool,
     a: &BuildArgs,
-) {
+) -> Result<()> {
+    prebuild_shaders(out, data, profile, exact_profile_build, a, false)
+}
+
+fn prebuild_shaders(
+    out: &Out,
+    data: &Path,
+    profile: Option<&str>,
+    exact_profile_build: bool,
+    a: &BuildArgs,
+    staged: bool,
+) -> Result<()> {
     if a.no_shaders {
+        if staged && !data.join("shaders/manifest.tsv").is_file() {
+            bail!("--no-shaders requires compatible staged shaders");
+        }
         out.say("shaders: not translated (--no-shaders); a game built so draws only the shaders an earlier build left in its data folder");
-        return;
+        return Ok(());
     }
     out.progress("shaders", 0, 0);
     if let Err(e) = shader_tables(out, data, profile, exact_profile_build) {
@@ -552,7 +604,11 @@ fn shaders_step(
             out.progress("shaders", d, n);
         }
     };
-    out.say("Translating the shaders (beside the compile)...");
+    out.say(if a.ios_layout == crate::ios_folder::Layout::Portable {
+        "Translating the shaders..."
+    } else {
+        "Translating the shaders (beside the compile)..."
+    });
     match shaders::prebuild_data(data, &opts, &say) {
         Ok(rep) => {
             match promote_live_shaders(&data.join("shaders")) {
@@ -573,6 +629,7 @@ fn shaders_step(
                         r.present,
                         r.pairs
                     )),
+                    Err(e) if staged || a.ios_layout == crate::ios_folder::Layout::Portable => return Err(e),
                     Err(e) => out.say(&format!("shaders: none imported ({e:#})")),
                 }
             }
@@ -584,16 +641,21 @@ fn shaders_step(
                 Err(e) => out.say(&format!("shaders: profile pairs not reconciled ({e})")),
             }
             let done = rep.translated + rep.reused + rep.in_library;
+            if staged && (rep.failed != 0 || !data.join("shaders/manifest.tsv").is_file()) {
+                bail!("Incomplete shader prebuild in {} ({} failed)", data.display(), rep.failed);
+            }
             out.progress("shaders", done, rep.found);
             out.say(&format!(
                 "shaders: {} found, {} translated, {} reused, {} failed ({:.1}s)",
                 rep.found, rep.translated, rep.reused, rep.failed, rep.total_seconds
             ));
         }
+        Err(e) if staged || a.ios_layout == crate::ios_folder::Layout::Portable => bail!("Shader export: {e}"),
         Err(e) => out.say(&format!(
             "shaders: not translated at build time ({e}); the game translates them while it runs"
         )),
     }
+    Ok(())
 }
 
 /// Runtime translation is a durable derivation cache for shader variants generated by an engine at run time (Unity
@@ -807,7 +869,10 @@ pub fn default_jobs() -> usize {
 /// A 3DS dump's magic: NCSD at 0x100 (a .3ds cart image), NCCH at 0x100 (a .cxi, or a bare .app
 /// content file), or a CIA header size of 0x2020 at 0. The Switch package reader must not see
 /// these bytes, so this runs before `package::open_game`.
-fn is_3ds(input: &Path) -> Result<bool> {
+pub(crate) fn is_3ds(input: &Path) -> Result<bool> {
+    if input.is_dir() {
+        return Ok(false);
+    }
     let head = head_of(input, 0x200)?;
     Ok(translator3ds::title::kind_of(&head).is_ok())
 }
@@ -1215,10 +1280,21 @@ fn build_a32(
 ) -> Result<Built> {
     let mut timings = vec![];
     let files = &game.exefs.files;
+    let portable = a.ios_layout == crate::ios_folder::Layout::Portable;
+    let order = translator::loader::layout::order();
     let mut nsos = BTreeMap::new();
     for (name, raw) in files {
+        if portable {
+            if !order.contains(name) {
+                continue;
+            }
+            crate::ios_portable::check_header(name, raw)?;
+        }
         if let Ok(n) = translator::loader::Nso::parse(raw) {
             nsos.insert(name.clone(), n);
+        }
+        if portable && !nsos.get(name).is_some_and(|n| n.is_a32()) {
+            bail!("Cannot export {name}: not a valid A32 NSO");
         }
     }
     let layout = translator::loader::layout::layout_a32(&|n: &str| {
@@ -1228,7 +1304,11 @@ fn build_a32(
     if layout.is_empty() {
         bail!("Cannot load the game: {}: its NPDM says 32-bit, but no module is", a.input.display());
     }
-    out.say("A 32-bit (AArch32) program: translated by the A32 lane (Switch32 C), run by the A32 host");
+    if portable {
+        out.say("Exporting a 32-bit (AArch32) program for the standalone player");
+    } else {
+        out.say("A 32-bit (AArch32) program: translated by the A32 lane (Switch32 C), run by the A32 host");
+    }
     for m in &layout {
         out.say(&format!(
             "  {:<8} {:08X}  {:.1} MB",
@@ -1243,19 +1323,65 @@ fn build_a32(
         .or_else(|| files.get("main.npdm").and_then(|n| npdm_name(n)))
         .unwrap_or_else(|| source_name(&a.input));
     let name = output_name(&title);
-    let outdir = std::path::absolute(a.outdir.clone().unwrap_or_else(|| default_outdir(&a.input, &name)))?;
+    if portable {
+        drop(nsos);
+        let mut built = crate::ios_portable::export(a, out, game, &layout, &name, &title)?;
+        built.timings.push(("total", t_all.elapsed().as_secs_f64()));
+        return Ok(built);
+    }
+    // an iOS build (docs/47 P6) has a folder of its own beside the native one, as a web build has
+    // (`<input folder>/nxrs-ios/<name>` for a device, `nxrs-ios-sim/<name>` for the simulator), and everything the
+    // app carries is made inside the app from the start: `<app>/<name>` (the one executable), `<app>/<name>_data`
+    let outdir = std::path::absolute(a.outdir.clone().unwrap_or_else(|| match a.ios {
+        Some(t) => default_ios_outdir(&a.input, &name, t),
+        None => default_outdir(&a.input, &name),
+    }))?;
     std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
-    let base = outdir.join(&name);
+    // the game folder form (docs/48 §4.2): `<name>.nxrsgame` with `code/` and `data/`, no app around it
+    let ios_folder = match (a.ios, a.ios_layout) {
+        (Some(t), crate::ios_folder::Layout::Folder) => {
+            crate::ios_folder::layout_goes_with(a.ios_layout, Some(t), a.sign.as_deref()).map_err(|e| anyhow!(e))?;
+            Some(outdir.join(format!("{name}{}", crate::ios_folder::SUFFIX)))
+        }
+        _ => None,
+    };
+    let ios_app = match &ios_folder {
+        Some(_) => None,
+        None => a.ios.map(|t| crate::ios::app_dir(t, &outdir, &name)),
+    };
+    if let Some(app) = &ios_app {
+        std::fs::create_dir_all(app).with_context(|| format!("creating {}", app.display()))?;
+    }
+    if let Some(folder) = &ios_folder {
+        if folder.join("program").try_exists()? {
+            bail!("{} contains a portable export; choose another --outdir", folder.display());
+        }
+        std::fs::create_dir_all(folder.join("code")).with_context(|| format!("creating {}", folder.display()))?;
+    }
+    let base = match &ios_app {
+        Some(app) => app.join(&name),
+        None => outdir.join(&name),
+    };
     let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
-    let (exe, dll, data) = (
-        with(exe_ext()),
-        with(&format!("_code.{}", dll_ext())),
-        with("_data"),
-    );
+    let (exe, dll, data) = match &ios_folder {
+        Some(folder) => (
+            folder.join("code").join("engine.dylib"),
+            with(&format!("_code.{}", dll_ext())),
+            folder.join("data"),
+        ),
+        None => (
+            with(exe_ext()),
+            with(&format!("_code.{}", dll_ext())),
+            with("_data"),
+        ),
+    };
     if !a.no_build {
         check_writable(&[&exe, &dll])?;
     }
     let build_dir = match &game.applied {
+        // (an iOS build's generated C and objects stay outside the app)
+        // (the app and the folder form share it: a second form of the same title costs the link and the data)
+        _ if a.ios.is_some() => outdir.join(format!("{name}_build")),
         Applied::Separate(_) => with(&format!("_build_v{}", game.exefs.version.unwrap_or(0))),
         Applied::LeftOut => with("_build_base"),
         _ => with("_build"),
@@ -1330,13 +1456,33 @@ fn build_a32(
         }
     };
     game.write_data_with(&data, &|m: &str| out.say(m), &progress)?;
+    // a game folder's table lies beside the libraries it names, in `code/` (docs/48 §4.2)
+    let code_folder = if ios_folder.is_some() {
+        "."
+    } else if ios_app.is_some() {
+        crate::ios::CODE_FOLDER
+    } else {
+        "code32"
+    };
     let table: String = layout
         .iter()
-        .map(|m| format!("{}\t{:#x}\tcode32/{}.{}\n", m.name, m.base, m.name, dll_ext()))
+        // an iOS app keeps its code libraries where every signing tool looks for nested code, `<app>/Frameworks`
+        // (the table's paths are relative to its folder, the data folder inside the app)
+        .map(|m| format!("{}\t{:#x}\t{code_folder}/{}.{}\n", m.name, m.base, m.name, dll_ext()))
         .collect();
-    crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
+    match &ios_folder {
+        Some(folder) => {
+            crate::write_if_changed(&folder.join("code").join("a32.tsv"), table.as_bytes())?;
+            // (a folder written before the table moved)
+            let _ = std::fs::remove_file(data.join("a32.tsv"));
+        }
+        None => {
+            crate::write_if_changed(&data.join("a32.tsv"), table.as_bytes())?;
+        }
+    }
     let ini = with(".ini");
-    if !ini.exists() {
+    // (an iOS app's settings file is made in its Documents folder at the first start: the bundle is read-only)
+    if !ini.exists() && a.ios.is_none() {
         std::fs::write(&ini, ini_text(&name))?;
     }
     timings.push(("data", t.elapsed().as_secs_f64()));
@@ -1345,7 +1491,16 @@ fn build_a32(
         return Ok(Built { exe, data, timings });
     }
     let clang = clang.ok_or_else(|| anyhow!("no compiler"))?;
-    let engine = cc::find_engine(true, clang.gnu)?;
+    let ios_clang = match a.ios {
+        Some(t) => Some(clang.for_ios(t)?),
+        None => None,
+    };
+    let clang = ios_clang.as_ref().unwrap_or(clang);
+    // the host's engine library; an iOS build links the target's own (`ios::link_exe` finds it)
+    let engine = match a.ios {
+        Some(t) => cc::Engine { lib: crate::ios::find_engine(t)?, front: true },
+        None => cc::find_engine(true, clang.gnu)?,
+    };
 
     // ---- shaders (beside the compile), compile and link
     let compile_link = |timings: &mut Vec<(&'static str, f64)>| -> Result<()> {
@@ -1359,7 +1514,15 @@ fn build_a32(
             cc::GEN3DS_FLAGS[..3].join(" "),
             a.jobs.max(1)
         ));
-        let code = data.join("code32");
+        let code = match (&ios_folder, &ios_app) {
+            (Some(folder), _) => folder.join("code"),
+            (None, Some(app)) => {
+                // (a build from before the libraries moved left them in the data folder)
+                let _ = std::fs::remove_dir_all(data.join("code32"));
+                app.join("Frameworks")
+            }
+            (None, None) => data.join("code32"),
+        };
         std::fs::create_dir_all(&code)?;
         let (mut compiled, mut total) = (0, 0);
         for m in &layout {
@@ -1387,16 +1550,29 @@ fn build_a32(
             let lib = code.join(format!("{}.{}", m.name, dll_ext()));
             let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
             cc::link_code_dll(clang, &objs, &obj, &lib)?;
+            // iOS loads only signed code: each module library gets an ad-hoc signature where it lies in the app
+            // (a game folder's libraries are stripped and signed when the folder is finished)
+            if ios_app.is_some() {
+                crate::ios::sign_library(&lib)?;
+            }
             out.say(&format!("  {}: {} of {} units compiled, the rest reused; {}", m.name, rep.compiled, rep.units, lib.display()));
         }
         out.say(&format!("  compile: {compiled} of {total} units compiled, the rest reused ({:.1}s)", t.elapsed().as_secs_f64()));
         timings.push(("compile", t.elapsed().as_secs_f64()));
         let t = Instant::now();
-        out.say(&format!("Linking {} ...", dll.file_name().unwrap().to_string_lossy()));
+        let linked = if a.ios.is_some() { &exe } else { &dll };
+        out.say(&format!("Linking {} ...", linked.file_name().unwrap().to_string_lossy()));
         out.progress("link", 0, 0);
         out.say(&format!("  with {} (nxfront32_main)", engine.lib.file_name().unwrap().to_string_lossy()));
         let obj = Host::Front32.obj_dir(&build_dir);
         std::fs::create_dir_all(&obj)?;
+        // a game folder: the engine as a library of its own, entered through `nxrs_mobile_start` (docs/48 §4.3)
+        if let (Some(target), Some(_)) = (a.ios, &ios_folder) {
+            crate::ios_folder::link_engine(target, crate::ios_folder::KIND_A32, &obj, &exe)?;
+            out.progress("link", 1, 1);
+            timings.push(("link", t.elapsed().as_secs_f64()));
+            return Ok(());
+        }
         let src = obj.join("nxrs_main32.c");
         crate::write_if_changed(&src, cc::main32_c(cfg!(windows)).as_bytes())?;
         let unit = cc::Unit {
@@ -1407,6 +1583,14 @@ fn build_a32(
         };
         cc::compile(clang, std::slice::from_ref(&unit), &build_dir, 1, &|_| {})?;
         let objs = std::slice::from_ref(&unit.obj);
+        // iOS: one executable (the entry file, the engine, the app's `main`), no code library and no loader, and no
+        // link record (`relink` is not offered for iOS, docs/47 P6)
+        if let Some(target) = a.ios {
+            crate::ios::link_exe(target, "nxrs_game_main", objs, &obj, &exe)?;
+            out.progress("link", 1, 1);
+            timings.push(("link", t.elapsed().as_secs_f64()));
+            return Ok(());
+        }
         cc::link_dll(clang, objs, &engine, &obj, &dll)?;
         cc::link_exe(clang, &obj, &exe)?;
         LinkRecord::of(&name, clang, Host::Front32, objs).write(&build_dir)?;
@@ -1436,6 +1620,42 @@ fn build_a32(
     timings.push(("shaders", shader_secs));
     timings.push(("total", t_all.elapsed().as_secs_f64()));
     out.say(&format!("Built {}", exe.display()));
+    // iOS, the game folder: cover, notices, the libraries stripped and signed, `game.json`
+    if let (Some(target), Some(folder)) = (a.ios, &ios_folder) {
+        let version = control_version(&data).unwrap_or_else(|| "1.0".into());
+        let shown = title_of_control(&data).unwrap_or_else(|| title.clone());
+        let id = match a.sign.as_deref().filter(|s| !s.eq_ignore_ascii_case("none")) {
+            Some(sha1) if target == crate::ios::Target::Device => Some(crate::ios_folder::identity(sha1)?),
+            _ => None,
+        };
+        let signer = id
+            .as_ref()
+            .map_or(crate::ios_folder::Signer::AdHoc, crate::ios_folder::Signer::Identity);
+        let meta = crate::ios_folder::Meta {
+            title: &shown,
+            title_id: game.exefs.title_id.unwrap_or(0),
+            version: &version,
+            name: &name,
+            arch: "a32",
+            update: game.exefs.version.map(|v| format!("{version} (v{v})")),
+            dlc: vec![],
+        };
+        out.say(&format!("Finishing {} ...", folder.display()));
+        let json = crate::ios_folder::finish(target, folder, &meta, &signer, &|m: &str| out.say(m))?;
+        match &id {
+            Some(i) => out.say(&format!("  code signed as {} ({})", i.team_name, i.team_id)),
+            None => out.say("  code signed ad-hoc (the simulator's)"),
+        }
+        out.say(&format!("  {}", json.display()));
+        std::fs::write(outdir.join("build.json"), crate::ios_folder::build_json(target, folder, &meta, &signer))?;
+        return Ok(Built { exe, data, timings });
+    }
+    // iOS: the app around the executable (plist, icon, notices, the ad-hoc signature), and a device build's `.ipa`
+    if let (Some(target), Some(app)) = (a.ios, &ios_app) {
+        let libraries = crate::ios::library_paths(layout.iter().map(|m| m.name.as_str()));
+        finish_ios(a, out, target, app, &data, &outdir, &name, &title, game.exefs.title_id, &libraries)?;
+        return Ok(Built { exe, data, timings });
+    }
     // macOS: the same `.app` bundle as a 64-bit build (the launcher and the player resolve it there)
     #[cfg(target_os = "macos")]
     {
@@ -1445,6 +1665,55 @@ fn build_a32(
     }
     #[allow(unreachable_code)]
     Ok(Built { exe, data, timings })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_ios(
+    a: &BuildArgs, out: &Out, target: crate::ios::Target, app: &Path, data: &Path,
+    outdir: &Path, name: &str, title: &str, title_id: Option<u64>, libraries: &[String],
+) -> Result<()> {
+    let version = control_version(data).unwrap_or_else(|| "1.0".into());
+    let prefix = crate::ios::bundle_prefix(std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok().as_deref())
+        .map_err(|e| anyhow!(e))?;
+    let bundle_id = crate::ios::title_bundle_id_under(&prefix, title_id.unwrap_or(0));
+    let info = crate::ios::AppInfo {
+        exe: name,
+        bundle_id: &bundle_id,
+        display: &title_of_control(data).unwrap_or_else(|| title.to_owned()),
+        version: &version,
+    };
+    if !crate::ios::add_icon(app, &data.join("icon_AmericanEnglish.dat"))? {
+        out.say("  no icon in the title's control data: the app has none");
+    }
+    crate::ios::finish_app(target, app, &info, &[crate::ios::ENTITLEMENT_MEMORY])?;
+    // A requested identity is exact: no fallback to another identity or an unsigned package.
+    let signed = match a.sign.as_deref().filter(|s| !s.eq_ignore_ascii_case("none")) {
+        Some(sha1) if target == crate::ios::Target::Device => {
+            let s = crate::ios::sign_app(app, sha1, &bundle_id, libraries, None)?;
+            out.say(&format!("  signed as {} ({}), profile {}", s.team_name, s.team_id, s.profile.display()));
+            Some(s)
+        }
+        Some(_) => bail!("--sign with an identity is for --target ios (a simulator app is ad-hoc signed)"),
+        None => None,
+    };
+    let ipa = if target == crate::ios::Target::Device {
+        let ipa = outdir.join(format!("{name}.ipa"));
+        out.say(&format!("Packing {} ...", ipa.display()));
+        let bytes = crate::ios::write_ipa(app, &ipa)?;
+        out.say(&format!(
+            "  {} MB, {}",
+            bytes >> 20,
+            if signed.is_some() { "signed" } else { "unsigned (ad-hoc signature)" }
+        ));
+        Some(ipa)
+    } else {
+        None
+    };
+    std::fs::write(
+        outdir.join("build.json"),
+        crate::ios::build_json(target, &info, app, ipa.as_deref(), libraries, signed.as_ref()),
+    )?;
+    Ok(())
 }
 
 /// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
@@ -1771,19 +2040,33 @@ fn included_headers(src: &Path, gen: &Path) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
-pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
+/// An application assembler needs linked programs before signing or swapping the bundle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Product {
+    Standalone,
+    Stage,
+}
+
+pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product: Product) -> Result<Built> {
     let t_all = Instant::now();
     let mut timings = vec![];
+    let portable = a.ios_layout == crate::ios_folder::Layout::Portable;
+    if portable {
+        crate::ios_folder::layout_goes_with(a.ios_layout, a.ios, a.sign.as_deref()).map_err(|e| anyhow!(e))?;
+    }
     if !a.input.exists() {
         bail!("Cannot load the game: {} does not exist", a.input.display());
     }
     // the container family first: a 3DS dump (.3ds cart image, .cia or .cxi/.app) never enters the
     // Switch flow below (its package reader would refuse it)
     if is_3ds(&a.input)? {
+        if portable {
+            bail!("--ios-layout portable needs a 32-bit Switch program, not a 3DS dump");
+        }
         return build_3ds(a, out);
     }
     // the compiler and the runtime are checked first, not after minutes of translation
-    let clang = if a.no_build {
+    let clang = if a.no_build || portable {
         None
     } else if a.web {
         Some(cc::find_emcc()?)
@@ -1795,14 +2078,20 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         out.say(i);
     }
     out.progress("open", 0, 0);
-    let game = package::open_game(
-        &a.input,
-        &OpenOptions {
-            keys: a.keys.clone(),
-            update: a.update.clone(),
-        },
-    )
-    .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+    let opened;
+    let game = if let Some(game) = selected {
+        game
+    } else {
+        opened = package::open_game(
+            &a.input,
+            &OpenOptions {
+                keys: a.keys.clone(),
+                update: a.update.clone(),
+            },
+        )
+        .map_err(|e| anyhow!("Cannot load the game: {e}"))?;
+        &opened
+    };
     if game.exefs.files.is_empty() {
         bail!(
             "Cannot load the game: {} has no ExeFS modules",
@@ -1825,22 +2114,48 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
                 if a.web { "the web" } else { "--interp-only" }
             );
         }
-        return build_a32(a, out, &game, clang.as_ref(), t_all);
+        if a.ios.is_some() && !portable && !cfg!(target_os = "macos") {
+            bail!("Cannot build {} for iOS here: an iOS app is built on a Mac with Xcode's iOS platform", a.input.display());
+        }
+        if product == Product::Stage {
+            bail!("Multi-program Apple staging requires AArch64");
+        }
+        return build_a32(a, out, game, clang.as_ref(), t_all);
     }
+    let clang = if let Some(t) = a.ios {
+        if a.ios_layout != crate::ios_folder::Layout::App {
+            bail!("64-bit iOS programs require --ios-layout app; folder and portable require AArch32");
+        }
+        if !cfg!(target_os = "macos") {
+            bail!("An iOS app is built on a Mac with Xcode's iOS platform");
+        }
+        if !game.exefs.files.contains_key("sdk") || !game.exefs.files.contains_key("main.npdm") {
+            bail!("A native 64-bit iOS app needs an SDK title with main.npdm");
+        }
+        clang.map(|c| c.for_ios(t)).transpose()?
+    } else {
+        clang
+    };
     // a title on Nintendo's SDK runs on the whole engine; homebrew brings its own and gets the runtime alone
-    let engine = match &clang {
+    let engine = match (&clang, a.ios) {
         // the web build links no engine library yet: its runtime joins the module in docs/35 W1
-        Some(c) if c.web.is_some() => None,
+        (Some(c), _) if c.web.is_some() => None,
+        (Some(_), Some(t)) => Some(cc::Engine {
+            lib: crate::ios::find_engine(t)?,
+            front: true,
+        }),
         // a retail title (Nintendo's rtld and an NPDM beside its sdk); the runtime's own homebrew has neither
-        Some(c) => Some(cc::find_engine(
+        (Some(c), None) => Some(cc::find_engine(
             game.exefs.files.contains_key("sdk")
                 && (game.exefs.files.contains_key("rtld")
                     || game.exefs.files.contains_key("main.npdm")),
             c.gnu,
         )?),
-        None => None,
+        (None, _) => None,
     };
-    let first_base = if a.web {
+    let first_base = if let Some(t) = a.ios {
+        crate::ios_layout::first(t == crate::ios::Target::Sim)
+    } else if a.web {
         translator::loader::layout::WEB_FIRST_BASE
     } else {
         translator::loader::layout::FIRST_BASE
@@ -1893,14 +2208,20 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     let name = output_name(&title);
     let web_title_id = game.exefs.title_id;
     let outdir = std::path::absolute(a.outdir.clone().unwrap_or_else(|| {
-        if a.web {
+        if let Some(t) = a.ios {
+            default_ios_outdir(&a.input, &name, t)
+        } else if a.web {
             default_web_outdir(&a.input, &name)
         } else {
             default_outdir(&a.input, &name)
         }
     }))?;
     std::fs::create_dir_all(&outdir).with_context(|| format!("creating {}", outdir.display()))?;
-    let base = outdir.join(&name);
+    let ios_app = a.ios.map(|t| crate::ios::app_dir(t, &outdir, &name));
+    if let Some(app) = &ios_app {
+        std::fs::create_dir_all(app)?;
+    }
+    let base = ios_app.as_ref().unwrap_or(&outdir).join(&name);
     let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
     // Linux: `<name>` and `<name>_code.so`; macOS: `<name>` and `<name>_code.dylib` (inside the `.app` after the
     // build); web: `game.js` and `game.wasm` (the folder is the game's)
@@ -1917,16 +2238,30 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
             with("_data"),
         )
     };
+    #[cfg(target_os = "macos")]
+    if product == Product::Standalone && !a.web && a.ios.is_none() {
+        for suffix in [".app", ".app.old", ".app.tmp"] {
+            crate::carry::require_single(&outdir.join(format!("{name}{suffix}")))?;
+        }
+    }
     // the player's mods: their code patches join the profile's table, their data bytes and RomFS go to the run
-    let patch_text = crate::mods::prepare(&outdir, &game.exefs.files, &data, patch_text, out)?;
+    let state = if product == Product::Stage && a.ios.is_none() {
+        let (root, _) = package::apple::roots()?;
+        let id = game.exefs.title_id.context("missing staged program ID")?;
+        Some(root.join(format!("games/{id:016x}")))
+    } else {
+        None
+    };
+    let patch_text = crate::mods::prepare(state.as_ref().unwrap_or(&outdir), &game.exefs.files, &data, patch_text, out)?;
     // the code cheats of main's build: a patch set each, switched by the cheat's toggle at run time
-    let patch_text = crate::cheats::prepare(&game.exefs.files, &data, patch_text, out)?;
+    let patch_text = crate::cheats::prepare(&game.exefs.files, state.as_ref().unwrap_or(&data), patch_text, out)?;
     if !a.no_build {
         check_writable(&[&exe, &dll])?;
     }
     // another program (a separate update applied, or the one a package holds left out) gets a build folder of its
     // own, so switching back and forth compiles each once and afterwards only links
     let build_dir = match &game.applied {
+        _ if a.ios.is_some() => outdir.join(format!("{name}_build")),
         Applied::Separate(_) => with(&format!("_build_v{}", game.exefs.version.unwrap_or(0))),
         Applied::LeftOut => with("_build_base"),
         _ => with("_build"),
@@ -1988,16 +2323,22 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     // execution hints: the code earlier runs reached that this build had not translated (the runtime's interpreter
     // wrote them to <data>\discovered.tsv); each becomes a function start when its module still has its words
     let hints_text =
-        std::fs::read_to_string(data.join(translator::aot::hints::FILE)).unwrap_or_default();
+        std::fs::read_to_string(state.as_ref().unwrap_or(&data).join(translator::aot::hints::FILE)).unwrap_or_default();
     opts.hints = translator::aot::hints::parse(&hints_text);
     opts.interp_only = a.interp_only;
     let mut key_opts = format!(
-        "{:?}{:?}",
+        "base:{first_base:x}|{:?}{:?}",
         (opts.chunk_fns, opts.chunk_bytes, opts.big_fn),
         (opts.emit.reg_locals, opts.emit.callee_saved)
     );
     if !opts.hints.is_empty() {
         key_opts.push_str(&format!("|hints:{:?}", opts.hints));
+    }
+    if product == Product::Stage {
+        key_opts.push_str(&format!(
+            "|a64-program-v1:{:?}:{:?}:{:?}:{:?}",
+            game.exefs.title_id, game.exefs.version, game.applied, clang.as_ref().map(cc::Clang::target)
+        ));
     }
     if a.interp_only {
         key_opts.push_str("|interp-only");
@@ -2071,6 +2412,18 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         std::fs::write(&stamp, &key)?;
     }
     timings.push(("translate", t.elapsed().as_secs_f64()));
+
+    if let Some(t) = a.ios {
+        let (mut start, mut end) = (u64::MAX, 0);
+        for (_, b, z) in layout_modules(&gen)? {
+            let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16);
+            let base = hex(&b)?;
+            start = start.min(base);
+            end = end.max(base.checked_add(hex(&z)?).context("iOS module address overflow")?);
+        }
+        crate::ios_layout::check(t == crate::ios::Target::Sim, start, end).map_err(|e| anyhow!(e))?;
+        out.say(&format!("iOS A64: modules {start:#x}..{end:#x}"));
+    }
 
     // ---- data folder
     let t = Instant::now();
@@ -2149,7 +2502,7 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
     }
     let ini = with(".ini");
     // the web build has no executable to read an ini; its settings come with the host (docs/35 W5)
-    if !a.web && !ini.exists() {
+    if product == Product::Standalone && !a.web && a.ios.is_none() && !ini.exists() {
         std::fs::write(&ini, ini_text(&name))?;
     }
     timings.push(("data", t.elapsed().as_secs_f64()));
@@ -2234,26 +2587,29 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         ));
         timings.push(("compile", t.elapsed().as_secs_f64()));
         let t = Instant::now();
-        out.say(&format!(
-            "Linking {} ...",
-            dll.file_name().unwrap().to_string_lossy()
-        ));
+        let linked = if a.ios.is_some() { &exe } else { &dll };
+        out.say(&format!("Linking {} ...", linked.file_name().unwrap().to_string_lossy()));
         out.progress("link", 0, 0);
         let objs: Vec<PathBuf> = units.iter().map(|u| u.obj.clone()).collect();
-        match &engine {
-            Some(engine) => {
+        match (&engine, a.ios) {
+            (_, Some(t)) => {
+                crate::ios::link_exe(t, "nxrs_game_main", &objs, &obj, &exe)?;
+            }
+            (Some(engine), None) => {
                 out.say(&format!(
                     "  with {} ({})",
                     engine.lib.file_name().unwrap().to_string_lossy(),
                     engine.entry()
                 ));
                 cc::link_dll(&clang, &objs, engine, &obj, &dll)?;
-                cc::link_exe(&clang, &obj, &exe)?;
+                let program = (product == Product::Stage && cfg!(target_os = "macos"))
+                    .then_some(game.exefs.title_id).flatten();
+                cc::link_program(&clang, &obj, &exe, program)?;
                 // what `nxrs-build relink` links again after an engine change, without the source
                 let host = if engine.front { Host::Front } else { Host::Runtime };
                 LinkRecord::of(&name, &clang, host, &objs).write(&build_dir)?;
             }
-            None => {
+            (None, None) => {
                 // the hot/cold split (websplit.rs) when the data folder has a recorded hot set and NXRS_WEB_SPLIT=1:
                 // opt-in: with pthreads every engine thread instantiates the hot module's ~290k placeholder imports
                 // (~140 MiB each) and Chrome's renderer is killed at ~16.6 GB (docs/waves/WEB-W6b.md §1)
@@ -2321,20 +2677,26 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
                 // the web build translates them too: its GPU turns each module the replay makes from them into WGSL
                 // when it is created (src/graphics/src/web), the page serves them on first use (docs/35 W4)
                 let _ = web;
-                // never fatal, a panic of the prebuild thread included
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaders_step(out, data, profile_id, exact_profile_build, a))).is_err() {
+                let staged = product == Product::Stage;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prebuild_shaders(out, data, profile_id, exact_profile_build, a, staged)
+                })).unwrap_or_else(|_| Err(anyhow!("shader prebuild panicked")));
+                if staged {
+                    result?;
+                } else if result.is_err() {
                     out.say("shaders: not translated at build time (the prebuild stopped); the game translates them while it runs");
                 }
-                t.elapsed().as_secs_f64()
+                Ok(t.elapsed().as_secs_f64())
             })
             .expect("shader prebuild thread");
         let r = compile_link(&mut timings);
         if r.is_ok() && !sh.is_finished() {
             out.say("The game is built; its shaders are still being translated...");
         }
-        (r, sh.join().unwrap_or(0.0))
+        (r, sh.join().unwrap_or_else(|_| Err(anyhow!("shader worker failed"))))
     });
     built?;
+    let shader_secs = shader_secs?;
     if a.web {
         // the shared-font fallback is the engine's built-in OFL font on the web (os services/misc.rs `fallback_ttf`;
         // its license goes beside the page, webhost.rs). Builds before WEB-W6 copied this machine's system font
@@ -2378,7 +2740,23 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
         out.say(&crate::webhost::write(&outdir, &data, &name, web_title_id)?);
     }
     timings.push(("shaders", shader_secs));
+    if product == Product::Stage {
+        if !nros.missing.is_empty() {
+            bail!("Cannot stage {name}: unresolved NROs require a capture boot");
+        }
+        // The source record contains private package paths. Keep it with this
+        // program's external objects, never among the signed resources.
+        let source = data.join(package::marker::SOURCE);
+        if source.try_exists()? {
+            std::fs::rename(source, build_dir.join(package::marker::SOURCE))?;
+        }
+        return Ok(Built { exe, data, timings });
+    }
     timings.push(("total", t_all.elapsed().as_secs_f64()));
+    if let (Some(target), Some(app)) = (a.ios, &ios_app) {
+        finish_ios(a, out, target, app, &data, &outdir, &name, &title, web_title_id, &[])?;
+        return Ok(Built { exe, data, timings });
+    }
     // NROs the game's NRRs register and no file holds: the game decodes them at run time. Boot it once to capture
     // them (nxnative's capture boot), then build again with them
     if !a.web
@@ -2391,7 +2769,7 @@ pub fn build(a: &BuildArgs, out: &Out) -> Result<Built> {
             out.say(&format!(
                 "NRO modules: {got} captured; building again with them"
             ));
-            return build(a, out);
+            return build(a, out, selected, product);
         }
     }
     #[cfg(target_os = "macos")]
@@ -2422,6 +2800,7 @@ fn package_macos(
     // assembled as `<name>.app.tmp` and swapped in whole: a rebuild's rename cannot replace the
     // previous bundle's non-empty folders (os error 66), and a half-moved bundle would mix builds
     let staging = outdir.join(format!("{name}.app.tmp"));
+    crate::carry::require_single(&staging)?;
     let _ = std::fs::remove_dir_all(&staging);
     let macos_dir = staging.join("Contents").join("MacOS");
     std::fs::create_dir_all(&macos_dir)

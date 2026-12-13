@@ -55,6 +55,7 @@ pub fn load(lib: &mut Library, store: &mut Store) -> Result<(), String> {
         .flatten()
     {
         let mut game = game_json::from_json(value);
+        super::programs::refresh(&mut game);
         markers::adopt_built_update(&mut game);
         // a library from before the screen mode was kept here: a handheld choice in a built game's
         // INI is that game's own

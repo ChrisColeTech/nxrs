@@ -9,8 +9,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import play  # noqa: E402
+import play_device  # noqa: E402
 import play_events  # noqa: E402
 import play_report  # noqa: E402
+import play_sim  # noqa: E402
 import play_route  # noqa: E402
 
 
@@ -249,6 +251,20 @@ class Route(unittest.TestCase):
 
 
 class Steps(unittest.TestCase):
+    def test_long_wait_uses_actual_frame_progress_and_short_settle_stays_timed(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as d:
+            run = play.Run(Path(d), None, [], 10, 10, present_waits=True)
+            self.addCleanup(run.events.close)
+            run.done = Mock()
+            run.done.wait.return_value = False
+            run.ctl = Mock(side_effect=[None, 'frame 21\n', 'frame 260\n', 'frame 261\n'])
+            self.assertFalse(run.settle(4))
+            self.assertEqual(run.ctl.call_count, 4)
+            self.assertFalse(run.settle(.2))
+            run.done.wait.assert_called_with(.2)
+            self.assertEqual(json.loads((Path(d) / 'steps.jsonl').read_text())['wait_for_frame'], 261)
+
     def test_wait_and_repeat(self):
         self.assertEqual(play.expand(['press A ; 4 * 3', 'shot boot', 'wait 2']),
                          [('press A', 4.0)] * 3 + [('shot boot', 0.0), ('wait 2', 0.0)])
@@ -272,12 +288,110 @@ class Steps(unittest.TestCase):
                     play_route.spec(value)  # every check is a valid whole-frame or region check
 
 
+class Device(unittest.TestCase):
+    def test_input_requires_isolation_and_complete_timed_pad_sequence(self):
+        route = '5:shot,10:Right+A:8,20:end'
+        log = ('fs: save: -> /app/tmp/nxrs-route-42/user1 (transactional save)\n'
+               'test route: present 11 (target 10) Pad(16385, [0, 0, 0, 0])\n'
+               'test route: present 18 (target 18) Pad(0, [0, 0, 0, 0])\n')
+        self.assertEqual(play_device.input_errors(log, route), [])
+        for bad in (log.replace('tmp/nxrs-route-42', 'Documents/save'),
+                    log + 'controllers: NXRS_KEYS: 155 steps in 3 parts',
+                    log.replace('present 18', 'present 20'),
+                    log.replace('16385', '16384'), log.rsplit('test route:', 1)[0]):
+            self.assertTrue(play_device.input_errors(bad, route))
+
+    def test_loading_variant_preserves_course_inputs_and_shots(self):
+        import tomllib
+        with Path(__file__).with_name('scenarios.toml').open('rb') as f:
+            scenario = tomllib.load(f)['nsmbu']
+
+        def course(cfg):
+            start = cfg['checks']['course']
+            return [(int(at) - start, action) for step in cfg['route'].split(',')
+                    for at, action in [step.split(':', 1)] if int(at) >= start]
+
+        for variant in ('device_load', 'device_menu'):
+            self.assertEqual(course(scenario['device']), course(scenario[variant]))
+
+    def test_only_whole_playback_periods_count_and_missing_period_invalidates(self):
+        def row(n):
+            return (f'[os {n * 2.5}] audren cadence: present {n * 100} appended {n * 400} '
+                    f'(last 400: FIFO 0, empty {n}), source {n * 96000} taken {n * 95000} '
+                    f'queued {n * 1000} played {n * 120000} slowed 0 dry 0 callbacks 10 '
+                    f'device_us {n * 2500000} callback_us 500 over_budget 0 late_arrivals 0 timestamp_gaps 0\n')
+        a = play_device.audio(''.join(row(n) for n in range(5)), 99, 399)
+        self.assertEqual(a['blocks_per_second'], 160)
+        self.assertEqual(a['taken_per_second'], 38000)
+        self.assertEqual(a['queued'], [1000, 3000])
+        self.assertEqual(a['empty'], 5)
+        self.assertEqual(a['delta']['played'], 240000)
+        self.assertEqual(a['consumption'], 'derived from queue')
+        start = row(1).replace('played ', 'discarded 0 played ')
+        end = row(2).replace('played ', 'discarded 100 played ').replace('taken 190000', 'taken 189900')
+        counted = play_device.audio(start + end, 0, 400)
+        self.assertEqual(counted['consumption'], 'read cursor')
+        self.assertEqual(counted['delta']['discarded'], 100)
+        self.assertEqual(counted['delta']['taken'], 94900)
+        phases = start.replace('played ', 'prime_frames 256 dry_frames 0 recovery_frames 0 played ')
+        resumed = end.replace('played ', 'prime_frames 256 dry_frames 72 recovery_frames 72 played ')
+        self.assertEqual(play_device.audio(phases + resumed, 0, 400)['delta']['dry_frames'], 72)
+        self.assertIn('error', play_device.audio(start + resumed, 0, 400))
+        short = end.replace('source 192000', 'source 191999').replace('taken 189900', 'taken 189899')
+        self.assertIn('error', play_device.audio(start + short, 0, 400))
+        def device_row(row, frames, callbacks):
+            return (row.replace('callbacks 10', f'callbacks {callbacks}').rstrip() +
+                    f' device_frames {frames} route_starts 1 device_hz 44100\n')
+        first = device_row(phases, 110250, 200)
+        last = device_row(resumed, 220500, 401)
+        self.assertEqual(play_device.audio(first + last, 0, 400)['device_hz'], 44100)
+        for bad in (last.replace('route_starts 1', 'route_starts 2'),
+                    last.replace('44100', '48000'), last.replace('220500', '220499'),
+                    last.replace('callbacks 401', 'callbacks 200'), resumed):
+            self.assertIn('error', play_device.audio(first + bad, 0, 400))
+        self.assertIn('error', play_device.audio(start + end.replace('189900', '190000'), 0, 400))
+        self.assertIn('error', play_device.audio(start + row(2), 0, 400))
+        self.assertIn('error', play_device.audio(row(1) + row(3), 0, 400))
+        self.assertIn('error', play_device.audio(row(1) + row(2).replace('[os 5.0]', '[os 2.4]') + row(3), 0, 400))
+        self.assertIn('error', play_device.audio(row(1) + row(2).replace('present 200', 'present 99'), 0, 400))
+        self.assertIsNone(play_device.audio(row(1), 0, 400))
+
+    def test_present_boundaries_exclude_prior_interval_and_reject_gaps(self):
+        data = [dict({'#present': p}, guest_s=t, frame_ms=dt, gpu_ms=3, replay_ms=1,
+                     prep_ms=1, descriptor_ms=1, acquire_wait_ms=0, draws=30, draws_skipped=0)
+                for p, t, dt in [(100, 1, 999), (101, 1.01, 10), (102, 1.05, 40)]]
+        window = play_device.window(data, 100, 102)
+        self.assertEqual((window['present_hz'], window['frame_ms']['max'], window['over_33']), (40, 40, 1))
+        for bad in [data[1:], data[::2], data + data[-1:], data[::-1]]:
+            with self.assertRaises(ValueError):
+                play_device.window(bad, 100, 102)
+        data[2]['guest_s'] = 1.2
+        with self.assertRaises(ValueError):
+            play_device.window(data, 100, 102)
+
+    def test_old_capture_without_current_shot_log_is_not_a_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            (folder / 'captures').mkdir()
+            png(folder / 'captures/route-10.png', 16, 16, [255, 0, 0])
+            (folder / 'run.log').write_text('exit: device test route completed\n')
+            sc = dict(checks={'course': 'course'}, device=dict(route='10:shot,11:end', checks={'course': 10}))
+            result = play_device.report(folder, 't', sc)
+            self.assertIn('missing capture', result['errors'])
+            self.assertNotIn('window', result)
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.f = Path(d.name)
         (self.f / 'run.json').write_text(json.dumps(dict(scenario='t', exe='g.exe', window=[2, 4], fps=60)))
+
+    def test_empty_course_window_never_reports_intro(self):
+        (self.f / 'metrics-1.csv').write_text(
+            '#seconds,frames,fps,cpu_percent,private_mb\n1.0,60,60,100,500\n')
+        self.assertNotIn('fps_mean', play_report.metrics(self.f, [2, 4]))
 
     def test_metrics_log_and_failure(self):
         (self.f / 'metrics-1.csv').write_text(
@@ -408,6 +522,91 @@ class Saves(unittest.TestCase):
         other = self.d / 'run2'
         other.mkdir()
         self.assertEqual(list(play.copy_save(self.d / 'nowhere', other).iterdir()), [])
+
+
+class IosSimulator(unittest.TestCase):
+    """play_sim.py: the pieces of the simulator mode that need no simulator."""
+
+    def test_the_games_variables_go_to_simctl_as_child_variables(self):
+        env = {'NXRS_METRICS': '/run', 'NXGFX_BC': 'decode', 'NXOS_SWKBD': 'auto', 'PATH': '/usr/bin', 'HOME': '/h'}
+        self.assertEqual(play_sim.child_env(env), {
+            'SIMCTL_CHILD_NXRS_METRICS': '/run', 'SIMCTL_CHILD_NXGFX_BC': 'decode',
+            'SIMCTL_CHILD_NXOS_SWKBD': 'auto',
+            'SIMCTL_CHILD_NXRS_IOS_STDERR': '1',  # the log comes back on simctl's output
+        })
+
+    def test_the_apps_pid_is_read_from_the_simulators_launchctl_list(self):
+        listing = ('PID\tStatus\tLabel\n'
+                   '-\t0\tcom.apple.springboard.services\n'
+                   '97530\t0\tUIKitApplication:com.nxrs.probe[14b5][rb-legacy]\n'
+                   '-\t0\tUIKitApplication:com.nxrs.t0100ea80032ea000[aa11][rb-legacy]\n'
+                   '412\t0\tUIKitApplication:com.nxrs.probe2[1][rb-legacy]\n')
+        self.assertEqual(play_sim.pid_in(listing, 'com.nxrs.probe'), 97530)
+        self.assertEqual(play_sim.pid_in(listing, 'com.nxrs.probe2'), 412)
+        self.assertIsNone(play_sim.pid_in(listing, 'com.nxrs.t0100ea80032ea000'))  # listed, not running
+        self.assertIsNone(play_sim.pid_in(listing, 'com.nxrs.other'))
+        self.assertIsNone(play_sim.pid_in('', 'com.nxrs.probe'))
+
+    def test_only_a_simulator_builds_app_folder_is_taken(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            plist = ('<plist><dict><key>CFBundleSupportedPlatforms</key><array><string>%s</string></array>'
+                     '</dict></plist>')
+            sim = d / 'Game.app'
+            sim.mkdir()
+            (sim / 'Info.plist').write_text(plist % 'iPhoneSimulator')
+            self.assertEqual(play_sim.check_app(sim), sim)
+            dev = d / 'Device.app'
+            dev.mkdir()
+            (dev / 'Info.plist').write_text(plist % 'iPhoneOS')
+            with self.assertRaises(SystemExit) as e:
+                play_sim.check_app(dev)
+            self.assertIn('--target ios-sim', str(e.exception))
+            for bad in (d / 'missing.app', d, sim / 'Info.plist'):
+                with self.assertRaises(SystemExit):
+                    play_sim.check_app(bad)
+
+    def test_a_host_is_told_the_folder_and_the_games_switches_in_its_own_way(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / 'lib' / 'Game.nxrsgame'
+            folder.mkdir(parents=True)
+            game = {'format': 1, 'interface': 1, 'titleId': '0100ea80032ea000', 'name': 'Game', 'platform': 'ios-sim'}
+            (folder / 'game.json').write_text(json.dumps(game))
+            self.assertEqual(play_sim.game_of(folder), ('0100ea80032ea000', 'Game'))
+            env = {'NXRS_METRICS': '/run', 'NXOS_SWKBD': 'auto', 'PATH': '/usr/bin', 'NXRS_BAD': 'a;b'}
+            # the reference host: the folder itself, the NX* variables as switches, the log on stderr
+            self.assertEqual(play_sim.host_args('com.nxrs.host', folder, env),
+                             ['-folder', str(folder), '-env', 'NXOS_SWKBD=auto;NXRS_METRICS=/run;NXRS_IOS_STDERR=1'])
+            self.assertEqual(play_sim.host_args('org.me.host', folder, {})[3], 'NXRS_IOS_STDERR=1')
+            # the mobile launcher: the folder's parent as the games folder, and the game to play by its id
+            args = play_sim.host_args('com.example.nxrs.mobile', folder, env)
+            self.assertEqual(args[:4], ['-gamesFolder', str(folder.parent), '-play', '0100ea80032ea000.Game'])
+            self.assertEqual(args[4:6], ['-switches', 'NXOS_SWKBD=auto;NXRS_METRICS=/run;NXRS_IOS_STDERR=1'])
+            # a device folder, and something that is no folder, are refused with the reason
+            game['platform'] = 'ios'
+            (folder / 'game.json').write_text(json.dumps(game))
+            with self.assertRaises(SystemExit) as e:
+                play_sim.game_of(folder)
+            self.assertIn('--target ios-sim --ios-layout folder', str(e.exception))
+            with self.assertRaises(SystemExit):
+                play_sim.game_of(Path(d) / 'nothing')
+
+    def test_only_a_simulator_host_is_taken(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            plist = ('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                     '<key>CFBundleSupportedPlatforms</key><array><string>%s</string></array></dict></plist>')
+            sim = d / 'NxrsHost.app'
+            sim.mkdir()
+            (sim / 'Info.plist').write_text(plist % 'iPhoneSimulator')
+            self.assertEqual(play_sim.check_host(sim), sim)
+            dev = d / 'Device.app'
+            dev.mkdir()
+            (dev / 'Info.plist').write_text(plist % 'iPhoneOS')
+            with self.assertRaises(SystemExit):
+                play_sim.check_host(dev)
+            with self.assertRaises(SystemExit):
+                play_sim.check_host(d / 'missing.app')
 
 
 if __name__ == '__main__':

@@ -217,7 +217,7 @@ def record(folder, scenario, checks):
     return stored
 
 
-def check(folder, scenario, checks, shots):
+def check(folder, scenario, checks, shots, names=None):
     """Each declared shot against its reference: [{shot, about, hist, thumb, off}], and whether the run is off route.
 
     `shots` are the run's screenshot paths. A declared shot with no reference yet is listed with off=None. A region
@@ -225,7 +225,7 @@ def check(folder, scenario, checks, shots):
     refs = load().get(scenario, {})
     out = []
     for png in shots:
-        name = shot_name(png)
+        name = names.get(png.name) if names is not None else shot_name(png)
         if name not in checks:
             continue
         s = spec(checks[name])

@@ -75,6 +75,8 @@ pub fn install() {
     for &imm in SERVED {
         nxrt::svc::set_handler(imm, handle);
     }
+    #[cfg(target_vendor = "apple")]
+    nxrt::svc::set_handler(0x5f, handle);
     nxrt::svc::set_fallback(unhandled);
     nxrt::rt::set_clock(counter_ns);
 }
@@ -116,6 +118,7 @@ pub fn name(imm: u32) -> &'static str {
         0x50 => "CreateSharedMemory",
         0x51 => "MapTransferMemory",
         0x52 => "UnmapTransferMemory",
+        0x5F => "FlushProcessDataCache",
         _ => "?",
     }
 }
@@ -199,7 +202,7 @@ fn handle(cpu: &mut Cpu, imm: u32) -> bool {
     done
 }
 
-/// An SVC neither os nor the runtime handles: success, with a gap line.
+/// An SVC neither os nor the runtime handles: NotImplemented, with a gap line.
 fn unhandled(cpu: &mut Cpu, imm: u32) -> bool {
     if let Some(n) = COUNTS.get(imm as usize) {
         n.fetch_add(1, Ordering::Relaxed);
@@ -224,9 +227,6 @@ fn kernel(cpu: &mut Cpu, imm: u32) -> bool {
 }
 
 unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
-    if let Some(n) = COUNTS.get(imm as usize) {
-        n.fetch_add(1, Ordering::Relaxed);
-    }
     if crate::trace::on("svc") && imm != 0x27 && imm != 0x1E {
         crate::log!(
             "svc {imm:#04x} {} at {} x0 {:#x} x1 {:#x} x2 {:#x} x3 {:#x}",
@@ -239,6 +239,20 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
         );
     }
     let m = crate::mem::get();
+    // Decline before counting: the fallback counts and checkpoints
+    // unsupported spans itself.
+    #[cfg(target_vendor = "apple")]
+    if imm == 0x5f {
+        let Some(result) = m.flush_process_data_cache(cpu.x[0] as u32, cpu.x[1], cpu.x[2]) else {
+            return false;
+        };
+        COUNTS[0x5f].fetch_add(1, Ordering::Relaxed);
+        cpu.x[0] = result;
+        return true;
+    }
+    if let Some(n) = COUNTS.get(imm as usize) {
+        n.fetch_add(1, Ordering::Relaxed);
+    }
     match imm {
         0x01 => match m.set_heap_size(cpu.x[1]) {
             Ok(a) => {
@@ -512,6 +526,76 @@ pub(crate) fn write_info(a: u64, base: u64, size: u64, state: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn flush_process_cache_checks_live_backed_heap() {
+        const CHILD: &str = "NXRS_TEST_CACHE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["flush_process_cache_checks_live_backed_heap", "--nocapture"])
+                .env(CHILD, "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let space = Box::leak(Box::new(nxrt::a32::portable_space().unwrap()));
+        let m = crate::mem::init(space, crate::mem::Figures {
+            pool: 0x4000000, used_beside_heap: 0, sys_resource: 0,
+        });
+        nxrt::kernel::init(space);
+        install();
+        let a = m.set_heap_size(0x200000).unwrap();
+        assert!(nxrt::mem::commit(a, 0x10000));
+        let p = nxrt::a32::host_of(a);
+        assert_ne!(p, a);
+        // SAFETY: this child owns the committed, translated heap pages.
+        let word = (p + 4092) as *mut u32;
+        unsafe { word.write_volatile(0x87654321) };
+        let mut cpu = Cpu::new_boxed();
+        let mut call = |h, addr, size| {
+            cpu.x[..3].copy_from_slice(&[h, addr, size]);
+            // SAFETY: private live CPU and installed process, no guest execution.
+            unsafe { nxrt::svc::nxrt_svc_impl(&mut *cpu, 0x5f, 0x1000) };
+            cpu.x[0]
+        };
+        let current = 0xffff8001;
+        let start = std::time::Instant::now();
+        for _ in 0..10000 {
+            assert_eq!(call(current, a + 0x10000, 64), R_NOT_IMPLEMENTED);
+        }
+        eprintln!("10000 unsupported flushes: {:?}", start.elapsed());
+        assert_eq!(call(current, a + 4091, 64), 0);
+        assert_eq!(unsafe { word.read_volatile() }, 0x87654321);
+        assert_eq!(call(0, a, 0), 0xca01);
+        assert_eq!(call(0xffff8000, a, 64), 0xe401);
+        for (addr, size) in [(p, 64), (a, 1 << 32), (u64::MAX, 2), (a + 0x1fffff, 2)] {
+            assert_eq!(call(current, addr, size), 0xd401);
+        }
+        assert_eq!(m.set_permission(a + 4096, 4096, 0), 0);
+        assert_eq!(call(current, a + 4091, 64), 0xd401);
+        assert_eq!(m.set_permission(a + 4096, 4096, 3), 0);
+        let dst = space.stack.base + 0x20000;
+        assert_eq!(m.map_memory(dst, a + 4096, 4096), 0);
+        assert_eq!(call(current, a + 4091, 64), 0xd401);
+        assert_eq!(m.unmap_memory(dst, a + 4096, 4096), 0);
+        assert_eq!(call(current, a + 4091, 64), 0);
+        assert_eq!(call(current, a + 0x10000, 64), R_NOT_IMPLEMENTED);
+        assert_eq!(call(current, space.stack.base, 64), R_NOT_IMPLEMENTED);
+        for size in [64, 1920] {
+            let start = std::time::Instant::now();
+            for _ in 0..10000 {
+                assert_eq!(call(current, a, size), 0);
+            }
+            eprintln!("10000 backed flushes of {size} bytes: {:?}", start.elapsed());
+        }
+        m.set_heap_size(0).unwrap();
+        assert_eq!(call(current, a, 1), 0xd401);
+        assert!(counts().contains(&(0x5f, 30_013)));
+        assert!(crate::log::gaps().iter().any(|(kind, name, hits)| {
+            *kind == Gap::Svc && name.contains("FlushProcessDataCache") && *hits == 10_002
+        }));
+    }
 
     /// The answers: resource limits, GetSystemInfo, and NotImplemented / NotFound for what the host
     /// does not serve; the unhandled path no longer answers success.

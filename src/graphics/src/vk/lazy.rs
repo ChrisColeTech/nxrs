@@ -98,8 +98,14 @@ pub fn enabled() -> bool {
     // on by default since lane G3 rev 8 (Pokemon Violet 150 s clean at its 30 FPS cap, write-back 0.5 ms a frame
     // against 1.3 ms copied back eagerly); NXGFX_WB_LAZY=0: every write-back lands at completion
     // the web has no page protection or access faults to bring a page back with: always off there (docs/35)
+    // Apple hosts: off. It was never reached there (it needs a watched pool, and Apple had no write watch); with
+    // the watch it would be, and it is not built for them: a lazy page is one 4 KiB guest page made inaccessible,
+    // and the host page is 16 KiB, so its three neighbours would go with it and their first access would find no
+    // lazy page to bring back; `lazy_fault` also tests SIGSEGV where arm64 Darwin raises SIGBUS. Every write-back
+    // lands at completion there, as it always has (docs/waves/IOS-IPA.md §8l).
     *V.get_or_init(|| {
-        cfg!(not(target_os = "emscripten")) && std::env::var("NXGFX_WB_LAZY").as_deref() != Ok("0")
+        cfg!(not(any(target_os = "emscripten", target_vendor = "apple")))
+            && std::env::var("NXGFX_WB_LAZY").as_deref() != Ok("0")
     })
 }
 
@@ -245,7 +251,7 @@ fn committed_region(p: u64) -> (u64, u64, bool) {
         mbi.State == MEM_COMMIT,
     )
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn committed_region(p: u64) -> (u64, u64, bool) {
     let committed = match nxrt::sys::query(p) {
         Some((committed, _, _, _)) => committed,
@@ -334,7 +340,7 @@ fn protect_n(p: u64, n: u64, access: bool) {
         }
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn protect_n(p: u64, n: u64, access: bool) {
     let prot = if access {
         nxrt::mem::Prot::ReadWrite
@@ -365,7 +371,7 @@ fn protect(p: u64, access: bool) -> bool {
         ) != 0
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn protect(p: u64, access: bool) -> bool {
     nxrt::mem::protect(
         p,
@@ -605,7 +611,7 @@ fn accessible(p: u64) -> bool {
     };
     n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & PAGE_NOACCESS == 0
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn accessible(p: u64) -> bool {
     match nxrt::sys::query(p) {
         Some((committed, prot, _, _)) => committed && prot != 0,
@@ -722,7 +728,7 @@ fn install() {
         unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn install() {
     if !HANDLER.swap(true, Ordering::SeqCst) {
         // newest hook first: the runtime's crash reporter must not see a lazy page's fault
@@ -730,7 +736,7 @@ fn install() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe fn lazy_fault(f: &mut nxrt::sys::Fault) -> bool {
     f.sig == libc::SIGSEGV && bring_back(f.addr)
 }

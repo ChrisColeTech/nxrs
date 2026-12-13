@@ -61,6 +61,8 @@ pub struct Library {
     pub dock_state: Vec<u8>,
     pub window: Option<WindowPlacement>,
     pub console: ConsolePanel,
+    /// how iOS builds are signed (`"iosSigning"`, written only when something is chosen or hidden)
+    pub ios: super::ios_signing::IosSigning,
     pub games: Vec<Game>,
     pub extra: Map<String, Value>,
 }
@@ -90,6 +92,7 @@ impl Library {
             dock_state: Vec::new(),
             window: None,
             console: ConsolePanel::default(),
+            ios: Default::default(),
             games: Vec::new(),
             extra: Map::new(),
         }

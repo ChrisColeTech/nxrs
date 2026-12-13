@@ -2,6 +2,7 @@
 //! wrote plus this launcher's own (`window`, `consolePanel`); keys neither knows are kept.
 
 use super::game_json;
+use super::ios_signing::IosSigning;
 use super::json_fields::{bool_of, f32_of, int_of, str_of, str_or};
 use super::library::{ConsolePanel, Library, WindowPlacement};
 use super::play::normalize_button_layout;
@@ -32,6 +33,7 @@ const KNOWN: &[&str] = &[
     "window",
     "consolePanel",
     "psxrsBuild",
+    crate::constants::ios::SETTINGS_KEY,
 ];
 /// A key only this launcher writes: its absence says the Qt launcher wrote the file last.
 pub const OWN_KEY: &str = "consolePanel";
@@ -46,6 +48,7 @@ pub fn settings_from(o: &Map<String, Value>, lib: &mut Library) {
     lib.keys_path = str_of(o, "keysPath");
     lib.nxrs_build = str_of(o, "nxrsBuild");
     lib.psxrs_build = str_of(o, "psxrsBuild");
+    lib.ios = IosSigning::from_json(o.get(crate::constants::ios::SETTINGS_KEY));
     lib.jobs = int_of(o, "jobs", 8).clamp(1, 64);
     lib.view_mode = int_of(o, "viewMode", 0).clamp(0, 1);
     lib.cover_width = int_of(o, "coverWidth", 180).clamp(130, 240);
@@ -116,6 +119,10 @@ pub fn to_json(lib: &Library) -> Value {
     // chose one is written as before)
     if !lib.psxrs_build.is_empty() {
         o.insert("psxrsBuild".into(), json!(lib.psxrs_build));
+    }
+    // the same for the iOS signing choice: by the certificate's fingerprint, never a name
+    if let Some(ios) = lib.ios.to_json() {
+        o.insert(crate::constants::ios::SETTINGS_KEY.into(), ios);
     }
     Value::Object(o)
 }

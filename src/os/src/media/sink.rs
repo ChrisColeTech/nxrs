@@ -53,9 +53,12 @@ struct St {
     released: VecDeque<u64>,
     pending: VecDeque<(u64, u64)>, // blocks not released yet: (tag, end on the appended timeline)
     appended: u64,                 // frames appended so far
+    consumed: u64,                 // read frames in blocks no longer in the queue
+    discarded: u64,                // unread frames returned by Stop
     paced: u64,                    // the release clock: frames due by now (never past `appended`)
     clock0: Option<(Instant, u64)>, // the release clock's start (time, `paced` then); None while it waits for frames
     high: f64, // the queue's high-water mark, decaying (the slowdown's reserve)
+    renderer: bool,
     primed: bool,
     waiting: u32,
     phase: f64,
@@ -64,9 +67,13 @@ struct St {
     cur: [f32; 2],
     env: f32,
     dry: bool,
+    tail_played: bool, // last lookahead frame has already reached the mix
     // statistics
     played: u64,
     underruns: u64,
+    prime_frames: u64,
+    dry_frames: u64,
+    recovery_frames: u64,
     slowed: u64,
     nonsilent: u64,
 }
@@ -76,6 +83,12 @@ pub struct Stream {
     st: Mutex<St>,
     cv: Condvar,
     hook: Mutex<Option<Hook>>,
+}
+
+impl St {
+    fn taken(&self) -> u64 {
+        self.consumed + self.blocks.front().map_or(0, |b| b.at as u64)
+    }
 }
 
 impl Stream {
@@ -107,6 +120,12 @@ impl Stream {
         }
         st.blocks.push_back(Block { pcm, at: 0 });
     }
+    /// SDK rendering produces one 5 ms block at a time, even when the
+    /// guest runs substantially slower than the device.
+    pub fn start_renderer(&self) {
+        self.st.lock().unwrap().renderer = true;
+        self.start();
+    }
     pub fn start(&self) {
         let mut st = self.st.lock().unwrap();
         if !st.started {
@@ -119,6 +138,8 @@ impl Stream {
     pub fn stop(&self) {
         let mut st = self.st.lock().unwrap();
         st.started = false;
+        st.consumed = st.taken();
+        st.discarded += st.queued as u64;
         st.blocks.clear();
         while let Some((tag, _)) = st.pending.pop_front() {
             st.released.push_back(tag);
@@ -126,6 +147,9 @@ impl Stream {
         st.paced = st.appended;
         st.clock0 = None;
         st.queued = 0;
+        st.high = 0.0;
+        st.dry = false;
+        st.tail_played = false;
         drop(st);
         self.cv.notify_all();
         self.fire();
@@ -140,6 +164,32 @@ impl Stream {
     /// Frames queued and not played yet.
     pub fn queued(&self) -> usize {
         self.st.lock().unwrap().queued
+    }
+    pub(crate) fn stats(&self) -> String {
+        let st = self.st.lock().unwrap();
+        format!(
+            "{}, {} frames queued",
+            stats_line(&self.name, &st),
+            st.queued
+        )
+    }
+    /// Snapshot on the producer, never format or log from a callback.
+    pub(crate) fn progress(&self) -> String {
+        let (appended, taken, discarded, queued, played, slowed, dry, rate, prime, starved, recovery) = {
+            let st = self.st.lock().unwrap();
+            (st.appended, st.taken(), st.discarded, st.queued, st.played, st.slowed, st.underruns,
+             st.rate, st.prime_frames, st.dry_frames, st.recovery_frames)
+        };
+        let device = sink();
+        let Some([callbacks, ns, work, over, late, gaps, max_gap, frames, routes, hz]) =
+            callback_snapshot(device)
+        else {
+            return format!("source {appended} unstable callback snapshot");
+        };
+        format!(
+            "source {appended} taken {taken} queued {queued} discarded {discarded} played {played} slowed {slowed} dry {dry} rate {rate:.5} prime_frames {prime} dry_frames {starved} recovery_frames {recovery} mix {} callbacks {callbacks} device_us {} callback_us {} over_budget {over} late_arrivals {late} timestamp_gaps {gaps} max_gap_us {} device_frames {frames} route_starts {routes} device_hz {hz}",
+            device.frames.load(Ordering::Relaxed), ns / 1000, work / 1000, max_gap / 1000
+        )
     }
     /// Blocks queued and not released yet.
     pub fn blocks(&self) -> usize {
@@ -199,26 +249,38 @@ impl Stream {
                 finished |= take(st);
                 st.prev = st.cur;
             } else {
+                st.prime_frames += 1;
                 return finished;
             }
         }
-        if st.queued == 0 && st.blocks.is_empty() {
+        // `prev` was taken one frame ahead. An empty queue alone doesn't
+        // imply starvation until that final frame has reached the output.
+        if st.queued == 0 && st.tail_played {
             if !st.dry {
                 st.dry = true;
                 st.underruns += 1;
                 crate::metric!("audio_underruns", 1);
             }
+            st.dry_frames += 1;
+            st.env = (st.env - FADE).max(0.0);
             out[0] += st.prev[0] * st.env;
             out[1] += st.prev[1] * st.env;
-            st.env = (st.env - FADE).max(0.0);
             return finished;
         }
         st.dry = false;
         if st.env < 1.0 {
+            st.recovery_frames += 1;
             st.env = (st.env + FADE).min(1.0);
             out[0] += st.prev[0] * st.env;
             out[1] += st.prev[1] * st.env;
             return finished;
+        }
+        if st.tail_played {
+            // New source, including a just-in-time append between pulls.
+            finished |= take(st);
+            st.prev = st.cur;
+            st.phase = 0.0;
+            st.tail_played = false;
         }
         let next = peek(st);
         let p = st.phase as f32;
@@ -232,13 +294,32 @@ impl Stream {
             st.nonsilent += 1;
         }
         st.played += 1;
+        if st.queued == 0 {
+            st.tail_played = true;
+            return finished;
+        }
         if smooth {
             // the reserve: a quarter of the queue's usual fill (at most 100 ms): a producer paced by its releases
             // keeps its queue near full, so only one that falls behind plays slower
             st.high = (st.high * 0.99999).max(st.queued as f64);
-            let reserve = (st.high * 0.25).clamp(240.0, 4800.0);
+            // For the renderer a collapsing high-water mark used to leave
+            // just 5 ms to react with a 42 ms filter. One 512-frame device
+            // callback could drain that twice over. React over 10 ms while
+            // 35 ms of the existing 50 ms prime remains, allowing for the
+            // callback's burst (up to three whole 5 ms mixer chunks).
+            let floor = if st.renderer { 1680.0 } else { 240.0 };
+            let reserve = (st.high * 0.25).clamp(floor, 4800.0);
             let target = (st.queued as f64 / reserve).clamp(0.02, 1.0);
-            st.rate += (target - st.rate) * 0.0005;
+            // Keep the slower recovery: a single arrival isn't a return
+            // to steady production.
+            let ease = if !st.renderer {
+                0.0005
+            } else if target < st.rate {
+                1.0 / 480.0 // 10 ms
+            } else {
+                1.0 / 1440.0 // 30 ms
+            };
+            st.rate += (target - st.rate) * ease;
             if st.rate < 0.999 {
                 st.slowed += 1;
                 crate::metric!("audio_slowed_frames", 1);
@@ -272,6 +353,7 @@ fn take(st: &mut St) -> bool {
     b.at += 1;
     st.queued -= 1;
     if b.at * 2 >= b.pcm.len() {
+        st.consumed += b.at as u64;
         st.blocks.pop_front();
     }
     false
@@ -721,7 +803,8 @@ impl Mixer {
         }
         mute_fade(
             &mut self.level,
-            MUTED.load(Ordering::Relaxed) || mute_run(),
+            // a held game (iOS: the app is not in front, `clock::set_hold`) is silent until it runs again
+            MUTED.load(Ordering::Relaxed) || mute_run() || crate::clock::held(),
             out,
         );
     }
@@ -828,25 +911,107 @@ fn start() {
         .expect("audio device thread");
     std::thread::Builder::new()
         .name("nxos audio clock".into())
-        .spawn(|| loop {
-            std::thread::sleep(Duration::from_millis(2));
-            tick(Instant::now());
+        .spawn(|| {
+            #[cfg(target_os = "macos")]
+            let mut activity = None;
+            let trace = crate::trace::on("audio");
+            let mut last = Instant::now();
+            let mut report = last;
+            let mut ticks = 0;
+            let mut longest = Duration::ZERO;
+            loop {
+                std::thread::sleep(Duration::from_millis(2));
+                let now = Instant::now();
+                let playing = tick(now);
+                #[cfg(target_os = "macos")]
+                playback::update(&mut activity, playing);
+                if trace && playing {
+                    ticks += 1;
+                    longest = longest.max(now.duration_since(last));
+                    if now.duration_since(report) >= Duration::from_secs(5) {
+                        let streams = sink().streams.lock().unwrap().clone();
+                        for stream in streams {
+                            let (source, paced, pending, queue) = {
+                                let st = stream.st.lock().unwrap();
+                                (st.appended, st.paced, st.pending.len(), st.queued)
+                            };
+                            crate::log!("audio clock {}: {ticks} ticks, longest {} us, appended {source}, paced {paced}, pending {pending}, queued {queue}",
+                                        stream.name, longest.as_micros());
+                        }
+                        report = now;
+                        ticks = 0;
+                        longest = Duration::ZERO;
+                    }
+                }
+                last = now;
+            }
         })
         .expect("audio clock thread");
 }
 
 /// The release clock of every stream (every 2 ms): blocks it is past go back to their producers.
-fn tick(now: Instant) {
+fn tick(now: Instant) -> bool {
     let s = sink();
     let streams: Vec<Arc<Stream>> = s.streams.lock().unwrap().clone();
+    let mut playing = false;
     for strm in &streams {
-        if pace(&mut strm.st.lock().unwrap(), now) {
+        let released = {
+            let mut st = strm.st.lock().unwrap();
+            playing |= st.started;
+            pace(&mut st, now)
+        };
+        if released {
             strm.cv.notify_all();
             if let Some(tx) = s.notify.lock().unwrap().as_ref() {
                 let _ = tx.send(strm.clone());
             }
         }
     }
+    playing
+}
+
+// CoreAudio keeps asking for frames while App Nap coalesces the game's
+// producer and tag-release wakeups. Protect the work, not the window: even
+// an occluded player can be playing audio. One token on the clock thread,
+// outside stream locks and the device callback. Normal idle sleep is allowed.
+#[cfg(target_os = "macos")]
+mod playback {
+    use objc2::{rc::{autoreleasepool, Retained}, runtime::ProtocolObject};
+    use objc2_foundation::{ns_string, NSActivityOptions, NSObjectProtocol, NSProcessInfo};
+
+    pub(super) struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+    impl Drop for Activity {
+        fn drop(&mut self) {
+            // SAFETY: the token is exactly the retained result of beginActivity below.
+            autoreleasepool(|_| unsafe { NSProcessInfo::processInfo().endActivity(&self.0) });
+        }
+    }
+
+    pub(super) fn update(activity: &mut Option<Activity>, playing: bool) {
+        if !playing {
+            *activity = None;
+        } else if activity.is_none() {
+            *activity = Some(autoreleasepool(|_| Activity(
+                NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                    // UserInitiated alone still allowed CPU suppression and
+                    // 18 ms wakes on a 2 ms clock (three 5 ms tags in flight).
+                    NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                        | NSActivityOptions::LatencyCritical,
+                    ns_string!("Real-time game audio playback"),
+                ),
+            )));
+        }
+    }
+}
+
+/// Asked by the front end: the output stream is closed and opened again (`reopen_output`).
+static REOPEN: AtomicBool = AtomicBool::new(false);
+
+/// The output stream is opened again, as after a lost device. iOS: an interruption (a call, an alarm) stops the
+/// stream with the audio session, and nothing starts it again when the session is active once more.
+pub fn reopen_output() {
+    REOPEN.store(true, Ordering::SeqCst);
 }
 
 fn device_thread() {
@@ -866,7 +1031,8 @@ fn device_thread() {
                         "off"
                     }
                 );
-                while !lost.load(Ordering::SeqCst) {
+                REOPEN.store(false, Ordering::SeqCst);
+                while !lost.load(Ordering::SeqCst) && !REOPEN.swap(false, Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 drop(stream);
@@ -989,6 +1155,60 @@ fn pick_device(names: &[String], want: &str) -> Option<usize> {
     names.iter().position(|n| n.to_lowercase().contains(&w))
 }
 
+// The mixer's fixed chunks can run ahead of the device. Count the frames
+// actually requested at its negotiated rate separately from mixed frames.
+static DEVICE_NS: AtomicU64 = AtomicU64::new(0);
+static DEVICE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static DEVICE_HZ: AtomicU64 = AtomicU64::new(0);
+static ROUTE_STARTS: AtomicU64 = AtomicU64::new(0);
+static CALLBACK_NS: AtomicU64 = AtomicU64::new(0);
+static LATE: AtomicU64 = AtomicU64::new(0);
+static LATE_START: AtomicU64 = AtomicU64::new(0);
+static STAMP_GAPS: AtomicU64 = AtomicU64::new(0);
+static MAX_GAP_NS: AtomicU64 = AtomicU64::new(0);
+static CALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// Single output stream. Publish only the completed callback's counters
+// together, never hold a lock across the mixer. A preempted writer must
+// not stall the producer or turn a half-read request into evidence.
+fn callback_snapshot(device: &Sink) -> Option<[u64; 10]> {
+    for _ in 0..32 {
+        let seq = CALLBACK_SEQ.load(Ordering::Acquire);
+        if seq & 1 == 0 {
+            let values = [
+                &device.callbacks, &DEVICE_NS, &CALLBACK_NS, &LATE, &LATE_START,
+                &STAMP_GAPS, &MAX_GAP_NS, &DEVICE_FRAMES, &ROUTE_STARTS, &DEVICE_HZ,
+            ].map(|v| v.load(Ordering::Relaxed));
+            std::sync::atomic::fence(Ordering::Acquire);
+            if CALLBACK_SEQ.load(Ordering::Relaxed) == seq {
+                return Some(values);
+            }
+        }
+        std::hint::spin_loop();
+    }
+    None
+}
+
+#[derive(Default)]
+struct CallbackClock {
+    remainder: u64,
+    previous_ns: Option<u64>,
+}
+
+impl CallbackClock {
+    // A route owns its clock. A callback's arrival is measured against
+    // the *previous* buffer, but its work budget uses the current one.
+    fn advance(&mut self, frames: u64, hz: u64, wall_ns: u64, stamp_ns: u64) -> (u64, bool, bool) {
+        let numerator = frames * 1_000_000_000 + self.remainder;
+        let period = numerator / hz;
+        self.remainder = numerator % hz;
+        let Some(prev) = self.previous_ns.replace(period) else {
+            return (period, false, false);
+        };
+        (period, wall_ns > prev + prev / 2, stamp_ns.abs_diff(prev) > 1_000_000_000 / hz)
+    }
+}
+
 fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
@@ -1025,6 +1245,12 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
     let fmt = cfg.sample_format();
     let config: cpal::StreamConfig = cfg.into();
     let ch = config.channels as usize;
+    let rate = config.sample_rate as u64;
+    let metrics = nxconfig::metrics::enabled();
+    // Stream-local: opening a new route resets both origins. CoreAudio's
+    // host stamp describes the buffer timeline, not our actual entry time.
+    let mut previous: Option<(Instant, cpal::StreamInstant)> = None;
+    let mut clock = CallbackClock::default();
     let mut rs = Resampler::new(config.sample_rate);
     let l2 = lost.clone();
     let err = move |e: cpal::Error| {
@@ -1035,8 +1261,8 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
         ($t:ty) => {
             dev.build_output_stream(
                 config.clone(),
-                move |data: &mut [$t], _: &cpal::OutputCallbackInfo| {
-                    sink().callbacks.fetch_add(1, Ordering::Relaxed);
+                move |data: &mut [$t], info: &cpal::OutputCallbackInfo| {
+                    let start = metrics.then(Instant::now);
                     for f in data.chunks_mut(ch) {
                         let s = rs.frame();
                         for (i, o) in f.iter_mut().enumerate() {
@@ -1051,6 +1277,40 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
                                 v
                             });
                         }
+                    }
+                    if let Some(start) = start {
+                        let frames = (data.len() / ch) as u64;
+                        let elapsed = start.elapsed().as_nanos() as u64;
+                        let stamp = info.timestamp().callback;
+                        CALLBACK_SEQ.fetch_add(1, Ordering::AcqRel);
+                        let (gap, delta) = match previous.replace((start, stamp)) {
+                            Some((wall, host)) => (start.duration_since(wall).as_nanos() as u64,
+                                                   stamp.duration_since(host).as_nanos() as u64),
+                            None => {
+                                DEVICE_HZ.store(rate, Ordering::Relaxed);
+                                ROUTE_STARTS.fetch_add(1, Ordering::Relaxed);
+                                (0, 0)
+                            }
+                        };
+                        let (budget, late, discontinuity) = clock.advance(frames, rate, gap, delta);
+                        MAX_GAP_NS.fetch_max(gap, Ordering::Relaxed);
+                        // Arrival jitter alone is not evidence of lost PCM.
+                        if late {
+                            LATE_START.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if discontinuity {
+                            STAMP_GAPS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DEVICE_FRAMES.fetch_add(frames, Ordering::Relaxed);
+                        DEVICE_NS.fetch_add(budget, Ordering::Relaxed);
+                        CALLBACK_NS.fetch_add(elapsed, Ordering::Relaxed);
+                        if elapsed > budget {
+                            LATE.fetch_add(1, Ordering::Relaxed);
+                        }
+                        sink().callbacks.fetch_add(1, Ordering::Relaxed);
+                        CALLBACK_SEQ.fetch_add(1, Ordering::Release);
+                    } else {
+                        sink().callbacks.fetch_add(1, Ordering::Relaxed);
                     }
                 },
                 err,
@@ -1074,6 +1334,22 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_clock_tracks_bursts_discontinuities_and_route_reset() {
+        let mut clock = CallbackClock::default();
+        assert_eq!(clock.advance(256, 48000, 0, 0), (5_333_333, false, false));
+        assert_eq!(clock.advance(512, 48000, 9_000_000, 5_333_333), (10_666_667, true, false));
+        assert_eq!(clock.advance(256, 48000, 10_666_667, 0), (5_333_333, false, true));
+        let mut reopened = CallbackClock::default();
+        let mut ns = 0;
+        for _ in 0..10000 {
+            let (budget, late, gap) = reopened.advance(256, 44100, 5_804_989, 5_804_989);
+            assert!(!late && !gap);
+            ns += budget;
+        }
+        assert_eq!(ns, 256 * 10000 * 1_000_000_000u64 / 44100);
+    }
 
     /// F7's timeline: a block ends where it arrives, follows its stream's last one
     /// when that is within 10 ms, real gaps stay; two streams mix; frames come out LAG behind, gaps silent.
@@ -1244,6 +1520,85 @@ mod tests {
     }
 
     #[test]
+    fn stop_returns_unread_source_without_counting_it_as_consumed() {
+        let s = st();
+        s.start();
+        s.append(1, vec![0.25; 4]);
+        s.append(2, vec![0.5; 8]);
+        {
+            let mut state = s.st.lock().unwrap();
+            for _ in 0..3 {
+                take(&mut state);
+            }
+            assert_eq!((state.taken(), state.queued), (3, 3));
+        }
+        s.stop();
+        s.stop();
+        s.start();
+        s.append(3, vec![1.0; 4]);
+        let mut state = s.st.lock().unwrap();
+        take(&mut state);
+        assert_eq!((state.appended, state.taken(), state.discarded, state.queued), (8, 4, 3, 1));
+    }
+
+    #[test]
+    fn restart_after_deep_queue_matches_fresh_renderer() {
+        let s = st();
+        s.start_renderer();
+        s.append(1, vec![0.25; 2 * 24000]);
+        s.stop();
+        assert_eq!(s.released(), Some(1));
+        let fresh = st();
+        for stream in [&s, &fresh] {
+            stream.start_renderer();
+            stream.append(2, (0..PRIME).flat_map(|i| {
+                let x = i as f32 / 4096.0;
+                [x, -x]
+            }).collect());
+        }
+        let mut a = s.st.lock().unwrap();
+        let mut b = fresh.st.lock().unwrap();
+        for i in 0..512 {
+            let (mut x, mut y) = ([0.0; 2], [0.0; 2]);
+            s.pull(&mut a, &mut x, true);
+            fresh.pull(&mut b, &mut y, true);
+            assert_eq!(x, y, "stale playback history at frame {i}");
+        }
+        assert_eq!(a.slowed, 0);
+    }
+
+    #[test]
+    fn last_source_frame_precedes_underrun() {
+        let s = st();
+        s.start();
+        s.append(1, vec![0.25; 2 * PRIME as usize]);
+        let mut state = s.st.lock().unwrap();
+        for _ in 0..PRIME {
+            s.pull(&mut state, &mut [0.0; 2], false);
+        }
+        assert_eq!((state.played, state.underruns), (PRIME as u64, 0));
+        drop(state);
+        s.append(2, vec![0.75, -0.75]);
+        let mut state = s.st.lock().unwrap();
+        let mut out = [0.0; 2];
+        s.pull(&mut state, &mut out, false);
+        assert_eq!(out, [0.75, -0.75]);
+        assert_eq!(state.underruns, 0);
+        s.pull(&mut state, &mut [0.0; 2], false);
+        assert_eq!((state.played, state.underruns), (PRIME as u64 + 1, 1));
+        assert_eq!((state.prime_frames, state.dry_frames), (0, 1));
+        drop(state);
+        s.append(3, vec![-0.5, 0.5]);
+        let mut state = s.st.lock().unwrap();
+        s.pull(&mut state, &mut [0.0; 2], false);
+        assert_eq!((state.recovery_frames, state.queued), (1, 1));
+        let mut out = [0.0; 2];
+        s.pull(&mut state, &mut out, false);
+        assert_eq!(out, [-0.5, 0.5]);
+        assert_eq!(state.played, state.taken());
+    }
+
+    #[test]
     fn slowdown_keeps_samples() {
         let s = st();
         s.start();
@@ -1256,6 +1611,121 @@ mod tests {
             n += 1;
         }
         assert!(n >= 2399, "every sample played ({n} pulls)");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn playback_activity_tracks_playing_streams() {
+        let mut token = None;
+        playback::update(&mut token, false);
+        assert!(token.is_none());
+        playback::update(&mut token, true);
+        assert!(token.is_some());
+        playback::update(&mut token, true);
+        playback::update(&mut token, false);
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn audioout_release_wake_budget() {
+        // Three 240-frame tags in flight. The guest immediately recycles every
+        // returned tag. Model a coalesced wake, not a slower audio device.
+        let simulate = |wake_ms| {
+            let s = st();
+            s.start();
+            let t0 = Instant::now();
+            let mut next = 0;
+            let mut released = 0;
+            let mut pulled = 0;
+            for ms_now in 0..5000 {
+                if ms_now % wake_ms == 0 {
+                    pace(&mut s.st.lock().unwrap(), ms(t0, ms_now));
+                    while let Some(tag) = s.released() {
+                        assert_eq!(tag, released);
+                        released += 1;
+                    }
+                    while next - released < 3 {
+                        s.append(next, vec![0.25; 480]);
+                        next += 1;
+                    }
+                }
+                if pulled <= ms_now * 48 {
+                    let mut state = s.st.lock().unwrap();
+                    for _ in 0..512 {
+                        s.pull(&mut state, &mut [0.0; 2], true);
+                        pulled += 1;
+                    }
+                }
+            }
+            let state = s.st.lock().unwrap();
+            (released, state.underruns, state.slowed)
+        };
+        let late = simulate(18);
+        let timely = simulate(2);
+        eprintln!("released/dry/slowed: late {late:?}, timely {timely:?}");
+        assert!(late.0 < 750 && late.1 > 0 && late.2 > 0);
+        assert!(timely.0 >= 998 && timely.1 == 0 && timely.2 == 0);
+    }
+
+    #[test]
+    fn renderer_callback_reserve() {
+        for burst in [256, 512] {
+            for extra in [0, 114, 480, 714] {
+                callback_reserve(burst, extra, 0);
+            }
+            // A 46 ms block instead of 5 ms, with no compensating burst.
+            callback_reserve(burst, 0, 41 * 48);
+        }
+    }
+
+    fn callback_reserve(burst: usize, extra: usize, stall: usize) {
+        // One second of 5 ms blocks in 1, 1.475 (Mac course), 3 or 3.975 seconds,
+        // then real time. Times in 48 kHz frames.
+        // A callback pulls whole mixer chunks, including a partial
+        // chunk's worth of lookahead. No device, timers or producer threads.
+        let s = st();
+        s.start_renderer();
+        let mut sent = 0;
+        let mut pulled = 0;
+        let mut last = 0.0;
+        let mut peak = 0;
+        for now in (0..400 * 512).step_by(burst) {
+            while sent * 240 + sent.min(200) * extra + if sent >= 100 { stall } else { 0 } <= now {
+                let pcm = (1..=240).flat_map(|i| {
+                    let x = (sent * 240 + i) as f32 / 131072.0;
+                    [x, -x]
+                });
+                s.append(sent as u64, pcm.collect());
+                sent += 1;
+            }
+            let mut state = s.st.lock().unwrap();
+            peak = peak.max(state.queued);
+            while pulled < now + burst {
+                for _ in 0..CHUNK {
+                    let mut out = [0.0; 2];
+                    s.pull(&mut state, &mut out, true);
+                    assert_eq!(out[0], -out[1]);
+                    if state.primed && !state.dry && state.env == 1.0 {
+                        assert!(out[0] > last && out[0] - last <= 1.01 / 131072.0);
+                        last = out[0];
+                    }
+                }
+                pulled += CHUNK;
+            }
+        }
+        let state = s.st.lock().unwrap();
+        eprintln!(
+            "extra={extra}, stall={stall}, dry={}, peak={peak}, rate={}, slowed={}",
+            state.underruns, state.rate, state.slowed
+        );
+        assert_eq!(state.underruns, 0);
+        assert_eq!(state.appended, state.taken() + state.queued as u64);
+        assert_eq!(state.played + state.prime_frames + state.dry_frames + state.recovery_frames, pulled as u64);
+        if extra == 0 && stall == 0 {
+            assert_eq!(state.slowed, 0);
+        }
+        assert!(peak <= PRIME as usize + CHUNK);
+        assert!(state.rate > 0.999);
     }
 
     #[test]

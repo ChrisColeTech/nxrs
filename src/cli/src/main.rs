@@ -29,13 +29,30 @@ mod cardnx;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod carry;
 mod cc;
+// `ios-identities`: the keychain is read on a Mac only; its parsers are tested everywhere
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod iosident;
 mod cheats;
 mod fpsfind;
+// iOS outputs (docs/47 P6): made on a Mac (Xcode's clang, codesign); the other hosts compile it and refuse by name
+mod ios;
+#[path = "../../runtime/src/ios_layout.rs"]
+mod ios_layout;
+// the game folder form of an iOS build, for the mobile launcher (docs/48 §4.2)
+mod ios_folder;
+mod ios_portable;
+// the reference host of a game folder (docs/48 §6.1 N2)
+mod ios_host;
 mod mods;
 mod out;
 mod pipeline;
 mod priority;
 mod profile;
+mod programs;
+#[cfg(target_os = "macos")]
+mod program_state;
+#[cfg(target_os = "macos")]
+mod mac_publish;
 mod relink;
 mod shaderimport;
 mod shaderxlate;
@@ -285,13 +302,46 @@ fn run_v1(args: Vec<String>) -> i32 {
         interp_only: a.interp_only,
         web: false,
         shaders_from: None,
+        ios: None,
+        sign: None,
+        ios_layout: ios_folder::Layout::App,
+        portable_dlc: vec![],
     };
-    build(&o, &b)
+    build(&o, &b, None)
 }
 
 fn fail(e: &anyhow::Error) -> i32 {
     eprintln!("{e:#}");
     1
+}
+
+/// `ios-probe` (docs/47 M0): the probe app for a device or the simulator; the paths written.
+#[cfg(target_os = "macos")]
+fn ios_probe(target: &str, outdir: &Path, layout: ios_folder::Layout, sign: Option<&str>) -> Result<Vec<PathBuf>> {
+    let t = ios::Target::parse(target).ok_or_else(|| anyhow!("--target {target}: ios or ios-sim"))?;
+    match layout {
+        ios_folder::Layout::App => ios::probe(t, outdir),
+        // the probe as a game folder (docs/48 §4.2): what a launcher or the reference host runs first
+        ios_folder::Layout::Folder => ios_folder::probe(t, outdir, sign).map(|f| vec![f]),
+        ios_folder::Layout::Portable => Err(anyhow!("portable exports require a game")),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ios_probe(_target: &str, _outdir: &Path, _layout: ios_folder::Layout, _sign: Option<&str>) -> Result<Vec<PathBuf>> {
+    Err(anyhow!("ios-probe: an iOS app is built on a Mac with Xcode's iOS platform"))
+}
+
+/// `ios-host`: the reference host app of a game folder; the paths written.
+#[cfg(target_os = "macos")]
+fn ios_host_app(target: &str, outdir: &Path, sign: Option<&str>) -> Result<Vec<PathBuf>> {
+    let t = ios::Target::parse(target).ok_or_else(|| anyhow!("--target {target}: ios or ios-sim"))?;
+    ios_host::host(t, outdir, sign)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ios_host_app(_target: &str, _outdir: &Path, _sign: Option<&str>) -> Result<Vec<PathBuf>> {
+    Err(anyhow!("ios-host: an iOS app is built on a Mac with Xcode's iOS platform"))
 }
 
 /// The other programs of a multi-program application, built beside program 0 so oe::ExecuteProgram finds them:
@@ -307,8 +357,8 @@ pub fn other_programs(indices: &[u64], name: &str, chosen: bool) -> Vec<(u64, St
         .collect()
 }
 
-fn build(o: &Out, b: &pipeline::BuildArgs) -> i32 {
-    match pipeline::build(b, o) {
+fn build(o: &Out, b: &pipeline::BuildArgs, chosen: Option<u32>) -> i32 {
+    match programs::build(b, chosen, o) {
         Ok(built) => {
             let t: Vec<String> = built
                 .timings
@@ -320,37 +370,6 @@ fn build(o: &Out, b: &pipeline::BuildArgs) -> i32 {
                 o.say(&format!("Done (C and data only): {}", built.data.display()));
             } else {
                 o.say(&format!("Done: {}", built.exe.display()));
-            }
-            // a multi-program application (the profile's `programs`, the package's Program NCAs): every program,
-            // each `<name>_p<N>` in the same folder (nxnative builds them all into one app)
-            let chosen = std::env::var("NXRS_PROGRAM_INDEX").is_ok_and(|v| !v.trim().is_empty());
-            let indices =
-                package::program_indices(&b.input, b.keys.as_deref()).unwrap_or_else(|_| vec![0]);
-            let name = built
-                .exe
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            for (i, pname) in other_programs(&indices, &name, chosen) {
-                o.say(&format!(
-                    "Program {i} of {} (started by the game with oe::ExecuteProgram): {pname}",
-                    indices.len()
-                ));
-                std::env::set_var("NXRS_PROGRAM_INDEX", i.to_string());
-                let pb = pipeline::BuildArgs {
-                    name: Some(pname),
-                    outdir: built.exe.parent().map(Path::to_path_buf),
-                    ..b.clone()
-                };
-                let r = pipeline::build(&pb, o);
-                std::env::remove_var("NXRS_PROGRAM_INDEX");
-                if let Err(e) = r {
-                    o.result(
-                        false,
-                        &format!("program {i}: {e:#}").replace(['\r', '\n'], " "),
-                    );
-                    return fail(&e);
-                }
             }
             o.result(true, &built.exe.display().to_string());
             0
@@ -466,13 +485,33 @@ enum Cmd {
         /// (diagnostics) translate no function: the runtime interprets the whole game
         #[arg(long, hide = true)]
         interp_only: bool,
-        /// `web`: a browser build (wasm + JS, docs/35) into <input folder>\nxrs-web\<name> instead of a Windows build
-        #[arg(long, value_parser = ["web"])]
+        /// `web`: a browser build (wasm + JS, docs/35) into <input folder>\nxrs-web\<name> instead of a Windows build;
+        /// `ios`: an iOS app for a device, packed as an unsigned .ipa, into <input folder>/nxrs-ios/<name>;
+        /// `ios-sim`: the same app for the iOS simulator, into <input folder>/nxrs-ios-sim/<name> (docs/47; on a Mac)
+        #[arg(long, value_parser = ["web", "ios", "ios-sim"])]
         target: Option<String>,
         /// another build's data folder: its translated shaders (those its runs translated live) are imported, for a
         /// title that makes its shaders at run time; a web build cannot translate them in the browser
         #[arg(long)]
         shaders_from: Option<PathBuf>,
+        /// with --target ios: `none` (the default), the unsigned .ipa for a sideloading tool to sign; or an
+        /// identity's SHA-1 (40 hex digits, as `ios-identities` lists them): signed with exactly that identity and
+        /// its provisioning profile, or the build fails (docs/LAUNCHER_CONTRACT.md, iOS builds)
+        #[arg(long)]
+        sign: Option<String>,
+        /// with --target ios or ios-sim: `app` (the default): the app, and a device's .ipa; `folder`: the game
+        /// folder <name>.nxrsgame for the nxrs mobile launcher (game.json, code/ with the engine as engine.dylib,
+        /// data/), its code signed with --sign's identity for a device (required) and ad-hoc for the simulator;
+        /// `portable` (--target ios only): standalone A32 data folder, no compiler or signing
+        #[arg(long, value_parser = ["app", "folder", "portable"])]
+        ios_layout: Option<String>,
+        /// Additional DLC package for a portable export (repeat for more packages)
+        #[arg(long)]
+        portable_dlc: Vec<PathBuf>,
+        /// with --target ios or ios-sim: the prefix of the app's bundle id, `<prefix>.t<title id>` (default
+        /// com.nxrs; NXRS_IOS_BUNDLE_PREFIX the same). A signed build needs a profile for the resulting id
+        #[arg(long)]
+        bundle_prefix: Option<String>,
     },
     /// Link a built game again with the engine libraries beside nxrs-build (after a change to the host: runtime,
     /// os, graphics, front end), from the objects its last full build kept: no source package, no translation, no
@@ -521,6 +560,9 @@ enum Cmd {
     Doctor,
     /// Print the contract version.
     Contract,
+    /// Print this Mac's code-signing identities as JSON (SHA-1, team, name, dates, whether valid now) and whether
+    /// this nxrs-build builds for iOS, for the launcher's Settings > iOS. Reads the keychain; signs nothing.
+    IosIdentities,
     /// Write a 3DS dump's SMDH (its icons and titles, the ExeFS `icon`) to --out, decrypting an
     /// encrypted dump with the built-in keys as a build does; prints `SMDH\t<out>`.
     Smdh {
@@ -544,6 +586,47 @@ enum Cmd {
     /// Drive the pads' rumble and lights for a web page (stdin: `pad <active> <low> <high> x4` lines from the
     /// launcher's server) with the engine's native input layer; quiet and exit at the end of stdin.
     PadBridge,
+    /// Build the iOS probe app: the front end without a game, which shows a test picture and writes the device's
+    /// address space, memory limit and GPU into its Documents/run.log (docs/47). On a Mac with Xcode's iOS platform.
+    IosProbe {
+        /// `ios`: a device build, packed as the unsigned <outdir>/nxrs-probe.ipa; `ios-sim`: <outdir>/NxrsProbe.app
+        /// for the simulator on this Mac
+        #[arg(long, value_parser = ["ios", "ios-sim"])]
+        target: String,
+        /// where the app goes (default: nxrs-ios/probe-<target> in the current folder)
+        #[arg(long)]
+        outdir: Option<PathBuf>,
+        /// `folder`: the probe as a game folder, <outdir>/nxrs-probe.nxrsgame, for the mobile launcher
+        #[arg(long, value_parser = ["app", "folder"])]
+        ios_layout: Option<String>,
+        /// with --ios-layout folder and --target ios: the identity (SHA-1) that signs the folder's engine library
+        #[arg(long)]
+        sign: Option<String>,
+    },
+    /// Build the reference host of an iOS game folder: a minimal app that brings one game folder's code into its
+    /// storage and calls the engine's entry (docs/LAUNCHER_CONTRACT.md, "iOS game folders"). It runs the folder
+    /// named by `-folder <path>` on its command line, else by the first line of its Documents/host.txt.
+    IosHost {
+        /// `ios`: <outdir>/Payload/NxrsHost.app and <outdir>/nxrs-host.ipa; `ios-sim`: <outdir>/NxrsHost.app
+        #[arg(long, value_parser = ["ios", "ios-sim"])]
+        target: String,
+        /// where the app goes (default: nxrs-ios/host-<target> in the current folder)
+        #[arg(long)]
+        outdir: Option<PathBuf>,
+        /// with --target ios: the identity (SHA-1) that signs the app, with a profile that covers com.nxrs.host;
+        /// without it the .ipa is unsigned
+        #[arg(long)]
+        sign: Option<String>,
+    },
+    /// Sign an iOS game folder's code libraries again with an identity (a renewed certificate), without
+    /// rebuilding: game.json's hashes and signing entry are rewritten, everything else is kept.
+    IosResign {
+        /// the game folder (<name>.nxrsgame)
+        folder: PathBuf,
+        /// the identity's SHA-1 (40 hex digits, as `ios-identities` lists them)
+        #[arg(long)]
+        sign: String,
+    },
     /// (development) A 32-bit (AArch32) program's modules: Elf32 symbols and relocations, the functions
     /// discovery finds from them and how much of the text they reach (A32-W1; nothing is written).
     A32Info {
@@ -626,10 +709,14 @@ const SUBCOMMANDS: &[&str] = &[
     "profile",
     "doctor",
     "contract",
+    "ios-identities",
     "smdh",
     "icon",
     "shader-xlate",
     "pad-bridge",
+    "ios-probe",
+    "ios-host",
+    "ios-resign",
     "a32-info",
     "a32-build",
     "translate",
@@ -649,6 +736,7 @@ fn run_v2(args: Vec<String>) -> i32 {
             out::line(CONTRACT);
             0
         }
+        Cmd::IosIdentities => iosident::command(&<V2 as clap::CommandFactory>::command()),
         Cmd::Smdh { input, out } => match card3ds::smdh(&input, &out) {
             Ok(()) => 0,
             Err(e) => {
@@ -679,9 +767,38 @@ fn run_v2(args: Vec<String>) -> i32 {
             interp_only,
             target,
             shaders_from,
+            sign,
+            ios_layout,
+            portable_dlc,
+            bundle_prefix,
         } => {
-            if let Some(n) = pkg.program {
-                std::env::set_var("NXRS_PROGRAM_INDEX", n.to_string());
+            // an identity signs an iOS device build and nothing else: refused, not ignored
+            if let Err(e) = ios::sign_goes_with(sign.as_deref(), target.as_deref()) {
+                return usage_error(&e);
+            }
+            // a game folder is an iOS build's, and a device's needs an identity: refused before anything is built
+            let ios_layout = ios_layout.as_deref().and_then(ios_folder::Layout::parse).unwrap_or_default();
+            if let Err(e) = ios_folder::layout_goes_with(
+                ios_layout,
+                target.as_deref().and_then(ios::Target::parse),
+                sign.as_deref(),
+            ) {
+                return usage_error(&e);
+            }
+            // the bundle id's prefix: checked now, read where the app is made (`pipeline`, through the environment)
+            if ios_layout == ios_folder::Layout::Portable {
+                if no_build || interp_only || bundle_prefix.is_some() {
+                    return usage_error("--ios-layout portable cannot use --no-build, --interp-only or --bundle-prefix");
+                }
+            } else {
+                if !portable_dlc.is_empty() {
+                    return usage_error("--portable-dlc requires --ios-layout portable");
+                }
+                let from_env = std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok();
+                match ios::bundle_prefix(bundle_prefix.as_deref().or(from_env.as_deref())) {
+                    Ok(p) => std::env::set_var("NXRS_IOS_BUNDLE_PREFIX", p),
+                    Err(e) => return usage_error(&e),
+                }
             }
             let o = Out::new(quiet, machine);
             let b = pipeline::BuildArgs {
@@ -700,9 +817,13 @@ fn run_v2(args: Vec<String>) -> i32 {
                 ignored: None,
                 interp_only,
                 web: target.as_deref() == Some("web"),
+                ios: target.as_deref().and_then(ios::Target::parse),
+                sign,
                 shaders_from,
+                ios_layout,
+                portable_dlc,
             };
-            build(&o, &b)
+            build(&o, &b, pkg.program)
         }
         Cmd::Relink { outdir, out, cc, quiet, machine } => {
             relink(&Out::new(quiet, machine), outdir, out, cc)
@@ -777,6 +898,42 @@ fn run_v2(args: Vec<String>) -> i32 {
             Err(e) => fail(&e),
         },
         Cmd::PadBridge => pad_bridge(),
+        Cmd::IosHost { target, outdir, sign } => {
+            let outdir = outdir.unwrap_or_else(|| PathBuf::from("nxrs-ios").join(format!("host-{target}")));
+            match ios_host_app(&target, &outdir, sign.as_deref()) {
+                Ok(written) => {
+                    for p in written {
+                        out::line(&p.display().to_string());
+                    }
+                    0
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        Cmd::IosResign { folder, sign } => match ios_folder::resign(&folder, &sign) {
+            Ok(signed) => {
+                for s in signed {
+                    out::line(&format!("signed {s}"));
+                }
+                out::line(&folder.join("game.json").display().to_string());
+                0
+            }
+            Err(e) => fail(&e),
+        },
+        Cmd::IosProbe { target, outdir, ios_layout, sign } => {
+            let outdir =
+                outdir.unwrap_or_else(|| PathBuf::from("nxrs-ios").join(format!("probe-{target}")));
+            let layout = ios_layout.as_deref().and_then(ios_folder::Layout::parse).unwrap_or_default();
+            match ios_probe(&target, &outdir, layout, sign.as_deref()) {
+                Ok(written) => {
+                    for p in written {
+                        out::line(&p.display().to_string());
+                    }
+                    0
+                }
+                Err(e) => fail(&e),
+            }
+        }
         Cmd::A32Info { input, pkg, find, gen } => {
             let update = update_choice(&pkg.update, pkg.no_update);
             match pipeline::a32_info(&input, &update, pkg.keys, &find, gen.as_deref()) {

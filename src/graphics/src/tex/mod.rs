@@ -2,6 +2,7 @@
 
 pub mod astc;
 pub mod astc_cache;
+pub mod bcdec;
 pub mod deswizzle;
 pub mod deswizzle_gpu;
 pub mod format;

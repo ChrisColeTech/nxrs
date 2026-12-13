@@ -243,7 +243,8 @@ pub fn c_code() -> String {
              \x20   long n = strlen(exe);\n\
              \x20   while (n > 0 && exe[n - 1] != '/') n--;\n\
              \x20   exe[n] = 0;\n\
-             #define NXRS_MARK(i, name, env, def) { const char *v = getenv(env); if (!(v && v[0])) for (unsigned k = 0; k < sizeof dirs / sizeof dirs[0]; k++) if (!strcmp(dirs[k][0], env)) { char p[1400]; struct stat st; snprintf(p, sizeof p, \"%smods/%s/disabled\", exe, dirs[k][1]); if (stat(p, &st) == 0) rt_patch_on[i] = 0; } }\n\
+             \x20   const char *mods = getenv(\"NXRS_MODS\");\n\
+             #define NXRS_MARK(i, name, env, def) { const char *v = getenv(env); if (!(v && v[0])) for (unsigned k = 0; k < sizeof dirs / sizeof dirs[0]; k++) if (!strcmp(dirs[k][0], env)) { char p[1400]; struct stat st; int len = snprintf(p, sizeof p, \"%s%s/%s/disabled\", mods ? mods : exe, mods ? \"\" : \"mods\", dirs[k][1]); if (len >= 0 && (size_t)len < sizeof p && stat(p, &st) == 0) rt_patch_on[i] = 0; } }\n\
              \x20   RT_PATCH_SETS(NXRS_MARK)\n\
              #undef NXRS_MARK\n\
              }\n\n",

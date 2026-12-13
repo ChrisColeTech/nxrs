@@ -80,6 +80,14 @@ pub enum C {
     /// inline uniform buffer updates (UPDATE_UB), and those that ended an open render pass
     UbUpdates,
     UbPassEnds,
+    /// (`NXGFX_UB_INPASS`) copies of a uniform block made for a draw in a pass an inline update kept open
+    UbScratch,
+    /// (`NXGFX_CLEAR_LOAD`) clears that became the load value of their attachment, and the passes begun for kept
+    /// clears alone
+    ClearsLoaded,
+    ClearPasses,
+    /// (`NXGFX_KICK`) streams handed to the GPU in two submissions
+    Kicks,
     /// written storage buffers bound with no size (a pushed plain address): noted as GPU-written over their whole
     /// binding (up to `NXGFX_SBUF0_MB`) at every submission
     SbufSize0Written,
@@ -175,6 +183,10 @@ const NAMES: [&str; C::N as usize] = [
     "sets_patched",
     "uniform_updates",
     "uniform_update_pass_ends",
+    "uniform_update_block_copies",
+    "clears_loaded",
+    "clear_passes",
+    "kicks",
     "sbuf_size0_written",
     "dyn_skipped",
     "wait_room_ns",
@@ -627,7 +639,7 @@ pub fn frame(frame: u64) {
         );
     }
     crate::vklog!(
-        "replay up to frame {frame}, per frame: {:.1} draws ({:.1} skipped: no shader {}, no pipeline {}, no target {} in all), {:.1} passes, {:.1} dispatches, {:.1} clears, {:.1} texture copies, {:.1} buffer copies, {:.1} descriptor sets ({:.1} reused, {:.1} patched, {:.1} of them from a seed, {:.1} seeds stale), {:.1} vertex inputs unchanged, {:.1} dynamic states / set offsets unchanged, {:.1} write-backs, {:.1} uniform updates ({:.1} ending a pass), {:.1} written storage buffers with no size; {} graphics + {} compute pipelines ({:.1} ms creating, worst {:.1} ms; {} linked from parts, {} of them optimized since, {} shader parts made ahead); dropped work {}",
+        "replay up to frame {frame}, per frame: {:.1} draws ({:.1} skipped: no shader {}, no pipeline {}, no target {} in all), {:.1} passes, {:.1} dispatches, {:.1} clears, {:.1} texture copies, {:.1} buffer copies, {:.1} descriptor sets ({:.1} reused, {:.1} patched, {:.1} of them from a seed, {:.1} seeds stale), {:.1} vertex inputs unchanged, {:.1} dynamic states / set offsets unchanged, {:.1} write-backs, {:.1} uniform updates ({:.1} ending a pass), {:.1} block copies for them, {:.1} written storage buffers with no size; {} graphics + {} compute pipelines ({:.1} ms creating, worst {:.1} ms; {} linked from parts, {} of them optimized since, {} shader parts made ahead); dropped work {}",
         d(C::Draws, &p) as f64 / df,
         d(C::DrawsSkipped, &p) as f64 / df,
         cur[C::SkipNoShader as usize],
@@ -648,6 +660,7 @@ pub fn frame(frame: u64) {
         d(C::Writebacks, &p) as f64 / df,
         d(C::UbUpdates, &p) as f64 / df,
         d(C::UbPassEnds, &p) as f64 / df,
+        d(C::UbScratch, &p) as f64 / df,
         d(C::SbufSize0Written, &p) as f64 / df,
         cur[C::PipesGfx as usize],
         cur[C::PipesCompute as usize],
@@ -674,6 +687,20 @@ pub fn frame(frame: u64) {
             cur[C::CompareMisses as usize],
             cur[C::ProcMisses as usize],
             cur[C::DescAmbiguous as usize]
+        );
+    }
+    if cur[C::ClearsLoaded as usize] != 0 || cur[C::ClearPasses as usize] != 0 {
+        crate::vklog!(
+            "clears up to frame {frame}, per frame: {:.1} asked, {:.1} of them the load value of their attachment, in {:.1} passes of their own that hold the cleared attachments alone (NXGFX_CLEAR_LOAD)",
+            d(C::Clears, &p) as f64 / df,
+            d(C::ClearsLoaded, &p) as f64 / df,
+            d(C::ClearPasses, &p) as f64 / df
+        );
+    }
+    if cur[C::Kicks as usize] != 0 {
+        crate::vklog!(
+            "early hand-over up to frame {frame}: {:.2} streams a frame went to the GPU in two submissions, the first before the rest was translated (NXGFX_KICK)",
+            d(C::Kicks, &p) as f64 / df
         );
     }
     st.prev = cur;
@@ -748,8 +775,10 @@ pub fn memory_line() -> String {
         .collect();
     let (ni, parked) = g.image_counts();
     format!(
-        "memory: private {private} MB; allocator {} MB in blocks, {} MB allocated ({}); this layer's system memory {} MB ({} refused over its cap); {}; {}; images {ni}, parked {parked}, {} registered without one yet; replay queue {} ops behind, {} submits replayed with the one before",
+        "memory: private {private} MB; allocator {} MB in blocks ({} blocks, the largest {} MB), {} MB allocated ({}); this layer's system memory {} MB ({} refused over its cap); {}; {}; images {ni}, parked {parked}, {} registered without one yet; replay queue {} ops behind, {} submits replayed with the one before",
         rep.total_reserved_bytes >> 20,
+        rep.blocks.len(),
+        rep.blocks.iter().map(|b| b.size).max().unwrap_or(0) >> 20,
         rep.total_allocated_bytes >> 20,
         top.join(", "),
         super::HOST_LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 20,
@@ -782,7 +811,7 @@ fn private_mb() -> u64 {
     let (rss, swap) = nxrt::sys::process_memory();
     (rss + swap) >> 20
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn private_mb() -> u64 {
     let (rss, swap) = nxrt::sys::process_memory();
     (rss + swap) >> 20

@@ -1,7 +1,7 @@
 //! A build's end (`BuildManager` finished, `Window` finished): its outcome, the library entry, the DLC
 //! sync of a fresh build; and cancelling.
 
-use super::runs::BuildRun;
+use super::runs::{BuildRun, Target};
 use super::{App, DlcReason, Outcome};
 use crate::constants::{engine as e, timing, words_build as w, words_library as l};
 use crate::model::dates;
@@ -42,6 +42,7 @@ impl App {
             return (false, fill(w::FAILED, &[&code.unwrap_or(-1).to_string()]));
         }
         let mut game = run.game.clone();
+        crate::services::programs::refresh(&mut game);
         (game.built_source, game.built_update, game.build_incomplete) =
             (game.source.clone(), game.update_token(), false);
         if !build_facts::has_build(&game) {
@@ -59,8 +60,10 @@ impl App {
     }
 
     fn finish_build(&mut self, run: BuildRun, code: Option<i32>) {
-        if run.web {
-            return self.finish_web_build(run, code);
+        match run.target {
+            Target::Web => return self.finish_web_build(run, code),
+            Target::Ios => return self.finish_ios_build(run, code),
+            Target::Native => {}
         }
         if run.relink {
             return self.finish_relink(run, code);
@@ -74,6 +77,7 @@ impl App {
         {
             // a package with the game and its DLC: the first build from it lists it as DLC too
             let before = g.built_source.clone();
+            crate::services::programs::refresh(g);
             if run.holds_dlc && markers::adopt_package_dlc(g, &before) {
                 note = Some(fill(w::PACKAGE_DLC, &[&file_name(&g.source)]));
             }

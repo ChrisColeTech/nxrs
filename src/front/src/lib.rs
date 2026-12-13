@@ -13,11 +13,21 @@ pub mod capture;
 pub mod ctl;
 pub mod ds;
 pub mod help;
+// the engine started inside another program's process (the mobile launcher, docs/48 §4.3); its path rules are
+// plain functions, tested on every host
+#[cfg(any(target_os = "ios", test))]
+pub mod hosted;
 pub mod keys;
 pub mod lsfg;
-#[cfg(target_os = "macos")]
+// the Frame Rate rows and their setter: the menu bar's on macOS, the on-screen pad's gear on iOS
+#[cfg(target_vendor = "apple")]
 pub mod menu_macos;
 pub mod metrics;
+#[cfg(any(target_os = "ios", test))]
+mod test_route;
+// the front end without a game (docs/47 M0): built where the window owns the main thread
+#[cfg(target_vendor = "apple")]
+pub mod probe;
 pub mod rec;
 #[cfg(windows)]
 pub mod screen_window;
@@ -26,7 +36,8 @@ pub mod window;
 #[cfg(target_os = "linux")]
 #[path = "window_linux.rs"]
 pub mod window;
-#[cfg(target_os = "macos")]
+// macOS (AppKit) and iOS (UIKit): the same winit window, the platform's own pieces inside it
+#[cfg(target_vendor = "apple")]
 #[path = "window_macos.rs"]
 pub mod window;
 
@@ -202,6 +213,9 @@ pub fn quit(why: &str) -> ! {
     if !QUIT.swap(true, Ordering::AcqRel) {
         let t0 = std::time::Instant::now();
         flog!("exit: {why}");
+        // hosted (docs/48 §4.3): the reason `ended` gives the host
+        #[cfg(target_os = "ios")]
+        hosted::set_reason(why);
         // Before the watchdog can terminate us: detached pipeline compiles are not crashes on normal quit.
         // This only closes their disk journal; it never waits for a driver compile or a GPU fence.
         nxgfx::vk::pipe::begin_clean_shutdown();
@@ -244,7 +258,8 @@ pub fn quit(why: &str) -> ! {
                 nxos::log::report_gaps("exit");
                 // a 32-bit program: what its boot reached, its threads' stops, SVC and host-call counts
                 if !nxrt::a32::run::host_calls().is_empty() {
-                    let s = nxos::boot32::summary("32-bit program at exit", None, nxos::log::secs());
+                    let s =
+                        nxos::boot32::summary("32-bit program at exit", None, nxos::log::secs());
                     for l in s.lines() {
                         nxos::log::line(l);
                     }
@@ -313,6 +328,11 @@ pub fn install_exit_handlers() {
 fn end_process() -> ! {
     // the control socket, also when the watchdog ends a stuck exit before the graceful exit's own cleanup
     ctl::cleanup();
+    // hosted (docs/48 §4.3): the process is the host's; it is told the game ended and ends the process itself
+    #[cfg(target_os = "ios")]
+    if hosted::active() {
+        hosted::ended(0, "");
+    }
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
@@ -345,8 +365,17 @@ fn cap_state(cap: u32, limit: u32) -> String {
     }
 }
 
+/// Whether the front loop writes the memory line every 10 s: always on iOS (docs/47 C2.5), on macOS when asked.
+#[cfg(target_vendor = "apple")]
+fn memory_line_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_os = "ios") || std::env::var("NXRS_MEMORY_LINE").as_deref() == Ok("1"))
+}
+
 /// The 60 Hz front-end loop: input focus, the mouse stick, the ini (once a second), recordings, metrics, timed exits.
 fn front_loop() {
+    #[cfg(target_os = "ios")]
+    let mut route = test_route::runner();
     let period = std::time::Duration::from_nanos(16_666_667);
     let mut next = std::time::Instant::now();
     let mut tick: u64 = 0;
@@ -359,9 +388,45 @@ fn front_loop() {
         .or_else(|| nxconfig::string("seconds").parse().ok())
         .filter(|s| *s > 0.0);
     let t0 = std::time::Instant::now();
+    // Apple: where the game's threads spend their time, in the log (`NXRS_SAMPLE`)
+    #[cfg(target_vendor = "apple")]
+    nxrt::hostsample::start();
     loop {
         window::poll_input();
+        #[cfg(target_os = "ios")]
+        route();
         rec::tick();
+        // iOS: the memory line every 10 s (what is left when the system ends the app for memory, docs/47 C2.5)
+        // macOS: the same line under `NXRS_MEMORY_LINE=1` (the footprint's parts of a device's configuration, seen here)
+        #[cfg(target_vendor = "apple")]
+        if tick % 600 == 0 && memory_line_wanted() {
+            probe::memory_line("while the game runs");
+        }
+        // and the thread account every 5 s: which threads used the CPU, on which kind of core
+        #[cfg(target_vendor = "apple")]
+        if tick % 300 == 0 && memory_line_wanted() {
+            probe::thread_line();
+        }
+        // iOS: `NXRS_SHOTS=10,30,60` (Documents/env.txt): the presented picture into Documents/captures at those
+        // seconds (`shot-<seconds>.png`). Nothing outside a device's app can ask it for a picture, and whoever runs
+        // it may not see its screen: the files come back through the Files app or the container's download
+        #[cfg(target_os = "ios")]
+        if tick % 60 == 0 {
+            static TAKEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let now = t0.elapsed().as_secs();
+            let due: Vec<u64> = std::env::var("NXRS_SHOTS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .filter(|s| *s <= now && !TAKEN.lock().unwrap().contains(s))
+                .collect();
+            for s in due {
+                TAKEN.lock().unwrap().push(s);
+                let dir = capture::captures_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                capture::screenshot_to(&dir.join(format!("shot-{s:04}.png")));
+            }
+        }
         if tick % 60 == 0 {
             let now_presents = nxos::nvn::presents();
             let elapsed = fps_at.elapsed().as_secs_f64();
@@ -472,7 +537,6 @@ pub fn setup(args: &[String]) -> Vec<String> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "game".into())
     });
-    log_to_file_when_detached(&exe_dir, &name);
     let mut rest = vec![args.first().cloned().unwrap_or_default()];
     let mut data: Option<PathBuf> = None;
     for a in args.iter().skip(1) {
@@ -488,6 +552,22 @@ pub fn setup(args: &[String]) -> Vec<String> {
         .or_else(|| std::env::var("NXOS_DATA").ok().map(PathBuf::from))
         .or_else(|| std::env::var("NXRS_DATA").ok().map(PathBuf::from))
         .unwrap_or_else(|| exe_dir.join(format!("{name}_data")));
+    let paths = nxos::savehome::program_paths(&data).unwrap_or_else(|e| {
+        eprintln!("Cannot open program {}: {e}", data.display());
+        nxrt::process::exit(2)
+    });
+    let exe_dir = if let Some(p) = &paths {
+        if let Err(e) = std::fs::create_dir_all(&p.state)
+            .and_then(|_| std::fs::create_dir_all(&p.cache))
+        {
+            eprintln!("Cannot open writable program home {}: {e}", p.state.display());
+            nxrt::process::exit(2);
+        }
+        p.state.clone()
+    } else {
+        exe_dir
+    };
+    log_to_file_when_detached(&exe_dir, &name);
     if rest.len() == 1 {
         rest.push(data.display().to_string());
     }
@@ -507,7 +587,25 @@ pub fn setup(args: &[String]) -> Vec<String> {
             flog!("settings: -v: log=2 for this run");
         }
     }
+    // `NXRS_OPTIONS="key=value key=value"`: the same for a run that has no command line (a device's app: a line of
+    // `Documents/env.txt`); the file is not written with them
+    if let Ok(list) = std::env::var("NXRS_OPTIONS") {
+        for a in list.split_whitespace() {
+            if a.contains('=') && nxconfig::apply_arg(a) {
+                flog!("settings: {a} for this run (NXRS_OPTIONS)");
+            }
+        }
+    }
     hidden_keys_log();
+    // iOS: an app's bundle is read-only (and signed), so what the front end writes "beside the game" (captures,
+    // threads.txt, the 32-bit trace) goes to the app's Documents folder, where the Files app shows it (docs/47 P7)
+    // (the hosted start names the folder itself: `NXRS_FILES_DIR`, docs/48 §4.3)
+    #[cfg(target_os = "ios")]
+    let exe_dir = if paths.is_some() { exe_dir } else { hosted::files_dir(
+        std::env::var("NXRS_FILES_DIR").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        &exe_dir,
+    ) };
     let _ = GAME.set(Game {
         exe_dir,
         name,
@@ -573,7 +671,7 @@ pub fn start_workers() {
 /// Opens the window and starts the controllers, the loop, the control pipe and the metrics; returns once the window
 /// is up. macOS has no `window::open`: its `run_main` owns the main thread, so `nxfront_main` uses `start_workers`
 /// on the guest worker instead (docs/43 §7).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn start() {
     nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
     window::open(&game().title);
@@ -581,7 +679,7 @@ pub fn start() {
 }
 
 /// `int nxfront_main(int argc, char **argv, const RtModule *mods, int count)`: the game's entry.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[no_mangle]
 pub unsafe extern "C" fn nxfront_main(
     argc: i32,
@@ -610,7 +708,7 @@ pub unsafe extern "C" fn nxfront_main(
 
 /// `int nxfront_main(...)` on macOS: the main thread owns the AppKit event loop; the guest's main runs on a worker
 /// with a 16 MiB stack and blocks until the window exists (docs/43 §7).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[no_mangle]
 pub unsafe extern "C" fn nxfront_main(
     argc: i32,
@@ -679,10 +777,6 @@ pub unsafe extern "C" fn nxfront_main(
 /// the Switch32 lane needs cannot exist there and a 32-bit title stops at once with that message.
 #[no_mangle]
 pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
-    let space = match nxrt::a32::space() {
-        Ok(s) => s,
-        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space: {e}")),
-    };
     let args: Vec<String> = (0..argc as usize)
         .map(|i| {
             std::ffi::CStr::from_ptr(*argv.add(i))
@@ -690,11 +784,39 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
                 .into_owned()
         })
         .collect();
+    start32(args, nxos::boot32::Execution::Native)
+}
+
+/// Developer entry for play.py. The harness supplies an isolated save per run.
+pub fn portable_game(root: &Path, mut args: Vec<String>) -> i32 {
+    if std::env::var_os("NXOS_SAVE").is_none_or(|s| s.is_empty()) {
+        eprintln!("portable game requires NXOS_SAVE for a scratch save");
+        return 2;
+    }
+    args.insert(1, root.join("data").display().to_string());
+    let mode = if root.join("program").exists() {
+        std::env::set_var("NXRS_CODE_DIR", root.join("program"));
+        nxos::boot32::Execution::Portable
+    } else {
+        std::env::set_var("NXRS_CODE_DIR", root.join("code"));
+        nxos::boot32::Execution::PortableLegacyTable
+    };
+    std::env::remove_var("NXGFX_CACHE");
+    start32(args, mode)
+}
+
+fn start32(args: Vec<String>, mode: nxos::boot32::Execution) -> i32 {
+    #[cfg(target_os = "ios")]
+    test_route::prepare();
+    let space = match mode.space() {
+        Ok(s) => s,
+        Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space: {e}")),
+    };
     setup(&args);
     // macOS runs the boot on a worker beside the AppKit event loop, as the 64-bit `nxfront_main` does: `run_main`
     // owns the main thread and signals the worker once the window is up (docs/43 §7); the guest map is backed there
     // (`a32::space` above — the low 4 GiB itself is not reservable, docs/43 R19)
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -704,7 +826,7 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
             .spawn(move || {
                 let _ = ready_rx.recv();
                 start_workers();
-                boot32_game(space);
+                boot32_game(space, mode);
                 std::thread::park();
             })
             .expect("the a32 boot worker");
@@ -712,45 +834,82 @@ pub unsafe extern "C" fn nxfront32_main(argc: i32, argv: *const *const core::ffi
         let _ = handle.join();
         0
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         start();
-        boot32_game(space);
+        boot32_game(space, mode);
         0
     }
 }
 
 /// The 32-bit boot from the game's data folder (nxos::boot32), and the watcher that reports the main thread's end.
-fn boot32_game(space: nxrt::mem::Space) {
+fn boot32_game(space: nxrt::mem::Space, mode: nxos::boot32::Execution) {
     let data = game().data.clone();
+    let portable = mode != nxos::boot32::Execution::Native;
+    // the module table: in the data folder; a game folder's hosted start names the code's own folder (docs/48 §4.2)
+    #[cfg(target_os = "ios")]
+    let table = hosted::table_path(&data, std::env::var("NXRS_CODE_DIR").ok().as_deref());
+    #[cfg(not(target_os = "ios"))]
+    let table = if portable {
+        PathBuf::from(std::env::var_os("NXRS_CODE_DIR").unwrap_or_default()).join("a32.tsv")
+    } else {
+        data.join("a32.tsv")
+    };
+    #[cfg(target_os = "ios")]
+    let test_save = test_route::save();
+    #[cfg(not(target_os = "ios"))]
+    let test_save = None;
+    let save = if let Some(path) = test_save {
+        path
+    } else if portable {
+        std::env::var_os("NXOS_SAVE")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let root = PathBuf::from(std::env::var_os("NXRS_DATA_DIR")?);
+                Some(nxos::savehome::home_save(
+                    &root,
+                    nxos::savehome::program_id(&data)?,
+                ))
+            })
+            .unwrap_or_else(|| {
+                nxrt::rt::fatal("portable boot needs a local save root and program id")
+            })
+    } else {
+        nxos::savehome::resolve(&data)
+    };
     let layout = nxos::boot32::Layout {
-        table: data.join("a32.tsv"),
+        table,
         exefs: data.join("exefs"),
         // NXOS_SAVE, else <data>/save; on macOS the per-user save folder (nxos::savehome), as the 64-bit boot
-        save: nxos::savehome::resolve(&data),
-        trace: data.join("trace32.log"),
+        save,
+        // (beside the data on a desktop; an iOS app's data is in its read-only bundle)
+        trace: if portable || cfg!(target_os = "ios") {
+            game().exe_dir.join("trace32.log")
+        } else {
+            data.join("trace32.log")
+        },
         data,
         graphics: true,
     };
-    if let Err(e) = nxos::boot32::boot(space, &layout) {
+    if let Err(e) = nxos::boot32::start(space, &layout, mode) {
         nxrt::rt::fatal(&format!("the 32-bit boot: {e}"));
     }
-    // the main thread's end (nn::init::Start returned, or a stop) in the log, with what the boot reached
+    // A portable worker fault must also end the run, or the main thread may wait forever.
     let _ = std::thread::Builder::new()
         .name("a32 main".into())
-        .spawn(|| {
+        .spawn(move || {
             let t0 = std::time::Instant::now();
             let why = loop {
                 if let Some(w) = nxrt::a32::run::wait_done(std::time::Duration::from_secs(3600)) {
                     break w;
                 }
             };
+            if portable {
+                quit(&format!("portable thread ended: {why}"));
+            }
             flog!("[RED] the 32-bit main thread ended: {why}");
-            let s = nxos::boot32::summary(
-                "32-bit boot",
-                Some(&why),
-                t0.elapsed().as_secs_f64(),
-            );
+            let s = nxos::boot32::summary("32-bit boot", Some(&why), t0.elapsed().as_secs_f64());
             for l in s.lines() {
                 nxos::log::line(l);
             }

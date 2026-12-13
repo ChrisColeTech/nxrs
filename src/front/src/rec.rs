@@ -120,7 +120,7 @@ const AUDIO_RATE: u32 = 48000;
 #[cfg(target_os = "linux")]
 include!("rec_linux.rs");
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 include!("rec_macos.rs");
 
 #[cfg(windows)]

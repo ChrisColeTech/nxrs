@@ -27,6 +27,14 @@ pub fn socket_path(name: &str) -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .filter(|d| d.is_dir())
         .unwrap_or_else(|| "/tmp".into());
+    // an iOS device's sandbox has no /tmp (`Operation not permitted`, the first iPad run): the app's own
+    // temporary folder. The simulator keeps /tmp: its container path is longer than a socket address holds, and
+    // /tmp there is the Mac's, where the harness looks.
+    #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+    let dir = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|d| d.is_dir())
+        .unwrap_or(dir);
     dir.join(name)
 }
 
@@ -250,8 +258,23 @@ fn register() {
             crate::menu_macos::command,
         );
     }
-    register("shot", "[path]: the window as shown, now (PNG)", |a| {
+    #[cfg(target_os = "ios")]
+    register("fpscounter", "0 | 1: the FPS counter over the game, as the gear menu's row", |a| {
+        match a.first().copied() {
+            Some("1") => crate::window::show_fps_counter(true),
+            Some("0") => crate::window::show_fps_counter(false),
+            _ => return "fpscounter 0 | 1".into(),
+        }
+        "ok".into()
+    });
+    register("shot", "[path]: the window as shown, now (PNG); a bare file name goes into the captures folder", |a| {
         let p = match a.first() {
+            // a name alone (a scripted route on a device, which knows no folder): beside the other captures
+            Some(p) if std::path::Path::new(p).components().count() == 1 => {
+                let dir = crate::capture::captures_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join(p)
+            }
             Some(p) => std::path::PathBuf::from(p),
             None => {
                 crate::capture::captures_dir().join(format!("ctl_{}.png", nxos::nvn::presents()))
@@ -331,7 +354,7 @@ fn register() {
                 0,
             )
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         crate::window::set_fullscreen(on);
         format!("fullscreen {}", on as u8)
     });
@@ -408,7 +431,10 @@ mod tests {
         nxgfx::register_controls();
         let help = nxconfig::ctl::help();
         let shot: Vec<&str> = help.lines().filter(|l| l.starts_with("shot ")).collect();
-        assert_eq!(shot, ["shot [path]: the window as shown, now (PNG)"]);
+        assert_eq!(
+            shot,
+            ["shot [path]: the window as shown, now (PNG); a bare file name goes into the captures folder"]
+        );
         assert!(help.lines().any(|l| l.starts_with("fullres ")));
     }
 

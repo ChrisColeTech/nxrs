@@ -43,7 +43,9 @@ def metrics(folder, window):
     if not rows:
         return out
     lo, hi = window or (0, 1e9)
-    play = [r for r in rows if lo <= r['seconds'] <= hi] or rows
+    play = [r for r in rows if lo <= r['seconds'] <= hi]
+    if not play:
+        return out
     fps = sorted(r['fps'] for r in play)
     out.update(window=[lo, hi], fps_mean=round(sum(fps) / len(fps), 1), fps_min=fps[0],
                fps_p5=fps[len(fps) // 20], memory_mb_start=play[0]['private_mb'],
@@ -199,7 +201,8 @@ def write(folder):
     off = [r['shot'] for r in route if r['off']]
     report = dict(scenario=meta['scenario'], exe=meta['exe'], **result,
                   exit_meaning=EXITS.get(code, 'code %#x' % code) if code is not None else None,
-                  metrics=metrics(folder, meta.get('window')), log=log_facts(folder, failed),
+                  metrics={} if result.get('window_error') else metrics(folder, meta.get('window')),
+                  log=log_facts(folder, failed),
                   route=route, off_route=off, anomalies=anomalies(folder, meta.get('window'), shots),
                   screenshots=[p.name for p, _ in shots], sheets=sheets(folder, shots))
     (folder / 'report.json').write_text(json.dumps(report, indent=1), encoding='utf-8')
@@ -212,7 +215,9 @@ def write(folder):
     if off:
         md.append('- **OFF-ROUTE**: %s do not show what the scenario expects (see Route checks); the FPS below is '
                   'not the scenario\'s stretch and is not valid' % ', '.join('`%s`' % s for s in off))
-    if m.get('fps_mean') is not None:
+    if result.get('window_error'):
+        md.append('- **INVALID**: %s; no measured FPS' % result['window_error'])
+    elif m.get('fps_mean') is not None:
         md.append('- %sFPS in %s s: mean %s, 5%% low %s, min %s (target %s); %s frames' % (
             '**INVALID (off route)** ' if off else '', m['window'], m['fps_mean'], m['fps_p5'], m['fps_min'],
             meta.get('fps'), m['frames']))

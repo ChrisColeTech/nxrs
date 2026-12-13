@@ -20,6 +20,9 @@ pub struct Toolchain {
     pub browser: Option<super::browser::Browser>,
     /// the second engine, for PS4/PS5 sources (found and checked off the UI thread too)
     pub psxrs: Psxrs,
+    /// what `nxrs-build ios-identities` answered (asked off the UI thread, `ios_identities::ask`):
+    /// whether it builds for iOS, and the keychain's signing identities
+    pub ios: crate::model::ios_identity::IosEngine,
 }
 
 /// A file, or the program `name` inside a folder; empty when neither.

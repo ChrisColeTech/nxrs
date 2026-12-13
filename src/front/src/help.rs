@@ -515,7 +515,7 @@ pub fn show() {
 
 /// F1 on macOS: the controls page is not built yet (docs/43 P2-M8: an AppKit panel posted to the main thread). The
 /// page is shown only as the same tables in the log; there is never a fake window that cannot change a setting.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn show() {
     let mut table = String::from("Keyboard\n");
     for (a, b) in KEYS {

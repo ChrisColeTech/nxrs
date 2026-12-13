@@ -7,6 +7,7 @@ use super::{DlcReason, Outcome};
 use crate::model::doctor::NxrsDoctor;
 use crate::model::facts::Facts;
 use crate::model::library::Library;
+use crate::services::ios_folders::Step as IosStep;
 use crate::services::jobs::Notify;
 use crate::services::library_file::Store;
 use crate::services::pickers::{self, Pick};
@@ -55,6 +56,10 @@ pub struct App {
     /// the colour mode and accent shown (a preview or Settings' live choice), saved only by Settings
     pub appearance: (String, String),
     pub(super) doctor_rx: Option<Receiver<NxrsDoctor>>,
+    /// a game folder's copy to the Games drive, or Sign again, and what it says as it runs
+    pub(super) drive_rx: Option<(super::ios_folder::DriveTask, Receiver<IosStep>)>,
+    /// a folder build's outcome is held until its copy to the Games drive ends
+    pub(super) drive_pending: bool,
     pub doctor_text: String,
     pub doctor_running: bool,
     pub scroll_to_selected: bool,
@@ -100,6 +105,8 @@ impl App {
             outcomes: Vec::new(),
             notify,
             doctor_rx: None,
+            drive_rx: None,
+            drive_pending: false,
             doctor_text: String::new(),
             doctor_running: false,
             scroll_to_selected: true,

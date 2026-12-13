@@ -127,7 +127,7 @@ pub(crate) fn web_canvas(p: &mut Presenter) {
 
 /// The Vulkan surface of the host window (macOS: `VK_EXT_metal_surface` over the `CAMetalLayer` the front hands
 /// over in `hwnd`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn create_surface(g: &Gpu, p: &Presenter) -> Result<vk::SurfaceKHR, String> {
     let ci = vk::MetalSurfaceCreateInfoEXT::default().layer(p.hwnd as *const _);
     unsafe {
@@ -876,7 +876,7 @@ static CPU_IMAGE: Mutex<Option<CpuImage>> = Mutex::new(None);
 /// through IHOSBinderDriver (os `vi_ipc.rs`), whose pixels are guest memory written by the CPU, not an NVN texture.
 /// Returns the submission's fence (0: no device or window, nothing shown).
 pub fn present_rgba(w: u32, h: u32, rgba: &[u8]) -> u64 {
-    use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
+    use gpu_allocator::vulkan::AllocationCreateDesc;
     let Some(g) = Gpu::try_get() else { return 0 };
     if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
         return 0;
@@ -923,7 +923,7 @@ pub fn present_rgba(w: u32, h: u32, rgba: &[u8]) -> u64 {
                     requirements: req,
                     location: gpu_allocator::MemoryLocation::GpuOnly,
                     linear: false,
-                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                    allocation_scheme: super::image_scheme(image),
                 });
                 // a refusal gives back what was made (each present tries again)
                 let a = match a {

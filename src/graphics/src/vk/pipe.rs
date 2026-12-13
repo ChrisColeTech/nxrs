@@ -220,6 +220,7 @@ impl Pipes {
         let dir = cache_dir();
         let data = dir
             .as_ref()
+            .filter(|_| super::pcache::on())
             .and_then(|p| std::fs::read(p.join("pipeline-cache.bin")).ok())
             .filter(|data| super::pcache::header_ok(data, &d.props))
             .unwrap_or_default();
@@ -1895,6 +1896,19 @@ fn prewarm_budget(total_phys: u64) -> u64 {
     (total_phys / 16).clamp(2 << 30, 8 << 30)
 }
 
+/// Whether a key read from `pipeline-keys.bin` can be built into a pipeline a draw will ask for. The file's keys
+/// have `vin` 0 and `blend` 0 (`GfxKey`): where the driver lacks the dynamic vertex input or the dynamic blend
+/// trio (MoltenVK), a draw's key carries the layout's and the blend state's hashes, so a disk key matches no draw,
+/// and built without a vertex layout it is a pipeline Metal refuses.
+pub fn disk_keys_buildable(vin_dynamic: bool, blend_dynamic: bool) -> bool {
+    vin_dynamic && blend_dynamic
+}
+
+/// `disk_keys_buildable` for this device.
+pub fn prewarm_possible(g: &Gpu) -> bool {
+    disk_keys_buildable(g.d.caps.vin, g.d.caps.blend_dyn)
+}
+
 /// Builds the pipelines of the key file on `threads` background threads until done or over the memory budget, and
 /// returns when they have finished.
 pub fn prewarm(g: &'static Gpu, threads: usize) -> PrewarmReport {
@@ -2040,6 +2054,16 @@ mod pipeline_identity_tests {
         assert_eq!(q, vec![k(2), k(3), k(1), k(4)]);
         assert_eq!(q.pop(), Some(k(4)), "the newest key goes first");
         assert_eq!(newest_last(vec![]), vec![]);
+    }
+
+    /// The key file's keys carry no vertex layout and no blend state: only a driver with both dynamic can build
+    /// them (an A14 iPad built 267 of them into 267 Metal compile failures over 16 s).
+    #[test]
+    fn disk_keys_are_built_ahead_only_where_vertex_input_and_blend_are_dynamic() {
+        assert!(disk_keys_buildable(true, true));
+        assert!(!disk_keys_buildable(false, true));
+        assert!(!disk_keys_buildable(true, false));
+        assert!(!disk_keys_buildable(false, false));
     }
 
     #[test]

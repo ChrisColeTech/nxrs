@@ -661,10 +661,22 @@ pub fn decode_blocks(
 /// Decodes BC7 blocks with the GPU's own BC7 decoder (tests: an independent check of the encoder's bit layouts): the
 /// blocks into a BC7 image, blitted into an RGBA8 one, read back. None when the device cannot blit from BC7.
 pub fn bc7_hw_decode(g: &'static Gpu, blocks: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    bc_hw_decode(g, vk::Format::BC7_UNORM_BLOCK, blocks, w, h)
+}
+
+/// The same for any block-compressed format the GPU decodes (tests: the reference `tex::bcdec`'s CPU decoders are
+/// held to).
+pub fn bc_hw_decode(
+    g: &'static Gpu,
+    format: vk::Format,
+    blocks: &[u8],
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
     use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
     if !g
         .d
-        .format_features(vk::Format::BC7_UNORM_BLOCK)
+        .format_features(format)
         .contains(vk::FormatFeatureFlags::BLIT_SRC)
     {
         return None;
@@ -704,7 +716,7 @@ pub fn bc7_hw_decode(g: &'static Gpu, blocks: &[u8], w: u32, h: u32) -> Option<V
         unsafe { dev.bind_image_memory(im, a.memory(), a.offset()) }.ok()?;
         Some((im, a))
     };
-    let (src, sa) = mk(vk::Format::BC7_UNORM_BLOCK)?;
+    let (src, sa) = mk(format)?;
     let (dst, da) = mk(vk::Format::R8G8B8A8_UNORM)?;
     let size = w as u64 * h as u64 * 4;
     let rb = g

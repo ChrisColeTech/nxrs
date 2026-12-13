@@ -38,6 +38,7 @@ impl App {
         self.drain_build();
         self.drain_probe();
         self.drain_dlc();
+        self.drain_drive();
         if !self.demo && self.last_poll.elapsed() >= Duration::from_millis(timing::POLL_MS) {
             self.last_poll = Instant::now();
             let detected = platform::find_running_games(&self.lib.games);
@@ -56,6 +57,7 @@ impl App {
             || self.dlc_run.is_some()
             || self.tools_rx.is_some()
             || self.doctor_rx.is_some()
+            || self.drive_busy()
     }
 
     /// Waits, ticking, until no engine run is left (command-line verbs, tests).

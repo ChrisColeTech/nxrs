@@ -19,6 +19,7 @@
 //! `NXRS_KEYS=<steps>` (scripted presses), `NXRS_MOTION_GAIN`.
 
 pub mod bridge;
+pub mod gc_apple;
 pub mod hidio;
 pub mod layout;
 pub mod motion;
@@ -635,6 +636,12 @@ impl Dev {
         match &mut self.kind {
             Kind::X(i) => match xinput::state(*i) {
                 Some(g) => {
+                    // macOS and iOS: the pad's motion sensors through GameController (a DualSense, a DualShock 4,
+                    // a Switch Pro pad), into its player's stream as a raw-HID pad's are
+                    #[cfg(target_vendor = "apple")]
+                    if let (Some((acc, rad)), Some(p)) = (gc_apple::motion(*i), self.slot) {
+                        motion().pad[p].lock().unwrap().add(now, acc, rad, motion_gain());
+                    }
                     self.buttons = xinput::buttons(&g);
                     self.axes = [
                         xinput::dz(g.lx as i32),
@@ -1238,6 +1245,14 @@ impl Inputs {
             if xinput::state(i).is_some() {
                 // a WinMM stand-in for the same pad goes
                 self.devs.retain(|d| !matches!(d.kind, Kind::Mm(_)));
+                // macOS and iOS: the framework's own name for the pad in that slot
+                #[cfg(target_vendor = "apple")]
+                let name = format!(
+                    "{} {}",
+                    gc_apple::name(i).unwrap_or_else(|| "Controller".into()),
+                    i + 1
+                );
+                #[cfg(not(target_vendor = "apple"))]
                 let name = format!("XInput pad {}", i + 1);
                 ilog!(
                     "{name} connected (backend=XInput {})",

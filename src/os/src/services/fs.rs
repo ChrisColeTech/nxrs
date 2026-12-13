@@ -333,22 +333,63 @@ fn new_handle(st: &mut State) -> u64 {
 
 // ---- the operations (unit-testable without the guest)
 
-/// `NXOS_FS_TRACE=1` (debugging): every file open with its result, `=miss` only the failed ones.
-fn fs_trace() -> u8 {
-    static T: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *T.get_or_init(|| match std::env::var("NXOS_FS_TRACE").as_deref() {
-        Ok("1") => 2,
-        Ok("miss") => 1,
-        _ => 0,
-    })
+enum FsTrace {
+    Off,
+    Miss,
+    All,
+    Marks(Vec<(String, std::sync::atomic::AtomicU8)>),
+}
+
+impl FsTrace {
+    fn parse(spec: &str) -> Self {
+        match spec {
+            "1" => Self::All,
+            "miss" => Self::Miss,
+            _ => {
+                let Some(paths) = spec.strip_prefix("mark:") else { return Self::Off };
+                let mut marks = Vec::new();
+                for path in paths.split(',') {
+                    if marks.len() == 8 || path.is_empty() || path.len() > 256
+                        || path.chars().any(char::is_control)
+                    {
+                        return Self::Off;
+                    }
+                    marks.push((path.to_owned(), Default::default()));
+                }
+                Self::Marks(marks)
+            }
+        }
+    }
+
+    // Calibration only. Do not translate an open into a readiness signal.
+    fn mark(&self, path: &str) -> Option<u8> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Self::Marks(marks) = self else { return None };
+        let (_, hits) = marks.iter().find(|(p, _)| p == path)?;
+        hits.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).ok().map(|n| n + 1)
+    }
+}
+
+fn fs_trace() -> &'static FsTrace {
+    static T: OnceLock<FsTrace> = OnceLock::new();
+    T.get_or_init(|| FsTrace::parse(&std::env::var("NXOS_FS_TRACE").unwrap_or_default()))
 }
 
 pub fn open_file(path: &str, mode: u32) -> Result<u64, u64> {
     let r = open_file_at(path, mode);
     match (fs_trace(), &r) {
-        (2, Ok(_)) => crate::log!("fs trace: open {path}"),
-        (1..=2, Err(e)) => crate::log!("fs trace: open {path} -> {e:#x}"),
+        (FsTrace::All, Ok(_)) => crate::log!("fs trace: open {path}"),
+        (FsTrace::Miss | FsTrace::All, Err(e)) => crate::log!("fs trace: open {path} -> {e:#x}"),
+        (trace @ FsTrace::Marks(_), Ok(_)) => {
+            if let Some(hit) = trace.mark(path) {
+                crate::log!("fs mark: present {} hit {hit} open {path}", crate::nvn::presents());
+            }
+        }
         _ => {}
+    }
+    if r.is_ok() {
+        // a scripted route's `on:<text>` (NXRS_KEYS) starts its next part at this file
+        crate::input::script::file_opened(path);
     }
     r
 }
@@ -605,7 +646,7 @@ pub fn rename(from: &str, to: &str) -> u64 {
 /// GetEntryType: Some(true) for a directory.
 pub fn entry_type(path: &str) -> Result<bool, u64> {
     let r = entry_type_at(path);
-    if fs_trace() > 0 {
+    if matches!(fs_trace(), FsTrace::Miss | FsTrace::All) {
         if let Err(e) = &r {
             crate::log!("fs trace: entry type {path} -> {e:#x}");
         }
@@ -936,6 +977,9 @@ impl translator::package::storage::Storage for ImageFile {
 /// The data folder of program `index` of the same application, beside this program's: `<name>_data` is program 0,
 /// `<name>_p<N>_data` program N (what `nxrs-build` writes for every program of a package).
 pub fn program_data_dir(data: &Path, index: u32) -> Option<PathBuf> {
+    if data.parent()?.join("programs.json").try_exists().ok()? {
+        return translator::package::apple::sibling(data, index).ok().map(|(_, path)| path);
+    }
     let file = data.file_name()?.to_str()?;
     let stem = file.strip_suffix("_data")?;
     let base = match stem.rsplit_once("_p") {
@@ -1034,14 +1078,29 @@ pub fn romfs_work_size(fs: &RomFs) -> u64 {
 
 // ---- add-on content
 
+pub fn application_id() -> u64 {
+    crate::boot::try_process().and_then(|p| p.apple.as_ref())
+        .map_or_else(|| crate::profile::get().program_id, |p| p.application)
+}
+
+pub fn save_owner() -> u64 {
+    crate::boot::try_process().and_then(|p| p.apple.as_ref())
+        .map_or_else(|| crate::profile::get().program_id, |p| p.owner)
+}
+
+fn content_dir() -> PathBuf {
+    crate::boot::try_process().and_then(|p| p.apple.as_ref())
+        .map_or_else(data_dir, |p| p.dlc.clone())
+}
+
 fn aoc_romfs(index: u32) -> Option<Arc<RomFs>> {
     static CACHE: Mutex<Vec<(u32, Arc<RomFs>)>> = Mutex::new(Vec::new());
     if let Some((_, r)) = CACHE.lock().unwrap().iter().find(|(i, _)| *i == index) {
         return Some(r.clone());
     }
-    let base = crate::profile::get().program_id + 0x1000;
+    let base = application_id() + 0x1000;
     let id = base + index as u64;
-    match translator::package::dlc::title_romfs(&data_dir(), id, None) {
+    match translator::package::dlc::title_romfs(&content_dir(), id, None) {
         Ok(r) => {
             let r = Arc::new(r);
             crate::log!("fs: add-on content {index} ({id:016X}) from {}", r.source);
@@ -1065,10 +1124,10 @@ fn aoc_romfs(index: u32) -> Option<Arc<RomFs>> {
 pub fn aoc_indices() -> Vec<u32> {
     static V: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     V.get_or_init(|| {
-        let base = crate::profile::get().program_id + 0x1000;
+        let base = application_id() + 0x1000;
         aoc_offered(
             base,
-            &translator::package::dlc::read_manifest(&data_dir()),
+            &translator::package::dlc::read_manifest(&content_dir()),
             |i| aoc_romfs(i).is_some(),
         )
     })
@@ -1142,7 +1201,12 @@ fsfn!(mount_rom_index, |a| {
         crate::log!("fs: {name}: -> the RomFS of program {idx}");
         return mount(&name, Backing::Rom(r));
     }
-    if idx != 0 {
+    if let Some(paths) = crate::boot::try_process().and_then(|p| p.apple.as_ref()) {
+        if i64::from(idx) != (paths.program - paths.application) as i64 {
+            crate::log!("[RED] fs: MountRom({name}): unavailable program {idx}");
+            return RES_FAIL;
+        }
+    } else if idx != 0 {
         crate::log!("[RED] fs: MountRom({name}, program index {idx}): no romfs_programs/{idx}.img beside the game's data: this program's own");
     }
     match romfs() {
@@ -1331,7 +1395,7 @@ fn adopt_single_user_save(root: &Path, dir: &Path) {
 }
 fsfn!(mount_save_ro, |a| {
     let (name, app) = (cstr(a.x(0), 32), a.x(1));
-    if app != crate::profile::get().program_id {
+    if app != save_owner() && app != crate::profile::get().program_id {
         crate::log!(
             "[RED] fs: read-only mount {name} of another program's save data ({app:016x}): none"
         );
@@ -1358,7 +1422,7 @@ fsfn!(save_size, |a| {
 });
 fsfn!(ok_fn, |a| { RES_OK });
 fsfn!(save_existing_app, |a| {
-    (a.x(0) == crate::profile::get().program_id
+    ((a.x(0) == save_owner() || a.x(0) == crate::profile::get().program_id)
         && crate::services::account::user_of(a.x(1)).is_some()) as u64
 });
 fsfn!(save_existing, |a| { 1 });
@@ -1624,6 +1688,24 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn file_marks_are_exact_and_bounded_per_path() {
+        let trace = FsTrace::parse("mark:rom:/one,rom:/two");
+        for path in ["rom:/One", "rom:/one.bin", "one", "save:/one"] {
+            assert_eq!(trace.mark(path), None);
+        }
+        for hit in 1..=4 {
+            assert_eq!(trace.mark("rom:/one"), Some(hit));
+        }
+        assert_eq!(trace.mark("rom:/one"), None);
+        assert_eq!(trace.mark("rom:/two"), Some(1));
+        for bad in ["", "mark:", "mark:a,", "mark:a\nb", "mark:a,b,c,d,e,f,g,h,i"] {
+            assert!(matches!(FsTrace::parse(bad), FsTrace::Off));
+        }
+        assert!(matches!(FsTrace::parse("1"), FsTrace::All));
+        assert!(matches!(FsTrace::parse("miss"), FsTrace::Miss));
+    }
 
     /// MountRom(name, N) of a multi-program application finds program N's build beside this one.
     #[test]

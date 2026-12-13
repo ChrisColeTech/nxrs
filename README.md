@@ -66,6 +66,52 @@ scripts/build/build.ps1 -Run
 
 This builds the app into `dist/nxrs` and starts it.
 
+### An iOS build (experimental)
+
+**One title has run on one device, and its picture there is not yet confirmed right.** What exists (docs/47,
+docs/waves/IOS-IPA.md): on an Apple-silicon Mac with Xcode and its iOS platform, a 32-bit or 64-bit title builds as an iOS
+app, packed as an `.ipa`. New Super Mario Bros. U Deluxe starts and runs with sound on an iPad (10th generation,
+A14, 4 GB); the runs so far showed missing textures, then models gone black as the app ran out of memory, and the
+corrections for both have not been seen on the device yet. In the iOS simulator a title starts and stops where the
+renderer needs a real GPU. The experimental 64-bit app uses a fixed guest address range. Super Mario Odyssey
+reached graphics initialization in the simulator; device startup is unverified (docs/waves/IOS-A64.md).
+
+The app has an on-screen pad (both sticks, the D-pad, every button; its gear is the menu: Frame Rate, the pad's
+size and opacity, Quit) and takes controllers through Apple's GameController framework, as the macOS build now
+does. It is held while it is not in front.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+cargo build --release -p nxrs-cli -p front -p runtime
+cargo build --release -p front --target aarch64-apple-ios --target aarch64-apple-ios-sim
+target/release/nxrs-build build <game>.nsp --target ios --shaders-from <the native build's data folder>
+```
+
+The result is `<the game's folder>/nxrs-ios/<name>/<name>.ipa`, unsigned: install it with a sideloading tool, which
+signs it with your Apple ID (`--sign <SHA-1>` signs with an identity from `nxrs-build ios-identities` instead, and
+needs a development profile for it; `--sign` with any other target is refused). Device floor: iOS 17; the renderer
+comes up on an A14, where the GPU has no BC texture formats (they are decoded on the CPU) and a 4 GB device's
+memory limit for an app, about 2.8 GB, is what a title has to fit. The app's log, settings and save are in its
+Documents folder (the Files app); switches go into `Documents/env.txt`, one `NAME=VALUE` a line
+(`NXRS_SHOTS=20,40` writes pictures at those seconds into `Documents/captures`). `nxrs-build ios-probe --target ios` builds a small probe app that writes a device's address space, memory
+limit and GPU into its `Documents/run.log`: the first thing to run on a new device.
+
+**The second form: a game folder for nxrs mobile** (docs/48, docs/waves/IOS-LAUNCHER.md; built, run in the
+simulator, not yet on a device). `--ios-layout folder` writes `<name>.nxrsgame` instead of an app: the game's
+data, its code as libraries and its own engine as `code/engine.dylib`, with `game.json` and a `checksums.sha256`
+of every file. It is played by nxrs mobile, a separate launcher app for iPad and iPhone that holds no engine and
+reads game folders from a folder you choose (a USB drive, for one), so a game is not installed one by one.
+
+```sh
+target/release/nxrs-build build <game>.nsp --target ios --ios-layout folder --sign <SHA-1> --shaders-from <native data>
+```
+
+A game folder is always signed (`--sign none` is refused): a device loads its code only when the team that signed
+the launcher signed the code too. `nxrs-build ios-resign <folder> --sign <SHA-1>` signs a folder again without
+rebuilding. In the desktop launcher, Build > iOS asks which form to make, and Settings > iOS names the games drive
+a folder is copied to and has **Sign again**. `nxrs-build ios-host --target ios-sim` builds a minimal host app
+that runs one game folder: the reference for the contract (docs/LAUNCHER_CONTRACT.md, "iOS game folders").
+
 ## Credits
 
 Built on mkw-recomp, LAS Recomp, totk-pc-recomp, nxnative, Ryujinx and others; see [LICENSES](LICENSES/). HD rumble

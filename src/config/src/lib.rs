@@ -315,7 +315,7 @@ fn write_file(f: &mut FileState) -> std::io::Result<()> {
 pub fn open(path: &Path, title: &str) -> std::io::Result<()> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     load_text(&text);
-    let v = int("settings_version");
+    let v = version_read(&text, int("settings_version"), cfg!(target_os = "ios"));
     if v < 2 {
         store_file("docked", "1");
     }
@@ -326,13 +326,27 @@ pub fn open(path: &Path, title: &str) -> std::io::Result<()> {
     if v < 4 && string("lsfg").trim() == "1" {
         store_file("lsfg", "0");
     }
-    if v < SETTINGS_VERSION as i64 {
+    if v < SETTINGS_VERSION as i64 || int("settings_version") < SETTINGS_VERSION as i64 {
         store_file("settings_version", &SETTINGS_VERSION.to_string());
     }
     let mut f = FILE.lock().unwrap();
     f.path = Some(path.to_path_buf());
     f.title = title.to_string();
     write_file(&mut f)
+}
+
+/// The settings version the version changes start from. On iOS a file that names no `settings_version` is not an
+/// old file (there were no iOS builds before version 4): it is the few keys a host wrote before a game's first
+/// start (docs/48 §4.4: `[Display] docked`, `[Controls] button_layout`), and a version change must not undo them
+/// (version 2's `docked=1` did: seen in the mobile launcher's simulator test, 2026-12-12). So it counts as current.
+/// Elsewhere a file without the key is one from before the versions, as it always was.
+fn version_read(text: &str, read: i64, ios: bool) -> i64 {
+    let named = text.lines().any(|l| l.trim_start().starts_with("settings_version"));
+    if ios && !named {
+        SETTINGS_VERSION as i64
+    } else {
+        read
+    }
 }
 
 /// The ini's path, once opened.
@@ -487,5 +501,19 @@ mod tests {
         assert_eq!(fps_cap_live(), 60);
         set_fps_cap_live(0);
         assert_eq!(fps_cap_live(), 0);
+    }
+
+    /// On iOS a file that names no settings version is what a host wrote before the first start: no version change
+    /// runs over it (version 2's would put `docked` back to 1). A file that names one, and every file elsewhere,
+    /// is read as before.
+    #[test]
+    fn a_hosts_first_file_on_ios_is_not_an_old_file() {
+        let host = "[Display]\r\ndocked=0\r\n[Controls]\r\nbutton_layout=xbox\r\n";
+        assert_eq!(version_read(host, 0, true), SETTINGS_VERSION as i64);
+        assert_eq!(version_read("", 0, true), SETTINGS_VERSION as i64);
+        assert_eq!(version_read(host, 0, false), 0, "elsewhere: a file from before the versions");
+        let old = "[Other]\nsettings_version=1\n[Display]\ndocked=0\n";
+        assert_eq!(version_read(old, 1, true), 1, "a named version is believed");
+        assert_eq!(version_read(old, 1, false), 1);
     }
 }

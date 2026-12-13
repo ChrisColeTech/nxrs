@@ -64,7 +64,7 @@ pub fn fatal(msg: &str) -> ! {
     log(&format!("FATAL: {msg}"));
     let _ = std::io::stderr().flush();
     crate::process::run_exit_hook();
-    std::process::exit(70);
+    crate::process::end(70, msg)
 }
 
 /// A fatal error on a guest thread: the message, the guest registers and backtrace, then exit.
@@ -79,7 +79,7 @@ pub fn guest_fatal(c: *const Cpu, msg: &str) -> ! {
     }
     let _ = std::io::stderr().flush();
     crate::process::run_exit_hook();
-    std::process::exit(70);
+    crate::process::end(70, msg)
 }
 
 /// The printable text a guest pointer points to (at most 64 bytes, readable pages only), for a probe line.
@@ -316,7 +316,7 @@ pub fn now_ns() -> u64 {
 }
 
 /// Host nanoseconds since an arbitrary start (CLOCK_MONOTONIC).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn now_ns() -> u64 {
     crate::sys::now_ns()
 }
@@ -328,7 +328,7 @@ pub fn now_ns() -> u64 {
 }
 
 /// The monotonic clock as (count, rate): QueryPerformanceCounter's shape, in ns.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn qpc() -> (u64, u64) {
     (crate::sys::now_ns(), 1_000_000_000)
 }

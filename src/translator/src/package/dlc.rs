@@ -662,7 +662,10 @@ pub fn install(
     allow_stub: bool,
 ) -> Result<(Vec<u64>, Vec<String>)> {
     let datadir = abspath(datadir);
-    let application = game_title_id(&datadir)?;
+    let (datadir, application) = match managed(&datadir)? {
+        Some(paths) => (paths.dlc, paths.application),
+        None => (datadir.clone(), game_title_id(&datadir)?),
+    };
     let keys = Keys::load(&keys_path(keys)?)?;
     let mut entries: BTreeMap<u64, Entry> = read_manifest(&datadir)
         .into_iter()
@@ -815,9 +818,18 @@ fn install_title(
     Ok(title.title_id)
 }
 
+fn managed(data: &Path) -> Result<Option<super::apple::Paths>> {
+    super::apple::locate(data).map_err(|e| PackageError::Io { path: data.to_owned(), source: e })
+}
+
+fn content(data: &Path) -> Result<PathBuf> {
+    let data = abspath(data);
+    Ok(managed(&data)?.map_or(data, |p| p.dlc))
+}
+
 /// Remove titles by id (16 hex digits) or by the package they came from. Returns the number removed.
 pub fn remove(datadir: &Path, what: &str, say: &dyn Fn(&str)) -> Result<usize> {
-    let datadir = abspath(datadir);
+    let datadir = content(datadir)?;
     let entries = read_manifest(&datadir);
     let mut keep = vec![];
     for e in &entries {
@@ -842,7 +854,8 @@ pub fn sync(
     say: &dyn Fn(&str),
     keys: Option<&Path>,
 ) -> Result<(Vec<u64>, Vec<String>)> {
-    let datadir = abspath(datadir);
+    let original = datadir;
+    let datadir = content(original)?;
     let wanted: Vec<PathBuf> = paths.iter().map(|p| abspath(p)).collect();
     for e in read_manifest(&datadir) {
         if !wanted
@@ -881,12 +894,18 @@ pub fn sync(
             vec![],
         ));
     }
-    install(&todo, &datadir, say, keys, false)
+    install(&todo, original, say, keys, false)
 }
 
 /// List the installed add-on content (`<id> v<version> <kind> <package>` lines).
 pub fn describe(datadir: &Path, say: &dyn Fn(&str)) -> Vec<Entry> {
-    let entries = read_manifest(datadir);
+    let entries = match content(datadir) {
+        Ok(dir) => read_manifest(&dir),
+        Err(e) => {
+            say(&format!("DLC error: {e}"));
+            return vec![];
+        }
+    };
     for (id, ver, kind, src) in &entries {
         say(&format!("{id:016x} v{ver} {kind} {src}"));
     }

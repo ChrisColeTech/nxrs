@@ -77,7 +77,7 @@ fn new_slot(cpu: usize) -> &'static Slot {
 
 #[cfg(windows)]
 struct Threads(Vec<(u32, usize, &'static Slot)>);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 struct Threads(Vec<(u32, crate::sys::HostThread, &'static Slot)>);
 #[cfg(target_os = "emscripten")]
 struct Threads(Vec<(u32, (), &'static Slot)>);
@@ -171,6 +171,41 @@ fn pc_of(h: HANDLE) -> Option<u64> {
     }
 }
 
+thread_local! {
+    static OUTPUT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only the synchronous boot thread chooses paths, before either sampler is
+/// spawned. Workers own the resulting paths; signal handlers never consult TLS.
+pub fn with_output_dir<T>(dir: Option<&std::path::Path>, start: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::path::PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OUTPUT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(OUTPUT.replace(dir.map(std::path::Path::to_owned)));
+    start()
+}
+
+pub(crate) fn output_path(name: &str) -> Option<std::path::PathBuf> {
+    OUTPUT.with_borrow(|out| out.as_ref().map(|dir| dir.join(name)))
+}
+
+#[test]
+fn output_is_scoped_to_each_boot_even_on_failure() {
+    for home in ["p0", "p1", "p0"] {
+        let dir = std::path::Path::new(home);
+        let result = with_output_dir(Some(dir), || {
+            assert_eq!(output_path("profile.txt"), Some(dir.join("profile.txt")));
+            assert!(std::thread::spawn(|| output_path("hostprof.txt")).join().unwrap().is_none());
+            Err::<(), _>("boot failed")
+        });
+        assert!(result.is_err());
+        assert!(output_path("profile.txt").is_none());
+    }
+}
+
 /// Starts the profiler when `on` (once).
 pub fn start(on: bool) {
     if ON.set(on).is_err() || !on {
@@ -180,6 +215,12 @@ pub fn start(on: bool) {
         .ok()
         .and_then(|e| e.parent().map(|d| d.join("profile.txt")))
         .unwrap_or_else(|| "profile.txt".into());
+    // iOS: the executable is in the app's bundle, which cannot be written: the file goes to Documents
+    #[cfg(target_os = "ios")]
+    let out = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Documents/profile.txt"))
+        .unwrap_or(out);
+    let out = output_path("profile.txt").unwrap_or(out);
     // a page cannot stop or read another thread's registers: no sampling profiler on the web
     #[cfg(target_os = "emscripten")]
     {
@@ -224,7 +265,7 @@ pub fn start(on: bool) {
                     }
                     #[cfg(windows)]
                     let rip = pc_of(th as HANDLE);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
                     let rip = crate::sys::thread_pc(th);
                     let Some(rip) = rip else { continue };
                     total += 1;
@@ -298,7 +339,7 @@ pub fn thread_cpu() -> Vec<(u32, f64)> {
 }
 
 /// The calling host thread runs guest thread `handle` (Linux/macOS: its pthread, sampled with SIGPROF).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn add_current(handle: u32, cpu: *mut crate::cpu::Cpu) {
     let slot = new_slot(cpu as usize);
     threads().lock().unwrap_or_else(|p| p.into_inner()).0.push((
@@ -308,7 +349,7 @@ pub fn add_current(handle: u32, cpu: *mut crate::cpu::Cpu) {
     ));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn remove(handle: u32) {
     MARK.with(|m| m.set(None));
     let mut t = threads().lock().unwrap_or_else(|p| p.into_inner());
@@ -318,7 +359,7 @@ pub fn remove(handle: u32) {
 }
 
 /// Every live guest thread's CPU time so far (user + system, seconds), by its handle.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn thread_cpu() -> Vec<(u32, f64)> {
     let t = threads().lock().unwrap_or_else(|p| p.into_inner());
     t.0.iter()
@@ -392,7 +433,7 @@ impl Ranges {
         Ranges { own, os }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     fn get() -> Ranges {
         Ranges::default()
     }
