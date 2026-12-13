@@ -118,15 +118,25 @@ fn prepare(
         let built = compile(&args, &p.game, Product::Stage)
             .with_context(|| format!("program {}", p.index))?;
         ensure!(built.data == root.join(format!("{stem}_data")), "wrong data root for {stem}");
-        let files = built.data.join("exefs");
-        for (name, bytes) in &p.game.exefs.files {
-            ensure!(package::safe_exefs_name(name), "invalid ExeFS name {name}");
-            let expected = translator::loader::nso::for_runtime(bytes).map_err(anyhow::Error::msg)?;
-            ensure!(std::fs::read(files.join(name))? == expected.as_ref(), "stale ExeFS: {stem}/{name}");
-        }
+        verify_code(&p.game, &built.data)?;
         artifacts.push(built);
     }
     Ok(artifacts)
+}
+
+fn verify_code(game: &Game, data: &Path) -> Result<()> {
+    let files = data.join("exefs");
+    let count = std::fs::read_dir(&files)?.collect::<std::io::Result<Vec<_>>>()?.len();
+    ensure!(count == game.exefs.files.len(), "unexpected ExeFS inventory: {}", files.display());
+    for (name, bytes) in &game.exefs.files {
+        ensure!(package::safe_exefs_name(name), "invalid ExeFS name {name}");
+        let expected = translator::loader::nso::for_runtime(bytes).map_err(anyhow::Error::msg)?;
+        ensure!(std::fs::read(files.join(name))? == expected.as_ref(), "stale ExeFS: {}/{name}", files.display());
+    }
+    if let Some(control) = game.control.get("control.nacp") {
+        ensure!(std::fs::read(data.join("control.nacp"))? == *control, "stale control.nacp");
+    }
+    Ok(())
 }
 
 pub fn build(args: &BuildArgs, chosen: Option<u32>, out: &Out) -> Result<Built> {
@@ -217,6 +227,73 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "stream the owner's original NSP against W0 hashes, import state into a private fixture"]
+    fn sxsg_legacy_proof() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::fs;
+        use crate::program_state;
+        let backup = PathBuf::from(std::env::var_os("SXSG_BACKUP").context("SXSG_BACKUP")?);
+        let info: serde_json::Value = serde_json::from_slice(&fs::read(backup.join("inventory.json"))?)?;
+        let output = Path::new(info["output"].as_str().context("missing output")?);
+        let name = output.file_name().unwrap().to_str().unwrap();
+        let records = info["records"][output.to_str().unwrap()].as_object().unwrap();
+        let args = BuildArgs {
+            input: std::env::var_os("SXSG_NSP").context("SXSG_NSP")?.into(),
+            keys: Some(std::env::var_os("SXSG_KEYS").context("SXSG_KEYS")?.into()),
+            name: Some(name.into()), ..Default::default()
+        };
+        let programs = plan(&args, &[0, 1])?;
+        let scratch = std::env::temp_dir().canonicalize()?.join(format!("sxsg-state-{}", std::process::id()));
+        fs::create_dir(&scratch)?;
+        let mac = format!("{name}.app/Contents/MacOS");
+        for p in programs {
+            let stem = p.args.name.as_deref().unwrap();
+            let parent = if p.index == 0 { mac.clone() } else { format!("{mac}/{stem}.app/Contents/MacOS") };
+            let data = format!("{parent}/{stem}_data");
+            verify_code(&p.game, &output.join(&data))?;
+            let prefix = format!("{data}/romfs/");
+            let files = p.game.romfs.walk();
+            program_state::check_names(files.iter().map(|(n, _)| n.as_str()))?;
+            assert_eq!(files.len(), records.iter().filter(|(n,r)| n.starts_with(&prefix) && r["sha256"].is_string()).count());
+            let mut total = 0;
+            for (path, size) in &files {
+                let row = &records[&format!("{prefix}{path}")];
+                assert_eq!(row["bytes"], *size, "{path}");
+                let mut hash = Sha256::new();
+                let mut pos = 0;
+                while pos < *size {
+                    let chunk = p.game.romfs.read(path, pos, 4 << 20)?;
+                    ensure!(!chunk.is_empty(), "short read: {path}");
+                    pos += chunk.len() as u64;
+                    hash.update(chunk);
+                }
+                assert_eq!(row["sha256"], format!("{:x}", hash.finalize()), "{path}");
+                total += pos;
+            }
+            let ex = &p.game.exefs;
+            let id = ex.title_id.unwrap();
+            let owner = package::apple::save_owner(&ex.files["main.npdm"], &p.game.control["control.nacp"], id)?;
+            let build = package::apple::build_id(&ex.files["main"])?;
+            let paths = package::apple::Paths::new(&scratch, &scratch.join("Caches"), id, owner, &build)?;
+            for _ in 0..2 {
+                program_state::migrate(output, name, stem, &paths)?;
+            }
+            for (file, dst) in [("pipeline-cache.bin", &paths.cache), ("astc_bc7.idx", &paths.cache),
+                                ("astc_bc7.pack", &paths.cache), ("shader-variants.tsv", &paths.cache),
+                                ("pipeline-keys.bin", &paths.state.join("pipelines"))] {
+                let bytes = fs::read(dst.join(file))?;
+                assert_eq!(records[&format!("{data}/{file}")]["sha256"], format!("{:x}", Sha256::digest(bytes)));
+            }
+            assert_eq!(fs::read(paths.state.join(format!("{stem}.ini")))?,
+                       fs::read(backup.join(format!("legacy/{parent}/{stem}.ini")))?);
+            println!("P{}: {} RomFS files, {total} bytes; code, control, INI and caches verified", p.index, files.len());
+        }
+        fs::remove_dir_all(scratch)?;
+        Ok(())
+    }
+
+    #[test]
     fn identity_and_version_before_writes() {
         let mut p = fixture(2);
         assert!(validate(BASE, 2, &p.game, &Applied::None, Some(0)).is_ok());
@@ -259,6 +336,10 @@ mod tests {
         assert!(shader_source(&p0, 2, &programs[1].game).is_err());
         assert_eq!(run(false, false).unwrap().len(), 2);
         let other = root.join("Game_p2_data");
+        let unexpected = other.join("exefs/subsdk0");
+        std::fs::write(&unexpected, b"old module").unwrap();
+        assert!(run(false, false).is_err());
+        std::fs::remove_file(unexpected).unwrap();
         assert_eq!(shader_source(&p0, 2, &programs[1].game).unwrap(), Some(other.clone()));
         let parent = root.join("Game_p2.app/Contents/MacOS");
         std::fs::create_dir_all(&parent).unwrap();

@@ -23,7 +23,7 @@ and coordinate integration before W6. Portable A64 work stops at contract guards
 - [x] W1a explicit per-index source selection, validated family/update planning, `--program`.
 - [x] W1b per-program preparation, cache and shader isolation, finalizer boundary and failures
   (private staging API only; real publication and failure injection W3).
-- [ ] W1c real NSP identity verified read-only; staged fingerprint comparison after W0c.
+- [x] W1c real NSP against W0 legacy staged fingerprints. Repeat on new staging at W3.
 - [x] W2a migration fixtures: conflicts, interrupted copies, hostile paths, empty directories.
 - [x] W2b writable resolver, runtime and build paths, override tests; real trace due W3.
 - [ ] W3a Mac assembly and OS handoff; reject case/Unicode aliases and mixed generations.
@@ -146,6 +146,17 @@ writer accepted a swap losing nested P1 in a synthetic fixture. Green: refuse be
 cleanup and again at swap, including `.old`, `.tmp` and managed metadata. Release
 `cargo test --release -p runtime -p os -p front -p nxrs-cli` passed; CLI rerun
 97 passed, five ignored. No edits to scheduler, DSP, pacing or common timing harness.
+
+**W1c/W2 real-source proof (306.89 s).** `SXSG_BACKUP="$PWD/build/backup/sxsg-pre"
+SXSG_NSP="$S" SXSG_KEYS="$K" cargo test --release -p nxrs-cli --bin nxrs-build
+programs::tests::sxsg_legacy_proof -- --ignored --exact --nocapture` passed. Exact
+runtime ExeFS inventory and bytes including NPDM, control.nacp, every RomFS name,
+size and streamed SHA-256 vs W0: P0 831 / 6,280,171,937 bytes, P1 2972 /
+12,672,840,426 bytes. No game copy. Migrated actual legacy state twice into the same
+private scratch home per program, verified INIs vs backup and pipeline cache/keys,
+ASTC pair and recipes vs W0 hashes. Scratch removed, W0 retained. This proves the
+legacy source and import, not a new translation or live managed writes. 109 GiB
+free at last check; remeasure at staging. Pending W3 integration review before rebuild.
 
 ## What the bytes and source say
 
