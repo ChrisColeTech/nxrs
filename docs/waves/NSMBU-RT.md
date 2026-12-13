@@ -483,6 +483,22 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   periodic safe point before every 256th portable entry across calls;
   preserve exact budgets, special exits and native rules. Check real load
   progression and scheduled waits. `19b1e99` 249 os and 30 front passed.
+* `donate-hh/intro.png`, PID 9850, exit 0 and save/INI clean. Title at
+  1900 and file select by 3000 after L+R at 2000. File worker ~26–28
+  acquisitions/s vs 1–4; maxima 46–53 ms in late windows. Handheld at
+  file select 574/314 MiB allocator total/used vs 830/370 before.
+  `ad2961e` + `device_load` route extends startup and load margins only;
+  compare `python3 -B scripts/play_device.py nsmbu <folder> --route device_load`.
+  32 harness tests including exact relative window equivalence; release
+  117 runtime (one ignored), 249 os, 30 front. `batch-sha.txt` signed
+  Debug relink verified, isolated Handheld PID 9854, no samplers.
+* RT3 next: renderer 0x011c7fe8–8010 repeated extended hot sites include
+  ASR, SBFX, SMULBB, MUL/MLA, indexed word loads. `donate-hh` final host
+  sample of renderer: scalar execute 33.4%, slice 27.9%, vector integer
+  10.1%, transfer 4.4%. Lower generic integer forms in hosted cache only,
+  keep malformed, flags, PC, writeback and conditional special space on
+  reference path. Differential test flags, aliasing, faults and boundaries;
+  retain only with measured gain. No PC-based execution decisions.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

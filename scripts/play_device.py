@@ -121,10 +121,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('scenario')
     parser.add_argument('folder', type=Path)
+    parser.add_argument('--route', default='device', help='scenario table containing the launched device route')
     args = parser.parse_args()
     with Path(__file__).with_name('scenarios.toml').open('rb') as f:
         scenario = tomllib.load(f)[args.scenario]
-    result = report(args.folder, args.scenario, scenario)
+    result = report(args.folder, args.scenario, dict(scenario, device=scenario[args.route]))
     print(result['anomalies']['kinds'])
     if result['errors']:
         raise SystemExit('INVALID: ' + '; '.join(result['errors']))

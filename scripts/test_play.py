@@ -289,6 +289,18 @@ class Steps(unittest.TestCase):
 
 
 class Device(unittest.TestCase):
+    def test_loading_variant_preserves_course_inputs_and_shots(self):
+        import tomllib
+        with Path(__file__).with_name('scenarios.toml').open('rb') as f:
+            scenario = tomllib.load(f)['nsmbu']
+
+        def course(cfg):
+            start = cfg['checks']['course']
+            return [(int(at) - start, action) for step in cfg['route'].split(',')
+                    for at, action in [step.split(':', 1)] if int(at) >= start]
+
+        self.assertEqual(course(scenario['device']), course(scenario['device_load']))
+
     def test_only_whole_playback_periods_count_and_missing_period_invalidates(self):
         def row(n):
             return (f'[os {n * 2.5}] audren cadence: present {n * 100} appended {n * 400} '
