@@ -2,6 +2,7 @@
 use super::super::memory::{load, store};
 use super::{reg, Error, Memory, State};
 mod fp;
+pub(in crate::a32::portable) use fp::single;
 mod integer;
 mod shuffle;
 

@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 #[path = "../../../../translator3ds/src/arm.rs"]
 mod arm;
+mod cache;
 mod decode;
 mod mapped;
 mod memory;
@@ -13,6 +14,7 @@ pub(crate) use mapped::Mapped;
 #[cfg(test)]
 mod tests;
 
+use cache::Cache;
 use decode::{Kind, Op};
 pub use memory::{Memory, Window};
 
@@ -122,60 +124,6 @@ fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result<Option<u32
     step(s, mem, &lower(s.r[15], word), |_| Ok(()))
 }
 
-/// A bounded thread-local decode cache. Only executed words are decoded (text
-/// contains literal pools). No invalidation: NSO text and takeovers are immutable.
-#[derive(Default)]
-pub(crate) struct Cache(Vec<Option<(u32, Op)>>);
-
-impl Cache {
-    pub(crate) fn run(
-        &mut self,
-        s: &mut State,
-        mut mem: &Mapped,
-        special: impl Fn(u32) -> bool,
-    ) -> Result<Option<u32>, Error> {
-        let text = mem;
-        self.dispatch(s, &mut mem, |pc| text.fetch(pc), special)
-    }
-
-    fn dispatch(
-        &mut self,
-        s: &mut State,
-        mem: &mut impl Memory,
-        mut fetch: impl FnMut(u32) -> Option<u32>,
-        special: impl Fn(u32) -> bool,
-    ) -> Result<Option<u32>, Error> {
-        const WORDS: usize = 8192;
-        if self.0.is_empty() {
-            self.0.resize(WORDS, None);
-        }
-        for i in 0..16384 {
-            let pc = s.r[15];
-            let slot = &mut self.0[(pc as usize >> 2) & (WORDS - 1)];
-            let op = match *slot {
-                Some((at, op)) if at == pc => op,
-                _ => {
-                    let host = special(pc);
-                    if i != 0 && host {
-                        break;
-                    }
-                    let op = lower(pc, fetch(pc).ok_or(Error::Target(pc))?);
-                    // The first instruction may be an explicit call of an original
-                    // taken-over function. Never cache a bypass of that boundary.
-                    if !host {
-                        *slot = Some((pc, op));
-                    }
-                    op
-                }
-            };
-            if let Some(id) = step(s, mem, &op, |_| Ok(()))? {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
-    }
-}
-
 #[inline(always)]
 fn step(
     s: &mut State,
@@ -183,18 +131,47 @@ fn step(
     op: &Op,
     check: impl Fn(u32) -> Result<(), Error>,
 ) -> Result<Option<u32>, Error> {
-    let next = s.r[15].wrapping_add(4);
+    let pc = s.r[15];
+    match execute_at(s, mem, op, pc, check)? {
+        Flow::Next => s.r[15] = pc.wrapping_add(4),
+        Flow::Branch => {}
+        Flow::Svc(id) => return Ok(Some(id)),
+    }
+    Ok(None)
+}
+
+enum Flow {
+    Next,
+    Branch,
+    Svc(u32),
+}
+
+/// Compact operations never read r15 as an operand. Keep the sequential PC
+/// in the dispatch loop; publish it for raw operations and all exits.
+#[inline(always)]
+fn execute_at(
+    s: &mut State,
+    mem: &mut impl Memory,
+    op: &Op,
+    pc: u32,
+    check: impl Fn(u32) -> Result<(), Error>,
+) -> Result<Flow, Error> {
+    let next = pc.wrapping_add(4);
     if op.cond != 14 && !s.holds(op.cond) {
-        s.r[15] = next;
-        return Ok(None);
+        return Ok(Flow::Next);
     }
     let d = op.d as usize;
     let n = op.n as usize;
     let x = op.arg;
     match op.kind {
         Kind::Extended => {
+            s.r[15] = pc;
             scalar::execute(s, mem, x)?;
-            return Ok(None);
+            return Ok(if s.r[15] == next {
+                Flow::Next
+            } else {
+                Flow::Branch
+            });
         }
         Kind::ReadTls => s.r[d] = s.tls,
         Kind::ReadThread => s.r[d] = s.tpidrurw,
@@ -240,6 +217,18 @@ fn step(
                 s.r[d] = u32::from_le_bytes(memory::load(mem, address)?);
             }
         }
+        Kind::FloatMath => {
+            scalar::single(s, d, n, (x & 31) as usize, (x >> 8) as usize, x & 64 != 0)
+        }
+        Kind::FloatLoad | Kind::FloatStore => {
+            let address = s.r[n].wrapping_add(x);
+            let lane = &mut s.q.as_flattened_mut()[d];
+            if op.kind == Kind::FloatStore {
+                memory::store(mem, address, lane.to_le_bytes())?;
+            } else {
+                *lane = u32::from_le_bytes(memory::load(mem, address)?);
+            }
+        }
         Kind::Vload | Kind::Vstore => {
             let address = s.r[n];
             if op.kind == Kind::Vstore {
@@ -268,13 +257,12 @@ fn step(
                 s.r[14] = next;
             }
             s.r[15] = target;
-            return Ok(None);
+            return Ok(Flow::Branch);
         }
         Kind::Svc => {
             s.r[15] = next;
-            return Ok(Some(x));
+            return Ok(Flow::Svc(x));
         }
     }
-    s.r[15] = next;
-    Ok(None)
+    Ok(Flow::Next)
 }

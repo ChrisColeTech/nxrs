@@ -1,4 +1,5 @@
 use super::*;
+mod blocks;
 
 const PC: u32 = 0x20_0000;
 const DATA: u32 = 0x5000;
@@ -31,7 +32,7 @@ fn cached_scalar_loop_matches_single_steps() {
     let mut reference = cpu.clone();
     let mut data = [0; 5];
     let mut expected = data;
-    let mut cache = Cache::default();
+    let cache = Cache::default();
     let fetch = |pc: u32| words.get(((pc - PC) / 4) as usize).copied();
     let slices = if std::env::var_os("NXRS_TEST_A32_TIMING").is_some() {
         1024
@@ -141,7 +142,7 @@ fn warm_byte_ops_observe_permission_changes_from_another_thread() {
     pages.resize(4096);
     let mut bytes = [7, 0];
     let mut heap = Heap(&pages, Window::new(base as u32, &mut bytes).unwrap());
-    let mut cache = Cache::default();
+    let cache = Cache::default();
     let mut s = entry();
     s.r[0] = base as u32;
     let code = [0xe5d0_1000, 0xe5c0_1001, 0xef00_0001]; // ldrb; strb; svc
@@ -169,7 +170,7 @@ fn warm_byte_ops_observe_permission_changes_from_another_thread() {
 fn cached_dispatch_respects_host_takeovers_and_service_boundaries() {
     let mut s = entry();
     let mut mem = Window::new(DATA, &mut []).unwrap();
-    let mut cache = Cache::default();
+    let cache = Cache::default();
     let callback = PC + 16;
     let mut fetched = vec![];
     let mut fetch = |pc| {

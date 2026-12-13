@@ -2,6 +2,7 @@
 use super::{Error, Memory, State};
 mod transfer;
 mod vector;
+pub(super) use vector::single;
 
 fn shift(x: u32, kind: u32, amount: u32, reg: bool, carry: bool) -> (u32, bool) {
     match (kind, amount) {
