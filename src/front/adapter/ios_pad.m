@@ -26,6 +26,8 @@ enum { NONE = -1, LSTICK = -2, RSTICK = -3, DPAD = -4 };
 
 // One Frame Rate row as the front end fills it (front/src/menu_macos.rs `Row`).
 typedef struct { int32_t target; int32_t checked; char title[24]; } NxFpsRow;
+extern int32_t nxrs_ios_display_mode(void);
+extern void nxrs_ios_pick_display_mode(int32_t mode);
 
 static _Atomic uint64_t g_touch_buttons;
 static _Atomic int32_t g_touch_axes[4];
@@ -155,6 +157,16 @@ double nxrs_ios_pad_unit(double short_side, double long_side, int size_pct) {
             [rate addObject:[self row:@(rows[i].title) on:rows[i].checked != 0 does:^{ g_fps_pick(target); }]];
         }
         [all addObject:[UIMenu menuWithTitle:@"Frame Rate" children:rate]];
+    }
+    if (g_fps_items) { // Switch only
+        BOOL docked = nxrs_ios_display_mode() == 1;
+        UIAction *tv = [self row:@"Docked" on:docked does:^{ nxrs_ios_pick_display_mode(1); }];
+        UIAction *portable = [self row:@"Handheld" on:!docked does:^{ nxrs_ios_pick_display_mode(0); }];
+        tv.subtitle = @"Sharper picture";
+        portable.subtitle = @"Lower GPU load";
+        UIMenu *mode = [UIMenu menuWithTitle:@"Display Mode" children:@[tv, portable]];
+        mode.subtitle = docked ? @"Docked" : @"Handheld";
+        [all addObject:mode];
     }
     // the pad itself
     __weak NxrsPadView *me = self;
