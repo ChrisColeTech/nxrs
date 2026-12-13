@@ -58,3 +58,24 @@ select Continue, capture the loaded scene and movement, and check the master
 again. Record the shortest demonstrated route, unavoidable menus and timings,
 title version, save location, logs and captures. If blocked, identify the
 last verified milestone and pursue the nearest persistent gameplay checkpoint.
+Reserved `odyssey-v0-8440520.BtTDTckw/` at the designated destination.
+
+## Host checks
+
+Release CLI and `front --target aarch64-apple-ios` built. `scripts.test_play`
+33 passed (python3 -B, `py` unavailable; unclosed-file ResourceWarning).
+Release `front` 31 passed. The concurrent CLI run failed only
+`mac_publish::tests::interruption_on_each_side_of_commit` with a lock conflict
+on its `sxsg-cut-verified` fixture. Full CLI rerun with `--test-threads=1`
+101 passed, 5 ignored. OS 265 passed; runtime 139 passed, 2 ignored.
+See `tests.log`, `tests-cli-serial.log`, `tests-os-runtime.log`; counts
+exclude nested subprocess repeats. No behavior changes or new tests.
+
+Ran IOS-A64's exact original v0 NSP command with the worktree release CLI.
+Version 1.0.0, main `3ca12dfaaf9c82da064d1698df79cda1`, title-only profile
+match. `relink.log`: 125 units reused, 27,210 shaders reused with zero failures.
+The CLI IPA is ad hoc. Signed the configured Payload separately with the
+original personal identity, byte-identical provisioning profile and matching
+mobile entitlements. Deep strict verification passed. Executable UUID
+`6F4B53F1-34F6-35CD-BF72-EB37DC0BBFDA`, previously
+`264E3432-1A66-3A5D-92B8-707EA2B87D65`. See `engine.sha256` and `signed.sha256`.
