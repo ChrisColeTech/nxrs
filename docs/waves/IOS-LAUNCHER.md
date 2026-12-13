@@ -1,9 +1,13 @@
-# IOS-LAUNCHER — the mobile launcher (executing docs/48, path A)
+# IOS-LAUNCHER — the mobile launcher (format-1 build record)
+
+**Current direction:** [Standalone player and games on USB](../48A-STANDALONE-PLAYER.md).
+The old device checklist below is historical. The handover reports a launcher and small test folder
+installed on the iPad; this does not establish portable gameplay. The USB copy is incomplete.
 
 Worktree `/Users/chris/Projects/nxrs-ios-launcher`, branch `IOS-LAUNCHER`, base `afefd19` (IOS-IPA), with
 `origin/IOS-IPA` `2c32fd5` merged in (`6774610`). Plan `docs/48-IOS-LAUNCHER-PLAN.md`. The app is a separate
-local repository, `/Users/chris/Projects/nxrs-mobile` (Swift; no remote; the name is provisional). The owner
-chose the launcher (3A: each game folder carries its engine as `code/engine.dylib`).
+local repository, `/Users/chris/Projects/nxrs-mobile` (Swift; no remote; the name is provisional). The
+implementation chose 3A (each game folder carries `code/engine.dylib`), not the owner.
 
 **Nothing in this wave has run on the iPad.** The device was not this wave's at any time: no install, launch,
 copy or probe, and the device lock was never taken. Every claim below is the Mac's or the simulator's, and every

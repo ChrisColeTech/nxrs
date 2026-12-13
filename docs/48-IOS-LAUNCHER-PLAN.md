@@ -1,5 +1,9 @@
 # 48 — The nxrs mobile launcher (iPad and iPhone): findings, the decision to make, and the plan (2026-12-12)
 
+> **Superseded for new work:** [Standalone player and games on USB](48A-STANDALONE-PLAYER.md).
+> This document records the original investigation and format-1 contract. Temporary code copies
+> and an engine in every game folder do not meet the owner's requirement.
+
 Wave IOS-LAUNCHER, branch `IOS-LAUNCHER`, base `afefd19` (IOS-IPA). **Plan only: this document changes no
 source.** It is the nxrs side's record and holds the contract between the two repositories (§4).
 
