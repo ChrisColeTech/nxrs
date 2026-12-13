@@ -106,3 +106,41 @@ worker with a short A tap, synchronize after release and read consecutive
 FullKey reports through the service ABI. Check connection, latch and release
 without timing-dependent sleeps. Run focused and full release OS tests.
 No production changes or device access for this follow-up.
+
+### Result and hardware route
+
+`b612844`, test-only. `NXRS_CONTROLLER_TRACE=1 cargo test --release -p os --lib
+scripted_a_tap_reaches_fullkey_once -- --nocapture` passed first run.
+`fullkey.log`: `NXRS_KEYS` worker issued `0:A~0`, then signalled the test
+after release. Two `states_fullkey` calls with count 1 read ID 0, connected,
+buttons `0x0001` then `0x0000` at OS 0.008 s. This tests a tap shorter than
+the polling interval, including the latch, without a real controller or
+manually injecting a report. The test calls the service, not game code.
+Full release OS 265 unit + 1 integration passed (`tests-os-fullkey.log`),
+harness 33 passed, iOS cross-build passed. The rebuilt archive differs
+bytewise (`engine-after-test.sha256`); the signed app still matches
+`signed.sha256` and was linked against `engine.sha256` before this test.
+
+The signed executable contains both FullKey getters, NXRS_KEYS, controller
+trace, capture, timing, INI, files and save overrides. `start_workers` starts
+input before the front thread; `input::start` registers and starts the
+script. Native A64 boot uses `NXOS_SAVE` directly. `NXRS_TEST_ROUTE` is not
+needed. This is a host-checked path, not evidence of a device launch.
+
+1. On reallocation repeat preflight and verify backups. Seed fresh tmp
+   settings from the verified current INI. Use `baseline.json` for empty-save
+   startup, capturing Start before A and the next screen before another A.
+   Follow the observed prompts, not a presumed menu. Let cinematics finish
+   unless a skip prompt is confirmed. Use timed `NXRS_KEYS` or `on:<file>`
+   only after observing the corresponding file open. Capture first control,
+   normal movement and a real save. The first-commit log is not evidence
+   of progress; check committed bytes after exit and actual reload.
+2. Verify full process exit, pull the isolated save, hash and protect committed
+   files. Round-trip a new copy through a distinct tmp root and compare bytes
+   before launching. `continue-candidate.json` is an **unrun** timing sketch:
+   verify Continue is selected, calibrate from cold-load pictures, then move
+   right and left with brief A+stick chords followed by stick-only holds.
+   This exposes axis signs on button transitions. Require matching movement
+   pictures, fresh PID, scratch mount and unchanged master and original saves.
+   Both launch JSONs checked for distinct scratch roots. No verified skip,
+   cold-load duration or gameplay checkpoint yet.
