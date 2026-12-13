@@ -245,8 +245,25 @@ mod tests {
         fs::write(&stub, r#"#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 int nxrs_game_main(int argc, char **argv) {
     puts(getenv("NXRT_EXEFS"));
+    const char *next = getenv("NEXT_LOADER");
+    if (next) {
+        char pid[32];
+        snprintf(pid, sizeof pid, "%d", getpid());
+        char *loader = strdup(next);
+        unsetenv("NEXT_LOADER");
+        setenv("NXRS_HANDOFF_PID", pid, 1);
+        fflush(stdout);
+        pid_t child = fork();
+        if (child < 0) return 3;
+        if (!child) {
+            execl(loader, loader, "--test", "stale", "other", (char *)NULL);
+            _exit(4);
+        }
+        return 0;
+    }
     return argc == 1 || (argc == 4 && !strcmp(argv[1], "--test") &&
         !strcmp(argv[2], getenv("NXRS_DATA")) && !strcmp(argv[3], "other")) ? 0 : 2;
 }"#)?;
@@ -261,6 +278,15 @@ int nxrs_game_main(int argc, char **argv) {
                 .arg(mac.join(format!("{stem}_code.dylib"))).status()?.success(), "link fixture");
         }
         seal(&app, stems[0], 0x2000, &stems)?;
+        for (from, to) in [(0, 1), (1, 0), (0, 0)] {
+            let output = Command::new(mac.join(stems[from]))
+                .env("NXRS_DATA_DIR", root.join("home"))
+                .env("NEXT_LOADER", mac.join(stems[to])).output()?;
+            ensure!(output.status.success() && output.stderr.is_empty(), "{output:?}");
+            let expected = [from, to].map(|i| resources.join(format!("{}_data/exefs", stems[i])));
+            let text = String::from_utf8(output.stdout)?;
+            assert_eq!(text.lines().map(PathBuf::from).collect::<Vec<_>>(), expected);
+        }
         for stem in stems {
             let mut run = Command::new(mac.join(stem));
             run.env("NXRS_DATA_DIR", root.join("home")).env("NXRT_EXEFS", "stale");
