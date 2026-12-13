@@ -8,6 +8,44 @@ disagree about *how work is delegated*, this one wins (it replaces `docs/waves/P
 the owner's instructions govern both. The ledger is `32-REMAINING-WORK-PLAN.md`; the game-outcome roadmap is
 `33-REFERENCE-DELTA-ROADMAP.md`.
 
+## macOS environment
+
+On the Mac, apply §§1–9 with the substitutions below. The Windows commands, paths and
+two-GPU allocation describe the Windows host. The same ownership, evidence and acceptance
+rules apply on both hosts.
+
+- **Integration (§§2, 4, 7).** For the Mac lane, read `macos` wherever this protocol says
+  `gameplay-harness`. The lead starts each wave from committed `macos` in
+  `/Users/chris/Projects/nxrs`. From that checkout, use
+  `git worktree add -b <wave> ../nxrs-<wave> macos`. Agents commit only on their wave
+  branches. After §7 review, the lead merges each accepted wave on `macos` with
+  `git merge --no-ff <wave>`, updates the ledger, rebuilds `dist` and pushes
+  `git push origin macos` once local CI checks pass. `main` still requires a green PR
+  and the owner's direction. `nxrs-mobile` is a separate Swift repository.
+- **Worktrees (§2).** Check `df -h .` first. Each wave has its own `target/` and `dist/`.
+  Link its `build/tools` to the main checkout's `build/tools` with a directory symlink.
+  Before removing the worktree, move its `build/play/` runs into the main `build/play/`
+  without overwriting existing evidence, preserve any other required backups and logs,
+  then verify the link with `readlink` and remove only the link with `unlink build/tools`
+  from the wave root. Never recursively remove the shared tools.
+- **Resources (§2).** This Mac has one GPU (`--env NXGFX_GPU=0` for `play.py`) and one
+  physical iPad. The lead names the resource in each brief. Serialize game runs on each
+  resource; independent Mac and iPad runs may overlap. A simulator uses Mac resources.
+  Check device and process ownership before use. The lead's quiet-machine regression
+  measurements remain post-merge.
+- **Tools and builds (§4).** Use the Mac shell, `python3 -B` in place of `py`, and
+  `scripts/build/build_macos.sh` in place of the PowerShell release builder. Build the
+  required engine artifacts first; verify the signed `dist/nxrs/nxrs.app` and the required
+  files in `dist/nxrs/nxrs-engine/` before relinking. Use the configured library output
+  and capture the launcher window with macOS window capture instead of `PrintWindow`.
+- **iOS evidence (§§4, 7).** Use Xcode and `xcrun` with the owner's provisioning team.
+  For mobile builds set `NXRS_SOURCE` to the owning engine worktree and use separate
+  Derived Data. Record the engine SHA, linked artifact, installed app identity and mode.
+  Back up state, use scratch saves and update in place without uninstalling. Keep simulator,
+  native device, internal portable and direct USB results separate. For scripted device
+  routes, run `python3 -B scripts/play_device.py <scenario> <copied-title-folder> --route <route>`
+  and inspect the captures and landmarks before accepting timings.
+
 ## 1. Roles
 
 | Role | Who | Does | Never does |

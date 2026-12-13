@@ -6,12 +6,16 @@
 before changing behaviour or structure. The tree is often dirty: preserve unrelated work, and never reset, revert,
 stage or commit another person's changes.
 
+**On macOS**, read the [Mac and iOS environment rules](docs/31-DELEGATION-PROTOCOL.md#macos-environment)
+before using the Windows examples below. The Mac integration branch is `macos`; the lead allocates
+one Mac GPU and one physical iPad.
+
 **Delegated work follows `docs/31-DELEGATION-PROTOCOL.md` (binding, strictly enforced).** Read it before any wave,
 send-back or audit: roles, one worktree and branch per parallel wave (its own `target/` and `dist/`, no lock files),
 titles owned by one wave at a time, the brief's parts, the rules while working, the report's headings, how a
 question is settled before the owner is asked, and the lead's acceptance list (re-run tests, read sheets, the
 lead's own quiet-machine perf numbers, merge, commit, rebuild). Audits only when the owner asks for one. Agents commit only on their
-own wave branch; the lead merges into `gameplay-harness`; push when the owner asks. Two GPUs: `NXGFX_GPU=<index>`.
+own wave branch; the lead follows §7 for merges and pushes. Windows: `gameplay-harness`, two GPUs (`NXGFX_GPU=<index>`).
 Use the normal CLI builds, the real library and the configured build folders (owner-authorized); no throwaway temp
 builds or per-run copies of games. Measure against the wave's baseline run and its diagnostics, never with
 switch-off "control" runs; the lead merges each wave when it reports and removes its worktree.
@@ -108,7 +112,7 @@ belonged to the previous hardware's compiler crashes; the machine was replaced).
   screen copy) and close it by PID afterwards. `NXRS_DATA_DIR` or `--library` points it at another data folder.
 - Use `py` (with `PYTHONDONTWRITEBYTECODE=1`) for Python.
 
-## Command-line tools available on this machine
+## Command-line tools available on Windows
 
 Prefer these over their slower or plainer equivalents. All are installed system-wide (Chocolatey) except `http`
 (a `uv tool` install) and `cargo-sweep` (cargo). Open a new terminal after installing so PATH refreshes.
@@ -124,5 +128,5 @@ Prefer these over their slower or plainer equivalents. All are installed system-
 | `http` (HTTPie) | Calling HTTP APIs with readable JSON | `http GET :8080/health` |
 | `fzf`, `nvim`, `zoxide` | Interactive, for the human at a terminal; agents don't run them | `fd -e rs \| fzf` |
 
-This machine is Windows; the shell may be PowerShell or Git Bash, so quote paths with spaces and mind the syntax
+On Windows the shell may be PowerShell or Git Bash, so quote paths with spaces and mind the syntax
 of whichever is in use.
