@@ -13,6 +13,7 @@ use nxrs_launcher::flows::{Action, App, Outcome};
 use nxrs_launcher::model::ios_build;
 use nxrs_launcher::model::ios_form::Form;
 use nxrs_launcher::model::ios_signing::{IosSigning, Signing};
+use nxrs_launcher::model::path_text::native;
 
 /// A launcher whose iOS choice is `signing` with the folder form and the Games drive `drive`.
 fn folder_app(dir: &str, signing: Signing, drive: &str) -> App {
@@ -111,7 +112,8 @@ fn a_folder_build_goes_to_the_games_drive_whole_and_without_dot_files() {
     app.dispatch(Action::BuildIos);
     let (_, text, _) = asked(&app);
     assert!(
-        text.contains(&format!("and is then copied to {}", drive)),
+        // said as the host writes paths
+        text.contains(&format!("and is then copied to {}", native(&drive))),
         "{text}"
     );
     build(&mut app);
