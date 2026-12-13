@@ -30,3 +30,35 @@ Expected files, subject to measurements and overlap coordination: this record,
 `scripts/{scenarios.toml,play_device.py,test_play.py}`, `src/front/src/test_route.rs`,
 `src/os/src/{input,services/audren.rs,sched.rs}` or `src/runtime/src/a32/portable/`
 and focused tests. Run release suites for changed crates and `scripts.test_play`.
+
+## First preflight
+
+`devicectl` listed the paired iPad as available, but its process list contained
+both native NSMBU and NxrsMobile before any launch by this wave. Neither belongs
+to this wave. Slot released without install, launch, process interruption or
+container changes. Owner closure and a fresh exclusive slot are required.
+No prior `handheld-launch.json`, `device-report.json` or `device-sheet.png`
+found under Projects. Historical Docked 15.56 Hz and 94.06 render records/s
+are context only. No matched data for a scheduler or DSP change.
+
+Restart notes from source at `8440520` and mobile `3fff1e4`:
+
+- `App/Play.swift` writes the INI before boot and records session state,
+  including `Library/Application Support/nxrs/{library,session}.json` and last game
+  in defaults. Inventory settings and bookmarks as well as both save trees.
+  `-play` takes the library game ID. Verify resolved `Documents/Portable Test`
+  in the hosted log; a Debug build alone does not select the internal package.
+- `hosted.rs` clears `NXOS_SAVE`. Pass `NXRS_TEST_ROUTE` in the launch
+  environment using the exact TOML `nsmbu.device_menu.route`; `prepare()` must
+  succeed before `boot32_game` chooses the temporary root. Verify the actual
+  `fs: save: -> .../tmp/nxrs-route-<pid>/user1` line. Do not rely on the
+  Swift diagnostic switch list for route injection.
+- Use `NXRS_CONTROLLER_TRACE=1` for `hid: the game read player 1` changes
+  (L+R `00c0`, A `0001`, Right `4000`, Right+A `4001`, releases `0000`),
+  alongside `NXOS_FS_TRACE=mark:content:/Model/MarioOffsetDataW1.bin,content:/Course/1-1.sarc`,
+  `NXRS_METRICS=1` and `NXRS_WAIT_ACCT=1`. Check title 1950, file 4500,
+  map 16850, course 18720 and hop 19160, including intervening movement.
+  `play_device.py` checks scheduled pad events, not guest reads. The ten-second
+  wait reports describe whole threads; the 2,000-render DSP times include
+  descheduling. Neither alone gives CPU time inside guest DSP. Compare only
+  complete in-course periods and distinguish 400-append reports from renders.
