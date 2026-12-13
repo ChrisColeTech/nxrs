@@ -145,6 +145,20 @@ needed. This is a host-checked path, not evidence of a device launch.
    Both launch JSONs checked for distinct scratch roots. No verified skip,
    cold-load duration or gameplay checkpoint yet.
 
+## Device phase (lead allocation, 18:44 local, iPad first, 75 minutes)
+
+Plan before new code. Odyssey no longer runs on the iPad; the lead's copy of
+the app container saves is empty directories, so copy Documents again
+(`device-phase/documents-before`, hashed). Update the installed app in place
+with the verified personal Payload (team 68UXRFWBF2). Launch by
+`devicectl ... process launch --console` with the variables of
+`baseline.json` and a fresh tmp save root. One deliberate A down/up first:
+if the guest reads bit 0 and the screen advances, input needs no change.
+Then follow the observed prompts with `NXRS_KEYS`; fix only the cause of a
+demonstrated block (known candidates: live shader writes into the signed
+bundle and the absent `dmsh_xlate`, samplers, stalls). Then save, exit,
+restore a copy to a second tmp root, Continue, move. Release by 19:59.
+
 ## Reallocation check and native Mac fallback
 
 18:38 local, `recheck-{processes,apps,lock,details}.json`: the same unowned

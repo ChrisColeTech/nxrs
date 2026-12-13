@@ -1685,7 +1685,7 @@ fn finish_ios(
     if !crate::ios::add_icon(app, &data.join("icon_AmericanEnglish.dat"))? {
         out.say("  no icon in the title's control data: the app has none");
     }
-    crate::ios::finish_app(target, app, &info, &[crate::ios::ENTITLEMENT_MEMORY])?;
+    crate::ios::finish_app(target, app, &info, crate::ios::device_entitlements(libraries))?;
     // A requested identity is exact: no fallback to another identity or an unsigned package.
     let signed = match a.sign.as_deref().filter(|s| !s.eq_ignore_ascii_case("none")) {
         Some(sha1) if target == crate::ios::Target::Device => {
