@@ -48,11 +48,22 @@ def audio(log, lo, hi):
         return dict(error='discontinuous playback periods')
     counters = ('appended', 'source', 'taken', 'played', 'slowed', 'dry', 'callbacks',
                 'device_us', 'callback_us', 'over_budget', 'late_arrivals', 'timestamp_gaps')
+    independent = 'discarded' in first
+    if independent:
+        counters += ('discarded',)
+    for _, v in snapshots:
+        if (any(key not in v for key in (*counters, 'queued', 'empty')) or
+                ('discarded' in v) != independent or
+                v['source'] != v['taken'] + v['queued'] + v.get('discarded', 0)):
+            return dict(error='incomplete or inconsistent playback snapshot')
+    if any(b[k] < a[k] for (_, a), (_, b) in zip(snapshots, snapshots[1:]) for k in counters):
+        return dict(error='playback counters reset')
     delta = {key: last[key] - first[key] for key in counters}
     queued = last['queued'] - first['queued']
-    if any(n < 0 for n in delta.values()) or delta['source'] - delta['taken'] != queued:
+    if delta['source'] - delta['taken'] - delta.get('discarded', 0) != queued:
         return dict(error='inconsistent source/queue counters')
     return dict(seconds=[start, end], presents=[first['present'], last['present']],
+                consumption='read cursor' if independent else 'derived from queue',
                 blocks_per_second=round(delta['appended'] / elapsed, 3),
                 source_per_second=round(delta['source'] / elapsed, 2),
                 taken_per_second=round(delta['taken'] / elapsed, 2),

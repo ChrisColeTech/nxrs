@@ -512,6 +512,12 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   Keep invalid. Add isolated two-waiter scheduler test to exercise actual
   blocked acquire wakeup, single ownership and donor return, then retime
   menu inputs and validate against the original five landmarks.
+* `0311ece` concurrent grant child and release tests pass (250 os, 118
+  runtime with one ignored, 30 front). RT2 accounting correction next:
+  previous `taken` is derived as appended minus queued, so stop discards
+  look consumed and the report tests a tautology. Count completed source
+  blocks plus current read cursor independently; expose discarded frames,
+  reconcile through repeated Stop and restart, reject discontinuities.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

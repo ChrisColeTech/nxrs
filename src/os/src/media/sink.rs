@@ -53,6 +53,8 @@ struct St {
     released: VecDeque<u64>,
     pending: VecDeque<(u64, u64)>, // blocks not released yet: (tag, end on the appended timeline)
     appended: u64,                 // frames appended so far
+    consumed: u64,                 // read frames in blocks no longer in the queue
+    discarded: u64,                // unread frames returned by Stop
     paced: u64,                    // the release clock: frames due by now (never past `appended`)
     clock0: Option<(Instant, u64)>, // the release clock's start (time, `paced` then); None while it waits for frames
     high: f64, // the queue's high-water mark, decaying (the slowdown's reserve)
@@ -77,6 +79,12 @@ pub struct Stream {
     st: Mutex<St>,
     cv: Condvar,
     hook: Mutex<Option<Hook>>,
+}
+
+impl St {
+    fn taken(&self) -> u64 {
+        self.consumed + self.blocks.front().map_or(0, |b| b.at as u64)
+    }
 }
 
 impl Stream {
@@ -126,6 +134,8 @@ impl Stream {
     pub fn stop(&self) {
         let mut st = self.st.lock().unwrap();
         st.started = false;
+        st.consumed = st.taken();
+        st.discarded += st.queued as u64;
         st.blocks.clear();
         while let Some((tag, _)) = st.pending.pop_front() {
             st.released.push_back(tag);
@@ -158,14 +168,13 @@ impl Stream {
     }
     /// Snapshot on the producer, never format or log from a callback.
     pub(crate) fn progress(&self) -> String {
-        let (appended, queued, played, slowed, dry, rate) = {
+        let (appended, taken, discarded, queued, played, slowed, dry, rate) = {
             let st = self.st.lock().unwrap();
-            (st.appended, st.queued as u64, st.played, st.slowed, st.underruns, st.rate)
+            (st.appended, st.taken(), st.discarded, st.queued, st.played, st.slowed, st.underruns, st.rate)
         };
         let device = sink();
-        let taken = appended.saturating_sub(queued);
         format!(
-            "source {appended} taken {taken} queued {queued} played {played} slowed {slowed} dry {dry} rate {rate:.5} mix {} callbacks {} device_us {} callback_us {} over_budget {} late_arrivals {} timestamp_gaps {} max_gap_us {}",
+            "source {appended} taken {taken} queued {queued} discarded {discarded} played {played} slowed {slowed} dry {dry} rate {rate:.5} mix {} callbacks {} device_us {} callback_us {} over_budget {} late_arrivals {} timestamp_gaps {} max_gap_us {}",
             device.frames.load(Ordering::Relaxed), device.callbacks.load(Ordering::Relaxed),
             DEVICE_NS.load(Ordering::Relaxed) / 1000, CALLBACK_NS.load(Ordering::Relaxed) / 1000,
             LATE.load(Ordering::Relaxed), LATE_START.load(Ordering::Relaxed),
@@ -318,6 +327,7 @@ fn take(st: &mut St) -> bool {
     b.at += 1;
     st.queued -= 1;
     if b.at * 2 >= b.pcm.len() {
+        st.consumed += b.at as u64;
         st.blocks.pop_front();
     }
     false
@@ -1336,6 +1346,28 @@ mod tests {
             got[3000..].windows(2).all(|w| w[1] <= w[0]),
             "then the last sample fades out"
         );
+    }
+
+    #[test]
+    fn stop_returns_unread_source_without_counting_it_as_consumed() {
+        let s = st();
+        s.start();
+        s.append(1, vec![0.25; 4]);
+        s.append(2, vec![0.5; 8]);
+        {
+            let mut state = s.st.lock().unwrap();
+            for _ in 0..3 {
+                take(&mut state);
+            }
+            assert_eq!((state.taken(), state.queued), (3, 3));
+        }
+        s.stop();
+        s.stop();
+        s.start();
+        s.append(3, vec![1.0; 4]);
+        let mut state = s.st.lock().unwrap();
+        take(&mut state);
+        assert_eq!((state.appended, state.taken(), state.discarded, state.queued), (8, 4, 3, 1));
     }
 
     #[test]
