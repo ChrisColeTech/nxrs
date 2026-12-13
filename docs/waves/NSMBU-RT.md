@@ -362,6 +362,15 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   scheduling alone cannot erase that elapsed cost at the same mix. Exercise
   these exact command dimensions on Apple with a relocated mix pointer,
   check clipping polarity and malformed lengths before any DSP substitution.
+* `ea73446`: randomized per-thread `NXRS_A32_SAMPLE=1`, bounded 4,096
+  Extended sites/thread with omitted count. Runtime 117 passed (1 ignored);
+  profiling cost and device mix still open. `93cd765`: Apple test preserves
+  the 32-bit list while relocating the decoded mix base. Six Q15 impulses
+  matched; a synthetic ±2^30 sum clipped with **reversed polarity** before
+  (`clip-before.log`), passes with widened saturation and a truncated-command
+  case (`clip-after.log`, 246 os + 30 front). Not evidence of such peaks in
+  real PCM. `displaced.log`: five scheduler tests pass including simulated
+  displacement against live TLS/owner state; native runtime stress still open.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

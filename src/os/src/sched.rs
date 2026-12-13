@@ -608,6 +608,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn displaced_host_reacquires_before_reentrant_guest_code() {
+        use nxrt::kernel::Scheduler;
+        if off() {
+            return;
+        }
+        // Exercise the real TLS/atomics and blocking acquire, without
+        // depending on a platform timer to win a racing steal.
+        std::thread::spawn(|| {
+            let id = u64::MAX - 1;
+            created(0xfffe, id, 44, 0);
+            start(0xfffe, id);
+            let i = me().unwrap();
+            Cores.host_enter();
+            {
+                let mut st = ST.lock().unwrap();
+                let core = st.threads[i].core.unwrap();
+                assert_eq!(st.owner[core], Some(i));
+                st.threads[i].disp.store(true, Ordering::SeqCst);
+                st.threads[i].displaced = true;
+                // The taker has since released it.
+                st.owner[core] = None;
+            }
+            assert!(Cores.host_suspend());
+            {
+                let st = ST.lock().unwrap();
+                let t = &st.threads[i];
+                assert_eq!(t.host.load(Ordering::SeqCst), 0);
+                assert!(!t.displaced && !t.disp.load(Ordering::SeqCst));
+                assert_eq!(st.owner[t.core.unwrap()], Some(i));
+            }
+            assert!(!Cores.host_suspend());
+            Cores.host_enter();
+            Cores.host_leave();
+            Cores.thread_exit(id);
+            assert!(me().is_none());
+        }).join().unwrap();
+    }
+
+    #[test]
     fn quantum_preempts_only_for_an_eligible_better_waiter_or_displacement() {
         let mut st = empty();
         let main = new_thread(&mut st, 44, 0, 1, 1, 1);
