@@ -144,3 +144,42 @@ needed. This is a host-checked path, not evidence of a device launch.
    pictures, fresh PID, scratch mount and unchanged master and original saves.
    Both launch JSONs checked for distinct scratch roots. No verified skip,
    cold-load duration or gameplay checkpoint yet.
+
+## Reallocation check and native Mac fallback
+
+18:38 local, `recheck-{processes,apps,lock,details}.json`: the same unowned
+Odyssey PID 9984 matches the installed 1.0.0 app path. Full app inventory
+including default apps and clips shows no isolated Odyssey install. No app
+or container changes. Slot released. The iPad reports 64 GB total storage;
+`devicectl` did not expose free bytes and `ideviceinfo` is unavailable.
+The matching personal profile includes this device through 2027-12-13 and
+grants increased memory and debugging for **exactly** `com.nxrs.t0100000000010000`.
+The separate valid personal wildcard profile lacks increased memory.
+Changing the prefix would change the app sandbox (HOME, Documents, tmp),
+not the guest title, account or save format. No alternate install attempted.
+
+Mac fallback **pending separate Mac allocation**, not iPad evidence:
+
+- 105 GiB host free at check. Actual device data 6.3 GiB, generated build
+  ~441 MiB. Budget 20 GiB incremental for native app, objects, engine,
+  staging, caches and evidence; recheck free space before starting.
+- No Mac `nxrs/` output beside the NSP and no Mac Odyssey user home at
+  `~/Library/Application Support/nxrs/games/0100000000010000`. No local
+  launcher library override found. Leave `0100000000010000_build/`,
+  `nxrs-ios/` and `nxrs-ios-sim/` alone. Build release `front` and `runtime`
+  host libraries (absent), then the original IOS-A64 NSP command with
+  `-o SuperMarioOdyssey` but **omit** `--target ios --sign none`. Use an
+  isolated absolute `NXRS_DATA_DIR` and scratch `NXOS_SAVE` even for build
+  (possible NRO capture). CLI `pipeline.rs:2203–2218,2799–2810` gives
+  `nxrs/SuperMarioOdyssey/SuperMarioOdyssey.app/Contents/MacOS/SuperMarioOdyssey`
+  relative to the NSP folder.
+- Run `scripts/play.py smoke --exe <absolute executable> --diag render`
+  with assigned GPU, trace and spaced `NXRS_KEYS`, isolated home and INI;
+  use harness save copies. Calibrate specific shots and route for the long
+  opening and separate cold Continue before judging gameplay.
+- Original NACP: 1.0.0, owner `0100000000010000`, user save allowance 16 MiB.
+  Both native targets use A64 `os/src/boot.rs` > `NXOS_SAVE`, shared
+  `services/account.rs` UID and `services/fs.rs` transactional `user1`
+  regular files. No host conversion indicated. Compare build IDs, protect
+  committed tree after full exit and reload from a fresh writable copy.
+  Only physical Continue and movement can prove iOS transfer.
