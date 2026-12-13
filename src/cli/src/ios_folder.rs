@@ -29,6 +29,7 @@ pub enum Layout {
     #[default]
     App,
     Folder,
+    Portable,
 }
 
 impl Layout {
@@ -36,6 +37,7 @@ impl Layout {
         match s {
             "app" => Some(Layout::App),
             "folder" => Some(Layout::Folder),
+            "portable" => Some(Layout::Portable),
             _ => None,
         }
     }
@@ -53,6 +55,15 @@ pub fn layout_goes_with(
     sign: Option<&str>,
 ) -> Result<(), String> {
     if layout == Layout::App {
+        return Ok(());
+    }
+    if layout == Layout::Portable {
+        if target != Some(Target::Device) {
+            return Err("--ios-layout portable requires --target ios".into());
+        }
+        if sign.is_some_and(|s| !s.eq_ignore_ascii_case("none")) {
+            return Err("--ios-layout portable exports data only; omit --sign <sha1>".into());
+        }
         return Ok(());
     }
     match target {
@@ -169,18 +180,26 @@ pub fn sign_code(lib: &Path, signer: &Signer) -> Result<()> {
 
 /// A file's size and SHA-256 (lower-case hex), read in blocks.
 pub fn digest(path: &Path) -> Result<(u64, String)> {
+    digest_checked(path, |_| Ok(()))
+}
+
+/// Inspect the file prefix during hashing, without opening every RomFS file twice.
+pub fn digest_checked(path: &Path, check: impl FnOnce(&[u8]) -> Result<()>) -> Result<(u64, String)> {
     let mut f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut bytes = 0u64;
+    let mut prefix = Vec::with_capacity(8);
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        prefix.extend_from_slice(&buf[..n.min(8 - prefix.len())]);
         h.update(&buf[..n]);
         bytes += n as u64;
     }
+    check(&prefix)?;
     Ok((bytes, format!("{:x}", h.finalize())))
 }
 

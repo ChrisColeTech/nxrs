@@ -38,6 +38,7 @@ mod fpsfind;
 mod ios;
 // the game folder form of an iOS build, for the mobile launcher (docs/48 §4.2)
 mod ios_folder;
+mod ios_portable;
 // the reference host of a game folder (docs/48 §6.1 N2)
 mod ios_host;
 mod mods;
@@ -297,6 +298,7 @@ fn run_v1(args: Vec<String>) -> i32 {
         ios: None,
         sign: None,
         ios_layout: ios_folder::Layout::App,
+        portable_dlc: vec![],
     };
     build(&o, &b)
 }
@@ -314,6 +316,7 @@ fn ios_probe(target: &str, outdir: &Path, layout: ios_folder::Layout, sign: Opti
         ios_folder::Layout::App => ios::probe(t, outdir),
         // the probe as a game folder (docs/48 §4.2): what a launcher or the reference host runs first
         ios_folder::Layout::Folder => ios_folder::probe(t, outdir, sign).map(|f| vec![f]),
+        ios_folder::Layout::Portable => Err(anyhow!("portable exports require a game")),
     }
 }
 
@@ -522,9 +525,13 @@ enum Cmd {
         sign: Option<String>,
         /// with --target ios or ios-sim: `app` (the default): the app, and a device's .ipa; `folder`: the game
         /// folder <name>.nxrsgame for the nxrs mobile launcher (game.json, code/ with the engine as engine.dylib,
-        /// data/), its code signed with --sign's identity for a device (required) and ad-hoc for the simulator
-        #[arg(long, value_parser = ["app", "folder"])]
+        /// data/), its code signed with --sign's identity for a device (required) and ad-hoc for the simulator;
+        /// `portable` (--target ios only): standalone A32 data folder, no compiler or signing
+        #[arg(long, value_parser = ["app", "folder", "portable"])]
         ios_layout: Option<String>,
+        /// Additional DLC package for a portable export (repeat for more packages)
+        #[arg(long)]
+        portable_dlc: Vec<PathBuf>,
         /// with --target ios or ios-sim: the prefix of the app's bundle id, `<prefix>.t<title id>` (default
         /// com.nxrs; NXRS_IOS_BUNDLE_PREFIX the same). A signed build needs a profile for the resulting id
         #[arg(long)]
@@ -786,6 +793,7 @@ fn run_v2(args: Vec<String>) -> i32 {
             shaders_from,
             sign,
             ios_layout,
+            portable_dlc,
             bundle_prefix,
         } => {
             // an identity signs an iOS device build and nothing else: refused, not ignored
@@ -802,10 +810,19 @@ fn run_v2(args: Vec<String>) -> i32 {
                 return usage_error(&e);
             }
             // the bundle id's prefix: checked now, read where the app is made (`pipeline`, through the environment)
-            let from_env = std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok();
-            match ios::bundle_prefix(bundle_prefix.as_deref().or(from_env.as_deref())) {
-                Ok(p) => std::env::set_var("NXRS_IOS_BUNDLE_PREFIX", p),
-                Err(e) => return usage_error(&e),
+            if ios_layout == ios_folder::Layout::Portable {
+                if no_build || interp_only || bundle_prefix.is_some() {
+                    return usage_error("--ios-layout portable cannot use --no-build, --interp-only or --bundle-prefix");
+                }
+            } else {
+                if !portable_dlc.is_empty() {
+                    return usage_error("--portable-dlc requires --ios-layout portable");
+                }
+                let from_env = std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok();
+                match ios::bundle_prefix(bundle_prefix.as_deref().or(from_env.as_deref())) {
+                    Ok(p) => std::env::set_var("NXRS_IOS_BUNDLE_PREFIX", p),
+                    Err(e) => return usage_error(&e),
+                }
             }
             if let Some(n) = pkg.program {
                 std::env::set_var("NXRS_PROGRAM_INDEX", n.to_string());
@@ -831,6 +848,7 @@ fn run_v2(args: Vec<String>) -> i32 {
                 sign,
                 shaders_from,
                 ios_layout,
+                portable_dlc,
             };
             build(&o, &b)
         }

@@ -18,7 +18,7 @@ fn folder(data: &Path) -> PathBuf {
 }
 
 /// The program id in main.npdm (META: ACI0 offset at +0x70; ACI0: program id at +0x10).
-fn program_id(npdm: &[u8]) -> Option<u64> {
+pub(crate) fn program_id(npdm: &[u8]) -> Option<u64> {
     if npdm.len() < 0x80 || &npdm[..4] != b"META" {
         return None;
     }
