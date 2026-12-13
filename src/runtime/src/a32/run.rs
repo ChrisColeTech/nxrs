@@ -89,6 +89,7 @@ pub fn mapped(a: u32, n: u32, write: bool) -> bool {
     }
     let Some(last) = a.checked_add(n - 1) else { return false };
     (a >> 12..=last >> 12).all(|pg| pages[pg as usize] != 0)
+        && p.code.portable.as_ref().is_none_or(|m| m.allowed(a as u64, n as u64, write))
 }
 
 /// A host function the guest reaches: a taken-over function's start or a host slot.
@@ -217,15 +218,15 @@ static PROCESS: OnceLock<Process32> = OnceLock::new();
 
 /// Mirror the OS memory table while its writer holds the map lock. A guest
 /// load need not enter the kernel or lock against another core's loads.
-pub fn portable_heap(size:u64) {
-    if let Some(m)=PROCESS.get().and_then(|p|p.code.portable.as_ref()) {
+pub fn portable_heap(size: u64) {
+    if let Some(m) = PROCESS.get().and_then(|p| p.code.portable.as_ref()) {
         m.resize(size);
     }
 }
 
-pub fn portable_permission(a:u64,n:u64,perm:Option<u32>,lent:bool) {
-    if let Some(m)=PROCESS.get().and_then(|p|p.code.portable.as_ref()) {
-        m.mark(a,n,perm,lent);
+pub fn portable_permission(a: u64, n: u64, perm: Option<u32>, lent: bool) {
+    if let Some(m) = PROCESS.get().and_then(|p| p.code.portable.as_ref()) {
+        m.mark(a, n, perm, lent);
     }
 }
 
@@ -622,12 +623,22 @@ impl Thread32 {
         use super::portable::State;
         let c = &self.s.ctx;
         let mut state = State {
-            r: c.r, n: c.n != 0, z: c.z != 0, c: c.c != 0, v: c.v != 0, saturated:c.q!=0,
-            q: std::array::from_fn(|i| std::array::from_fn(|j| self.vfp[4*i+j])),
-            tls: c.tls, tpidrurw: self.s.tpidrurw, fpscr: self.fpscr, exclusive: self.reservation,
+            r: c.r,
+            n: c.n != 0,
+            z: c.z != 0,
+            c: c.c != 0,
+            v: c.v != 0,
+            saturated: c.q != 0,
+            q: std::array::from_fn(|i| std::array::from_fn(|j| self.vfp[4 * i + j])),
+            tls: c.tls,
+            tpidrurw: self.s.tpidrurw,
+            fpscr: self.fpscr,
+            exclusive: self.reservation,
         };
         state.r[15] = pc;
-        let stop=self.decoded.run(&mut state,mem,|at| at >= HOSTFN_BASE as u32 || p.special.contains_key(&at));
+        let stop = self.decoded.run(&mut state, mem, |at| {
+            at >= HOSTFN_BASE as u32 || p.special.contains_key(&at)
+        });
         let c = &mut self.s.ctx;
         c.r = state.r;
         c.q = state.saturated as u8;
@@ -712,10 +723,10 @@ impl Thread32 {
         for i in 0..8 {
             c.x[i] = if i < 4 {
                 r[i] as u64
-            } else if mapped(sp + 4 * (i as u32 - 4), 4, false) {
+            } else if let Some(a) = sp.checked_add(4 * (i as u32 - 4)).filter(|&a| mapped(a, 4, false)) {
                 // SAFETY: a mapped page of the read table (the host address via its entry, R19)
                 unsafe {
-                    ((process().read_pages[(sp >> 12) as usize] + (sp & 0xFFF) as usize)
+                    ((process().read_pages[(a >> 12) as usize] + (a & 0xFFF) as usize)
                         as *const u32)
                         .read_unaligned() as u64
                 }
@@ -951,6 +962,12 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
     let t = Thread32::of(ctx);
     let pc = t.s.ctx.r[15].wrapping_sub(if t.s.ctx.thumb != 0 { 2 } else { 4 });
     let before = t.s.ctx.r;
+    if number == 0x27 && process().code.portable.is_some()
+        && (before[0] == 0 || !mapped(before[0], before[1], false))
+    {
+        t.stop_with(format!("invalid OutputDebugString span {:#x}+{:#x} at {}", before[0], before[1], named(pc)));
+        return;
+    }
     *trace().counts.entry(number).or_insert(0) += 1;
     let name = super::svc::row(number).map_or("UNKNOWN", |r| r.name);
     let args = format!("r0 {:#x} r1 {:#x} r2 {:#x} r3 {:#x} r4 {:#x}", before[0], before[1], before[2], before[3], before[4]);

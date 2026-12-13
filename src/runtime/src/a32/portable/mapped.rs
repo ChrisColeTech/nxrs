@@ -64,13 +64,10 @@ impl Mapped {
             return None;
         }
         let a = addr as u64;
-        if !self.allowed(a, n as u64, write) {
-            return None;
-        }
         Some(host_of(a) as usize)
     }
 
-    fn allowed(&self, a: u64, n: u64, write: bool) -> bool {
+    pub(crate) fn allowed(&self, a: u64, n: u64, write: bool) -> bool {
         // The standard A32 tables cover the entire reservation. Restrict dynamic
         // regions to active mappings; the heap commits on demand via lazy_fault.
         for i in (a >> 12)..(a + n).div_ceil(4096) {

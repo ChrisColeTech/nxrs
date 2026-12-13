@@ -46,6 +46,24 @@ fn cached_dispatch_respects_host_takeovers_and_service_boundaries() {
 }
 
 #[test]
+fn negative_accumulate_and_interleaved_lane_load() {
+    let mut s = entry();
+    let mut data = [1, 0, 2, 0, 3, 0, 4, 0];
+    let mut mem = Window::new(DATA, &mut data).unwrap();
+    for (word, expected) in [(0xee110a02, 10.0f32), (0xee110a42, -14.0)] {
+        s.q[0] = [2f32.to_bits(), 0, 3f32.to_bits(), 0];
+        s.q[1][0] = 4f32.to_bits();
+        execute(&mut s, &mut mem, word).unwrap();
+        assert_eq!(s.q[0][0], expected.to_bits());
+    }
+    s.r[14] = DATA;
+    execute(&mut s, &mut mem, 0xf4ae870f).unwrap();
+    assert_eq!(s.q[4], [1, 0, 2, 0]);
+    assert_eq!(s.q[5], [3, 0, 4, 0]);
+    assert_eq!(s.r[14], DATA);
+}
+
+#[test]
 fn signed_mix_and_sticky_saturation() {
     let mut s = entry();
     let mut mem = Window::new(DATA, &mut []).unwrap();

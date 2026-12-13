@@ -74,7 +74,7 @@ pub(super) fn execute(s: &mut State, word: u32) -> Result<(), Error> {
                 let x = if neg { -a } else { a };
                 match op {
                     0 => c + x * b,
-                    1 => -c - x * b,
+                    1 => -c + x * b,
                     2 => x * b,
                     3 => {
                         if neg {
