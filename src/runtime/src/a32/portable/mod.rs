@@ -110,6 +110,15 @@ impl Program {
 }
 
 fn lower(pc: u32, word: u32) -> Op {
+    // ADR (ADD immediate, no flags): each hosted slot has a fixed guest PC.
+    let d = (word >> 12 & 15) as u8;
+    if word & 0x0fff_0000 == 0x028f_0000 && d != 15 && word >> 28 != 15 {
+        let imm = (word & 255).rotate_right((word >> 8 & 15) * 2);
+        return Op {
+            kind: Kind::Mov, cond: (word >> 28) as u8, d, n: 0,
+            arg: pc.wrapping_add(8).wrapping_add(imm),
+        };
+    }
     decode::lower(pc, word)
         .or_else(|| decode::cached_scalar(word))
         .unwrap_or(Op {
@@ -185,6 +194,7 @@ fn execute_at(
             s.r[n] = (ticks >> 32) as u32;
         }
         Kind::Mov => s.r[d] = x,
+        Kind::Mvn => s.r[d] = !s.r[x as usize],
         Kind::MovTop => s.r[d] = (s.r[d] & 0xffff) | x,
         Kind::Lsl => s.r[d] = s.r[(x & 15) as usize] << (x >> 7),
         Kind::Asr => {
@@ -202,9 +212,22 @@ fn execute_at(
             let b = s.r[(x >> 8) as usize] >> ((x >> 6 & 1) * 16);
             s.r[d] = (a as i16 as i32 * b as i16 as i32) as u32;
         }
-        Kind::LoadLsl => {
+        Kind::LoadPcPre => {
+            let address = s.r[n].wrapping_add(x);
+            // The jump slot is mutable guest data. Fault before writeback;
+            // dispatch checks the loaded target, including host takeovers.
+            let target = u32::from_le_bytes(memory::load(mem, address)?);
+            s.r[n] = address;
+            s.r[15] = target;
+            return Ok(Flow::Branch);
+        }
+        Kind::LoadLsl | Kind::StoreLsl => {
             let address = s.r[n].wrapping_add(s.r[(x & 15) as usize] << (x >> 7));
-            s.r[d] = u32::from_le_bytes(memory::load(mem, address)?);
+            if op.kind == Kind::LoadLsl {
+                s.r[d] = u32::from_le_bytes(memory::load(mem, address)?);
+            } else {
+                memory::store(mem, address, s.r[d].to_le_bytes())?;
+            }
         }
         Kind::AddLsl => s.r[d] = s.r[n].wrapping_add(s.r[(x & 15) as usize] << (x >> 7)),
         Kind::AddLsr => {

@@ -40,6 +40,9 @@ pub(super) enum Kind {
     FloatLoad,
     FloatStore,
     FloatMath,
+    Mvn,
+    LoadPcPre,
+    StoreLsl,
 }
 
 #[derive(Clone, Copy)]
@@ -52,7 +55,7 @@ pub(super) struct Op {
 }
 
 /// Additional forms for the hosted cache only. Keep the public Program decoder's
-/// accepted instruction set fixed. Leave PC operands and writeback to scalar.
+/// accepted instruction set fixed.
 pub(super) fn cached_scalar(word: u32) -> Option<Op> {
     use Kind::*;
     let cond = (word >> 28) as u8;
@@ -91,6 +94,10 @@ pub(super) fn cached_scalar(word: u32) -> Option<Op> {
             n: n * 2 + (word >> 7 & 1) as u8,
             arg: ((word & 15) * 2 + (word >> 5 & 1)) | (word & 64) | (op << 8),
         });
+    }
+    // Pre-indexed positive immediate word load into PC, with writeback.
+    if word & 0x0ff0_f000 == 0x05b0_f000 && n != 15 {
+        return Some(Op { kind: LoadPcPre, cond, d, n, arg: word & 4095 });
     }
     if d == 15 {
         return None;
@@ -143,10 +150,12 @@ pub(super) fn cached_scalar(word: u32) -> Option<Op> {
     let lsl = word & 0x70 == 0 && m != 15;
     let (kind, arg) = match class {
         0x1a if n == 0 && lsl => (Lsl, offset),
+        0x1e if n == 0 && plain => (Mvn, m),
         0x1a if n == 0 && word & 0x70 == 0x40 && m != 15 => (Asr, offset),
         0x08 if lsl => (AddLsl, offset),
         0x08 if word & 0x70 == 0x20 && m != 15 => (AddLsr, offset),
         0x79 if lsl => (LoadLsl, offset),
+        0x78 if lsl => (StoreLsl, offset),
         0x04 if plain => (SubReg, m),
         0x02 if plain => (EorReg, m),
         0x15 if d == 0 && plain => (CmpReg, m),

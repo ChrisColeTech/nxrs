@@ -722,6 +722,50 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   tranche. Rebuild it separately before native comparisons. Local build
   and target ~17.6 GiB. Hold device activity for explicit lead release.
 
+### RT4/5 CPU follow-up from e8f79d4
+
+* [x] `donate-hh/run.log`, 54 t100b reports, 54,377,575 sampled ops.
+  Top extended sites ADR e28fc604 and pre-indexed LDR pc e5bcfbc8
+  405799 each, MVN e1e01001 405798; indexed STR e7870102 at least
+  160486 (top list truncated). Together ≥2.53% of samples, not time.
+  Measure generic checked forms on synthetic indirect calls and ordered
+  writes before/after; compare state, targets, faults and memory with raw
+  steps. Recheck existing timing bodies. No assumption of a 5 ms pass.
+  Generated SDK call at 011c7fdc targets 01449d98 immediately before
+  fixed-point arithmetic and the indexed store at 011c801c. The four
+  forms account for ≥1377882 of 23171759 extended ops (5.95%). Hosted
+  cache folds PC+8 plus rotated immediate, handles register complement,
+  reloads the guest jump slot every time, writes back only after a valid
+  read, and stores via the existing full-span checked path. No new slots,
+  special target bypass or cross-instruction assumptions.
+  `indirect-before.log` failed cached-form assertion e28fc604. Mac release
+  `NXRS_TEST_A32_TIMING=1`, single test thread, 1024 × 16384 guest ops:
+  synthetic indirect 99.332→21.452 ms (`indirect-after.log`), same 7
+  fetches and bytes. Small/spread/float/DSP 37.80/41.58/32.24/20.10 →
+  26.50/27.99/26.93/19.60 ms. Single observations, unrelated variation
+  substantial. `indirect-suite.log`: runtime 122 (1 ignored), OS 257 pass;
+  compare full state and bytes after each of 240 ordered stores, changed
+  jumps, faulting store, invalid target, takeover and revoked read.
+  Even at fixture 4.63×, reducing the prior late 7.72 ms DSP mean to
+  5 ms alone needs ≥44.9% of **time** in that path; not established.
+  Re-rank after device measurement; defer larger IR and SDK substitution.
+* [ ] Inspect present and file trigger spread from archived runs, preserve
+  all five checks, temporary saves, course inputs and duration. Assess
+  bounded calibration if no safe trigger is evidenced. CPU tests and iOS
+  cross-build only; no device, game, GPU or drive activity.
+* [ ] `NXRS_A32_SAMPLE=1` top twelve **sites** hide frequently repeated
+  forms across PCs. Reuse collected data at report time to rank remaining
+  extended words independent of PC and quantify omitted long tail. No
+  new per-op probe. Keep matched runs unsampled.
+* [ ] `original/native/run{,.prev}.log`: model opened at 33.139/37.145 s;
+  only previous log shows `content:/Course/1-1.sarc` at 70.225 s.
+  All portable reports lack file-open markers. Present 850 spans 35.7–68.9 s
+  and 1240 spans 43.3–93.0 s on original routes; `batch-hh` 3240 at
+  134.1 s still missed. Opening is not readiness. Add exact-path,
+  capped successful-open markers under existing FS diagnostic only. Measure
+  against fixed `device_menu` captures before considering a trigger. No
+  automatic inputs, retries, alternate shots or acceptance changes.
+
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
 does not retime inputs. `$GAME` is the verified configured absolute portable
