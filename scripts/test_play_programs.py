@@ -1,0 +1,55 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts import play_programs as programs
+
+
+class ProgramSaves(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.home = self.base / 'root'
+        self.output = self.base / 'Game With Spaces'
+        self.output.mkdir()
+
+    def test_distinct_homes_replace_inherited_override_without_touching_real_save(self):
+        info = dict(home=str(self.home), ids=['a', 'b', 'c'])
+        for pid in ['a', 'b']:
+            folder = self.home / 'games' / pid / 'save'
+            folder.mkdir(parents=True)
+            (folder / 'same').write_text(pid)
+        env = dict(NXOS_SAVE='original', NXRS_DATA_DIR='wrong')
+        root = programs.isolated_home(info, self.base, env)
+        self.assertEqual(env, dict(NXRS_DATA_DIR=str(root)))
+        self.assertTrue((root / 'games/c/save').is_dir())
+        (root / 'games/a/save/same').write_text('test')
+        self.assertEqual((root / 'games/b/save/same').read_text(), 'b')
+        self.assertEqual((self.home / 'games/a/save/same').read_text(), 'a')
+
+    def test_no_links_or_overwrites(self):
+        dest = self.base / 'copy'
+        (self.output / 'file').write_bytes(b'x')
+        programs.copy_checked(self.output, dest)
+        with self.assertRaises(FileExistsError):
+            programs.copy_checked(self.output, dest)
+        (self.output / 'link').symlink_to(dest)
+        with self.assertRaises(ValueError):
+            programs.inventory(self.output)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS Seatbelt')
+    def test_legacy_child_cannot_mutate_home_or_bundle(self):
+        self.home.mkdir()
+        target = self.home / 'settings'
+        target.write_bytes(b'original')
+        run = self.base / 'run'
+        proc = subprocess.run([*programs.sandbox(self.output, self.home), '/bin/sh', '-c',
+                               'touch "$1"; /bin/sh -c \'rm "$1"\' sh "$2"; touch "$3"',
+                               'sh', self.output / 'writer', target, run], capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(run.exists())
+        self.assertFalse((self.output / 'writer').exists())
+        self.assertEqual(target.read_bytes(), b'original')

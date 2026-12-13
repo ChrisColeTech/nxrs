@@ -544,8 +544,12 @@ def start(a, sc, name):
         # fault-triggered captures: the presented frame (and the one before) at every anomaly / image-check trip
         (folder / 'faults').mkdir()
         env['NXGFX_FAULT_SHOTS'] = str(folder / 'faults')
+    program_backup = env.pop('NXRS_TEST_PROGRAM_SAVES', None) if MACOS and not sim else None
     if sim:
         save_from = 'the simulator container\'s own save (no copy: it is never the Mac\'s)'
+    elif program_backup:
+        if a.real_save or sc.get('save'):
+            raise SystemExit('program saves require an isolated run without a scenario save')
     elif not a.real_save:
         # a scenario's `save` (a folder under the repo, e.g. build/saves/...) starts from that save instead
         real = ROOT / sc['save'] if sc.get('save') else real_save(exe)
@@ -554,6 +558,10 @@ def start(a, sc, name):
         env['NXOS_SAVE'] = str(copy_save(real, folder))
         save_from = str(real)
     env.update(dict(kv.split('=', 1) for kv in [*sc.get('env', []), *a.env]))
+    if program_backup:
+        import play_programs
+        snapshot = json.loads((Path(program_backup) / 'inventory.json').read_text(encoding='utf-8'))
+        save_from = str(play_programs.isolated_home(snapshot, folder, env))
     args = ['--fullscreen=0', '--metrics=1'] + ['--' + o for o in [*sc.get('options', []), *a.option]]
     seconds = a.seconds or sc['seconds']
     meta = dict(scenario=name, exe=str(exe), args=args, seconds=seconds, stall=a.stall,

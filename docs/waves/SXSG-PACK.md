@@ -15,9 +15,9 @@ or Mac portable testing. No user library creation/edits. Merge `ed9d431` before 
 General timing harness, scheduler, DSP and pacing belong to NSMBU-RT; isolate save work
 and coordinate integration before W6. Portable A64 work stops at contract guards.
 
-- [ ] W0a read-only inventory, backup and verify both homes, legacy state and signatures;
+- [x] W0a read-only inventory, backup and verify both homes, legacy state and signatures;
   compare FS metadata to save paths, don't merge saves by assumption.
-- [ ] W0b isolated save-root harness and legacy write protection fixtures. Deny app writes
+- [x] W0b isolated save-root harness and legacy write protection fixtures. Deny app writes
   for both PIDs during baseline; pre/post hashes incl. signatures and recovery inventory.
 - [ ] W0c **GPU handoff pending**: protected real diagnostic M pair, inspect and checkpoint.
 - [ ] W1a explicit per-index source selection, validated family/update planning, `--program`.
@@ -37,6 +37,28 @@ and coordinate integration before W6. Portable A64 work stops at contract guards
 - [ ] W6a cancellation; W6b memory/service ownership; W6c renderer/media drain;
   W6d same-process 0→1→0 repeated with bounded footprint, thread/handle and VA counts.
 - [ ] W7a signed install and capture; W7b both real routes, save/restart and soak.
+
+**W0a/b evidence (`b41eb93` integration).** Reconfirmed `main.rs:387` uses
+`built.exe.parent()` and `oe.rs:322` only falls back to a nested loader for nonzero index.
+`python3 -B scripts/play_programs.py snapshot build/backup/sxsg-pre --output "$O"`:
+27,614 output entries (22,870,579,603 logical bytes including signatures), P0 home
+8 entries/5,744 bytes, P1 absent. 273 MiB backup including INIs, caches, moved saves,
+note and home, byte-verified on copy; entire source inventory matched a second pass.
+`PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest scripts.test_play scripts.test_play_programs`
+29 passed (new tests added alongside change; existing unclosed file ResourceWarning).
+Seatbelt denied both parent and child writes while allowing run-folder output.
+
+Both `control.nacp` +0x3078 SaveDataOwnerId fields equal P0 (`…c000`), +0x3080/88
+both `0x2d4000`. ACI0 +0x20 FS access header offset/length: P0 no extra owners;
+P1 FAH +0x14/+0x18 lists offset 28, length 16, one access byte 3 and P0's ID.
+The metadata supports application-owned save access, not two independent namespaces
+on console. Existing nxrs `savehome.rs:76-105` selects NPDM ID and `services/fs.rs:
+1299-1352` mounts under it. P0 has `user1` and `user1.work` copies of `system/systemdata`
+with equal SHA-256 prefix `32946f1242f8`. No P1 home does not prove no P1 writes.
+Baseline reproduces legacy per-ID behavior on copies, without a shared `NXOS_SAVE`.
+For managed builds require matching NACP owner and FS grant within verified family
+before sharing save access. Preserve divergent P1 state; never auto-merge. Verify with
+isolated writes and mount logs at M. All non-save state stays per-program.
 
 ## What the bytes and source say
 
@@ -188,12 +210,12 @@ export PYTHONDONTWRITEBYTECODE=1
 df -h "$G"
 ```
 
-**W0c only after handoff and W0a/b.** Run via the protected baseline wrapper (below are
-the inner commands only). Never build or relink before the baseline.
+**W0c only after handoff and W0a/b.** Protected baseline wrapper runs play.py with
+`--exe "$E" --env NXGFX_GPU=0 --diag render`. Never build or relink before the baseline.
 
 ```sh
-python3 -B scripts/play.py shadow-mac --exe "$E" --env NXGFX_GPU=0 --diag render --label sxsg-base-shadow
-python3 -B scripts/play.py sonic-mac --exe "$E" --env NXGFX_GPU=0 --diag render --label sxsg-base-sonic
+python3 -B scripts/play_programs.py shadow-mac build/backup/sxsg-pre
+python3 -B scripts/play_programs.py sonic-mac build/backup/sxsg-pre
 ```
 
 **W3 after W0c, W1–2 and staging preflight.**
