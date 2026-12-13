@@ -84,12 +84,11 @@ impl App {
         let Some(pid) = self.running.get(&id).copied() else {
             return;
         };
-        let exe = self
+        if self
             .lib
             .find(&id)
-            .map(|g| g.executable())
-            .unwrap_or_default();
-        if platform::request_close(pid, &exe) {
+            .is_some_and(|g| platform::stop_game(pid, g))
+        {
             self.job_label = w::CLOSE_ASKED.into();
         } else {
             self.message(c::STOP, w::NO_CLOSE_TITLE, w::NO_CLOSE, false);

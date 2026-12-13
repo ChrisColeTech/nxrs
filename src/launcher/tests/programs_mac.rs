@@ -6,6 +6,64 @@ use nxrs_launcher::services::{ini_file, jobs::noop, platform, save_home};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[test]
+fn stop_between_polls() {
+    use nxrs_launcher::model::{game::Game, programs::Programs};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+    if std::env::var_os("NXRS_TEST_SWITCH_CHILD").is_some() {
+        std::thread::sleep(Duration::from_secs(3));
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let game = Game {
+        id: "pair".into(),
+        output_name: "Game".into(),
+        build_dir: tmp.path().canonicalize().unwrap().to_string_lossy().into(),
+        programs: Some(Programs {
+            loaders: vec!["Game".into(), "Game_p1".into()],
+            state: String::new(),
+            generation: "a".repeat(32),
+            caches: vec![],
+        }),
+        ..Game::default()
+    };
+    std::fs::create_dir_all(game.run_dir()).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), game.executable()).unwrap();
+    let spawn = |group| {
+        Command::new(game.executable())
+            .env("NXRS_TEST_SWITCH_CHILD", "1")
+            .arg("stop_between_polls")
+            .process_group(group)
+            .spawn()
+            .unwrap()
+    };
+    let mut app = App::new("", false, noop());
+    app.selected = game.id.clone();
+    app.lib.games.push(game.clone());
+    for overlap in [false, true] {
+        let mut first = spawn(0);
+        let mut next = spawn(first.id() as i32);
+        let mut unrelated = spawn(0);
+        app.running.insert(game.id.clone(), first.id());
+        if !overlap {
+            first.kill().unwrap();
+            first.wait().unwrap();
+        }
+        app.stop();
+        let status = next.wait().unwrap();
+        let first_status = first.wait().unwrap();
+        let other = unrelated.try_wait().unwrap();
+        let _ = unrelated.kill();
+        unrelated.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "overlap={overlap}");
+        assert!(other.is_none(), "different process group: {other:?}");
+        if overlap {
+            assert_eq!(first_status.signal(), Some(libc::SIGTERM));
+        }
+    }
+}
+
 fn socket_path(pid: u32) -> std::path::PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
@@ -29,12 +87,12 @@ fn control(pid: u32, command: &str) -> String {
 }
 
 fn locked(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
     let f = std::fs::File::open(path).unwrap();
-    assert!(
-        matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-        "unlocked {}",
-        path.display()
-    );
+    let meta = f.metadata().unwrap();
+    let lock = f.try_lock();
+    println!("{} {}:{} {lock:?}", path.display(), meta.dev(), meta.ino());
+    assert!(matches!(lock, Err(std::fs::TryLockError::WouldBlock)));
 }
 
 fn registration(pid: u32) {
@@ -74,28 +132,43 @@ fn play_stop_and_reopen() {
     assert!(Path::new(&save).starts_with(root) && Path::new(&save).is_dir());
     assert!(Path::new(&game.ini_path()).starts_with(root));
     assert!(platform::find_running_games(&app.lib.games).is_empty());
+    let start = Instant::now();
     app.play();
     let pid = app.running[&game.id];
-    println!("Play: {pid}, save: {save}, ini: {}", game.ini_path());
+    println!(
+        "Play: {pid} at {:?}, save: {save}, ini: {}",
+        start.elapsed(),
+        game.ini_path()
+    );
     let track = std::env::var_os("NXRS_TEST_SXSG_HANDOFF").is_some();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // A cold macOS launch can spend >20 seconds before main. A PID
         // alone doesn't prove that the loader has entered its locked region.
-        let start = Instant::now();
+        let output = Path::new(&bundle).parent().unwrap();
+        let owner = Path::new(&save).parent().unwrap();
         while !socket_path(pid).exists() {
+            assert_eq!(
+                platform::find_running_games(&app.lib.games).get(&game.id),
+                Some(&pid),
+                "loader disappeared before socket readiness"
+            );
             assert!(
                 start.elapsed() < Duration::from_secs(90),
                 "no control socket"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+        println!("Socket after {:?}", start.elapsed());
+        assert!(control(pid, "status").contains("shown "));
         println!("Ready after {:?}", start.elapsed());
+        locked(output);
+        locked(owner);
         std::thread::sleep(Duration::from_secs(12));
         app.tick();
         assert_eq!(app.running.get(&game.id), Some(&pid));
         let check = || {
-            locked(Path::new(&bundle).parent().unwrap());
-            locked(Path::new(&save).parent().unwrap());
+            locked(output);
+            locked(owner);
         };
         check();
         if track {
@@ -133,6 +206,12 @@ fn play_stop_and_reopen() {
     }
     if let Err(error) = result {
         std::panic::resume_unwind(error);
+    }
+    for path in [Path::new(&bundle), Path::new(&save)] {
+        std::fs::File::open(path.parent().unwrap())
+            .unwrap()
+            .try_lock()
+            .unwrap();
     }
     let docked = ini_file::read_docked(&game.ini_path());
     ini_file::write_docked(&game.ini_path(), !docked).unwrap();

@@ -25,3 +25,36 @@ for installed managed snapshot support if needed, `src/launcher/tests/programs_m
 `src/launcher/src/{flows/play,services/platform/macos_process}.rs` and process
 tests if the Stop race reproduces. Use existing CLI publication/OS fixtures.
 Coordinate any shared changes first. No W4 or device work.
+
+Owner addition: retain genuine game-written P0 save trees for Sonic and Shadow,
+separate masters under `/Users/chris/Projects/nxrs/build/saves/SXSG-W3-VERIFY/`
+in a new unique directory. After full exit restore each into fresh scratch,
+attempt Continue, verify movement, document timing and any persistence limits.
+Preserve startup routes. Additional expected files: gameplay replay inputs and
+isolated Continue scenarios if reproducible.
+
+## Intake and fixture results
+
+Installed `000000000000000018f0df599db8a0d0`, no publication required.
+Strict deep signature valid. `build/backup/installed` APFS clone verified by
+mode, name, length and SHA-256 (25,922 entries / 20,407,305,910 bytes).
+P0 backup `build/backup/01005ea01c0fc000`, 8 entries / 5744 bytes, both
+systemdata SHA-256 `32946f1242f8…`; P1 and both real caches absent. Restored
+the copied save, two legacy INIs, pipeline keys and compatible caches from
+the first rollback to `build/backup/seed` for isolated copies. No library.
+`build/backup/inventory.json` from `play_programs.inventory` covers 137,983
+output entries (113,262,116,365 logical bytes), four generations, real homes,
+caches and seed. `audit_generation` passed including objects, 12970/12769
+resources and 6064/4893 shader keys. Original US v0 `sxsg_source_programs`
+passed including both main IDs, A64 NPDMs, owner and RomFS counts.
+
+`build/play/w3/red.log`: between polls the exited leader's stored PID
+left a same-group successor alive to normal exit (expected SIGTERM).
+Managed Stop now checks the tracked PID and individual matching loaders
+in the same group. The fixture covers overlap and a separate group using
+the identical executable. Two full launcher runs also caught a transient
+same-path PID (52288 vs 52287 and 52757 vs 52756). Recheck candidates at
+scan end before discarding alternate matches. `launcher-green.log`: 170
+passed, 1 ignored. Clippy all targets `-D warnings`, fmt check clean.
+Release CLI 97 + 4 including signed 1→0, lock and interruption fixtures,
+OS 264, harness 40 passed (existing ResourceWarning).
