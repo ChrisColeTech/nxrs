@@ -431,7 +431,7 @@ unsafe fn render_main(c: *mut Cpu) {
     let out = sink::open(&format!("renderer {idx}"));
     *a.out.lock().unwrap() = Some(out.clone());
     let mut free: Vec<u64> = (0..NBUF as u64).collect();
-    out.start();
+    out.start_renderer();
     while a.open.load(Ordering::Relaxed) {
         while free.is_empty() {
             if let Some(b) = out.released() {
