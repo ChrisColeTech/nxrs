@@ -163,6 +163,9 @@ pub trait Scheduler: Sync {
     }
     /// A pass of a marked spin-wait loop (`rt_spin_gate`, before it yields the host core): a checkpoint.
     fn spin_pass(&self) {}
+    /// Interpreter safe point: a whole slice or a bounded batch of entries.
+    /// The scheduler can rotate peers or service an overdue waiter here.
+    fn guest_quantum(&self) {}
     /// The calling guest thread enters / leaves a host function (`nxrt_host_invoke`): while it is in one, another
     /// thread taking its core runs no guest code beside guest code of that core.
     fn host_enter(&self) {}

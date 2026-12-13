@@ -23,6 +23,8 @@ pub mod lsfg;
 #[cfg(target_vendor = "apple")]
 pub mod menu_macos;
 pub mod metrics;
+#[cfg(any(target_os = "ios", test))]
+mod test_route;
 // the front end without a game (docs/47 M0): built where the window owns the main thread
 #[cfg(target_vendor = "apple")]
 pub mod probe;
@@ -372,6 +374,8 @@ fn memory_line_wanted() -> bool {
 
 /// The 60 Hz front-end loop: input focus, the mouse stick, the ini (once a second), recordings, metrics, timed exits.
 fn front_loop() {
+    #[cfg(target_os = "ios")]
+    let mut route = test_route::runner();
     let period = std::time::Duration::from_nanos(16_666_667);
     let mut next = std::time::Instant::now();
     let mut tick: u64 = 0;
@@ -389,6 +393,8 @@ fn front_loop() {
     nxrt::hostsample::start();
     loop {
         window::poll_input();
+        #[cfg(target_os = "ios")]
+        route();
         rec::tick();
         // iOS: the memory line every 10 s (what is left when the system ends the app for memory, docs/47 C2.5)
         // macOS: the same line under `NXRS_MEMORY_LINE=1` (the footprint's parts of a device's configuration, seen here)
@@ -785,6 +791,8 @@ pub fn portable_game(root: &Path, mut args: Vec<String>) -> i32 {
 }
 
 fn start32(args: Vec<String>, mode: nxos::boot32::Execution) -> i32 {
+    #[cfg(target_os = "ios")]
+    test_route::prepare();
     let space = match mode.space() {
         Ok(s) => s,
         Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space: {e}")),
@@ -832,7 +840,13 @@ fn boot32_game(space: nxrt::mem::Space, mode: nxos::boot32::Execution) {
     } else {
         data.join("a32.tsv")
     };
-    let save = if portable {
+    #[cfg(target_os = "ios")]
+    let test_save = test_route::save();
+    #[cfg(not(target_os = "ios"))]
+    let test_save = None;
+    let save = if let Some(path) = test_save {
+        path
+    } else if portable {
         std::env::var_os("NXOS_SAVE")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)

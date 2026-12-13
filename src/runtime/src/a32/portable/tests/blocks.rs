@@ -1,6 +1,166 @@
 use super::*;
 
 #[test]
+fn cached_integer_dsp_forms_match_scalar_and_preserve_faults() {
+    let mut words = vec![
+        0xe1a0_6740, 0xe1a0_3742, 0xe7df_171f, 0xe7df_271f, 0xe080_0721,
+        0xe161_0182, 0xe002_0692, 0xe020_2093, 0xe799_2105,
+        0xe797_3102, 0xe790_0000, 0xe020_0090, 0xe160_00e0,
+        0xe28f_c604, 0xe1e0_1001, 0xe5bc_fbc8, 0xe5b9_f000,
+        0xe787_0102, 0xe789_9105, 0xe789_9f89,
+    ];
+    for lo in 0..32 {
+        words.push(0xe1a0_0040 | lo << 7);
+        words.push(0xe080_0020 | lo << 7);
+        for hi in lo..32 {
+            words.push(0xe7c0_001f | hi << 16 | lo << 7);
+        }
+    }
+    for word in words {
+        assert!(lower(PC, word).kind != Kind::Extended, "{word:08x}");
+        for x in [0, 1, 0x8000_ffff, 0x7fff_8000, u32::MAX, DATA, DATA + 1] {
+            for cond in [0, 1, 14] {
+                let word = word & 0x0fff_ffff | cond << 28;
+                let mut s = entry();
+                s.r[..15].fill(x);
+                s.r[1] = x.rotate_left(13);
+                s.r[2] = x.wrapping_mul(91);
+                s.r[5] = x & 3;
+                s.r[9] = DATA;
+                s.c = true;
+                s.v = true;
+                let mut reference = s.clone();
+                let mut bytes = *b"12345678";
+                let mut expected = bytes;
+                let run = execute(&mut s, &mut Window::new(DATA, &mut bytes).unwrap(), word);
+                let slow = scalar::execute(&mut reference, &mut Window::new(DATA, &mut expected).unwrap(), word);
+                assert_eq!(run, slow.map(|_| None), "{word:08x}");
+                assert_eq!((s, bytes), (reference, expected), "{word:08x}");
+            }
+        }
+    }
+    for word in [0xe7c0_009f, 0xe7df_1710, 0xe1b0_0040, 0xe010_0090,
+                 0xe020_0f90, 0xe16f_0182, 0xe7b9_2105, 0xe799_f105, 0xf799_2105,
+                 0xe5bf_f000, 0xe1f0_1001, 0xe1e0_100f, 0xe787_f102, 0xe787_010f] {
+        assert!(decode::cached_scalar(word).is_none(), "{word:08x}");
+    }
+}
+
+#[test]
+fn warm_indirect_slot_reloads_and_writes_ordered_samples() {
+    let cache = Cache::default();
+    let mut bytes = [0; 4 + 240 * 4];
+    let mut expected = bytes;
+    let mut s = entry();
+    s.r[0] = DATA + 4;
+    s.r[14] = PC + 64;
+    s.c = true;
+    s.saturated = true;
+    let mut raw = s.clone();
+    let fetch = |pc| match pc - PC {
+        0 => Some(0xe5bc_f004),  // ldr pc,[ip,#4]!
+        8 => Some(0xe1e0_1001),  // mvn r1,r1
+        12 => Some(0xe780_1102), // str r1,[r0,r2,lsl #2]
+        16 => Some(0xe12f_ff1e), // bx lr
+        _ => None,
+    };
+    for i in 0..=242u32 {
+        let target = match i {
+            241 => PC + 19, // invalid target after successful writeback
+            242 => PC + 64, // takeover
+            _ => PC + 8 + (i & 1) * 4,
+        };
+        for state in [&mut s, &mut raw] {
+            state.r[1] = i.wrapping_mul(0x91ab_2345);
+            state.r[2] = i;
+            state.r[12] = DATA - 4;
+            state.r[15] = PC;
+        }
+        bytes[..4].copy_from_slice(&target.to_le_bytes());
+        expected[..4].copy_from_slice(&target.to_le_bytes());
+        let got = cache.dispatch(&mut s, &mut Window::new(DATA, &mut bytes).unwrap(),
+                                 fetch, |pc| pc == PC + 64);
+        let mut mem = Window::new(DATA, &mut expected).unwrap();
+        let want = loop {
+            let pc = raw.r[15];
+            if pc == PC + 64 {
+                break Ok(None);
+            }
+            if pc == PC + 16 {
+                raw.r[15] = raw.r[14];
+                continue;
+            }
+            let Some(word) = fetch(pc) else { break Err(Error::Target(pc)) };
+            if let Err(e) = scalar::execute(&mut raw, &mut mem, word) {
+                break Err(e);
+            }
+        };
+        assert_eq!(got, want, "sample {i}");
+        assert_eq!((&s, bytes), (&raw, expected), "sample {i}");
+    }
+    // The warmed load cannot use a previously valid slot after permission loss.
+    s.r[15] = PC;
+    s.r[12] = DATA - 4;
+    assert_eq!(cache.dispatch(&mut s, &mut Window::new(DATA, &mut []).unwrap(), fetch, |_| false),
+               Err(Error::Memory { address: DATA, write: false }));
+    assert_eq!((s.r[12], s.r[15]), (DATA - 4, PC));
+}
+
+#[test]
+fn dsp_chains_match_raw_steps_at_page_and_fault_boundaries() {
+    let start = PC + 4096 - 16;
+    let mut seed = 0x63b4_34a9u32;
+    for cond in 0..15 {
+        for half in 0..4 {
+            let cache = Cache::default();
+            let words = [
+                0x01a0_3742,             // asr r3,r2,#14
+                0x07df_171f,             // bfc r1,#14,#18
+                0x0161_0182 | half << 5, // smulxy r1,r2,r1
+                0x0002_0692,             // mul r2,r2,r6
+                0x0020_0093,             // mla r0,r3,r0,r0
+                0x0080_0721,             // add r0,r0,r1,lsr #14
+                0x0799_9105,             // ldr r9,[r9,r5,lsl #2]
+            ].map(|w| w | cond << 28);
+            for flags in 0..16 {
+                for index in [0, 1, 2, u32::MAX] {
+                    let mut s = entry();
+                    for r in &mut s.r[..15] {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *r = seed;
+                    }
+                    s.r[5] = index;
+                    s.r[9] = DATA;
+                    s.r[15] = start;
+                    s.n = flags & 8 != 0;
+                    s.z = flags & 4 != 0;
+                    s.c = flags & 2 != 0;
+                    s.v = flags & 1 != 0;
+                    s.saturated = true;
+                    s.fpscr = 0x8100_001f;
+                    s.exclusive = Some((DATA, 4, 0x0403_0201));
+                    let mut reference = s.clone();
+                    let mut bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+                    let mut expected = bytes;
+                    let mut raw = Window::new(DATA, &mut expected).unwrap();
+                    let result = words.iter().try_for_each(|&word| {
+                        scalar::execute(&mut reference, &mut raw, word)
+                    });
+                    let got = cache.dispatch(
+                        &mut s,
+                        &mut Window::new(DATA, &mut bytes).unwrap(),
+                        |pc| words.get(((pc - start) / 4) as usize).copied(),
+                        |pc| pc == start + words.len() as u32 * 4,
+                    );
+                    assert_eq!(got, result.map(|_| None), "cond {cond}, NZCV {flags}, index {index}");
+                    assert_eq!((s, bytes), (reference, expected), "cond {cond}, half {half}, NZCV {flags}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn sequential_pc_reaches_raw_operands_links_and_mid_page_takeovers() {
     let cache = Cache::default();
     let code = [
@@ -193,10 +353,30 @@ fn cached_blocks_match_steps() {
         0xe590_1004, // ldr r1,[r0,#4]
         0xe084_4001, // add r4,r4,r1
     ];
+    let dsp = [
+        0xe1a0_1742, // asr r1,r2,#14
+        0xe7df_171f, // bfc r1,#14,#18
+        0xe163_0182, // smulbb r3,r2,r1
+        0xe024_4391, // mla r4,r1,r3,r4
+        0xe790_5106, // ldr r5,[r0,r6,lsl #2]
+        0xe002_0594, // mul r2,r4,r5
+        0xe082_2724, // add r2,r2,r4,lsr #14
+    ];
+    let indirect = [
+        0xe28f_c000, // add ip,pc,#0
+        0xe5bc_f018, // ldr pc,[ip,#24]!
+        0xffff_ffff, // must skip
+        0xe1e0_1001, // mvn r1,r1
+        0xe084_4001, // add r4,r4,r1
+        0xe780_4106, // str r4,[r0,r6,lsl #2]
+        0xe281_1003, // add r1,r1,#3
+    ];
     for (name, body, count) in [
         ("small", integer, 16),
         ("spread", integer, 2048),
         ("float", fp, 16),
+        ("dsp", dsp, 16),
+        ("indirect", indirect, 1),
     ] {
         let mut code = Vec::new();
         for i in 0..count {
@@ -208,9 +388,17 @@ fn cached_blocks_match_steps() {
         let mut cpu = entry();
         cpu.r[0] = DATA;
         cpu.r[2] = 0x1234_5678;
+        if matches!(name, "dsp" | "indirect") {
+            cpu.r[6] = 1;
+        }
         cpu.q[0][2] = 3f32.to_bits();
         cpu.q[1][0] = 4f32.to_bits();
         let mut bytes = 0x4000_0000u64.to_le_bytes();
+        if name == "indirect" {
+            cpu.r[0] = PC + 32;
+            bytes[..4].copy_from_slice(&(PC + 12).to_le_bytes());
+        }
+        let base = cpu.r[0];
         let mut reference = cpu.clone();
         let mut expected = bytes;
         let cache = Cache::default();
@@ -223,7 +411,7 @@ fn cached_blocks_match_steps() {
         let mut elapsed = std::time::Duration::ZERO;
         for i in 0..slices {
             let start = std::time::Instant::now();
-            let mut mem = Window::new(DATA, &mut bytes).unwrap();
+            let mut mem = Window::new(base, &mut bytes).unwrap();
             let run = cache.dispatch(
                 &mut cpu,
                 &mut mem,
@@ -236,7 +424,7 @@ fn cached_blocks_match_steps() {
             elapsed += start.elapsed();
             assert_eq!(run, Ok(None));
             if i < 3 {
-                let mut mem = Window::new(DATA, &mut expected).unwrap();
+                let mut mem = Window::new(base, &mut expected).unwrap();
                 for _ in 0..16384 {
                     let pc = reference.r[15];
                     let word = fetch(pc).unwrap();
@@ -250,7 +438,7 @@ fn cached_blocks_match_steps() {
                 assert_eq!(bytes, expected);
             }
         }
-        assert_eq!(misses, code.len());
+        assert_eq!(misses, code.len() - usize::from(name == "indirect"));
         eprintln!(
             "{name}: {elapsed:?}, {misses} fetches, r4={}, {bytes:?}",
             cpu.r[4]

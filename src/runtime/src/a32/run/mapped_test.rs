@@ -4,6 +4,38 @@ use super::*;
 use crate::a32::portable::{Error, Memory, State};
 use crate::a32::regions::{CODE_BASE, HEAP_BASE, STACK_BASE};
 use crate::a32::{host_of, portable_space, Module32};
+use crate::kernel::Scheduler;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+struct Ownership;
+static HOST: AtomicU32 = AtomicU32::new(0);
+static QUANTA: AtomicU32 = AtomicU32::new(0);
+
+impl Scheduler for Ownership {
+    fn host_enter(&self) {
+        assert_eq!(HOST.fetch_add(1, SeqCst), 0);
+    }
+    fn host_leave(&self) {
+        assert_eq!(HOST.fetch_sub(1, SeqCst), 1);
+    }
+    fn host_suspend(&self) -> bool {
+        HOST.swap(0, SeqCst) == 1
+    }
+    fn guest_quantum(&self) {
+        assert_eq!(HOST.load(SeqCst), 0);
+        QUANTA.fetch_add(1, SeqCst);
+    }
+}
+
+// Same entry ABI as a native module. Tail-call the host wrapper for an
+// interpreted original with the depth seen by native code in r1.
+const ORIGINAL: u32 = CODE_BASE as u32 + 32;
+const NATIVE: u32 = CODE_BASE as u32 + 64;
+unsafe extern "C" fn native_entry(ctx: *mut Context) -> u32 {
+    // SAFETY: the test's live thread context, before returning to dispatch.
+    unsafe { (*ctx).r[1] = HOST.load(SeqCst) };
+    ORIGINAL
+}
 
 #[test]
 fn backed_dispatch_observes_live_pages() {
@@ -30,7 +62,7 @@ fn backed_dispatch_observes_live_pages() {
     for &(base, size) in &readable {
         assert!(crate::mem::commit(base, size));
     }
-    let words: [u32; 8] = [
+    let words: [u32; 12] = [
         0xe590_1000, // ldr r1,[r0]
         0xe281_1001, // add r1,r1,#1
         0xe580_1000, // str r1,[r0]
@@ -39,16 +71,20 @@ fn backed_dispatch_observes_live_pages() {
         0xe5c0_4004, // strb r4,[r0,#4]
         0xe590_3004, // ldr r3,[r0,#4]
         0xeaff_fff7, // b start
+        0xe1a0_0000, // original: mov r0,r0
+        0xe250_0001, // loop: subs r0,r0,#1
+        0x1aff_fffd, // bne loop
+        0xe12f_ff1e, // bx lr
     ];
     // SAFETY: this child owns the just-committed aligned code page. No other
     // guest thread exists and the page is immutable after installation.
-    unsafe { (host_of(CODE_BASE) as *mut [u32; 8]).write(words) };
+    unsafe { (host_of(CODE_BASE) as *mut [u32; 12]).write(words) };
     let module = Module32 {
         name: "fixture".into(),
         base: CODE_BASE as u32,
         size: 4096,
         image: crate::loader::Image {
-            text: (0, 32),
+            text: (0, 48),
             rodata: (0, 0),
             data: (0, 0),
             bss: 0,
@@ -57,13 +93,20 @@ fn backed_dispatch_observes_live_pages() {
         },
         dynamic: Default::default(),
     };
-    install(
-        CodeMap::portable(&[module]),
-        &readable,
-        &data,
-        Boot::default(),
-        vec![],
-    );
+    let mut code = CodeMap::portable(&[module]);
+    code.add("native fixture", &[Entry { address: NATIVE, code: native_entry }]);
+    let wrapper = HostEntry {
+        name: "test original".into(),
+        address: ORIGINAL,
+        call: Box::new(|frame| {
+            assert_eq!(HOST.load(SeqCst), 1);
+            // SAFETY: copy the result before reentering the guest.
+            assert_eq!(unsafe { frame.r()[1] }, 0);
+            assert_eq!(call_current(ORIGINAL, &[9000, 42]), Some((0, 42)));
+            assert_eq!(HOST.load(SeqCst), 1);
+        }),
+    };
+    assert!(install(code, &readable, &data, Boot::default(), vec![wrapper]).is_empty());
     portable_heap(8192);
     let p = process();
     let mut mem = p.code.portable.as_ref().unwrap();
@@ -106,4 +149,24 @@ fn backed_dispatch_observes_live_pages() {
     portable_heap(0);
     assert_eq!(mem.read::<1>(HEAP_BASE as u32), None);
     assert_eq!(mem.write(CODE_BASE as u32, [1]), None);
+
+    crate::kernel::set_scheduler(&Ownership);
+    let mut t = Thread32::new(p.read_pages.as_ptr(), p.write_pages.as_ptr(), 0);
+    CURRENT.set(&mut *t);
+    Ownership.host_enter();
+    assert_eq!(call_current(NATIVE, &[1, 99]), Some((0, 42)));
+    assert_eq!(QUANTA.load(SeqCst), 1);
+    assert_eq!(HOST.load(SeqCst), 1);
+    // Many short callbacks, each returning before its own budget.
+    for _ in 0..256 {
+        assert_eq!(call_current(ORIGINAL, &[1, 42]), Some((0, 42)));
+    }
+    assert_eq!(QUANTA.load(SeqCst), 2);
+    assert_eq!(HOST.load(SeqCst), 1);
+    // SP is zero: the fifth argument cannot be pushed.
+    assert_eq!(call_current(ORIGINAL, &[1; 5]), None);
+    assert_eq!(t.stop.as_deref(), Some("callback stack underflow"));
+    assert_eq!(t.original, 0);
+    Ownership.host_leave();
+    CURRENT.set(std::ptr::null_mut());
 }

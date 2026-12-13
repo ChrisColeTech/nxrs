@@ -333,21 +333,58 @@ fn new_handle(st: &mut State) -> u64 {
 
 // ---- the operations (unit-testable without the guest)
 
-/// `NXOS_FS_TRACE=1` (debugging): every file open with its result, `=miss` only the failed ones.
-fn fs_trace() -> u8 {
-    static T: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *T.get_or_init(|| match std::env::var("NXOS_FS_TRACE").as_deref() {
-        Ok("1") => 2,
-        Ok("miss") => 1,
-        _ => 0,
-    })
+enum FsTrace {
+    Off,
+    Miss,
+    All,
+    Marks(Vec<(String, std::sync::atomic::AtomicU8)>),
+}
+
+impl FsTrace {
+    fn parse(spec: &str) -> Self {
+        match spec {
+            "1" => Self::All,
+            "miss" => Self::Miss,
+            _ => {
+                let Some(paths) = spec.strip_prefix("mark:") else { return Self::Off };
+                let mut marks = Vec::new();
+                for path in paths.split(',') {
+                    if marks.len() == 8 || path.is_empty() || path.len() > 256
+                        || path.chars().any(char::is_control)
+                    {
+                        return Self::Off;
+                    }
+                    marks.push((path.to_owned(), Default::default()));
+                }
+                Self::Marks(marks)
+            }
+        }
+    }
+
+    // Calibration only. Do not translate an open into a readiness signal.
+    fn mark(&self, path: &str) -> Option<u8> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Self::Marks(marks) = self else { return None };
+        let (_, hits) = marks.iter().find(|(p, _)| p == path)?;
+        hits.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).ok().map(|n| n + 1)
+    }
+}
+
+fn fs_trace() -> &'static FsTrace {
+    static T: OnceLock<FsTrace> = OnceLock::new();
+    T.get_or_init(|| FsTrace::parse(&std::env::var("NXOS_FS_TRACE").unwrap_or_default()))
 }
 
 pub fn open_file(path: &str, mode: u32) -> Result<u64, u64> {
     let r = open_file_at(path, mode);
     match (fs_trace(), &r) {
-        (2, Ok(_)) => crate::log!("fs trace: open {path}"),
-        (1..=2, Err(e)) => crate::log!("fs trace: open {path} -> {e:#x}"),
+        (FsTrace::All, Ok(_)) => crate::log!("fs trace: open {path}"),
+        (FsTrace::Miss | FsTrace::All, Err(e)) => crate::log!("fs trace: open {path} -> {e:#x}"),
+        (trace @ FsTrace::Marks(_), Ok(_)) => {
+            if let Some(hit) = trace.mark(path) {
+                crate::log!("fs mark: present {} hit {hit} open {path}", crate::nvn::presents());
+            }
+        }
         _ => {}
     }
     if r.is_ok() {
@@ -609,7 +646,7 @@ pub fn rename(from: &str, to: &str) -> u64 {
 /// GetEntryType: Some(true) for a directory.
 pub fn entry_type(path: &str) -> Result<bool, u64> {
     let r = entry_type_at(path);
-    if fs_trace() > 0 {
+    if matches!(fs_trace(), FsTrace::Miss | FsTrace::All) {
         if let Err(e) = &r {
             crate::log!("fs trace: entry type {path} -> {e:#x}");
         }
@@ -1628,6 +1665,24 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn file_marks_are_exact_and_bounded_per_path() {
+        let trace = FsTrace::parse("mark:rom:/one,rom:/two");
+        for path in ["rom:/One", "rom:/one.bin", "one", "save:/one"] {
+            assert_eq!(trace.mark(path), None);
+        }
+        for hit in 1..=4 {
+            assert_eq!(trace.mark("rom:/one"), Some(hit));
+        }
+        assert_eq!(trace.mark("rom:/one"), None);
+        assert_eq!(trace.mark("rom:/two"), Some(1));
+        for bad in ["", "mark:", "mark:a,", "mark:a\nb", "mark:a,b,c,d,e,f,g,h,i"] {
+            assert!(matches!(FsTrace::parse(bad), FsTrace::Off));
+        }
+        assert!(matches!(FsTrace::parse("1"), FsTrace::All));
+        assert!(matches!(FsTrace::parse("miss"), FsTrace::Miss));
+    }
 
     /// MountRom(name, N) of a multi-program application finds program N's build beside this one.
     #[test]

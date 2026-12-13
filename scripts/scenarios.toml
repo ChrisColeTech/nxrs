@@ -759,6 +759,26 @@ steps = ["wait 15", "shot title", "press L+R ; 6", "shot after start", "press A 
          "press Right+A~0.8 ; 0.2 * 4", "shot hop 7", "press Right+A~0.8 ; 0.2 * 4", "shot hop 8",
          "press Right+A~0.8 ; 0.2 * 4", "shot course end"]
 
+[nsmbu.device]
+# NXRS_TEST_ROUTE: fresh test save, only in a developer launch environment.
+route = "850:shot,900:L+R:9,1240:shot,1270:A:8,1510:A:8,1764:A:8,2006:A:8,2257:A:8,2522:A:8,2786:A:8,3062:A:8,3328:A:8,3591:shot,6015:A:8,6495:A:8,6983:A:8,7467:A:8,7960:A:8,8440:A:8,8930:A:8,9410:A:8,9850:shot,9900:Right:45,9960:shot,9990:A:8,10460:shot,10520:shot,10550:Right:30,10578:shot,10586:A:18,10600:shot,10610:Right+A:48,10670:Right+A:48,10730:shot,10731:Right+A:48,10791:Right+A:48,10851:Right+A:48,10911:Right+A:48,10960:shot,10980:end"
+checks = { title = 850, after_start = 1240, map = 9850, course = 10520, hop_1 = 10960 }
+window = ["course", "hop_1"]
+
+[nsmbu.device_load]
+# Allow for asynchronous loading before title/file/map/course. Keep the
+# complete course window and all gameplay inputs identical relative to it.
+route = "850:shot,1600:shot,1950:shot,2000:L+R:9,2600:shot,3240:shot,3270:A:8,3510:A:8,3764:A:8,4006:A:8,4257:A:8,4522:A:8,4786:A:8,5062:A:8,5328:A:8,5591:shot,8015:A:8,8495:A:8,8983:A:8,9467:A:8,9960:A:8,10440:A:8,10930:A:8,11410:A:8,11850:shot,12850:shot,13850:shot,13900:Right:45,13960:shot,13990:A:8,14460:shot,14800:shot,15160:shot,15220:shot,15250:Right:30,15278:shot,15286:A:18,15300:shot,15310:Right+A:48,15370:Right+A:48,15430:shot,15431:Right+A:48,15491:Right+A:48,15551:Right+A:48,15611:Right+A:48,15660:shot,15680:end"
+checks = { title = 1950, after_start = 3240, map = 13850, course = 15220, hop_1 = 15660 }
+window = ["course", "hop_1"]
+
+[nsmbu.device_menu]
+# The lower-priority I/O worker can still be loading at 3240. Confirm
+# through the character prompt before allowing the full intro and map load.
+route = "850:shot,1600:shot,1950:shot,2000:L+R:9,3240:shot,3900:shot,4500:shot,4600:A:8,4850:A:8,5100:A:8,5350:A:8,5600:A:8,5850:A:8,6100:A:8,6350:A:8,6600:A:8,6850:A:8,7100:A:8,7350:A:8,7600:A:8,7850:A:8,8000:shot,8330:A:8,8810:A:8,9290:A:8,9770:A:8,10250:A:8,10730:A:8,11210:A:8,11690:A:8,12170:A:8,12650:A:8,13130:A:8,13610:A:8,13850:shot,14090:A:8,14570:A:8,15050:A:8,15300:shot,15530:A:8,16010:A:8,16850:shot,16900:Right:45,16960:shot,16990:A:8,17460:shot,17800:shot,18200:shot,18660:shot,18720:shot,18750:Right:30,18778:shot,18786:A:18,18800:shot,18810:Right+A:48,18870:Right+A:48,18930:shot,18931:Right+A:48,18991:Right+A:48,19051:Right+A:48,19111:Right+A:48,19160:shot,19180:end"
+checks = { title = 1950, after_start = 4500, map = 16850, course = 18720, hop_1 = 19160 }
+window = ["course", "hop_1"]
+
 [nsmbu.checks]
 # A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)
 title = "the title screen: the New Super Mario Bros. U Deluxe logo, 'Press L + R to start', Toadette, Toad, Luigi and Mario on the flower field"

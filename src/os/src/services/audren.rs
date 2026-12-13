@@ -28,6 +28,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
+mod cadence;
+
+fn cadence_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(nxconfig::metrics::enabled)
+}
+
 const P_DEVICE: u64 = 0x2c;
 const P_MODE: u64 = 0x30;
 const P_SIZE: u64 = 0x40;
@@ -238,7 +245,7 @@ enum Destination {
 }
 
 impl Ar {
-    // Publish before releasing RENDER_MU, so another producer cannot
+    // Publish before releasing the processor turn, so another producer cannot
     // overtake the block just processed.
     fn publish(&self, dest: Destination, pcm: Vec<i16>) {
         match dest {
@@ -441,7 +448,28 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
     };
     let stack = align(sa, 0x1000);
     let entry = crate::hle::addr("audren render thread", render_main);
-    let Some(rc) = crate::guest::call(c, create, &[tt, entry, idx as u64, stack, stack_size, 9])
+    // This SDK thread belongs to our emulated audio service. The six-argument
+    // overload pins it to the process default, serializing every interpreted
+    // DSP command with the main thread. Use the SDK's explicit core overload
+    // where available. Do not move an application-created thread.
+    let explicit = if crate::boot32::read_only_data() {
+        renderer_core(crate::profile::get().core_mask, crate::sched::core_count())
+            .and_then(|core| {
+                crate::hle::sym("_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_jii")
+                    .map(|addr| (addr, core))
+            })
+    } else {
+        None
+    };
+    let mut args = [tt, entry, idx as u64, stack, stack_size, 9, 0];
+    let (create, argc) = if let Some((addr, core)) = explicit {
+        args[6] = core;
+        crate::log!("audren: SDK renderer {idx} on virtual core {core}");
+        (addr, 7)
+    } else {
+        (create, 6)
+    };
+    let Some(rc) = crate::guest::call(c, create, &args[..argc])
     else {
         return;
     };
@@ -453,6 +481,12 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
         crate::log!("audren: renderer {idx} open; its render thread renders a frame for each 5 ms block the sound card hands back ({NBUF} in flight)");
     }
     (*c).x[0] = RES_OK;
+}
+
+// Leave the default and draw cores alone. Only select a core both authorized
+// by the process and actually provisioned by the virtual scheduler.
+fn renderer_core(mask: u64, cores: usize) -> Option<u64> {
+    (2..cores.min(64)).rev().find(|i| mask & (1 << i) != 0).map(|i| i as u64)
 }
 
 unsafe fn open_ev(c: *mut Cpu) {
@@ -474,19 +508,26 @@ unsafe fn render_main(c: *mut Cpu) {
     *a.out.lock().unwrap() = Some(out.clone());
     let mut free: Vec<u64> = (0..NBUF as u64).collect();
     out.start_renderer();
+    let mut period = cadence_enabled().then(cadence::Cadence::new);
     while a.open.load(Ordering::Relaxed) {
         while free.is_empty() {
             if let Some(b) = out.released() {
                 free.push(b);
                 break;
             }
-            without_core(|| out.wait(10));
+            if let Some(p) = &mut period {
+                p.wait_tag(&out);
+            } else {
+                without_core(|| out.wait(10));
+            }
             if !a.open.load(Ordering::Relaxed) {
                 break;
             }
         }
         let Some(tag) = free.pop() else { break };
+        let ready = period.as_ref().map(|_| Instant::now());
         let queued = a.cq.lock().unwrap().pop_front();
+        let fifo = queued.is_some();
         let pcm = match queued {
             Some(f) => {
                 a.cq_cv.notify_all();
@@ -500,10 +541,14 @@ unsafe fn render_main(c: *mut Cpu) {
                 std::mem::take(&mut *a.frame.lock().unwrap())
             }
         };
+        let rendered = period.as_ref().map(|_| Instant::now());
         if pcm.is_empty() {
             out.append_i16(tag, &[0i16; 480]);
         } else {
             out.append_i16(tag, &pcm);
+        }
+        if let (Some(p), Some(t0), Some(t1)) = (&mut period, ready, rendered) {
+            p.append(t0, t1, fifo, pcm.is_empty(), &out);
         }
     }
     out.close();
@@ -736,15 +781,29 @@ fn up_3_2(up: &mut Up, input: &[i32]) -> Vec<i32> {
 
 /// The DeviceSink's inputs folded to stereo 16-bit (48 kHz), or nothing when the list has no usable sink.
 fn capture(a: &Ar, cl: u64, len: u64) -> Vec<i16> {
-    capture_in(a, cl, len, nxrt::a32::run::on_a32_thread())
+    let a32 = nxrt::a32::run::on_a32_thread();
+    if a32 && !mapped_span(cl, len) {
+        return vec![];
+    }
+    capture_in(a, cl, len, a32)
+}
+
+fn mapped_span(address: u64, len: u64) -> bool {
+    match (u32::try_from(address), u32::try_from(len)) {
+        (Ok(addr), Ok(n)) => nxrt::a32::run::mapped(addr, n, false),
+        _ => false,
+    }
 }
 
 /// `capture` for a list in a 32-bit SDK's layout (`a32`, `Head`) or a 64-bit one's.
 fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
-    let h = head(cl, a32);
-    if len < h.first {
+    if len < if a32 { 0x18 } else { 0x20 } || cl.checked_add(len).is_none() {
         return vec![];
     }
+    capture_list(a, cl, len, a32, head(cl, a32))
+}
+
+fn capture_list(a: &Ar, cl: u64, len: u64, a32: bool, h: Head) -> Vec<i16> {
     let Head {
         ncmd,
         mix,
@@ -868,7 +927,15 @@ fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
         if cmd_id(&l, q) == l.sink_id && cmd_on(&l, q) {
             let b = (q as i64 + sink_body(&l)) as u64;
             let (count_at, inputs_at, bytes) = sink_fields(&l, a32);
+            // A valid generic command header need not contain a complete
+            // DeviceSink body. Never borrow its fields from the next command.
+            if b + inputs_at + if bytes { 6 } else { 12 } > q + size as u64 {
+                return vec![];
+            }
             let nin = r32(b + count_at);
+            if !(1..=6).contains(&nin) {
+                return vec![];
+            }
             let mut inp = [0i64; 6];
             for (j, v) in inp.iter_mut().enumerate() {
                 *v = if bytes {
@@ -886,8 +953,7 @@ fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
                     if rate == 32000 { " (32 kHz: upsampled to 48 kHz by the host)" } else { "" }
                 );
             }
-            if nin == 0
-                || samples
+            if samples
                     > if rate == 48000 {
                         FRAME_MAX
                     } else {
@@ -900,10 +966,25 @@ fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
                 crate::log_once!("audren rate", "[RED] audren: renderer sample rate {rate} (the SDK takes 32000 or 48000): no sound");
                 return vec![];
             }
-            let k = (nin as usize).min(6);
-            let ch: Vec<u64> = (0..k)
-                .map(|j| mix + (inp[j] as u64).wrapping_mul(samples as u64 * 4))
-                .collect();
+            let k = nin as usize;
+            // A signed channel index must also be below the list's own
+            // buffer count; an adjacent allocation can still be readable.
+            let buffers = if a32 { r32(cl + 0xc) } else { u32::MAX };
+            if samples == 0 || mix == 0 || inp[..k].iter().any(|&i| i < 0 || i >= buffers as i64) {
+                return vec![];
+            }
+            let stride = samples as u64 * 4;
+            let mut ch = [0; 6];
+            let live = a32 && nxrt::a32::run::on_a32_thread();
+            for j in 0..k {
+                let Some(start) = mix.checked_add(inp[j] as u64 * stride) else {
+                    return vec![];
+                };
+                if start.checked_add(stride).is_none() || (live && !mapped_span(start, stride)) {
+                    return vec![];
+                }
+                ch[j] = start;
+            }
             let s32 = |c: u64, s: usize| r32(c + 4 * s as u64) as i32 as i64;
             // six channels to stereo with the system's default downmix (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
             const CF: i64 = 32768;
@@ -914,8 +995,12 @@ fn capture_in(a: &Ar, cl: u64, len: u64, a32: bool) -> Vec<i16> {
             for s in 0..samples {
                 if k >= 6 {
                     let cm = s32(ch[2], s) * CC + s32(ch[3], s) * CL;
-                    st.push(((s32(ch[0], s) * CF + cm + s32(ch[4], s) * CB) >> 15) as i32);
-                    st.push(((s32(ch[1], s) * CF + cm + s32(ch[5], s) * CB) >> 15) as i32);
+                    // Keep the sign of an overdriven mix until final i16
+                    // clipping, including when it goes through the upsampler.
+                    for side in 0..2 {
+                        let sum = s32(ch[side], s) * CF + cm + s32(ch[4 + side], s) * CB;
+                        st.push((sum >> 15).clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+                    }
                 } else {
                     st.push(s32(ch[0], s) as i32);
                     st.push(if k > 1 { s32(ch[1], s) } else { s32(ch[0], s) } as i32);
@@ -1143,18 +1228,77 @@ fn fns() -> &'static Fns {
     })
 }
 
-static RENDER_MU: Mutex<()> = Mutex::new(());
+static PROCESSOR: ProcessorQueue = ProcessorQueue::new();
+
+// A late playback loop can immediately take an unlocked mutex again,
+// starving Update for hundreds of milliseconds. Reserve in arrival order.
+// Only the current turn may access the shared SDK processor. No host lock
+// spans guest execution, waiting for a virtual core, or publication.
+struct ProcessorQueue {
+    next: AtomicU64,
+    serving: Mutex<u64>,
+    changed: Condvar,
+}
+
+struct Turn<'a>(&'a ProcessorQueue);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut serving = self.0.serving.lock().unwrap();
+        *serving = serving.wrapping_add(1);
+        drop(serving);
+        self.0.changed.notify_all();
+    }
+}
+
+impl ProcessorQueue {
+    const fn new() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            serving: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn wait(&self, ticket: u64) {
+        let mut serving = self.serving.lock().unwrap();
+        while *serving != ticket {
+            serving = self.changed.wait(serving).unwrap();
+        }
+    }
+}
 
 // without_core releases and reacquires a virtual core even if its closure
 // never blocks. Don't schedule another guest into the middle of acquiring
 // an idle processor. Still yield to waiters between blocks: a slow render
 // loop may never need to sleep waiting for a released buffer.
-fn processor_lock(mu: &Mutex<()>) -> (std::sync::MutexGuard<'_, ()>, bool) {
+fn processor_lock<'a>(
+    queue: &'a ProcessorQueue,
+    mut timing: Option<&mut cadence::Processor>,
+) -> (Turn<'a>, bool) {
+    let before = timing.as_ref().map(|_| Instant::now());
     crate::sched::checkpoint(true);
-    match mu.try_lock() {
-        Ok(guard) => (guard, false),
-        Err(_) => (without_core(|| mu.lock().unwrap()), true),
+    if let (Some(t), Some(start)) = (&mut timing, before) {
+        t.checkpoint = start.elapsed();
     }
+    let ticket = queue.next.fetch_add(1, Ordering::Relaxed);
+    if *queue.serving.lock().unwrap() == ticket {
+        return (Turn(queue), false);
+    }
+    if let Some(t) = timing {
+        let start = Instant::now();
+        let acquired = without_core(|| {
+            queue.wait(ticket);
+            Instant::now()
+        });
+        t.mutex = acquired - start;
+        t.resume = acquired.elapsed();
+    } else {
+        without_core(|| queue.wait(ticket));
+    }
+    // Only dropping this turn can advance serving.
+    debug_assert_eq!(*queue.serving.lock().unwrap(), ticket);
+    (Turn(queue), true)
 }
 
 #[derive(Default)]
@@ -1210,7 +1354,9 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Optio
         return Some(0x40299);
     }
     let start = Instant::now();
-    let (guard, contended) = processor_lock(&RENDER_MU);
+    let mut timing = (matches!(dest, Destination::Playback) && cadence_enabled())
+        .then(cadence::Processor::default);
+    let (guard, contended) = processor_lock(&PROCESSOR, timing.as_mut());
     let t0 = Instant::now();
     crate::guest::call(c, f.lock, &[sys + f.mu_off])?;
     let locked = Instant::now();
@@ -1236,6 +1382,10 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Optio
     let processed = Instant::now();
     a.publish(dest, capture(a, cl, n));
     drop(guard);
+    if let Some(mut timing) = timing {
+        timing.total = start.elapsed();
+        cadence::processed(timing);
+    }
     let stages = [
         t0 - start,
         locked - t0,
@@ -1440,13 +1590,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn renderer_respects_process_and_scheduler_limits() {
+        assert_eq!(renderer_core(7, 3), Some(2));
+        assert_eq!(renderer_core(7, 2), None);
+        assert_eq!(renderer_core(3, 3), None);
+        assert_eq!(renderer_core(0b1011, 3), None);
+        assert_eq!(renderer_core(0b1011, 4), Some(3));
+    }
+
+    #[test]
     fn idle_processor_needs_no_blocking_handoff() {
-        let mu = Mutex::new(());
-        let (guard, waited) = processor_lock(&mu);
+        let queue = ProcessorQueue::new();
+        let (guard, waited) = processor_lock(&queue, None);
         assert!(!waited);
-        assert!(mu.try_lock().is_err());
+        assert_eq!(*queue.serving.try_lock().unwrap(), 0);
         drop(guard);
-        assert!(mu.try_lock().is_ok());
+        assert_eq!(*queue.serving.try_lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn queued_update_precedes_repeated_playback_even_on_early_return() {
+        let queue = ProcessorQueue::new();
+        let (first, _) = processor_lock(&queue, None);
+        std::thread::scope(|s| {
+            let update = s.spawn(|| -> Option<()> {
+                let (_turn, _) = processor_lock(&queue, None);
+                assert_eq!(*queue.serving.lock().unwrap(), 1);
+                None
+            });
+            while queue.next.load(Ordering::Relaxed) != 2 {
+                std::thread::yield_now();
+            }
+            drop(first);
+            let (_playback, _) = processor_lock(&queue, Some(&mut cadence::Processor::default()));
+            assert_eq!(*queue.serving.try_lock().unwrap(), 2);
+            assert_eq!(update.join().unwrap(), None);
+        });
     }
 
     #[test]
@@ -1531,6 +1710,71 @@ mod tests {
         v[6..8].copy_from_slice(&id.to_le_bytes());
         v[0x10] = 1;
         v
+    }
+
+    #[test]
+    fn relocated_a32_six_channel_impulses_and_clipping() {
+        let _g = fresh_layout();
+        let a = ar();
+        let mut list = vec![0u8; 0x18];
+        for id in [3, 3, 3, 3, 3, 3, 10, 13] {
+            list.extend(cmd6(id, 0x40));
+        }
+        let sink = list.len();
+        let mut cmd = cmd6(15, 0x128);
+        cmd[0x11c..0x120].copy_from_slice(&6u32.to_le_bytes());
+        cmd[0x120..0x126].copy_from_slice(&[0, 1, 2, 3, 4, 5]);
+        list.extend(cmd);
+        list.extend(cmd6(20, 0x40));
+        for (i, v) in [0u32, 10, 0xc9fcb000, 6, 240, 48000].into_iter().enumerate() {
+            list[i * 4..][..4].copy_from_slice(&v.to_le_bytes());
+        }
+        let cl = list.as_ptr() as u64;
+        let mut h = head(cl, true);
+        assert_eq!((h.first, h.mix, h.samples, h.rate), (24, 0xc9fcb000, 240, 48000));
+        // Apple cannot place a host allocation below 4 GiB. Relocate only
+        // the decoded pointer; the header and command walk stay 32-bit.
+        // The seventh channel is allocated but outside the six declared by
+        // this list. It must never be captured via a malformed index.
+        let mut mix = vec![0i32; 7 * 240];
+        for i in 0..6 {
+            mix[i * 240 + i] = 32768;
+            mix[i * 240 + 6] = 1 << 30;
+            mix[i * 240 + 7] = -(1 << 30);
+        }
+        h.mix = mix.as_ptr() as u64;
+        let pcm = capture_list(&a, cl, list.len() as u64, true, h);
+        assert_eq!(pcm.len(), 480);
+        assert_eq!(&pcm[..12], &[32767, 0, 0, 32767, 23167, 23167, 8224, 8224, 23167, 0, 0, 23167]);
+        assert_eq!(&pcm[12..16], &[32767, 32767, -32768, -32768]);
+        assert!(pcm[16..].iter().all(|&v| v == 0));
+        let mut seed = 1u32;
+        for block in 0..16 {
+            for sample in &mut mix[..6 * 240] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *sample = (seed as i32) >> if block % 4 == 0 { 0 } else { 16 };
+            }
+            let pcm = capture_list(&a, cl, list.len() as u64, true, h);
+            assert_eq!(pcm.len(), 480);
+            for (i, &actual) in pcm.iter().enumerate() {
+                let weights = if i % 2 == 0 {
+                    [32768, 0, 23167, 8224, 23167, 0]
+                } else {
+                    [0, 32768, 23167, 8224, 0, 23167]
+                };
+                let reference: i128 = weights.iter().enumerate().map(|(ch, &w)| {
+                    i128::from(mix[ch * 240 + i / 2]) * i128::from(w)
+                }).sum();
+                assert_eq!(actual, reference.div_euclid(32768).clamp(-32768, 32767) as i16);
+            }
+        }
+        list[sink + 0x125] = 6;
+        assert!(capture_list(&a, list.as_ptr() as u64, list.len() as u64, true, h).is_empty());
+        assert_eq!(a.frames.load(Ordering::Relaxed), 17);
+        list[sink + 0x125] = 5;
+        list[sink + 4..sink + 6].copy_from_slice(&0x40u16.to_le_bytes());
+        h.ncmd = 9;
+        assert!(capture_list(&a, list.as_ptr() as u64, (sink + 0x40) as u64, true, h).is_empty());
     }
 
     fn ar() -> Ar {
@@ -1673,6 +1917,28 @@ mod tests {
         assert_eq!((pcm[0], pcm[1]), (1000, -1000));
         let l = LAYOUT.lock().unwrap();
         assert!(l.hdr6 && l.sink4 && l.sink_id == 0xf);
+    }
+
+    #[test]
+    fn upsample_preserves_phase_and_history_across_odd_splits() {
+        let input: Vec<i32> = (0..1600).flat_map(|i| {
+            let x = ((i as f64 * std::f64::consts::TAU / 32.0).sin() * 12000.0).round() as i32;
+            [x, -x]
+        }).collect();
+        let mut whole = Up { buf: vec![], pos: 0 };
+        let mut split = Up { buf: vec![], pos: 0 };
+        let reference = up_3_2(&mut whole, &input);
+        let mut actual = vec![];
+        for chunk in input.chunks(2 * 37) {
+            actual.extend(up_3_2(&mut split, chunk));
+        }
+        assert_eq!(actual, reference);
+        assert_eq!((split.pos, split.buf), (whole.pos, whole.buf));
+        assert_eq!(actual.len(), 4800);
+        assert!(actual.chunks_exact(2).all(|f| f[0] == -f[1]));
+        for i in 48..2400 - 48 {
+            assert_eq!(actual[2 * i], actual[2 * (i + 48)], "1 kHz phase at {i}");
+        }
     }
 
     #[test]

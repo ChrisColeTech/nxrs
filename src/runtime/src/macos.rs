@@ -255,6 +255,34 @@ pub(crate) fn guest_pages(a: u64, n: u64, write: bool) -> bool {
     true
 }
 
+/// Clean and invalidate an A32 data span using Apple's data-cache operation.
+/// Do not touch a lazy reservation: faulting it in may require the caller's
+/// heap lock. A missing page or unsupported host operation is not success.
+///
+/// # Safety
+/// The caller must validate guest access and keep the backing mapped until
+/// this returns. `addr` is a guest address, never a raw host pointer.
+pub unsafe fn flush_a32_data(addr: u64, len: u64) -> bool {
+    extern "C" {
+        fn sys_cache_control(op: i32, start: *mut core::ffi::c_void, len: usize) -> i32;
+    }
+    const FLUSH_DCACHE: i32 = 2; // libkern/OSCacheControl.h: kCacheFunctionFlushDcache
+    if len == 0 || addr >= 1 << 32 || len > (1 << 32) - addr || !guest_pages(addr, len, false) {
+        return false;
+    }
+    // SAFETY: caller pins this range, and every translated page is committed.
+    if unsafe { sys_cache_control(FLUSH_DCACHE, backed(addr) as *mut _, len as usize) } != 0 {
+        return false;
+    }
+    // Even on a coherent host where the OS can elide cache maintenance,
+    // complete the issuing CPU's accesses before returning to the guest.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    true
+}
+
 fn track(addr: u64, n: u64) {
     RESERVATIONS
         .lock()
