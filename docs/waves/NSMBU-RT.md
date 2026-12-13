@@ -577,7 +577,7 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   provisioned device and first certificate identity. No increased-memory
   capability. Never choose by name or use automatic profile discovery.
   Keep all identity and device details out of commits.
-* [ ] Build the configured 1.0.2 native package with the release engine
+* [x] Build the configured 1.0.2 native package with the release engine
   into the wave's persistent iOS output. Verify bundle before signing each
   library, then embed the exact profile and sign with the supplied plist.
   Read back team, entitlements and nested signatures. No uninstall.
@@ -606,6 +606,30 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   untaken branch and adjacent dispatch returns give lengths 2/4/8/1.
   Six counters in existing opt-in sampler, no new allocation or change to
   unsampled dispatch. Not present in the staged cursor binaries.
+* RT1 lock audit: `acquire` still formatted and wrote timeout diagnostics
+  while holding ST. Snapshot handles, priorities and flags before transfer,
+  release ST before logging or final accounting. Warm timeout settings in
+  scheduler init before any core acquisition. Preserve steal rules.
+  `lock-audit.log`: 252 OS tests and integration/doc checks passed. The
+  wait-accounting destructor previously acquired the global accounting
+  mutex while holding ST; normal, donated and stolen exits now drop ST first.
+
+### RT7 native artifact (local, not installed)
+
+* `build/play/rt1/native-build.log`: release CLI, explicit cursor iOS front
+  archive (`b005757`), base plus 1.0.2 update, 586 compiled units, 4797
+  shaders translated, 0 failed or skipped. 370.3 s. `nm -gU` confirms
+  `nxfront32_main`; arm64 device platform checked on all three binaries.
+* `native-seal.log`: signed main and SDK individually, embedded exact
+  profile and sealed the app last. Read back each leaf certificate against
+  the profile's first certificate, team and supplied plist; strict deep
+  verification passed. Standard memory only. Both CLI ad-hoc archive and
+  `build/ios/nsmbu/NSMBU-RT7-signed.ipa` passed `unzip -tq`. Install only
+  the verified signed Payload app. Total build and target ~17.5 GiB.
+* Both products now have foreign processes present. Neither was launched
+  by this wave after `batch-hh`. Await owner release, then recheck backups
+  before installing in place. Neither device performance nor launch proven
+  for the new artifacts. No USB or listening request yet.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

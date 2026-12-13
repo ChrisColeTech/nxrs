@@ -124,6 +124,8 @@ fn off() -> bool {
 
 /// Configures the core count from the process core mask and installs the scheduler (before any thread starts).
 pub fn init(core_mask: u64) {
+    // Resolve environment-backed policy before taking the scheduler lock.
+    let _ = (steal_any(), steal_worse());
     // `NXOS_CORES=<n>` (debugging): fewer virtual cores than the process mask gives (1 = every guest thread in turn)
     let want = std::env::var("NXOS_CORES")
         .ok()
@@ -268,12 +270,13 @@ fn acquire(i: usize) {
             }
         }
     }
-    let _acct = Acct(t0);
+    let acct = Acct(t0);
     loop {
         // A yielding interpreter can transfer ownership while we sleep.
         // A steal before we woke invalidates the grant; rejoin the queue.
         if st.threads[i].core.is_some() {
             if !st.threads[i].displaced {
+                drop(st);
                 return;
             }
             let t = &mut st.threads[i];
@@ -282,6 +285,7 @@ fn acquire(i: usize) {
             t.waiting = true;
         }
         if try_take(&mut st, i) {
+            drop(st);
             return;
         }
         let waited = t0.elapsed();
@@ -314,32 +318,14 @@ fn acquire(i: usize) {
                 ok
             });
             if let Some(c) = pick {
-                if let Some(o) = st.owner[c] {
-                    st.threads[o].displaced = true;
-                    st.threads[o].disp.store(true, Ordering::SeqCst);
-                    if st.threads[o].host.load(Ordering::Relaxed) == 0
-                        && STEALS_GUEST.fetch_add(1, Ordering::Relaxed) < 16
-                    {
-                        crate::log!(
-                            "scheduler: thread {:#x} took core {c} from thread {:#x}, which ran guest code with no checkpoint for {:.0} ms",
-                            me.handle,
-                            st.threads[o].handle,
-                            waited.as_secs_f64() * 1e3
-                        );
-                    }
-                    if st.threads[o].prio <= me.prio
-                        && STEALS_ANY.fetch_add(1, Ordering::Relaxed) < 16
-                    {
-                        crate::log!(
-                            "scheduler: thread {:#x} (priority {}) took core {c} from thread {:#x} (priority {}) after {:.1} ms: the holder runs on until its next checkpoint",
-                            me.handle,
-                            me.prio,
-                            st.threads[o].handle,
-                            st.threads[o].prio,
-                            waited.as_secs_f64() * 1e3
-                        );
-                    }
-                }
+                let o = st.owner[c].unwrap(); // validated under this same guard
+                let old = &mut st.threads[o];
+                old.displaced = true;
+                old.disp.store(true, Ordering::SeqCst);
+                let (handle, prio) = (old.handle, old.prio);
+                let log_guest = old.host.load(Ordering::Relaxed) == 0
+                    && STEALS_GUEST.fetch_add(1, Ordering::Relaxed) < 16;
+                let log_any = prio <= me.prio && STEALS_ANY.fetch_add(1, Ordering::Relaxed) < 16;
                 st.owner[c] = Some(i);
                 let t = &mut st.threads[i];
                 t.core = Some(c);
@@ -347,6 +333,20 @@ fn acquire(i: usize) {
                 t.displaced = false;
                 t.disp.store(false, Ordering::SeqCst);
                 STEALS.fetch_add(1, Ordering::Relaxed);
+                drop(st);
+                drop(acct);
+                if log_guest {
+                    crate::log!(
+                        "scheduler: thread {:#x} took core {c} from thread {handle:#x}, which ran guest code with no checkpoint for {:.0} ms",
+                        me.handle, waited.as_secs_f64() * 1e3
+                    );
+                }
+                if log_any {
+                    crate::log!(
+                        "scheduler: thread {:#x} (priority {}) took core {c} from thread {handle:#x} (priority {prio}) after {:.1} ms: the holder runs on until its next checkpoint",
+                        me.handle, me.prio, waited.as_secs_f64() * 1e3
+                    );
+                }
                 return;
             }
         }
