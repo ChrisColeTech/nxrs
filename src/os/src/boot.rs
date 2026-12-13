@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 
 pub struct Process {
     pub data_dir: PathBuf,
+    pub apple: Option<translator::package::apple::Paths>,
     pub save_dir: PathBuf,
     /// The application's display version (control.nacp +0x3060).
     pub display_version: String,
@@ -241,7 +242,15 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
     )?;
 
     // NXOS_SAVE, else <data>/save; on macOS the per-user save folder, a save inside the build moved there (savehome)
-    let save = crate::savehome::resolve(data);
+    let apple = translator::package::apple::locate(data).map_err(|e| e.to_string())?;
+    let save = match &apple {
+        Some(paths) => {
+            let save = paths.save_dir(std::env::var_os("NXOS_SAVE"));
+            crate::log!("save: program {:016x}, owner {:016x}: {}", paths.program, paths.owner, save.display());
+            save
+        }
+        None => crate::savehome::resolve(data),
+    };
     let mods_info = files
         .iter()
         .map(|(name, base, size, raw)| {
@@ -263,18 +272,23 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
     let display_version = version.unwrap_or_else(|| "1.0.0".into());
     let _ = PROCESS.set(Process {
         data_dir: data.to_path_buf(),
+        apple,
         save_dir: save,
         display_version,
         modules: mods_info,
     });
     // Code the build missed is recorded for the next build. iOS signs the whole
     // data folder; the app stub gives us Documents for per-run output.
-    #[cfg(target_os = "ios")]
-    if let Some(root) = std::env::var_os("NXRS_DATA_DIR") {
-        nxrt::interp::set_data_dir(Path::new(&root));
+    if let Some(paths) = &process().apple {
+        nxrt::interp::set_data_dir(&paths.state);
+    } else {
+        #[cfg(target_os = "ios")]
+        if let Some(root) = std::env::var_os("NXRS_DATA_DIR") {
+            nxrt::interp::set_data_dir(Path::new(&root));
+        }
+        #[cfg(not(target_os = "ios"))]
+        nxrt::interp::set_data_dir(data);
     }
-    #[cfg(not(target_os = "ios"))]
-    nxrt::interp::set_data_dir(data);
 
     // the host's side, bound before relocation
     nxrt::fiber::register();

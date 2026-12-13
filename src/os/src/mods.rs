@@ -49,7 +49,7 @@ fn parse(text: &str, exe: &Path) -> Mods {
             ["mod", env, def, folder, romfs] => {
                 let on = enabled_by(
                     std::env::var(env).ok().as_deref(),
-                    exe.join("mods").join(folder).join("disabled").exists(),
+                    exe.join(folder).join("disabled").exists(),
                     *def == "1",
                 );
                 m.mods.push(ModRow {
@@ -76,9 +76,13 @@ fn parse(text: &str, exe: &Path) -> Mods {
 /// Reads `<data>\mods.tsv` once and says which mods are on.
 pub fn init(data: &Path) -> bool {
     let m = MODS.get_or_init(|| {
+        let dir = std::env::var_os("NXRS_MODS").map(PathBuf::from).unwrap_or_else(|| {
+            crate::boot::try_process().and_then(|p| p.apple.as_ref())
+                .map_or_else(exe_dir, |p| p.state.clone()).join("mods")
+        });
         parse(
             &std::fs::read_to_string(data.join("mods.tsv")).unwrap_or_default(),
-            &exe_dir(),
+            &dir,
         )
     });
     for r in &m.mods {

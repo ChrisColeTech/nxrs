@@ -517,7 +517,7 @@ static AOC_CHANGED: SysEvent = SysEvent::new();
 /// The add-on content a program owns: the installed indices when it is this game, none for another.
 fn aoc_of(app: u64) -> Vec<u32> {
     let own = crate::profile::get().program_id;
-    if app == 0 || app == own {
+    if app == 0 || app == own || app == crate::services::fs::application_id() {
         crate::services::fs::aoc_indices()
     } else {
         vec![]

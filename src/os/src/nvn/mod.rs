@@ -335,7 +335,11 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
     // the profile's shader_key_skip: the keys graphics computes are the build's
     let skip = profiles::by_title(prof.program_id).and_then(|p| p.settings.shader_key_skip);
     nxgfx::set_shader_key_skip(skip);
-    nxgfx::set_shader_dir(shaders.clone());
+    if let Some(paths) = &crate::boot::process().apple {
+        nxgfx::set_shader_paths(shaders.clone(), paths.cache.join("live"));
+    } else {
+        nxgfx::set_shader_dir(shaders.clone());
+    }
     // the pipeline cache, the pipeline keys, the shader recipes and the ASTC pack: beside the data on a desktop. An
     // iOS app's data is inside its read-only bundle, so they live in the app's Library/Caches (rebuildable, not in
     // backups; docs/47 P7), started from what the build shipped (the keys and recipes an earlier native run learned)
@@ -365,6 +369,21 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
 }
 
 fn attach_caches(data: &std::path::Path) {
+    if let Some(paths) = &crate::boot::process().apple {
+        let records = paths.state.join("pipelines");
+        for (seed, dir) in [("shader-variants.tsv", &paths.cache), ("pipeline-keys.bin", &records)] {
+            if !dir.join(seed).exists() && data.join(seed).is_file() {
+                if let Err(e) = std::fs::create_dir_all(dir)
+                    .and_then(|_| std::fs::copy(data.join(seed), dir.join(seed)))
+                {
+                    crate::log!("[RED] graphics: could not seed {seed}: {e}");
+                }
+            }
+        }
+        crate::log!("graphics: caches in {}, pipeline records in {}", paths.cache.display(), records.display());
+        nxgfx::set_cache_paths(paths.cache.clone(), records);
+        return;
+    }
     #[cfg(target_os = "ios")]
     let cache = {
         // (the hosted start names this title's cache folder itself: `NXRS_CACHE_DIR`, docs/48 §4.3)

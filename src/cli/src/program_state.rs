@@ -274,6 +274,13 @@ mod tests {
         fs::create_dir_all(p.save.parent().unwrap())?;
         let interrupted = p.save.with_file_name(".nxrs-import-interrupted");
         fs::write(&interrupted, "partial")?;
+        // The directory copy has already written "data" when it encounters
+        // the final invalid entry. Nothing partial may appear at the save path.
+        let unsafe_entry = data.join("save/z-link");
+        symlink(&interrupted, &unsafe_entry)?;
+        assert!(run().is_err());
+        assert!(!p.save.exists());
+        fs::remove_file(unsafe_entry)?;
         run()?;
         run()?;
         assert_eq!(fs::read(interrupted)?, b"partial");

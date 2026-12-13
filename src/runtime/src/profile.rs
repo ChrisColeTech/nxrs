@@ -171,6 +171,17 @@ fn pc_of(h: HANDLE) -> Option<u64> {
     }
 }
 
+static OUTPUT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// A signed application supplies its writable home before starting profiling.
+pub fn set_output_dir(dir: &std::path::Path) {
+    *OUTPUT.lock().unwrap() = Some(dir.to_owned());
+}
+
+pub(crate) fn output_path(name: &str) -> Option<std::path::PathBuf> {
+    OUTPUT.lock().unwrap().as_ref().map(|dir| dir.join(name))
+}
+
 /// Starts the profiler when `on` (once).
 pub fn start(on: bool) {
     if ON.set(on).is_err() || !on {
@@ -185,6 +196,7 @@ pub fn start(on: bool) {
     let out = std::env::var_os("HOME")
         .map(|h| std::path::PathBuf::from(h).join("Documents/profile.txt"))
         .unwrap_or(out);
+    let out = output_path("profile.txt").unwrap_or(out);
     // a page cannot stop or read another thread's registers: no sampling profiler on the web
     #[cfg(target_os = "emscripten")]
     {

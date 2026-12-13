@@ -84,7 +84,7 @@ impl Paths {
             application, program, owner,
             state: games.join(format!("{program:016x}")),
             save: games.join(format!("{owner:016x}")).join("save"),
-            cache: caches.join(format!("{program:016x}")).join(build),
+            cache: caches.join(format!("{program:016x}")).join("v1").join(build),
             dlc: games.join(format!("{application:016x}")).join("content"),
         })
     }
@@ -240,11 +240,16 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             std::fs::write(root.join("programs.json"), info.to_string()).unwrap();
+            let initial = std::fs::metadata(&data).unwrap().permissions();
+            let mut sealed = initial.clone();
+            sealed.set_readonly(true);
+            std::fs::set_permissions(&data, sealed).unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "package::apple::tests::external_dlc", "--ignored"])
                 .env("NXRS_DATA_DIR", root.join("user"))
                 .env("NXRS_TEST_PROGRAM_DATA", &data)
                 .status().unwrap();
+            std::fs::set_permissions(&data, initial).unwrap();
             assert!(status.success());
             assert!(!data.join("dlc.manifest").exists());
         }

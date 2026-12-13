@@ -825,7 +825,7 @@ fn folder() -> std::path::PathBuf {
         .map(Into::into)
         .unwrap_or_else(|_| {
             crate::boot::try_process()
-                .map(|p| p.data_dir.join("cheats"))
+                .map(|p| p.apple.as_ref().map_or(&p.data_dir, |a| &a.state).join("cheats"))
                 .unwrap_or_default()
         })
 }

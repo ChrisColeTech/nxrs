@@ -34,6 +34,8 @@ impl Service for Fsp {
             18 => {
                 let root = if crate::boot32::read_only_data() {
                     crate::services::fs::save_dir()
+                } else if let Some(paths) = crate::boot::try_process().and_then(|p| p.apple.as_ref()) {
+                    paths.state.clone()
                 } else {
                     crate::services::fs::data_dir()
                 }.join("sdmc");
@@ -49,7 +51,7 @@ impl Service for Fsp {
                 let space = ctx.u8(0);
                 let all = saves(
                     &crate::services::fs::save_dir(),
-                    crate::profile::get().program_id,
+                    crate::services::fs::save_owner(),
                 );
                 let v = match ctx.cmd() {
                     60 => all,

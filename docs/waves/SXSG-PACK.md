@@ -24,8 +24,8 @@ and coordinate integration before W6. Portable A64 work stops at contract guards
 - [x] W1b per-program preparation, cache and shader isolation, finalizer boundary and failures
   (private staging API only; real publication and failure injection W3).
 - [ ] W1c real NSP identity verified read-only; staged fingerprint comparison after W0c.
-- [ ] W2a migration fixtures: conflicts, interrupted copies, hostile paths, empty saves.
-- [ ] W2b writable resolver, runtime and build paths, override tests; real trace due W3.
+- [x] W2a migration fixtures: conflicts, interrupted copies, hostile paths, empty directories.
+- [x] W2b writable resolver, runtime and build paths, override tests; real trace due W3.
 - [ ] W3a Mac assembly and OS handoff; reject case/Unicode aliases and mixed generations.
 - [ ] W3b same-volume atomic exchange, fault/stale journal and concurrent build/play
   tests including both programs. Retain rollback through verification. After verification
@@ -72,6 +72,24 @@ Opt-in `SXSG_NSP="$S" SXSG_KEYS="$K" cargo test --release -p nxrs-cli --bin nxrs
 programs::tests::sxsg_source_programs -- --ignored --exact` passed (0.95s): read-only
 original NSP confirms ordered indices, NCA + NPDM IDs, A64 flags, version 0, both main
 build IDs and 831/2972 RomFS counts. No translation, game build or launch.
+
+**W2 CPU evidence.** `dfedbe5` checks the NACP owner, NPDM ID and FS grant;
+the original NSP opt-in test passed again including both owner assertions (0.94s).
+`5d01fb4` imports into private siblings, verifies bytes, publishes with `RENAME_EXCL`,
+and refuses ambiguous `.app.old`/`.app.tmp` trees. Fixtures cover nested P1 settings,
+corrupt IDs, warm vs changed build, empty directory retention, failure partway through a
+copy, retry, divergent saves and recovery, symlinks, Unicode and case collisions.
+`NXRS_DATA_DIR` isolates Mac caches too. `NXOS_SAVE` remains an exact path.
+Read-only fixture with private subprocess home passed DLC list/remove/sync.
+Runtime uses external state for managed programs only. Pipeline cache device/driver
+validation stays in `pcache::attach`; build cache path includes schema v1 and main ID.
+Release suites: CLI 96 passed; translator 97 plus private DLC subprocess; front 29,
+graphics 406 and OS 242 unit passes. Focused reruns after edits: 14 OS mods/savehome,
+3 runtime profiler, 4 CLI program/staging/import and 3 Apple tests plus DLC subprocess.
+Existing warnings. No real state imported. W3 must call migration under exclusion before
+preparation, pass the correct per-process `NXRS_MODS` to generated C before front setup,
+provide the signed manifest and Resources path, verify every write and both save mounts,
+and retain rollback. Do not run the legacy writer on the real output.
 
 ## What the bytes and source say
 

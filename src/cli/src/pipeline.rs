@@ -2239,9 +2239,16 @@ pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product
         )
     };
     // the player's mods: their code patches join the profile's table, their data bytes and RomFS go to the run
-    let patch_text = crate::mods::prepare(&outdir, &game.exefs.files, &data, patch_text, out)?;
+    let state = if product == Product::Stage && a.ios.is_none() {
+        let (root, _) = package::apple::roots()?;
+        let id = game.exefs.title_id.context("missing staged program ID")?;
+        Some(root.join(format!("games/{id:016x}")))
+    } else {
+        None
+    };
+    let patch_text = crate::mods::prepare(state.as_ref().unwrap_or(&outdir), &game.exefs.files, &data, patch_text, out)?;
     // the code cheats of main's build: a patch set each, switched by the cheat's toggle at run time
-    let patch_text = crate::cheats::prepare(&game.exefs.files, &data, patch_text, out)?;
+    let patch_text = crate::cheats::prepare(&game.exefs.files, state.as_ref().unwrap_or(&data), patch_text, out)?;
     if !a.no_build {
         check_writable(&[&exe, &dll])?;
     }
@@ -2310,7 +2317,7 @@ pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product
     // execution hints: the code earlier runs reached that this build had not translated (the runtime's interpreter
     // wrote them to <data>\discovered.tsv); each becomes a function start when its module still has its words
     let hints_text =
-        std::fs::read_to_string(data.join(translator::aot::hints::FILE)).unwrap_or_default();
+        std::fs::read_to_string(state.as_ref().unwrap_or(&data).join(translator::aot::hints::FILE)).unwrap_or_default();
     opts.hints = translator::aot::hints::parse(&hints_text);
     opts.interp_only = a.interp_only;
     let mut key_opts = format!(
@@ -2489,7 +2496,7 @@ pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product
     }
     let ini = with(".ini");
     // the web build has no executable to read an ini; its settings come with the host (docs/35 W5)
-    if !a.web && a.ios.is_none() && !ini.exists() {
+    if product == Product::Standalone && !a.web && a.ios.is_none() && !ini.exists() {
         std::fs::write(&ini, ini_text(&name))?;
     }
     timings.push(("data", t.elapsed().as_secs_f64()));
@@ -2728,6 +2735,12 @@ pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product
     if product == Product::Stage {
         if !nros.missing.is_empty() {
             bail!("Cannot stage {name}: unresolved NROs require a capture boot");
+        }
+        // The source record contains private package paths. Keep it with this
+        // program's external objects, never among the signed resources.
+        let source = data.join(package::marker::SOURCE);
+        if source.try_exists()? {
+            std::fs::rename(source, build_dir.join(package::marker::SOURCE))?;
         }
         return Ok(Built { exe, data, timings });
     }
