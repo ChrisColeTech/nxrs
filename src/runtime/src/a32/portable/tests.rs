@@ -10,6 +10,58 @@ fn entry() -> State {
 }
 
 #[test]
+fn cached_scalar_loop_matches_single_steps() {
+    // Each slice ends inside the loop. Compare all state and bytes at each yield.
+    let words = [
+        0xe5901000, // ldr r1,[r0]
+        0xe1a02001, // mov r2,r1
+        0xe0811182, // add r1,r1,r2,lsl #3
+        0xe2811001, // add r1,r1,#1
+        0xe1510002, // cmp r1,r2
+        0x30211002, // eorlo r1,r1,r2
+        0xe5801000, // str r1,[r0]
+        0xe5d03002, // ldrb r3,[r0,#2]
+        0xe0844003, // add r4,r4,r3
+        0xe2444001, // sub r4,r4,#1
+        0xe5c04004, // strb r4,[r0,#4]
+        0xeafffff3, // b start
+    ];
+    let mut cpu = entry();
+    cpu.r[0] = DATA;
+    let mut reference = cpu.clone();
+    let mut data = [0; 5];
+    let mut expected = data;
+    let mut cache = Cache::default();
+    let fetch = |pc: u32| words.get(((pc - PC) / 4) as usize).copied();
+    let slices = if std::env::var_os("NXRS_TEST_A32_TIMING").is_some() {
+        1024
+    } else {
+        3
+    };
+    let mut elapsed = std::time::Duration::ZERO;
+    for i in 0..slices {
+        let start = std::time::Instant::now();
+        let mut mem = Window::new(DATA, &mut data).unwrap();
+        assert_eq!(cache.dispatch(&mut cpu, &mut mem, fetch, |_| false), Ok(None));
+        elapsed += start.elapsed();
+        if i < 3 {
+            let mut mem = Window::new(DATA, &mut expected).unwrap();
+            for _ in 0..16384 {
+                let word = fetch(reference.r[15]).unwrap();
+                if word == 0xeafffff3 {
+                    reference.r[15] = PC;
+                } else {
+                    scalar::execute(&mut reference, &mut mem, word).unwrap();
+                }
+            }
+            assert_eq!(cpu, reference);
+            assert_eq!(data, expected);
+        }
+    }
+    eprintln!("{slices} slices: {elapsed:?}, r4={}, data={data:?}", cpu.r[4]);
+}
+
+#[test]
 fn cached_dispatch_respects_host_takeovers_and_service_boundaries() {
     let mut s = entry();
     let mut mem = Window::new(DATA, &mut []).unwrap();
