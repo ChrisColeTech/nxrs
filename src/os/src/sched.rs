@@ -474,7 +474,7 @@ fn should_yield(st: &State, i: usize, to_any: bool, quantum: bool) -> bool {
             }
             // A busy interpreted main loop can otherwise make progress
             // indefinitely while its equal-priority loader cannot. Rotate
-            // by FIFO only at a full slice, never at every SVC or host exit.
+            // by FIFO at bounded interpreter safe points, not every SVC or host exit.
             to_any || waiter.prio < t.prio || (quantum && waiter.prio == t.prio
                 && waiter.ready_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(2)))
         }),

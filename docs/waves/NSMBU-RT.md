@@ -475,6 +475,14 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   with FIFO tickets. Park off core, drop queue lock before regaining core,
   check turn on return, publish in processor order. Test non-barging and
   error release. Measure again before attributing any improvement.
+* `donate-boot.log`: sampled main 1,000,036 ops/19,847 sampled entries
+  (~50 ops/entry); 2,561,689 total entries. Repeated short calls can go
+  indefinitely without exhausting one 16,384-op slice. At 7,031 host
+  readings main Cache::slice 47%, scalar 9.2%, renderer scalar 33.3%,
+  Cache::slice 30%, vector integer 8.5%. Startup only. Add a separate
+  periodic safe point before every 256th portable entry across calls;
+  preserve exact budgets, special exits and native rules. Check real load
+  progression and scheduled waits. `19b1e99` 249 os and 30 front passed.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

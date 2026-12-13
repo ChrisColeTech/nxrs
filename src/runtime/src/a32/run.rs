@@ -415,6 +415,7 @@ pub struct Thread32 {
     eventful: bool,
     /// entries into generated code since the stall watch last read the clock (`STALL_EVERY`)
     entries: u32,
+    portable_entries: u8,
     reservation: Option<(u32, usize, u64)>,
     sampler: Option<Box<super::portable::Sampler>>,
 }
@@ -499,6 +500,7 @@ impl Thread32 {
             stall_dump: 0,
             eventful: true,
             entries: 0,
+            portable_entries: 0,
             reservation: None,
             sampler: None,
         });
@@ -608,6 +610,13 @@ impl Thread32 {
             let code = lookup(p, pc);
             if let Some(mem) = &p.code.portable {
                 if code.is_none() {
+                    // Short calls and SVCs each end a slice early. Bound
+                    // the number of consecutive entries between offers
+                    // even when no single call exhausts its op budget.
+                    self.portable_entries = self.portable_entries.wrapping_add(1);
+                    if self.portable_entries == 0 {
+                        crate::kernel::sched().guest_quantum();
+                    }
                     self.portable_slice(p, mem, pc);
                     stall_watch(self);
                     continue;

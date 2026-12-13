@@ -157,6 +157,12 @@ fn backed_dispatch_observes_live_pages() {
     assert_eq!(call_current(NATIVE, &[1, 99]), Some((0, 42)));
     assert_eq!(QUANTA.load(SeqCst), 1);
     assert_eq!(HOST.load(SeqCst), 1);
+    // Many short callbacks, each returning before its own budget.
+    for _ in 0..256 {
+        assert_eq!(call_current(ORIGINAL, &[1, 42]), Some((0, 42)));
+    }
+    assert_eq!(QUANTA.load(SeqCst), 2);
+    assert_eq!(HOST.load(SeqCst), 1);
     // SP is zero: the fifth argument cannot be pushed.
     assert_eq!(call_current(ORIGINAL, &[1; 5]), None);
     assert_eq!(t.stop.as_deref(), Some("callback stack underflow"));
