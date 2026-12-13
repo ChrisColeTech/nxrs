@@ -22,6 +22,15 @@ pub const INTERFACE: u32 = 1;
 /// What the entry file says the library holds.
 pub const KIND_PROBE: i32 = 0;
 pub const KIND_A32: i32 = 32;
+pub const KIND_PORTABLE: i32 = 33;
+
+fn execution(kind: i32) -> Option<nxos::boot32::Execution> {
+    match kind {
+        KIND_A32 => Some(nxos::boot32::Execution::Native),
+        KIND_PORTABLE => Some(nxos::boot32::Execution::Portable),
+        _ => None,
+    }
+}
 
 /// Why a start was refused: `nxrs_mobile_start`'s answer (0 is "started").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,13 +374,13 @@ mod entry {
         ENDED_FN.store(ended_fn as usize, Ordering::Release);
         nxrt::process::set_ender(ender);
         let name = name_of(&paths.settings);
-        let probe = kind == KIND_PROBE || std::env::var_os("NXRS_IOS_PROBE").is_some();
+        let probe = kind == KIND_PROBE || (kind == KIND_A32 && std::env::var_os("NXRS_IOS_PROBE").is_some());
         // the 32-bit program's address space first, before the window and the GPU driver take any
         let space = if probe {
             None
-        } else if kind == KIND_A32 {
+        } else if let Some(mode) = execution(kind) {
             match nxrt::a32::space() {
-                Ok(s) => Some(s),
+                Ok(s) => Some((s, mode)),
                 Err(e) => {
                     eprintln!("[RED] hosted: the 32-bit program's address space: {e}");
                     return Refusal::Engine as i32;
@@ -399,9 +408,9 @@ mod entry {
             .name(if probe { "probe" } else { "a32 main" }.into())
             .stack_size(16 << 20)
             .spawn(move || match space {
-                Some(space) => {
+                Some((space, mode)) => {
                     crate::start_workers();
-                    crate::boot32_game(space);
+                    crate::boot32_game(space, mode);
                 }
                 None => crate::probe::run_hosted(),
             });
@@ -433,6 +442,15 @@ pub use entry::{active, ended, set_reason};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kind_33_uses_interface_one_and_only_the_portable_table() {
+        assert_eq!(check(HOST_SIZE_V1, 1), Ok(()));
+        assert!(matches!(execution(33), Some(nxos::boot32::Execution::Portable)));
+        assert!(matches!(execution(32), Some(nxos::boot32::Execution::Native)));
+        assert!(execution(34).is_none());
+        assert_eq!(table_path(Path::new("/g/data"),Some("/g/program")),Path::new("/g/program/a32.tsv"));
+    }
 
     fn paths() -> Paths {
         Paths {
