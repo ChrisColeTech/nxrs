@@ -78,3 +78,70 @@ for the corresponding number of presents (60 per scenario second from
 `frames-*.csv`, target recorded as `wait_for_frame` in `steps.jsonl`).
 Short presses and settles remain wall-clock. The fixed [172,185] window no
 longer identifies the course. No scripts or reference files changed.
+
+## Checks
+
+`faeaf40` reserves the portable guest window anonymously, including on iOS
+where `a32::space` can otherwise select temporary file backing. Aligned shared
+scalar accesses use host atomics, with the exclusive store checking its
+reservation and exchanging only if the observed value still matches.
+
+* `cargo test --release -p runtime -p os -p front`: 369 passed, 0 failed,
+  1 ignored (existing idle-machine timer test); `build/play/usb-anon-tests.log`.
+  Runtime regressions cover stack/literals, unsupported word and PC, cache
+  hits across takeovers, SVC and return order, executable bounds, heap
+  permission/loan transitions, exclusive interference, media, VFP signs,
+  saturation, interleaved loads and indexed multiply. OS checks strict vs
+  legacy tables, segment order and BSS size. Front checks interface 1,
+  kind 33 vs 32, rejection of unknown kinds and table selection.
+* `cargo build --release -p front --lib --target aarch64-apple-ios` succeeded
+  (`build/play/usb-anon-ios.log`). Cross-build only. `git diff --check 5f42157`
+  clean. The verified game folder had no files newer than the first headless
+  trace on recheck.
+
+## Handoff and gameplay
+
+Engine `faeaf4002ed63137157722103ebcf9818861997b` on `USB-BOOT`.
+`target/aarch64-apple-ios/release/libnxfront.a` exports `_nxfront_hosted_start`
+(`nm -gU`). See `src/front/adapter/nxrs_mobile.h`. Link the archive and its
+dependencies, pass host interface 1 and kind 33. Use read-only `program/`
+and `data/`, writable app-local home/settings/log/files/cache paths. The
+existing Mac test export only provides the legacy table. No device run,
+Swift integration, or end-to-end format-2 package test here.
+
+`usb-boot-22943` on final code repeated the expected headless boundary.
+Both frame-paced `play.py nsmbu` runs below used GPU 0, completed all 83
+steps, exited normally, and had no red lines. Read both sheets of each.
+Route distances in order: title, file select, map, course, hop 1 (limit 0.3).
+
+* `20261212-200038-usb-biquad`: 0.037/0.002/0.013/0.010/0.093. Mario walks,
+  jumps, collects coins and loses a life; hop 8 and course end show the
+  closing iris/black transition. 304 gate events, 59 near file select,
+  202 in the overlapping windows before hops 7 and 8. 7,527 audio underruns.
+* `20261212-201125-usb-final` (`faeaf40`): 0.040/0.002/0.013/0.008/0.102.
+  First present 14.722 s. Visible title, file select, confirmation, castle,
+  world flight, Acorn Plains map, move to 1-1, course, walk, jump and hops
+  past pipes and enemies; two coins by shot 22. Hop 1 is earlier in the
+  level than its reference; the cliff and pipe are clear by hops 2–4.
+  141 gate events (59 near file select, 40 near course end, none flagged
+  near other shots). Logs, CSVs, steps, captures, report and final trace retained.
+
+### Observed slow frames and distorted audio
+
+The 172–185 s window is in the intro. Use the existing course pictures
+at 579.74–618.20 s to locate the problem. Metrics at 615.6 s show 20 FPS.
+Frame 11466 took 74 ms; replay thread idle waiting for the game 68.1 ms,
+GPU 6.2 ms, game fence and replay queue waits 0.0 ms. This points to guest
+production, not GPU saturation. Exact interpreter/scheduling split unknown.
+
+The final CoreAudio summary records **10,725 underruns**, 350.9 s slowed,
+604.2 s output, 0 limiter engagements. `media/sink.rs::pull` increments on
+entry to an empty queue. Of 38 metrics rows from 580 to 618.2 s, 36 include
+underruns (593 total, 26.35 s slowed). The SDK renderer supplies 240 samples
+at 48 kHz per block (5 ms); the 2,000-block period ending at 613.396 s
+took 3.65 ms mean, 46.47 ms max. 11,766 catch-up frames over the run.
+No evidence of a single bad sample conversion. Next isolate delay before
+`services/audren.rs::render_once`, its renderer mutex wait (outside its
+timer), SDK update lock/generation and guest DSP `Process` time against
+sink dry transitions. No audio workaround applied. Sustained full speed,
+audio fidelity, full ISA coverage and device memory headroom unproven.
