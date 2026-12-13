@@ -24,7 +24,14 @@ pub(super) enum Kind {
     Counter,
     MovTop,
     Lsl,
+    Asr,
+    ClearBits,
+    Mul,
+    Mla,
+    SmulHalf,
+    LoadLsl,
     AddLsl,
+    AddLsr,
     SubReg,
     EorReg,
     CmpReg,
@@ -105,15 +112,41 @@ pub(super) fn cached_scalar(word: u32) -> Option<Op> {
             arg,
         });
     }
+    // BFC encodes the upper bit in bits 20:16 (not a base register).
+    if word & 0x0fe0_007f == 0x07c0_001f {
+        let hi = word >> 16 & 31;
+        let lo = word >> 7 & 31;
+        if hi < lo {
+            return None;
+        }
+        let mask = (u32::MAX >> (31 - hi)) & (u32::MAX << lo);
+        return Some(Op { kind: ClearBits, cond, d, n: 0, arg: !mask });
+    }
     if n == 15 {
         return None;
     }
     let m = word & 15;
+    let rs = word >> 8 & 15;
+    // Multiply encodings swap the destination and accumulator fields.
+    if m != 15 && rs != 15 {
+        let kind = match word & 0x0ff0_00f0 {
+            0x0000_0090 if d == 0 => Some(Mul),
+            0x0020_0090 => Some(Mla),
+            _ if word & 0x0ff0_f090 == 0x0160_0080 => Some(SmulHalf),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return Some(Op { kind, cond, d: n, n: d, arg: offset });
+        }
+    }
     let plain = word & 0xff0 == 0 && m != 15;
     let lsl = word & 0x70 == 0 && m != 15;
     let (kind, arg) = match class {
         0x1a if n == 0 && lsl => (Lsl, offset),
+        0x1a if n == 0 && word & 0x70 == 0x40 && m != 15 => (Asr, offset),
         0x08 if lsl => (AddLsl, offset),
+        0x08 if word & 0x70 == 0x20 && m != 15 => (AddLsr, offset),
+        0x79 if lsl => (LoadLsl, offset),
         0x04 if plain => (SubReg, m),
         0x02 if plain => (EorReg, m),
         0x15 if d == 0 && plain => (CmpReg, m),

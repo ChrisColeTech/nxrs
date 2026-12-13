@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn cached_integer_dsp_forms_match_scalar_and_preserve_faults() {
+    let mut words = vec![
+        0xe1a0_6740, 0xe1a0_3742, 0xe7df_171f, 0xe7df_271f, 0xe080_0721,
+        0xe161_0182, 0xe002_0692, 0xe020_2093, 0xe799_2105,
+        0xe797_3102, 0xe790_0000, 0xe020_0090, 0xe160_00e0,
+    ];
+    for lo in 0..32 {
+        words.push(0xe1a0_0040 | lo << 7);
+        words.push(0xe080_0020 | lo << 7);
+        for hi in lo..32 {
+            words.push(0xe7c0_001f | hi << 16 | lo << 7);
+        }
+    }
+    for word in words {
+        assert!(lower(PC, word).kind != Kind::Extended, "{word:08x}");
+        for x in [0, 1, 0x8000_ffff, 0x7fff_8000, u32::MAX, DATA, DATA + 1] {
+            for cond in [0, 1, 14] {
+                let word = word & 0x0fff_ffff | cond << 28;
+                let mut s = entry();
+                s.r[..15].fill(x);
+                s.r[1] = x.rotate_left(13);
+                s.r[2] = x.wrapping_mul(91);
+                s.r[5] = x & 3;
+                s.r[9] = DATA;
+                s.c = true;
+                s.v = true;
+                let mut reference = s.clone();
+                let mut bytes = *b"12345678";
+                let mut expected = bytes;
+                let run = execute(&mut s, &mut Window::new(DATA, &mut bytes).unwrap(), word);
+                let slow = scalar::execute(&mut reference, &mut Window::new(DATA, &mut expected).unwrap(), word);
+                assert_eq!(run, slow.map(|_| None), "{word:08x}");
+                assert_eq!((s, bytes), (reference, expected), "{word:08x}");
+            }
+        }
+    }
+    for word in [0xe7c0_009f, 0xe7df_1710, 0xe1b0_0040, 0xe010_0090,
+                 0xe020_0f90, 0xe16f_0182, 0xe7b9_2105, 0xe799_f105, 0xf799_2105] {
+        assert!(decode::cached_scalar(word).is_none(), "{word:08x}");
+    }
+}
+
+#[test]
 fn sequential_pc_reaches_raw_operands_links_and_mid_page_takeovers() {
     let cache = Cache::default();
     let code = [
@@ -193,10 +236,20 @@ fn cached_blocks_match_steps() {
         0xe590_1004, // ldr r1,[r0,#4]
         0xe084_4001, // add r4,r4,r1
     ];
+    let dsp = [
+        0xe1a0_1742, // asr r1,r2,#14
+        0xe7df_171f, // bfc r1,#14,#18
+        0xe163_0182, // smulbb r3,r2,r1
+        0xe024_4391, // mla r4,r1,r3,r4
+        0xe790_5106, // ldr r5,[r0,r6,lsl #2]
+        0xe002_0594, // mul r2,r4,r5
+        0xe082_2724, // add r2,r2,r4,lsr #14
+    ];
     for (name, body, count) in [
         ("small", integer, 16),
         ("spread", integer, 2048),
         ("float", fp, 16),
+        ("dsp", dsp, 16),
     ] {
         let mut code = Vec::new();
         for i in 0..count {
@@ -208,6 +261,9 @@ fn cached_blocks_match_steps() {
         let mut cpu = entry();
         cpu.r[0] = DATA;
         cpu.r[2] = 0x1234_5678;
+        if name == "dsp" {
+            cpu.r[6] = 1;
+        }
         cpu.q[0][2] = 3f32.to_bits();
         cpu.q[1][0] = 4f32.to_bits();
         let mut bytes = 0x4000_0000u64.to_le_bytes();

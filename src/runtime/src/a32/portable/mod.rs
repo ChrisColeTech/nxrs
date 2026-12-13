@@ -187,7 +187,31 @@ fn execute_at(
         Kind::Mov => s.r[d] = x,
         Kind::MovTop => s.r[d] = (s.r[d] & 0xffff) | x,
         Kind::Lsl => s.r[d] = s.r[(x & 15) as usize] << (x >> 7),
+        Kind::Asr => {
+            let shift = x >> 7;
+            let value = s.r[(x & 15) as usize] as i32;
+            s.r[d] = (value >> if shift == 0 { 31 } else { shift }) as u32;
+        }
+        Kind::ClearBits => s.r[d] &= x,
+        Kind::Mul | Kind::Mla => {
+            let product = s.r[(x & 15) as usize].wrapping_mul(s.r[(x >> 8) as usize]);
+            s.r[d] = if op.kind == Kind::Mla { product.wrapping_add(s.r[n]) } else { product };
+        }
+        Kind::SmulHalf => {
+            let a = s.r[(x & 15) as usize] >> ((x >> 5 & 1) * 16);
+            let b = s.r[(x >> 8) as usize] >> ((x >> 6 & 1) * 16);
+            s.r[d] = (a as i16 as i32 * b as i16 as i32) as u32;
+        }
+        Kind::LoadLsl => {
+            let address = s.r[n].wrapping_add(s.r[(x & 15) as usize] << (x >> 7));
+            s.r[d] = u32::from_le_bytes(memory::load(mem, address)?);
+        }
         Kind::AddLsl => s.r[d] = s.r[n].wrapping_add(s.r[(x & 15) as usize] << (x >> 7)),
+        Kind::AddLsr => {
+            let shift = x >> 7;
+            let value = if shift == 0 { 0 } else { s.r[(x & 15) as usize] >> shift };
+            s.r[d] = s.r[n].wrapping_add(value);
+        }
         Kind::Add => s.r[d] = s.r[n].wrapping_add(x),
         Kind::AddReg => s.r[d] = s.r[n].wrapping_add(s.r[x as usize]),
         Kind::EorReg => s.r[d] = s.r[n] ^ s.r[x as usize],
