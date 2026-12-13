@@ -32,6 +32,16 @@ fn locked(path: &Path) {
     ));
 }
 
+fn registration(pid: u32) {
+    let result = std::process::Command::new("lsappinfo")
+        .args(["info", "-only", "bundleid", &format!("#{pid}")])
+        .output()
+        .unwrap();
+    let info = String::from_utf8_lossy(&result.stdout);
+    println!("Launch Services {pid}: {info}");
+    assert!(result.status.success() && info.contains("com.nxrs.game-01005ea01c0fc000"));
+}
+
 #[test]
 #[ignore = "real managed Mac build, isolated home and exclusive GPU required"]
 fn play_stop_and_reopen() {
@@ -74,6 +84,7 @@ fn play_stop_and_reopen() {
         check();
         if track {
             assert_eq!(std::env::var("NXRS_TEST_RUN").as_deref(), Ok("1"));
+            registration(pid);
             std::thread::sleep(Duration::from_secs(153));
             for wait in [8, 6] {
                 assert!(control(pid, "press A").contains("pressed"));
@@ -82,11 +93,12 @@ fn play_stop_and_reopen() {
             app.tick();
             let next = app.running[&game.id];
             assert_ne!(next, pid);
-            for wait in [12, 26] {
+            for wait in [12, 26, 30] {
                 std::thread::sleep(Duration::from_secs(wait));
                 app.tick();
                 assert_eq!(app.running.get(&game.id), Some(&next));
                 check();
+                registration(next);
                 assert!(control(next, "status").contains("shown "));
             }
             assert_eq!(open().running.get(&game.id), Some(&next));

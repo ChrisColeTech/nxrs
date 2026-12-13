@@ -67,6 +67,11 @@ Lines end in CRLF (Python's text mode); the launcher trims them. Exit codes: 0 d
 **macOS multi-program builds (SXSG-PACK).** A full desktop build with multiple programs
 publishes one `<name>.app`. `Contents/MacOS/<name>` is the public entry; sibling
 `<name>_p<index>` loaders are private. Both use adjacent `_code.dylib` modules.
+Managed ExecuteProgram and relaunch spawn the public `CFBundleExecutable` so
+Launch Services retains the bundle identity. After validating the target record
+the parent passes a decimal `NXRS_HANDOFF_INDEX` on the inherited lock handoff.
+The loader consumes it before boot and selects that stem's resources, external
+settings, mods and module. It is not a public launcher option.
 `Contents/Resources/programs.json` format 1 lists ascending indices starting at zero,
 `application`, `name`, 32-hex `generation`, and each program's `id`, `main`, `saveOwner`,
 `loader`, `code`, `data`, cache family and hashes. Derive names and check NPDM, generation

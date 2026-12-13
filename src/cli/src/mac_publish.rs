@@ -258,6 +258,7 @@ mod tests {
 #include <string.h>
 #include <unistd.h>
 int nxrs_game_main(int argc, char **argv) {
+    if (strcmp(getenv("NXRS_NAME"), STEM) || getenv("NXRS_HANDOFF_INDEX")) return 7;
     puts(getenv("NXRT_EXEFS"));
     const char *next = getenv("NEXT_LOADER");
     if (next) {
@@ -265,6 +266,7 @@ int nxrs_game_main(int argc, char **argv) {
         snprintf(pid, sizeof pid, "%d", getpid());
         char *loader = strdup(next);
         unsetenv("NEXT_LOADER");
+        if (getenv("NEXT_INDEX")) setenv("NXRS_HANDOFF_INDEX", getenv("NEXT_INDEX"), 1);
         setenv("NXRS_HANDOFF_PID", pid, 1);
         fflush(stdout);
         pid_t child = fork();
@@ -285,10 +287,28 @@ int nxrs_game_main(int argc, char **argv) {
             fs::create_dir(&obj)?;
             fs::create_dir(resources.join(format!("{stem}_data")))?;
             crate::cc::link_program(&clang, &obj, &mac.join(stem), Some(0x2000+i as u64))?;
-            ensure!(Command::new("clang").arg("-dynamiclib").arg(&stub).arg("-o")
+            ensure!(Command::new("clang").arg("-dynamiclib").arg(format!("-DSTEM=\"{stem}\"")).arg(&stub).arg("-o")
                 .arg(mac.join(format!("{stem}_code.dylib"))).status()?.success(), "link fixture");
         }
         seal(&app, stems[0], 0x2000, &stems)?;
+        for index in ["0", "1", "01", "2", "256", "-1", "../", ""] {
+            let output = Command::new(mac.join(stems[0]))
+                .env("NXRS_DATA_DIR", root.join("home"))
+                .env("NEXT_LOADER", mac.join(stems[0])).env("NEXT_INDEX", index).output()?;
+            let text = String::from_utf8(output.stdout)?;
+            if matches!(index, "0" | "1") {
+                let stem = stems[index.parse::<usize>()?];
+                assert_eq!(text.lines().count(), 2);
+                assert_eq!(text.lines().last().map(PathBuf::from),
+                           Some(resources.join(format!("{stem}_data/exefs"))));
+                assert!(output.stderr.is_empty());
+            } else {
+                assert_eq!(text.lines().count(), 1);
+                assert!(!output.stderr.is_empty());
+            }
+        }
+        assert!(!Command::new(mac.join(stems[0])).env("NXRS_HANDOFF_INDEX", "1")
+            .env("NXRS_DATA_DIR", root.join("home")).output()?.status.success());
         for (from, to) in [(0, 1), (1, 0), (0, 0)] {
             let output = Command::new(mac.join(stems[from]))
                 .env("NXRS_DATA_DIR", root.join("home"))

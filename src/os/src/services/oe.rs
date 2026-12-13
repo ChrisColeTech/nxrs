@@ -321,7 +321,14 @@ fn program_exe(index: i32) -> Option<(i32, std::path::PathBuf)> {
         let data = std::path::PathBuf::from(std::env::var_os("NXRS_DATA")?);
         let (cur, target) = translator::package::apple::sibling(&data, index.try_into().ok()?).ok()?;
         let stem = target.file_name()?.to_str()?.strip_suffix("_data")?;
-        let loader = exe.with_file_name(stem);
+        let code = exe.with_file_name(format!("{stem}_code.dylib"));
+        if !code.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        // Launch Services gives a sibling Mach-O a null bundle identifier.
+        // Always exec CFBundleExecutable, including on reverse and relaunch.
+        let (_, primary) = translator::package::apple::sibling(&data, 0).ok()?;
+        let loader = exe.with_file_name(primary.file_name()?.to_str()?.strip_suffix("_data")?);
         return loader.symlink_metadata().ok()?.is_file().then_some((cur as i32, loader));
     }
     let stem = exe.file_stem()?.to_string_lossy().into_owned();
@@ -513,6 +520,7 @@ fn spawn_program(cur: i32, index: i32, exe: &std::path::Path, param: Option<&[u8
     let mut cmd = successor(cur, exe, param.map(|_| pfile.as_path()));
     #[cfg(target_os = "macos")]
     if crate::boot::try_process().is_some_and(|p| p.apple.is_some()) {
+        cmd.env("NXRS_HANDOFF_INDEX", index.to_string());
         return managed_spawn(cmd, param);
     }
     if let Some(b) = param {

@@ -1442,7 +1442,7 @@ static int lock_dir(const char *path, const char *key, int inherited) {
     snprintf(value, sizeof value, "%d", fd);
     return flock(fd, LOCK_EX | LOCK_NB) || setenv(key, value, 1) ? -1 : 0;
 }
-static int managed(char *self, char *data, int argc, char **argv) {
+static int managed(char *self, char *data, char *lib, int argc, char **argv) {
     char dir[PATH_MAX], output[PATH_MAX], root[PATH_MAX], state[PATH_MAX], mods[PATH_MAX];
     if (strlcpy(dir, self, sizeof dir) >= sizeof dir) return -1;
     char *name = strrchr(dir, '/');
@@ -1459,6 +1459,25 @@ static int managed(char *self, char *data, int argc, char **argv) {
     }
     if (snprintf(output, sizeof output, "%s/../../..", dir) >= sizeof output ||
         lock_dir(output, "NXRS_OUTPUT_FD", inherited)) return -1;
+    // The parent checked the manifest, NPDM and generation of both programs.
+    // Accept only a canonical decimal index on an inherited primary launch;
+    // never take a pathname from the environment.
+    unsigned long long program = NXRS_PROGRAM;
+    const char *index = getenv("NXRS_HANDOFF_INDEX");
+    char selected[PATH_MAX];
+    if (index) {
+        if (!inherited || (program & 8191ULL) || !*index || strlen(index) > 3 ||
+            (index[0] == '0' && index[1]) || strspn(index, "0123456789") != strlen(index)) return -1;
+        unsigned n = (unsigned)atoi(index);
+        if (n > 255) return -1;
+        if (n) {
+            if (snprintf(selected, sizeof selected, "%s_p%u", name, n) >= sizeof selected) return -1;
+            name = selected;
+            program += n;
+        }
+        unsetenv("NXRS_HANDOFF_INDEX");
+    }
+    if (snprintf(lib, PATH_MAX, "%s/%s_code.dylib", dir, name) >= PATH_MAX) return -1;
     char path[PATH_MAX];
     if (snprintf(path, sizeof path, "%s/../Resources/%s_data", dir, name) >= sizeof path ||
         !realpath(path, data)) return -1;
@@ -1479,7 +1498,7 @@ static int managed(char *self, char *data, int argc, char **argv) {
         if (!c) break;
     }
     if (lock_dir(path, "NXRS_HOME_FD", inherited)) return -1;
-    if (snprintf(state, sizeof state, "%s/games/%016llx", root, NXRS_PROGRAM) >= sizeof state ||
+    if (snprintf(state, sizeof state, "%s/games/%016llx", root, program) >= sizeof state ||
         snprintf(mods, sizeof mods, "%s/mods", state) >= sizeof mods) return -1;
     if (getenv("NXRS_DEFAULT_MODS") || !getenv("NXRS_MODS")) {
         if (setenv("NXRS_MODS", mods, 1) || setenv("NXRS_DEFAULT_MODS", "1", 1)) return -1;
@@ -1488,7 +1507,7 @@ static int managed(char *self, char *data, int argc, char **argv) {
         if (argv[i][0] != '-') { argv[i] = data; break; }
     }
     unsetenv("NXOS_DATA");
-    unsetenv("NXRS_NAME");
+    if (setenv("NXRS_NAME", name, 1)) return -1;
     return setenv("NXRS_DATA", data, 1);
 }
 #endif
@@ -1504,7 +1523,7 @@ int main(int argc, char **argv) {
     }
     snprintf(lib, sizeof lib, "%s_code.dylib", self);
 #ifdef NXRS_PROGRAM
-    if (managed(self, data, argc, argv)) {
+    if (managed(self, data, lib, argc, argv)) {
         fprintf(stderr, "cannot open managed program (invalid layout or game/build in use): %s\n", self);
         return 1;
     }
