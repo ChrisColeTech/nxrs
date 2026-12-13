@@ -602,6 +602,10 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   existing sampled dispatches only. Break at Extended, control flow, page
   and slice boundaries; count ops in runs ≥4 and ≥8, not projected speed.
   Include predicated slots (a candidate must preserve their conditions).
+  `spans-tests.log`: 119 runtime tests pass, one ignored. Page split,
+  untaken branch and adjacent dispatch returns give lengths 2/4/8/1.
+  Six counters in existing opt-in sampler, no new allocation or change to
+  unsampled dispatch. Not present in the staged cursor binaries.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone

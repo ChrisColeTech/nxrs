@@ -15,6 +15,12 @@ pub(crate) struct Sampler {
     branches: u64,
     extended: u64,
     omitted: u64,
+    next_pc: u32,
+    run: u64,
+    runs: u64,
+    decoded: u64,
+    four: u64,
+    eight: u64,
     sites: HashMap<(u32, u32), u32>,
 }
 
@@ -42,8 +48,32 @@ impl Sampler {
         sample
     }
 
+    fn end_run(&mut self) {
+        if self.run == 0 {
+            return;
+        }
+        self.runs += 1;
+        self.decoded += self.run;
+        if self.run >= 4 {
+            self.four += self.run;
+        }
+        if self.run >= 8 {
+            self.eight += self.run;
+        }
+        self.run = 0;
+    }
+
     pub(super) fn visit(&mut self, state: &State, pc: u32, op: &Op) {
         self.ops += 1;
+        // Count possible straight-line spans, not just taken branches.
+        let barrier = matches!(op.kind, Kind::Extended | Kind::Branch | Kind::Bx | Kind::Svc);
+        if barrier || pc != self.next_pc || pc & 4095 == 0 {
+            self.end_run();
+        }
+        if !barrier {
+            self.run += 1;
+            self.next_pc = pc.wrapping_add(4);
+        }
         let raw = op.kind == Kind::Extended;
         let cond = if raw { (op.arg >> 28) as u8 } else { op.cond };
         if cond < 14 && !state.holds(cond) {
@@ -64,6 +94,7 @@ impl Sampler {
     }
 
     pub(super) fn report(&mut self) {
+        self.end_run();
         if self.ops < 1_000_000 {
             return;
         }
@@ -72,6 +103,10 @@ impl Sampler {
         sites.truncate(12);
         let top = sites.iter().map(|((pc, word), n)| format!("{pc:08x}:{word:08x}={n}"))
             .collect::<Vec<_>>().join(" ");
+        crate::rt::log(&format!(
+            "A32 spans t{:x}: {} runs, {} decoded slots, {} in runs >=4, {} in runs >=8 of {} ops",
+            self.handle, self.runs, self.decoded, self.four, self.eight, self.ops
+        ));
         crate::rt::log(&format!(
             "A32 mix t{:x}: {}/{} slices, {} ops, {} skipped, {} decoded branches, {} extended ({} site counts omitted); pc:word=count {top}",
             self.handle, self.selected, self.slices, self.ops, self.skipped,
@@ -84,6 +119,25 @@ impl Sampler {
             ..Self::default()
         };
     }
+}
+
+#[test]
+fn spans_stop_at_pages_branches_and_dispatch_returns() {
+    let mut sampler = Sampler::new(1);
+    let state = State::default();
+    let add = super::lower(0, 0xe280_0002);
+    let branch = super::lower(0, 0x0aff_fffe); // untaken EQ still ends a span
+    for pc in (0xff8..0x1010).step_by(4) {
+        sampler.visit(&state, pc, &add);
+    }
+    sampler.visit(&state, 0x1010, &branch);
+    for pc in (0x1014..0x1034).step_by(4) {
+        sampler.visit(&state, pc, &add);
+    }
+    sampler.report();
+    sampler.visit(&state, 0x1034, &add);
+    sampler.report();
+    assert_eq!((sampler.runs, sampler.decoded, sampler.four, sampler.eight), (4, 15, 12, 8));
 }
 
 #[test]
