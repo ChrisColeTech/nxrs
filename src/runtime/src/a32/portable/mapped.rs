@@ -6,6 +6,7 @@ use std::sync::atomic::{
 };
 
 pub(crate) struct Mapped {
+    decoded: super::Cache,
     heap_end: AtomicU64,
     permissions: Box<[AtomicU8]>,
     text: Vec<std::ops::Range<u64>>,
@@ -22,10 +23,21 @@ impl Mapped {
             })
             .collect();
         Self {
+            decoded: Default::default(),
             heap_end: AtomicU64::new(regions::HEAP_BASE),
             text,
             permissions: (0..1 << 20).map(|_| AtomicU8::new(3)).collect(),
         }
+    }
+
+    pub(crate) fn run(
+        &self,
+        s: &mut super::State,
+        special: impl Fn(u32) -> bool,
+    ) -> Result<Option<u32>, super::Error> {
+        let mut data = self;
+        self.decoded
+            .dispatch(s, &mut data, |pc| self.fetch(pc), special)
     }
 
     pub(crate) fn resize(&self, size: u64) {

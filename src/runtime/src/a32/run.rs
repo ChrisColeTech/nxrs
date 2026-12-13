@@ -409,7 +409,6 @@ pub struct Thread32 {
     /// entries into generated code since the stall watch last read the clock (`STALL_EVERY`)
     entries: u32,
     reservation: Option<(u32, usize, u64)>,
-    decoded: super::portable::Cache,
 }
 
 /// The stall watch reads the clock once in this many entries into generated code: the read at every entry was a
@@ -493,7 +492,6 @@ impl Thread32 {
             eventful: true,
             entries: 0,
             reservation: None,
-            decoded: Default::default(),
         });
         let ctx = &mut t.s.ctx;
         ctx.read_pages = read_pages as *const *mut u8;
@@ -643,7 +641,7 @@ impl Thread32 {
             exclusive: self.reservation,
         };
         state.r[15] = pc;
-        let stop = self.decoded.run(&mut state, mem, |at| {
+        let stop = mem.run(&mut state, |at| {
             at >= HOSTFN_BASE as u32 || p.special.contains_key(&at)
         });
         let c = &mut self.s.ctx;

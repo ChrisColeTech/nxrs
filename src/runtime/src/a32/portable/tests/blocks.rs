@@ -1,6 +1,82 @@
 use super::*;
 
 #[test]
+fn threads_share_decodes_across_directories_but_not_registers_or_data() {
+    let cache = Cache::default();
+    let start = 0x3f_fff8;
+    let code = [
+        0xe280_0001, // add r0,r0,#1
+        0xe581_0000, // str r0,[r1]
+        0xe251_2000, // subs r2,r1,#0
+        0x0f00_0001, // svceq (skipped)
+        0xef00_0007,
+    ];
+    let run = |id: u32, warm: bool| {
+        let mut s = entry();
+        s.r[0] = id;
+        s.r[1] = DATA;
+        s.r[15] = start;
+        let mut bytes = [0; 4];
+        let mut mem = Window::new(DATA, &mut bytes).unwrap();
+        assert_eq!(
+            cache.dispatch(
+                &mut s,
+                &mut mem,
+                |pc| {
+                    assert!(!warm);
+                    code.get(((pc - start) / 4) as usize).copied()
+                },
+                |_| false,
+            ),
+            Ok(Some(7))
+        );
+        assert_eq!(s.r[15], start + 20);
+        assert_eq!(s.r[2], DATA);
+        assert_eq!(bytes, (id + 1).to_le_bytes());
+    };
+    std::thread::scope(|scope| {
+        for id in 0..4 {
+            scope.spawn(move || run(id, false));
+        }
+    });
+    run(5, true);
+}
+
+#[test]
+fn extended_pc_write_restarts_chain_and_cold_faults_remain_precise() {
+    let cache = Cache::default();
+    let mut mem = Window::new(DATA, &mut []).unwrap();
+    for target in [PC + 8, PC + 12, PC + 2, PC + 16] {
+        let mut s = entry();
+        s.r[0] = target;
+        let result = cache.dispatch(
+            &mut s,
+            &mut mem,
+            |pc| match pc - PC {
+                0 => Some(0xe1a0_f000), // mov pc,r0
+                4 => panic!("fetched untaken fallthrough"),
+                8 => Some(0xe281_1001),
+                12 => Some(u32::MAX),
+                _ => None,
+            },
+            |_| false,
+        );
+        let error = if target == PC + 8 || target == PC + 12 {
+            Error::Unsupported {
+                pc: PC + 12,
+                word: u32::MAX,
+            }
+        } else {
+            Error::Target(target)
+        };
+        assert_eq!(result, Err(error));
+        let added = u32::from(target == PC + 8);
+        assert_eq!(s.r[1], added);
+        assert_eq!(s.r[15], target + 4 * added);
+    }
+}
+
+#[test]
 fn cached_blocks_match_steps() {
     // Vary the working set independently of the instruction mix. Each eight-word
     // block branches to another; odd stride visits every block before repeating.
@@ -42,7 +118,7 @@ fn cached_blocks_match_steps() {
         let mut bytes = 0x4000_0000u64.to_le_bytes();
         let mut reference = cpu.clone();
         let mut expected = bytes;
-        let mut cache = Cache::default();
+        let cache = Cache::default();
         let mut misses = 0;
         let slices = if std::env::var_os("NXRS_TEST_A32_TIMING").is_some() {
             1024
@@ -79,6 +155,10 @@ fn cached_blocks_match_steps() {
                 assert_eq!(bytes, expected);
             }
         }
-        eprintln!("{name}: {elapsed:?}, {misses} fetches, r4={}, {bytes:?}", cpu.r[4]);
+        assert_eq!(misses, code.len());
+        eprintln!(
+            "{name}: {elapsed:?}, {misses} fetches, r4={}, {bytes:?}",
+            cpu.r[4]
+        );
     }
 }
