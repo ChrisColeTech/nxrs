@@ -68,6 +68,27 @@ pub extern "C" fn pick(target: i32) {
     let _ = nxos::fps::set_target(target as i64);
 }
 
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn nxrs_ios_display_mode() -> i32 {
+    nxos::services::oe::opmode()
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn nxrs_ios_pick_display_mode(mode: i32) {
+    let value = match mode {
+        0 => "0",
+        1 => "1",
+        _ => return,
+    };
+    nxconfig::set("docked", value);
+    // A32 boot does not install options::watch. This is a no-op if the watcher already ran.
+    nxos::services::oe::set_opmode(mode);
+    nxconfig::flush();
+    crate::flog!("menu: Display Mode: docked={mode}");
+}
+
 /// Appends the menu to the app's main menu. Main thread, once the application has finished launching (winit's
 /// `resumed`: its default menu is there by then).
 #[cfg(target_os = "macos")]
