@@ -23,8 +23,19 @@ impl Cache {
         &self,
         s: &mut State,
         mem: &mut impl Memory,
+        fetch: impl FnMut(u32) -> Option<u32>,
+        special: impl Fn(u32) -> bool,
+    ) -> Result<Option<u32>, Error> {
+        self.slice(s, mem, fetch, special, || crate::kernel::sched().guest_quantum())
+    }
+
+    fn slice(
+        &self,
+        s: &mut State,
+        mem: &mut impl Memory,
         mut fetch: impl FnMut(u32) -> Option<u32>,
         special: impl Fn(u32) -> bool,
+        checkpoint: impl FnOnce(),
     ) -> Result<Option<u32>, Error> {
         const BUDGET: usize = 16384;
         let mut left = BUDGET;
@@ -82,9 +93,29 @@ impl Cache {
                 }
                 if left == 0 {
                     s.r[15] = pc;
+                    checkpoint();
                     return Ok(None);
                 }
             }
         }
     }
+}
+
+#[test]
+fn only_a_complete_quantum_offers_the_core() {
+    let cache = Cache::default();
+    let mut s = State::default();
+    let mut mem = super::Window::new(0x1000, &mut []).unwrap();
+    let mut offers = 0;
+    // ADD then B back to the ADD. Warm and cold resumes have the same budget.
+    let fetch = |pc| Some(if pc == 0 { 0xe280_0001 } else { 0xeaff_fffd });
+    for _ in 0..2 {
+        cache.slice(&mut s, &mut mem, fetch, |_| false, || offers += 1).unwrap();
+    }
+    assert_eq!((s.r[0], s.r[15], offers), (16384, 0, 2));
+    let cache = Cache::default();
+    cache.slice(&mut s, &mut mem, fetch, |pc| pc == 4, || offers += 1).unwrap();
+    assert_eq!((s.r[0], s.r[15], offers), (16385, 4, 2));
+    assert_eq!(cache.slice(&mut s, &mut mem, |_| Some(0xef00_0007), |_| false, || offers += 1), Ok(Some(7)));
+    assert_eq!(offers, 2);
 }

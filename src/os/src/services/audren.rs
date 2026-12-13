@@ -441,7 +441,28 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
     };
     let stack = align(sa, 0x1000);
     let entry = crate::hle::addr("audren render thread", render_main);
-    let Some(rc) = crate::guest::call(c, create, &[tt, entry, idx as u64, stack, stack_size, 9])
+    // This SDK thread belongs to our emulated audio service. The six-argument
+    // overload pins it to the process default, serializing every interpreted
+    // DSP command with the main thread. Use the SDK's explicit core overload
+    // where available. Do not move an application-created thread.
+    let explicit = if crate::boot32::read_only_data() {
+        renderer_core(crate::profile::get().core_mask, crate::sched::core_count())
+            .and_then(|core| {
+                crate::hle::sym("_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_jii")
+                    .map(|addr| (addr, core))
+            })
+    } else {
+        None
+    };
+    let mut args = [tt, entry, idx as u64, stack, stack_size, 9, 0];
+    let (create, argc) = if let Some((addr, core)) = explicit {
+        args[6] = core;
+        crate::log!("audren: SDK renderer {idx} on virtual core {core}");
+        (addr, 7)
+    } else {
+        (create, 6)
+    };
+    let Some(rc) = crate::guest::call(c, create, &args[..argc])
     else {
         return;
     };
@@ -453,6 +474,12 @@ unsafe fn open_common(c: *mut Cpu, with_event: bool) {
         crate::log!("audren: renderer {idx} open; its render thread renders a frame for each 5 ms block the sound card hands back ({NBUF} in flight)");
     }
     (*c).x[0] = RES_OK;
+}
+
+// Leave the default and draw cores alone. Only select a core both authorized
+// by the process and actually provisioned by the virtual scheduler.
+fn renderer_core(mask: u64, cores: usize) -> Option<u64> {
+    (2..cores.min(64)).rev().find(|i| mask & (1 << i) != 0).map(|i| i as u64)
 }
 
 unsafe fn open_ev(c: *mut Cpu) {
@@ -1438,6 +1465,15 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_respects_process_and_scheduler_limits() {
+        assert_eq!(renderer_core(7, 3), Some(2));
+        assert_eq!(renderer_core(7, 2), None);
+        assert_eq!(renderer_core(3, 3), None);
+        assert_eq!(renderer_core(0b1011, 3), None);
+        assert_eq!(renderer_core(0b1011, 4), Some(3));
+    }
 
     #[test]
     fn idle_processor_needs_no_blocking_handoff() {

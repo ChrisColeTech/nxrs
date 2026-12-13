@@ -393,20 +393,26 @@ pub fn checkpoint(to_any: bool) {
     if off() {
         return;
     }
-    let yield_now = {
-        let st = ST.lock().unwrap();
-        let t = &st.threads[i];
-        match t.core {
-            _ if t.displaced => true,
-            None => true,
-            Some(c) => best_waiter(&st, c).is_some_and(|w| to_any || st.threads[w].prio < t.prio),
-        }
-    };
+    // Drop ST before either release or the potentially blocking acquire.
+    let yield_now = should_yield(&ST.lock().unwrap(), i, to_any);
     if yield_now {
         HANDOFFS.fetch_add(1, Ordering::Relaxed);
         release(i);
         acquire(i);
     }
+}
+
+fn should_yield(st: &State, i: usize, to_any: bool) -> bool {
+    let t = &st.threads[i];
+    match t.core {
+        _ if t.displaced => true,
+        None => true,
+        Some(c) => best_waiter(st, c).is_some_and(|w| to_any || st.threads[w].prio < t.prio),
+    }
+}
+
+pub(crate) fn core_count() -> usize {
+    ST.lock().unwrap().ncores
 }
 
 /// The core the calling thread holds (GetCurrentProcessorNumber).
@@ -513,6 +519,9 @@ impl nxrt::kernel::Scheduler for Cores {
     fn spin_pass(&self) {
         checkpoint(true);
     }
+    fn guest_quantum(&self) {
+        checkpoint(false);
+    }
     fn host_enter(&self) {
         ME_HOST.with(|m| {
             if let Some((h, _)) = m.borrow().as_ref() {
@@ -597,6 +606,25 @@ pub fn stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantum_preempts_only_for_an_eligible_better_waiter_or_displacement() {
+        let mut st = empty();
+        let main = new_thread(&mut st, 44, 0, 1, 1, 1);
+        st.threads[main].waiting = true;
+        assert!(try_take(&mut st, main));
+        let equal = new_thread(&mut st, 44, 0, 1, 2, 2);
+        let higher = new_thread(&mut st, 37, 1, 2, 3, 3);
+        st.threads[equal].waiting = true;
+        st.threads[higher].waiting = true;
+        assert!(!should_yield(&st, main, false));
+        assert!(should_yield(&st, main, true));
+        st.threads[higher].mask = 1;
+        assert!(should_yield(&st, main, false));
+        st.threads[higher].waiting = false;
+        st.threads[main].displaced = true;
+        assert!(should_yield(&st, main, false));
+    }
 
     #[test]
     fn best_waiter_and_take() {

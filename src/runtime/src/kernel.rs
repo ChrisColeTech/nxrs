@@ -163,6 +163,9 @@ pub trait Scheduler: Sync {
     }
     /// A pass of a marked spin-wait loop (`rt_spin_gate`, before it yields the host core): a checkpoint.
     fn spin_pass(&self) {}
+    /// A bounded interpreter slice ended. Unlike a spin wait this is not
+    /// a request to yield to an equal or lower priority thread.
+    fn guest_quantum(&self) {}
     /// The calling guest thread enters / leaves a host function (`nxrt_host_invoke`): while it is in one, another
     /// thread taking its core runs no guest code beside guest code of that core.
     fn host_enter(&self) {}
