@@ -120,6 +120,10 @@ pub fn call_current(addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     if t.is_null() {
         return None;
     }
+    crate::boundary::in_guest(crate::kernel::sched(), || call_on_thread(t, addr, args))
+}
+
+fn call_on_thread(t: *mut Thread32, addr: u32, args: &[u32]) -> Option<(u32, u32)> {
     // SAFETY: the thread's own state; the host function that calls holds no reference into it (Frame32)
     let t = unsafe { &mut *t };
     let p = process();
