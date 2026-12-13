@@ -164,12 +164,39 @@ fn incompatible_options_are_usage_errors_before_opening_input() {
         vec!["--ios-layout", "portable", "--target", "web"],
         vec!["--ios-layout", "portable", "--target", "ios-sim"],
         vec!["--ios-layout", "portable", "--target", "ios", "--sign", "abcd"],
+        vec!["--ios-layout", "portable", "--target", "ios", "--no-build"],
+        vec!["--ios-layout", "app", "--portable-dlc", "extra.nsp"],
         vec!["--ios-layout", "folder", "--target", "ios"],
     ] {
         let result = run(&f.0, &args);
         assert_eq!(result.status.code(), Some(2), "{result:?}");
     }
     assert_eq!(fs::read_dir(&f.0).unwrap().count(), 0);
+}
+
+#[test]
+fn explicit_output_preserves_native_folders_and_refuses_incomplete_assets() {
+    let f = fixture("configured");
+    let args = [PORTABLE, &["--outdir", "chosen", "--sign", "none"]].concat();
+    let folder = f.0.join("chosen/Demo.nxrsgame");
+    let native = folder.join("code/engine.dylib");
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    fs::write(&native, b"native").unwrap();
+    assert!(!run(&f.0, &args).status.success());
+    assert_eq!(fs::read(native).unwrap(), b"native");
+    fs::remove_dir_all(&folder).unwrap();
+    for extra in [
+        vec!["--shaders-from", "missing"],
+        vec!["--portable-dlc", "missing.nsp", "--keys", "missing.keys"],
+    ] {
+        let r = run(&f.0, &[args.as_slice(), &extra].concat());
+        assert_eq!(r.status.code(), Some(1), "{r:?}");
+        assert!(!folder.exists());
+    }
+    let r = run(&f.0, &args);
+    assert!(r.status.success(), "{r:?}");
+    assert!(folder.join("checksums.sha256").is_file());
+    assert!(!f.0.join("nxrs-ios-portable").exists());
 }
 
 #[test]

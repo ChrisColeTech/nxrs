@@ -554,8 +554,8 @@ pub fn units(
 /// (`shaders::prebuild_data`: the ExeFS, the RomFS the marker names and the add-on content installed there), and the
 /// profile's shader tables (nxnative's prewarm seed, pairs and translation answers) into `<data>\shaders\profile\`.
 /// A rebuild reuses every translated shader whose inputs and tools are unchanged. It runs beside the compile
-/// (at most 4 translators so the compile keeps the CPU) and is never fatal:
-/// a failure is a warning, the game's live translator covers what the build did not translate.
+/// (at most 4 translators so the compile keeps the CPU). Native builds warn and can translate live.
+/// Portable exports must report a failed prebuild or requested import to the caller.
 pub(crate) fn shaders_step(
     out: &Out,
     data: &Path,
@@ -590,7 +590,11 @@ pub(crate) fn shaders_step(
             out.progress("shaders", d, n);
         }
     };
-    out.say("Translating the shaders...");
+    out.say(if a.ios_layout == crate::ios_folder::Layout::Portable {
+        "Translating the shaders..."
+    } else {
+        "Translating the shaders (beside the compile)..."
+    });
     match shaders::prebuild_data(data, &opts, &say) {
         Ok(rep) => {
             match promote_live_shaders(&data.join("shaders")) {
@@ -1260,10 +1264,11 @@ fn build_a32(
     let mut timings = vec![];
     let files = &game.exefs.files;
     let portable = a.ios_layout == crate::ios_folder::Layout::Portable;
+    let order = translator::loader::layout::order();
     let mut nsos = BTreeMap::new();
     for (name, raw) in files {
         if portable {
-            if !translator::loader::layout::order().contains(name) {
+            if !order.contains(name) {
                 continue;
             }
             crate::ios_portable::check_header(name, raw)?;

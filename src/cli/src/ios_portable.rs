@@ -100,6 +100,7 @@ pub fn export(
         if !game.addons.is_empty() {
             packages.insert(0, a.input.clone());
         }
+        let mut addons = vec![];
         if !packages.is_empty() {
             let (installed, errors) =
                 dlc::install(&packages, &data, &|m| out.say(m), a.keys.as_deref(), false)?;
@@ -109,6 +110,14 @@ pub fn export(
             ensure!(
                 game.addons.iter().all(|id| installed.contains(id)),
                 "Missing embedded DLC"
+            );
+            addons = ios_folder::dlc_of(&data);
+            ensure!(
+                !installed.is_empty() && installed.iter().all(|id| {
+                    let prefix = format!("{id:016x} ");
+                    addons.iter().any(|row| row.starts_with(&prefix))
+                }),
+                "Incomplete DLC manifest"
             );
         }
         out.progress("data", 1, 1);
@@ -128,7 +137,7 @@ pub fn export(
                 }
                 _ => None,
             },
-            dlc: vec![],
+            dlc: addons,
         };
         let n = finish(&folder, &meta)?;
         out.say(&format!("  {}: {n} files", ios_folder::CHECKSUMS));
@@ -157,6 +166,12 @@ pub fn export(
 
 fn finish(folder: &Path, meta: &Meta) -> Result<usize> {
     let mut files = inventory::collect(folder)?;
+    for required in [ENTRY, "data/exefs/main", "data/exefs/main.npdm"] {
+        ensure!(
+            files.get(required).is_some_and(|(len, _)| *len > 0),
+            "Missing or empty {required}"
+        );
+    }
     let mut bytes = 0;
     let mut count = 0;
     for (path, (size, _)) in &files {
@@ -165,7 +180,6 @@ fn finish(folder: &Path, meta: &Meta) -> Result<usize> {
             count += 1;
         }
     }
-    ensure!(count > 0 && bytes > 0, "Empty data inventory");
     let mut v = ios_folder::metadata(Target::Device, folder, meta, bytes, count);
     v["format"] = 2.into();
     v["interface"] = 2.into();

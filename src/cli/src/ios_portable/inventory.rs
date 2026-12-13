@@ -70,3 +70,30 @@ pub(super) fn write(folder: &Path, files: &Files) -> Result<usize> {
     );
     Ok(files.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_empty_inventory_or_silent_omissions() {
+        let root = std::env::temp_dir().join(format!("nxrs-inventory-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        assert!(collect(&root).is_err());
+        assert!(write(&root, &Files::new()).is_err());
+        assert!(!root.join(CHECKSUMS).exists());
+        fs::write(root.join(".asset"), b"data").unwrap();
+        assert_eq!(collect(&root).unwrap()[".asset"].0, 4);
+        assert!(collect(&root.join(".asset")).is_err());
+        #[cfg(unix)]
+        {
+            let invalid = root.join("bad\nrow");
+            fs::write(&invalid, b"data").unwrap();
+            assert!(collect(&root).is_err());
+            fs::remove_file(invalid).unwrap();
+            std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+            assert!(collect(&root).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
