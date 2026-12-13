@@ -219,13 +219,17 @@ impl Fixture {
     }
 
     fn base(&self, personalized: bool) -> Files {
-        let main = nso(b"base");
+        self.program(personalized, GAME, b"base")
+    }
+
+    fn program(&self, personalized: bool, title: u64, tag: &[u8]) -> Files {
+        let main = nso(tag);
         let exefs = pfs(&[("main", &main), ("main.npdm", b"npdm")]);
         let mut sec = vec![0u8; 0x400];
         sec.extend(&self.base_image);
         let program = build_nca(
             0,
-            GAME,
+            title,
             vec![
                 (
                     fs_header(true, 3, (0, 1), 0, exefs.len() as u64),
@@ -455,6 +459,28 @@ fn files(r: &crate::package::RomFs) -> Vec<(String, Vec<u8>)> {
         .into_iter()
         .map(|(p, _)| (p.clone(), r.read_file(&p).unwrap()))
         .collect()
+}
+
+#[test]
+fn sparse_program_selection_keeps_the_correct_exefs_and_patch() {
+    let (tmp, keys) = setup("sparse_programs");
+    let game = tmp.0.join("game.nsp");
+    let fx = Fixture::new();
+    let (_, second) = fx.program(false, GAME + 2, b"other").remove(0);
+    let member = (format!("{}.nca", "de".repeat(16)), second);
+    write_pfs(&game, &[fx.base(false), vec![member.clone()], fx.update(GAME)]);
+    let open = |i| super::open_program(&game, &opts(&keys, UpdateChoice::Embedded), i);
+    assert_eq!(super::program_indices(&game, Some(&keys)).unwrap(), [0, 2]);
+    assert_eq!(open(0).unwrap().applied, Applied::Embedded);
+    let other = open(2).unwrap();
+    assert_eq!(other.exefs.title_id, Some(GAME + 2));
+    assert_eq!(other.exefs.files["main"], nso(b"other"));
+    assert_eq!(other.applied, Applied::None);
+    assert!(open(1).is_err());
+    assert!(open(u64::MAX).is_err());
+    assert_eq!(open(0).unwrap().exefs.title_id, Some(GAME));
+    write_pfs(&game, &[fx.base(false), vec![member.clone(), (format!("{}.nca", "df".repeat(16)), member.1)]]);
+    assert!(open(2).is_err());
 }
 
 fn expect_new(r: &crate::package::RomFs) {

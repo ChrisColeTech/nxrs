@@ -171,8 +171,21 @@ pub fn program_indices(input: &Path, keys_file: Option<&Path>) -> Result<Vec<u64
 }
 
 pub fn open_game(input: &Path, opts: &OpenOptions) -> Result<Game> {
+    open_selected(input, opts, None)
+}
+
+/// Explicit program selection for a build of several programs. No process-wide
+/// environment edits: another open, including a shader job, can't change the selection.
+pub fn open_program(input: &Path, opts: &OpenOptions, index: u64) -> Result<Game> {
+    open_selected(input, opts, Some(index))
+}
+
+fn open_selected(input: &Path, opts: &OpenOptions, index: Option<u64>) -> Result<Game> {
     let path = io::abspath(input);
     let detected = detect(&path)?;
+    if index.is_some_and(|i| i != 0) && !matches!(detected, Detected::Nsp) {
+        return fmt(format!("{} has only program 0", input.display()));
+    }
     if let UpdateChoice::Package(u) = &opts.update {
         if !matches!(detected, Detected::Nsp) {
             let what = if matches!(detected, Detected::Nup) {
@@ -299,7 +312,10 @@ pub fn open_game(input: &Path, opts: &OpenOptions) -> Result<Game> {
         }
         Detected::Nsp => {
             let keys = keys::Keys::load(&keys::keys_path(opts.keys.as_deref())?)?;
-            let pkg = app::Package::open(&path, &keys, &opts.update)?;
+            let pkg = match index {
+                Some(i) => app::Package::open_program(&path, &keys, &opts.update, i)?,
+                None => app::Package::open(&path, &keys, &opts.update)?,
+            };
             let romfs = pkg.romfs()?;
             let applied = match (&pkg.update, &pkg.update_path) {
                 (Some(_), Some(p)) => Applied::Separate(p.clone()),
