@@ -6,7 +6,65 @@ checkout of the same repository, on `macos`. All paths below are relative to
 reports and local files. The original agents are inactive. No fresh-agent
 investigations or independent hypothesis reviews have been completed.
 
-## Recover the working state first
+## Start here — reviewed handoffs, 13 December
+
+Local engine commit `271b75ea31a47976564b328118a2d53420ab698c` contains the
+[Sonic](SONIC-HANDOFF-2026-12-13.md), [NSMBU](NSMBU-HANDOFF-2026-12-13.md) and
+[Odyssey](ODYSSEY-HANDOFF-2026-12-13.md) reviews. These supersede the initial
+reconstruction below. Three investigators finished (IDs in each document); 78 ranked
+entries across 16 groups include evidence gaps, not 78 confirmed defects. The previous
+lead stood down. NSMBU owner `oc-4e57bb71b5` is idle and retains the title. Original
+Sonic/Odyssey authors were unavailable; their handoffs were reconstructed. No device
+release, new run, implementation or merge was part of this review.
+
+Snapshot immediately before the lead-doc commits, under `/Users/chris/Projects`:
+
+| Checkout | Branch / HEAD | Local status |
+|---|---|---|
+| `nxrs-ios-launcher` | `gameplay-harness` `271b75ea` | Clean, no upstream set; 226 ahead of GitHub `d0849db`, zero behind. |
+| `nxrs` | `macos` `e4d286d` | Clean reference, one ahead of `27e0cea`. |
+| `nxrs-ios-ipa` | `IOS-IPA` `5653748` | Clean, one ahead of `9294b52`; nine commits outside integration, tip patch already represented. |
+| `nxrs-sxsg-pack` | `SXSG-PACK` `f2fec87` | 38 commits outside integration; unstaged `src/launcher/tests/programs_mac.rs`. |
+| `nxrs-nsmbu-rt` | `NSMBU-RT` `0bd2e0a` | Clean, 43 commits outside integration. |
+| `nxrs-mobile` | `main` `6e73dc5` | Clean separate repository; no remote. |
+
+No conflicted index. `git -C nxrs merge-tree --write-tree --name-only gameplay-harness IOS-IPA`
+predicts conflicts in `docs/LAUNCHER_CONTRACT.md`, `src/front/adapter/ios_pad.m`,
+`src/front/src/window_macos.rs` and `src/runtime/src/macos.rs`. Sonic/RT previews
+merged textually but overlap in audio, FS, front and harness. `USB-ROUTE` has a
+cancelled plan (`346c7b3`), not an active wave. Recovery folder
+`/Users/chris/Projects/m5-recovery-20261213.mNFrFM` holds pre-review bundles,
+`sonic.patch`, inventory, selected evidence and separate copies of the reviews.
+
+### Restart order and reproduction
+
+1. From Projects, run `git -C nxrs worktree list`, `git -C <checkout> status -sb`,
+   `git -C nxrs rev-list --left-right --count gameplay-harness...origin/gameplay-harness`
+   and `df -h .`. Refresh ownership before any workload. Keep worktrees and saves.
+   Confirm the mobile destination and obtain owner authorization before any push.
+2. Sonic: `build/sxsg-w3/primary-ready/track.log` proves one successor probe only.
+   Can it reopen and Stop? After exclusive Mac GPU/title allocation, use a fresh
+   absolute `NXRS_DATA_DIR` containing `.isolated-smoke` and no library, unset
+   `NXOS_SAVE`, set `NXRS_TEST_PROGRAM_APP` to the signed bundle, `NXRS_TEST_RUN=1`
+   and `NXRS_TEST_SXSG_HANDOFF=1`. From `nxrs-sxsg-pack/src/launcher` run
+   `cargo test --test programs_mac play_stop_and_reopen -- --ignored --nocapture`.
+   Check normal activation separately, then the protected routes per SXSG-PACK.
+   `094804` ends at 401.1 s; do not compare its 28.9 FPS as a full 348–420 s
+   window against `114813` (25.3 FPS; 30.91 ms mean pool sync).
+3. NSMBU: verify installed vs linked engine before device release. From `nxrs-nsmbu-rt`
+   analyze a **matching** isolated `device_menu` capture with
+   `python3 -B scripts/play_device.py nsmbu <copied-title-folder> --route device_menu`.
+   Inspect all five landmarks; compare matched Docked against `build/play/rt1/base-docked`
+   (15.56 Hz, 94.06 render records/s, not consumed audio). Can the current build
+   sustain 200 blocks/s? No valid Handheld course or physical USB proof yet.
+4. Odyssey: `build/play/ios-first/{normal,font}.log` proves only Start. On a future
+   protected physical run use `NXRS_CONTROLLER_TRACE=1`, scratch `NXOS_SAVE` and
+   `NXRS_SHOTS` around one A press/release. Does guest bit 0 change and advance the
+   screen? Trace actual shader consumers before changing cache paths: the signed
+   bundle write fails before external `dmsh_xlate` lookup. Frame 146 was mostly
+   replay idle; nearby core waits are correlated, not a proven cause.
+
+## Historical pre-handoff state
 
 | Checkout | Branch and last pre-handoff SHA | State |
 |---|---|---|
@@ -91,8 +149,9 @@ walking and jumping in Acorn Plains-1: **15.56 FPS**, 441 intervals, p95
 Changes cover `src/os/src/sched.rs`, `services/audren.rs`, `media/sink.rs`,
 `svc.rs` and `src/runtime/src/a32/portable/`. Worker waits improved in
 calibration; cache-service cost alone could not explain the audio deficit.
-`034061e` reduced one synthetic DSP fixture 99.33→21.45 ms; the device's
-previous 7.72 ms DSP mean still needs measurement against 5 ms. `0bd2e0a`
+`034061e` reduced the synthetic **indirect** loop 99.33→21.45 ms; the separately
+named DSP fixture moved 20.10→19.60 ms (`rt1/indirect-{before,after}.log:30–31`). The device's
+7.72 ms flyover DSP mean is not the 5.78 ms Docked course mean (5 ms budget). `0bd2e0a`
 adds file-open markers, not readiness proof. Latest release suites: OS 258,
 runtime 123 passed/one ignored, harness 33 passed.
 
