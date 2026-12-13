@@ -527,14 +527,16 @@ fn module_window(mods: Range) -> Range {
     }
 }
 
-// On iOS the unused part of the module slot is the guest's free address space for
-// shared views. Claim that too, but count only the actual modules towards memory use.
-fn module_reservation(w: Range) -> u64 {
-    #[cfg(target_os = "ios")]
-    if w.base == crate::ios_layout::first(cfg!(target_abi = "sim")) {
-        return crate::ios_layout::MODULE_SIZE;
+// Claim the complete window in one call: even the first reservation's own page-state
+// map can otherwise land where the next one must go. The unused module slot is for
+// shared views; only actual modules count towards the application's memory use.
+#[cfg(any(target_os = "ios", test))]
+fn ios_window(sim: bool) -> Range {
+    Range {
+        base: crate::ios_layout::low(sim),
+        size: crate::ios_layout::LOW_SIZE + crate::ios_layout::MODULE_SIZE
+            + KERNEL_SIZE + crate::hostfn::HOSTFN_SIZE,
     }
-    w.size
 }
 
 /// Reserves the regions of the guest map that cannot move (the module window for `mods`, the kernel region, the
@@ -546,13 +548,22 @@ pub fn claim_fixed(mods: Range) {
     let mut e = EARLY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (a, n) in [
-        #[cfg(target_os = "ios")]
-        (crate::ios_layout::low(cfg!(target_abi = "sim")), crate::ios_layout::LOW_SIZE),
-        (w.base, module_reservation(w)),
+    #[cfg(target_os = "ios")]
+    let fixed = {
+        let sim = cfg!(target_abi = "sim");
+        if crate::ios_layout::check(sim, w.base, w.end()).is_err() {
+            return;
+        }
+        let all = ios_window(sim);
+        [(all.base, all.size)]
+    };
+    #[cfg(not(target_os = "ios"))]
+    let fixed = [
+        (w.base, w.size),
         (kernel_base_for(w), KERNEL_SIZE),
         (crate::hostfn::HOSTFN_BASE, crate::hostfn::HOSTFN_SIZE),
-    ] {
+    ];
+    for (a, n) in fixed {
         if !e.contains(&(a, n)) && reserve(a, n, false) {
             e.push((a, n));
         }
@@ -714,11 +725,32 @@ impl Space {
                 mods.end()
             ));
         }
-        if !reserve_fixed(mods.base, module_reservation(mods)) {
+        #[cfg(target_os = "ios")]
+        if kernel_base == KERNEL_BASE {
+            let pool = COMPACT_POOL.load(Ordering::Relaxed);
+            let space = Self::ios_space(mods, pool, COMPACT_VAM.load(Ordering::Relaxed))?;
+            let all = ios_window(cfg!(target_abi = "sim"));
+            let base = all.base;
+            if !reserve_fixed(base, all.size) {
+                return Err(format!(
+                    "iOS A64: fixed window {base:#x}+{:#x} is taken{}",
+                    all.size, describe_taken(base)
+                ));
+            }
+            // Darwin uses snapshots without a reservation flag. Only remap our
+            // untouched low block; the module, kernel and host-call spans stay anonymous.
+            crate::guestfile::init(base, crate::ios_layout::LOW_SIZE, pool);
+            eprintln!(
+                "[mem] iOS A64: stack {base:#x}, heap {:#x}, alias {:#x}, modules {:#x}+{:#x}, kernel {kernel_base:#x}, host functions {:#x}",
+                space.heap.size, space.alias.size, mods.base, mods.size, crate::hostfn::HOSTFN_BASE
+            );
+            return Ok(space);
+        }
+        if !reserve_fixed(mods.base, mods.size) {
             return Err(format!(
                 "memory: the module window {:#x}+{:#x} is taken{}",
                 mods.base,
-                module_reservation(mods),
+                mods.size,
                 describe_taken(mods.base)
             ));
         }
@@ -734,27 +766,6 @@ impl Space {
                 "memory: the host-function window is taken{}",
                 describe_taken(crate::hostfn::HOSTFN_BASE)
             ));
-        }
-        #[cfg(target_os = "ios")]
-        if kernel_base == KERNEL_BASE {
-            use crate::ios_layout::LOW_SIZE;
-            let pool = COMPACT_POOL.load(Ordering::Relaxed);
-            let space = Self::ios_space(mods, pool, COMPACT_VAM.load(Ordering::Relaxed))?;
-            let base = space.stack.base;
-            // Darwin uses snapshots, without a reservation flag. Only replace a
-            // complete, untouched reservation of ours with the file mappings.
-            if !reserve_fixed(base, LOW_SIZE) {
-                return Err(format!(
-                    "iOS A64: stack/heap/alias {base:#x}+{LOW_SIZE:#x} is taken{}",
-                    describe_taken(base)
-                ));
-            }
-            crate::guestfile::init(base, LOW_SIZE, pool);
-            eprintln!(
-                "[mem] iOS A64: stack {base:#x}, heap {:#x}, alias {:#x}, modules {:#x}+{:#x}, kernel {kernel_base:#x}, host functions {:#x}",
-                space.heap.size, space.alias.size, mods.base, mods.size, crate::hostfn::HOSTFN_BASE
-            );
-            return Ok(space);
         }
         if compact() {
             let (heap_size, alias_size) = compact_alias();
@@ -1419,7 +1430,11 @@ mod tests {
         }
         assert!(ios_regions(9 * GIB, false).is_err());
         assert_eq!(ios::low(false), 12 * GIB);
-        assert!(ios::kernel(false) + KERNEL_SIZE + crate::hostfn::HOSTFN_SIZE <= 17 * GIB);
+        for sim in [false, true] {
+            let whole = ios_window(sim);
+            assert_eq!(whole.end(), ios::kernel(sim) + KERNEL_SIZE + crate::hostfn::HOSTFN_SIZE);
+            assert!(whole.size <= 5 * GIB);
+        }
     }
     use super::*;
 
