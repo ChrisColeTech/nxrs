@@ -6,7 +6,44 @@ checkout of the same repository, on `macos`. All paths below are relative to
 reports and local files. The original agents are inactive. No fresh-agent
 investigations or independent hypothesis reviews have been completed.
 
-## Recover the working state first
+## Reviewed restart point — read before the historical notes below
+
+Use the [integration lead record](../../nxrs-ios-launcher/docs/LEAD-HANDOFF-2026-12-13.md)
+at `b6cdba5`. Engine review commit `271b75ea31a47976564b328118a2d53420ab698c`:
+[Sonic](../../nxrs-ios-launcher/docs/SONIC-HANDOFF-2026-12-13.md),
+[NSMBU](../../nxrs-ios-launcher/docs/NSMBU-HANDOFF-2026-12-13.md),
+[Odyssey](../../nxrs-ios-launcher/docs/ODYSSEY-HANDOFF-2026-12-13.md).
+These are sibling worktree links. In this checkout use e.g.
+`git show 271b75ea:docs/SONIC-HANDOFF-2026-12-13.md` if the sibling is absent.
+
+Under `/Users/chris/Projects` before this reference update: `nxrs` macos `e4d286d`
+one ahead; `nxrs-ios-launcher` gameplay-harness `b6cdba5` 227 ahead of `d0849db`;
+`nxrs-ios-ipa` IOS-IPA `5653748` one ahead; `nxrs-mobile` main `6e73dc5` no remote.
+`nxrs-nsmbu-rt` NSMBU-RT `0bd2e0a` and `nxrs-sxsg-pack` SXSG-PACK `f2fec87`
+are unmerged (43 and 38 branch-only commits). Only Sonic's `src/launcher/tests/programs_mac.rs`
+was dirty. No active conflicts. IOS-IPA preview conflicts in `docs/LAUNCHER_CONTRACT.md`,
+`src/front/adapter/ios_pad.m`, `src/front/src/window_macos.rs`, `src/runtime/src/macos.rs`.
+The prior lead and three investigators are done; the idle NSMBU agent retains ownership.
+No hardware release. Preserve `/Users/chris/Projects/m5-recovery-20261213.mNFrFM`.
+
+1. From Projects run `git -C nxrs worktree list`, `git -C <checkout> status -sb`
+   and `git -C nxrs rev-list --left-right --count gameplay-harness...origin/gameplay-harness`.
+   Confirm ownership, mobile remote and separate push authority before publishing.
+2. After exclusive allocation and isolated setup in the integration lead record,
+   run `cargo test --test programs_mac play_stop_and_reopen -- --ignored --nocapture`
+   in `nxrs-sxsg-pack/src/launcher`. `build/sxsg-w3/primary-ready/track.log` ends
+   before reopen and Stop. Verify those and normal focus. Shadow `094804` ends at
+   401.1 s; compare full windows against `114813` (25.3 FPS, pool sync 30.91 ms).
+3. Verify binary identity before NSMBU Handheld calibration and matched Docked.
+   In RT, `python3 -B scripts/play_device.py nsmbu <copied-title-folder> --route device_menu`
+   analyzes a matching new capture. `build/play/rt1/base-docked` is internal only;
+   94.06 render records/s does not establish source consumption or USB performance.
+4. Odyssey `build/play/ios-first/normal.log` reached Start. With isolated state,
+   trace A down/up via `NXRS_CONTROLLER_TRACE=1` and compare `NXRS_SHOTS` around
+   confirm. No confirmed input failure. Live shader writes target the signed app;
+   external `dmsh_xlate` is a second dependency. No gameplay acceptance yet.
+
+## Historical pre-handoff state
 
 | Checkout | Branch and last pre-handoff SHA | State |
 |---|---|---|
@@ -91,8 +128,9 @@ walking and jumping in Acorn Plains-1: **15.56 FPS**, 441 intervals, p95
 Changes cover `src/os/src/sched.rs`, `services/audren.rs`, `media/sink.rs`,
 `svc.rs` and `src/runtime/src/a32/portable/`. Worker waits improved in
 calibration; cache-service cost alone could not explain the audio deficit.
-`034061e` reduced one synthetic DSP fixture 99.33→21.45 ms; the device's
-previous 7.72 ms DSP mean still needs measurement against 5 ms. `0bd2e0a`
+`034061e` reduced the synthetic indirect loop 99.33→21.45 ms; the DSP fixture
+moved 20.10→19.60 ms (`rt1/indirect-{before,after}.log:30–31`). Device DSP
+was 7.72 ms in flyover versus 5.78 ms on the Docked course (5 ms budget). `0bd2e0a`
 adds file-open markers, not readiness proof. Latest release suites: OS 258,
 runtime 123 passed/one ignored, harness 33 passed.
 
