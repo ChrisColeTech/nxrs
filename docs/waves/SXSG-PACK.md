@@ -1,0 +1,436 @@
+# SXSG-PACK — one application, two programs
+
+**Review draft only · 2026-12-13 · `SXSG-PACK` at `a28637a`.** Ledger
+`docs/32-REMAINING-WORK-PLAN.md:22`. No implementation, game launch, build, device access or
+change to the library in this investigation. Stop for lead review here. Later work stays in
+`/Users/chris/Projects/nxrs-sxsg-pack`, title exclusive, Mac GPU 0 only when released; the iPad
+belongs to IOS-FIRST. Check off and commit each gate with evidence in this file. The work is
+not done at the first smaller bundle, successful link, menu, simulator boot or device install.
+
+## What the bytes and source say
+
+Only game input: the original US v0 NSP (`S` below), 14,008,277,392 bytes, PFS0, six entries.
+Read-only cross-check: its two large entries start at `0x190` and `0x179047990`; the existing
+`romfs.source` records point to this same path and length, ranges starting at `0x1c190`
+and `0x179063990` inside those entries, the latter compressed. These are provenance clues,
+not fresh decryption or proof the built trees are intact. Revalidate from the NSP in W1.
+Never use a built `_data`, extracted tree, old executable, USB copy or different title as
+source. Do not publish the records: they include local paths and key-related material.
+
+Read each `_data/exefs/main.npdm` META +0x70 → ACI0 +0x10 little endian, META +0xC =
+`0x37` (both A64), +0x14 = `0x01000000` (both 16 MiB system resource). Both say
+`Application`; both NACP versions say `1.00`. Compare `src/os/src/savehome.rs:29-43`,
+`src/cli/src/pipeline.rs:89-105`, `src/os/src/boot.rs:129-132`. Results below are from the
+actual trees, NSO header +0x40, `gen/layout.json` and `nxrs.link.json`, not filename guesses.
+
+| Index / program ID | Main build ID (20 non-padding bytes) | Main size / subsdk0, sdk offsets from main | Objects / linked dylib bytes |
+|---|---|---|---|
+| 0 `01005ea01c0fc000` | `29245e5bfa9bc355b168da16e9346b2ad8abc407` | `0x3e1b000` / `0x4000000`, `0x4800000` | 222 / 186,102,368 |
+| 1 `01005ea01c0fc001` | `cf18321e388fe490cdf35e548c70716f490c7f33` | `0x5226000` / `0x5400000`, `0x5c00000` | 316 / 302,964,544 |
+
+**0 = game select + Shadow, 1 = Sonic.** P0 has `raw/character/shadow.pac` and `raw/gedit/`
+stage archives; P1 has `Sound/SNG01_GHZ.awb` and `movie/`. Names are insufficient (P1
+also contains Shadow assets). The distinct main sizes match the wrong-data failure in
+`docs/34-LIBRARY-VALIDATION.md:508-513`; `docs/waves/SONIC-P1.md:93-103,111-112,131-139`
+records no switch through Shadow's Story → Space Colony ARK and a logged 0→1 to Sonic's title;
+`docs/34*:491-499` follows 1 into Green Hill; `docs/PORT_PLAN.md:964` agrees. These supersede
+SONIC-P1's opening hypothesis and A8's original labels. A Windows pass or completing `shadow`
+with early Mac presses is not a Mac route check. A8's address collision fix is already merged;
+A5/A9/A12 (ledger lines 33-37), prior sparse mapping, tint, sound and blacklist findings
+(`34*:501-506`, ledger 555-560,665-672,773) remain regression context, not packaging fixes.
+
+### Duplication census (logical bytes, not `du` blocks)
+
+For each root walked regular files including empty ones; compared exact relative names and
+sets of `(length,SHA-256)` over whole files regardless of name. Also hashed file-relative
+1 MiB chunks including tails. Repeat on W1 output; require a byte comparison before sharing.
+
+| Tree | P0 files / bytes | P1 files / bytes | Common relative names / equal at name | Distinct equal blobs anywhere / bytes |
+|---|---:|---:|---:|---:|
+| RomFS | 831 / 6,280,171,937 | 2,972 / 12,672,840,426 | 0 / 0 | 0 / 0 |
+| ExeFS | 5 / 31,045,807 | 5 / 32,656,075 | 5 / 3 | 3 / 9,402,434 |
+| shaders | 12,132 / 687,276,572 | 9,790 / 203,244,110 | 6 / 5 | 8 / 8,923 |
+| NACP + icon | 2 / 117,552 | 2 / 117,552 | 2 / 2 | 2 / 117,552 |
+
+Zero shared aligned RomFS chunks too; does not rule out sub-chunk or embedded duplicates.
+Within-program duplicate bytes (total minus distinct) RomFS 638,084 / 26,096,436;
+shaders 2,741,024 / 103,713,192. Never merge paths or shader keys by identical bytecode.
+Cross-tree opportunity here is **9,528,909 bytes**, mostly `rtld`, `subsdk0`, `sdk`. Same NSO
+does not mean same translated code: offsets differ. No basis for one common RomFS, deleting
+P1's ~12 GiB, unpacking/repacking archives or sharing pipelines, dispatch, patches or saves.
+Prefer APFS copy-on-write clones of verified equal immutable files in staging (including
+within-tree wins), ordinary independent files on unsupported storage; no hard links to live
+files, symlinks, custom VFS or promised IPA compression. Test independent mutation, hashes,
+copy/export and signing; skip clone optimization if safety or cost disproves it. Distinguish
+unique content, logical bytes, allocated blocks and measured free-space delta; APFS `du`
+does not measure shared extents.
+
+Actual outer app 22,087,620,811 bytes including nested app, internal P1 build **1,404,912,996**
+and pipeline caches **245,519,675 / 32,854,011**; P0 build **782,950,596** already outside.
+Two 34,016-byte loaders, two 10,093-byte INIs, two `threads.txt`, P0 `save.moved-20261211-214937`
+and note. Removing just build and pipeline bytes predicts ~20.40 GB / 19.0 GiB app plus
+external storage. Moving bytes does not save total disk by itself. `codesign --verify --deep
+--strict` on the current outer app **exited 1**, unsigned subcomponent P0 `.ini`; this does
+not establish when it broke. A clean strict check after actual play is a release gate.
+
+### Failure chain and proposed contract
+
+* `src/translator/src/package/app.rs:324-340,360-384,390-432,441-462,527-536` sorts Program
+  title IDs relative to minimum, selects by process environment, matches patches by ID,
+  takes updated ExeFS and composes RomFS. `src/cli/src/main.rs:355-400` first finishes P0,
+  silently falls back to `[0]` on enumeration error, then re-enters the pipeline with
+  **`built.exe.parent()`** as outdir and a global index. `pipeline.rs:2177-2223,2376-2459,
+  2538-2556,2684-2708,2718-2792` explains both nested paths: P0 already moved into
+  `Contents/MacOS` (iOS already packaged!), so P1 builds there, mutating a signed product.
+  On iOS this can leave the first IPA without P1. Building P0 again can discard P1 before
+  P1 even starts. `carry.rs:13-29,85-116` handles one stem after signing, two renames with
+  a gap, limited player files. `relink.rs:245-303,312-353` forgets records early, checks flat
+  data, chooses latest by time, scans flat siblings, spells `.exe`/`.dll` even on Mac.
+  `42-MACOS-HANDOFF.md:29-61` describes launcher assumptions/fakes, not real relink proof.
+* Introduce a validated Apple native multi-program build plan before writes: one stable root,
+  application ID, ordered actual indices (not `0..count`), per-program ID, stem, effective
+  update/version, build ID, profile/patch/hints fingerprint, target/ABI and layout. Explicit
+  index through translator APIs with single-program compatibility wrappers; fail on ambiguous
+  families, duplicate/invalid IDs, unsafe components, missing P0 or missing required patch.
+  Verify membership and identity again after extraction. No environment leak, swallowed error,
+  publication in a per-program loop or guessing from `_p` suffixes. Preserve explicit
+  `--program` diagnostics separately; refuse partial overwrite of a managed app. Preserve
+  `--no-build` data-only semantics and other targets. Keep legacy readers; additive v2 result,
+  exactly one final `@result` for the application (`LAUNCHER_CONTRACT.md:195-205`).
+* Mac proposal for managed multi-program builds: one `<N>.app`, sole `CFBundleExecutable=N`,
+  stable valid ID derived from base ID, `Contents/MacOS/{N,N_p1}` (private sibling loader,
+  no second plist), matching code dylibs alongside, `Contents/Resources/{programs.json,
+  N_data,N_p1_data}`. Verify code-only MacOS placement with strict signing fixture first;
+  move dylibs to `Contents/Frameworks` with coordinated loader and contract if required.
+  Signed versioned manifest binds IDs, relative resources, code, selected cache generation
+  and content fingerprints; no private paths, key material or arbitrary executable paths.
+  Validate index, stem, containment, NPDM and layout; fail closed if managed metadata damaged.
+  Keep `<N>[_pI]_build[_base|_vV]` cache families, gen/obj/nro/link records, private source
+  records and logs **outside** under configured output. Stage new cache generations privately,
+  reference by immutable ID; never destroy the active relink set on a failed build.
+* `cc.rs:1410-1442`, `front/src/lib.rs:526-586`, `os/src/services/oe.rs:249-333,415-483`
+  assume adjacent data, inherited arguments and a fresh process. On Mac retain fresh-process
+  isolation, resolve both directions from manifest, preserve `exec:` PID protocol, positional
+  replacement, options, once-only bytes incl. empty, previous index; relaunch→0 clears both.
+  Clear/rebind program-scoped environment (including INI, ExeFS, shaders, caches and save-copy
+  routing). Check parameter write/spawn errors, private bounded handoff, cleanup and no
+  overlap of guest/cache writers (successor waits for predecessor drain). No in-process
+  desktop reset required. Check Dock/Finder activation and launcher tracking through handoff.
+  `os/src/services/fs.rs:934-978` needs sibling resources for cross-MountRom in either
+  direction; preserve explicit images and test index gaps, no fallback to the current game.
+* Keep save roots `NXRS_DATA_DIR` or Application Support/nxrs, `games/<16 lower hex>/save`
+  by NPDM; `NXOS_SAVE` stays an exact explicit override. Same program home for writable
+  INI, SD, cheats, mutable DLC metadata/content, discovery, screenshots/logs; retain existing
+  mods source and route its writable toggles outside. Cache root per program + compatible
+  build/driver/schema in Library/Caches; keep crash exclusions durable. Read-only per-program
+  assets in app include ExeFS, RomFS, control, required fonts, NROs, prebuilt shaders, profile,
+  mods tables and compatible seeds. `translator/src/package/mod.rs:390,511-529` private
+  `romfs.source` goes outside, with sanitized source/import facts for launcher, no marker
+  dependence at play. Trace writes, including failures: `os/src/boot.rs:243-277`,
+  `services/{fs.rs:1044-1071,fsp.rs:38-39}`, `cheats.rs:828-843`, `mods.rs:27-80`,
+  `front/src/lib.rs:452-461,534-558`, `runtime/src/fault.rs:240`. A cache redirect alone
+  misses `graphics/src/lib.rs:34-38,71-77` (`shaders/live` vs ASTC/recipes/pipeline),
+  `vk/live.rs:96-143`, `vk/pipe.rs:214-224,559-560`, `os/src/nvn/mod.rs:319-390`
+  (iOS default shared root). Preserve source-backed shader imports per program, never give
+  both P0's `--shaders-from`; verify actual manifests, not just CLI success
+  (`pipeline.rs:559-636,2616-2635` tolerates prebuild failures).
+
+## Execution card (future, after authorization)
+
+Commands below from this tree, sequential, wait for each PID. Paths match observed output;
+`scripts/play.py:62-67,524-529` default Mac library JSON was absent at inspection. Recheck
+actual launcher configuration, keys availability, both homes, path ownership and free space
+before writes; resolve any mismatch with lead. Use `--exe` for the real loader. No test game
+copies, alternate build roots, `--real-save`, image-name kills, or parallel Sonic instances.
+
+```sh
+G='/Users/chris/games/SONIC X SHADOW GENERATIONS [01005EA01C0FC000]'
+S="$G/SONIC X SHADOW GENERATIONS [01005EA01C0FC000][v0][US].nsp"
+K='/Users/chris/games/App Keys/prod.keys'
+N='SONIC X SHADOW GENERATIONS 01005EA01C0FC000v0US'
+O="$G/nxrs/$N"
+A="$O/$N.app"
+E="$A/Contents/MacOS/$N"
+I="$G/nxrs-ios/$N"
+T="$G/nxrs-ios-sim/$N"
+export PYTHONDONTWRITEBYTECODE=1
+df -h "$G"
+cargo build --release -p nxrs-cli -p front -p runtime
+bash scripts/build/build_macos.sh
+B="$PWD/dist/nxrs/nxrs-engine/nxrs-build"
+"$B" build "$S" --keys "$K" -o "$N" --outdir "$O" --machine
+"$B" relink --outdir "$O" -o "$N" --machine
+codesign --verify --deep --strict --verbose=2 "$A"
+python3 -B scripts/play.py shadow-mac --exe "$E" --env NXGFX_GPU=0 --diag render --label sxsg-base-shadow
+python3 -B scripts/play.py sonic-mac --exe "$E" --env NXGFX_GPU=0 --diag render --label sxsg-base-sonic
+python3 -B scripts/play.py shadow-mac --exe "$E" --env NXGFX_GPU=0 --label sxsg-after-shadow
+python3 -B scripts/play.py sonic-mac --exe "$E" --env NXGFX_GPU=0 --label sxsg-after-sonic
+cargo build --release -p front --target aarch64-apple-ios --target aarch64-apple-ios-sim
+B="$PWD/target/release/nxrs-build"
+"$B" build "$S" --keys "$K" -o "$N" --target ios-sim --outdir "$T" --machine
+python3 -B scripts/play.py smoke --ios-sim "$SIM" --exe "$T/$N.app" --env NXGFX_GPU=0 --diag render
+"$B" build "$S" --keys "$K" -o "$N" --target ios --sign none --outdir "$I" --machine
+unzip -tq "$I/$N.ipa"
+xcrun vtool -show-build "$I/Payload/$N.app/$N"
+"$B" build "$S" --keys "$K" -o "$N" --target ios --sign "$SHA1" --outdir "$I" --machine
+codesign --verify --deep --strict "$I/Payload/$N.app"
+codesign -d --entitlements - "$I/Payload/$N.app"
+xcrun devicectl device install app --device "$UDID" "$I/Payload/$N.app"
+xcrun devicectl device process launch --device "$UDID" "$BUNDLE"
+xcrun devicectl device copy from --device "$UDID" --domain-type appDataContainer --domain-identifier "$BUNDLE" --source Documents --destination "$RUN/Documents"
+```
+
+This is a command key, **not** execution order. Baseline before replacement. Repeat build
+for warm test, relink only after W4. Verify dist contains current archives (`build_macos.sh:36-58`
+best effort). Use target/release for cross archives (`ios.rs:232-259`). Signing/device lines
+only by lead or on explicit transfer, chosen identity/profile, read actual `$BUNDLE` from
+plist, unique `$RUN`; `$SIM` is an assigned booted simulator. No uninstall to clear data.
+
+**Every wave below:** run `cargo test --release -p <package>` for each affected package
+(`nxrs-cli`, `translator`, `front`, `runtime`, `os`, `graphics`, `config`, `shaders` as
+applicable); harness `python3 -B -m unittest scripts.test_play`; in `src/launcher`, `cargo test`
+and `cargo clippy --all-targets -- -D warnings`. Add focused failing tests before correction
+where possible; record red/green, actual commands, timing and shared-machine load. Fast
+fixtures by default; heavy links, GPU and real NSP opt-in. Run relevant Apple cross-builds,
+legacy single-program Mac, Windows/Linux flat, A32, web and portable fixtures; request
+lead's other-title regressions rather than taking their titles or devices.
+
+**Route gate M** for each published Mac change and after shared runtime integration:
+the two normal runs above against one diagnostic baseline pair, unique labels. `scenarios.toml:
+560-572,641-652`: inspect title, selection, Story, New Game, ARK rail, boost, ledge, road
+and timer/rings (P0, no exec, 278–350 s); selection, 0→1 log and PID/control switch,
+movie motion, menu, sustained responsive Green Hill run/jumps (226–270 s P1 clock).
+Both target 30 FPS. Read every `build/play/<run>/sheet-*.png`, `run.log`, `run.json`,
+`report.md` anomalies, Near each screenshot, route checks, metrics and `--faults` captures
+for transient faults. Neither Mac scenario defines checks here: add stable checked shots from
+reviewed baseline (`python3 -B scripts/play.py checkpoint build/play/<run>` after defining
+checks); adapt waits to observed frames, never accept early inputs, menus or missing checks.
+Report steps completed/total, time to first present and switch, FPS/5% low/p95 frame time,
+replay splits, memory, audio underruns, red/stand-in/blacklist deltas, image and control
+differences. Zero new crashes, lost steps, wrong assets, write failures or diagnostic classes;
+investigate repeatable >5% pacing or memory regression on matched stages. OFF-ROUTE invalid.
+Stop by owned PID on device loss, retain evidence and correct before repeating.
+
+## Ordered implementation and gates
+
+- [ ] **W0 — protect state and establish baseline** (authorization, GPU 0; ~1–4 GiB
+  captures/backups plus measured user data). Inventory hashes, permissions, home/save
+  and legacy files for both IDs including moved copies, `.old`/`.tmp`, mods, DLC,
+  settings and caches. Back up player state separately, verify direction and hashes,
+  restore after experiments. Never run a legacy rebuild to demonstrate deletion.
+  `scripts/play.py:359-388,434-444,548-555` currently copies only P0 and P1 inherits
+  `NXOS_SAVE`; baseline that limitation explicitly. Add multi-root isolated save support
+  in `scripts/{play.py,test_play.py,scenarios.toml,checkpoints.json}` (new runner:
+  copied per-ID homes via `NXRS_DATA_DIR`, no shared override; retain single-save API).
+  Test empty/different saves, PID following, split clocks, legacy paths. Run M baseline on
+  installed loader, record its provenance; if timing drifts capture denser selection/stage
+  shots before defining references. Require both stage sequences and unchanged real saves.
+
+- [ ] **W1 — compile a complete set, publish nothing partial** (W0; ~6–12 GiB target
+  plus ~2–4 GiB external objects, ~20–24 GiB when staging real payload in W3).
+  `translator/src/package/{app,mod,synthetic}.rs`, `cli/src/{main,pipeline,cc,relink}.rs`,
+  new `programs.rs`: explicit plan above, separate per-program translation/data/link inputs
+  from platform finalizer. Key gen/object reuse by ISA, triple, origin, namespace, header,
+  compiler flags, effective ExeFS/patches, hints and version; join shader jobs before next
+  profile. No change of default writer until W3. Test synthetic sparse 0/2, duplicate/foreign
+  IDs, explicit index, corrupt enumeration, base/embedded/left-out/separate update and
+  mismatched/partial patch, per-program shader inputs, failed second job, one machine result.
+  Real build command first safe at W3: compare both NPDM/NSO IDs, module sizes, files and
+  hashes against census. If only one patch exists, inspect CNMT coverage before allowing
+  intentional base inheritance; no silent mixed build. No real update/DLC supplied.
+
+- [ ] **W2 — writable roots and lossless migration** (W1; ~1 GiB plus actual state and
+  compatible cache copies; no device). New path resolver under `os/src`, `savehome.rs`,
+  `boot.rs`, `services/{fs,fsp,oe}.rs`, `nvn/mod.rs`, mods/cheats, front, runtime and
+  graphics paths listed above; CLI `carry`, mods, cheats, DLC and marker readers.
+  Resolve before setup/logging and before build-time patch ingestion. Enumerate nested,
+  flat, previous and managed layouts per verified ID. Copy to unique private staging,
+  fsync and compare bytes including empty directories, install missing files only. Preserve
+  differing versions under explicit recovery names, report both paths, keep authoritative
+  home; stop ambiguous migration. Never trust symlinks, silently ignore unreadable entries,
+  delete unknown files or let legacy cleanup consume P1. Keep legacy move notes. Migrate
+  compatible pipeline/ASTC/live/recipe state; preserve incompatible originals and all
+  blacklist information. Test interrupted copy/resume, divergent saves, nested P1 INI,
+  corrupt IDs, no home, read-only app, DLC sync/removal, overrides and distinct warm caches.
+  Trace writes under M at W3; any app write or home mismatch blocks replacement.
+
+- [ ] **W3 — one Mac app and real handoff** (W1–2; allow ~25–30 GiB additional for
+  staging with prior app retained). `cli/src/{pipeline,cc,carry}.rs`, new Mac assembler,
+  `os/src/services/{oe,fs}.rs`, `front/src/lib.rs`, launcher `model/{game,args,ios_build}`,
+  `services/{sources,markers,build_facts,save_home,kept_saves,dlc_files,build_move,
+  platform/macos_process}`, flows, fake engine, CLI/UI tests and contract together.
+  `game.rs:90-119` currently puts everything beside loader, `macos_process.rs:81-82`
+  matches only primary/flat; use validated manifest facts via services, pure model paths,
+  no engine linking, no Qt schema break. Detect either PID incl. legacy nested P1; prevent
+  build/play/remove races, duplicate import or exposing helper as a game. Verify launch
+  with/without data argv, first positional rewrite, both directions, previous/parameter
+  once, relaunch, unknown index, failure and MountRom with real file reads in fixtures.
+  Assemble privately, apply equality clones, sign code inside-out then outer once, strict
+  verify before publish. Test transaction below. Run full build and M, Finder and launcher
+  Play/Stop on isolated saves, capture Properties, settings persistence, Open save, import,
+  move/delete safeguards (destructive cases fixtures only). Require one visible app, no
+  nested app, no build files/private records/writes in it, two valid code/data pairs,
+  signature and resource inventory stable after both exits. If duplicate Dock items or
+  activation fail, test one loader selecting the same two dylibs by validated private index.
+
+- [ ] **W4 — transactional relink, updates and repeat builds** (W3; budget another
+  ~22–27 GiB worst case without clones). `cli/src/{main,relink,cc,pipeline,carry}.rs`,
+  launcher build facts, update/import/relink tests, `docs/LAUNCHER_CONTRACT.md:67-87,
+  207-220,248-255`. Match signed active generation, never newest mtime independently.
+  Preflight all records, target, ABI, object hashes/order, compiler/link libs, data IDs and
+  variants before linking either; regenerate loaders, refresh both dylibs, sign staged app,
+  swap once. Preserve data hashes, no source read or guest retranslation/recompile.
+  Legacy without trustworthy pair requires one full NSP rebuild, no guessed relink.
+  Test stale/future record, missing P1 object, wrong target/headers, link/sign interruption,
+  update→base→update, DLC and `--no-shaders` preserving compatible resources. Exercise
+  warm CLI build twice, real CLI relink, launcher `--select-title "SONIC X SHADOW GENERATIONS"
+  --relink` when registered, M after rebuild and relink. Require zero unchanged guest units
+  recompiled on warm hit, matching before/after save, INI and immutable data hashes and
+  readable caches; record timings. No iOS relink claim (`47*:405-409`).
+
+- [ ] **W5 — native A64 iOS dual link and cold boot proof** (W1, W2, stable IOS-FIRST
+  integration; sequence after Mac; ~22–26 GiB sim + ~19–21 GiB installed, device output
+  ~42–48 GiB separately). `translator/src/aot/emit.rs:21`, CLI `pipeline.rs:414-460,
+  2092-2125,2364-2372,2542-2545,1654-1699`, `cc.rs:260-274`, `ios.rs:126-196,267-299,
+  492-541,627-650,819-845,1024ff`. One static executable and engine, one plist, legal,
+  icon, bundle ID from P0, both sibling data trees, program registry and one ZIP64 IPA.
+  `nm -gjU` over the 222/316 Mac objects found 121,517 / 154,191 distinct external
+  definitions, **1,558 overlapping names** including `_f_7000000000`. Hidden visibility
+  alone is insufficient. Prefix every generated external definition and reference per
+  program (guest functions/direct calls, tables, patch flags, profiling and entry),
+  not runtime imports. Emit static-lifetime module descriptors/init callbacks, link one
+  selector stub; inspect `nm`, link map, relocations, branch islands/ranges, `otool -L`,
+  `vtool`, ZIP modes/CRC and signed contents. If static link hits range/size limits,
+  measure failing relocations, split translation units/order code, then evaluate separately
+  signed bundled frameworks with one host ABI; no loose downloaded native modules.
+  Test colliding synthetic programs at identical guest addresses with distinct callbacks,
+  unsupported ISA, missing assets and second-link failure. Run simulator command per
+  selected index via test-only startup selector; compare IDs, initializer traces, mounts,
+  layout and first fault. Device unsigned command checks structure only; `--sign none`
+  intentionally lacks team/resource seal (`IOS-A64.md:91-103`). No selection pass yet.
+
+- [ ] **W6 — repeatable guest sessions** (W5; ~2–6 GiB incremental tests/traces, real
+  rebuild peaks as W5; coordinate runtime ownership first). This is required engineering,
+  not a second call to `nxfront_main`. See lifecycle and memory gates below. Implement in
+  independently tested commits: (a) session owner and cooperative thread cancellation;
+  (b) resettable dispatch, memory, scheduler, services, mounts and settings; (c) audio,
+  renderer, pipelines, controls and lifecycle drain; (d) bind ExecuteProgram and relaunch.
+  Test each with an alternating two-program fixture, async callbacks in flight, blocked
+  waits, reused addresses poisoned with old bytes, stale handles, wrong/oversize target
+  parameters, quit/background races and forced drain failure. Require 20 consecutive
+  0→1→0 cycles with one PID, one window, no stale callbacks, orphan threads, leaked handles,
+  cross-save/cache writes or cumulative mapped regions. On timeout identify the owner
+  from thread/queue dumps, fix and repeat before real hardware. Rerun M and single-title
+  lifecycle tests. Simulator proves CPU transitions only if real rendering still blocked.
+
+- [ ] **W7 — device release gate** (W5–6, lead releases device and integrated A64
+  renderer; allow ≥30 GiB device free for app, up to 4 GiB guest files and diagnostics,
+  more for installation staging, check actual free bytes). Signed commands above; iOS
+  17+ compatible arm64 hardware, paired Developer Mode, selected valid team/profile,
+  verify actual entitlements, sampler/resource limits, VA and available memory on target.
+  Back up and compare both Documents saves/INIs before install and after; use isolated
+  session save copies, no existing data replacement. Use `NXRS_SHOTS=10,30,60,...` with
+  actual numeric times in Documents/env.txt (`front/src/lib.rs:404-425`), per-generation
+  capture names and metrics; collect Documents, device log, jetsam/IPS and manual touch/pad
+  evidence. Same two M routes with inputs **after visible readiness**, not desktop wall
+  times: title/select→Shadow Story→ARK boost and jumps; fresh select→Sonic→movie/menu→
+  Green Hill movement, rings and timer. Check return/relaunch via guest where offered,
+  fixture otherwise, three alternating selections plus cold restart/resume, suspend during
+  load and play, controller, audio by ear and sync, 10 min gameplay per program. Require
+  same PID for in-app switch, actual presented frames before/after, previous/parameter
+  semantics, correct saves after restart, strict post-build seal, zero bundle writes or
+  crashes; report frame pacing vs 30, footprint/available memory, thread counts and switch
+  time per cycle. If install, shaders, fonts, VA, GPU or jetsam blocks, retain logs and
+  isolate first failed stage with lead; neither a simulator nor manual relaunch closes W7.
+
+### Native lifecycle and address gates for W5–7
+
+`47*:141,219,363,505,731` describes a reference exit/reopen, planned refusal and a known
+gap; actual `oe.rs:418-483` attempts a child and exits. Neither child launch, notification
+reopen, private terminate APIs nor a persisted flag is a seamless iOS switch. A manually
+reopened cold selector can isolate boot failures only. `front/src/hosted.rs:8-17,305-444`
+is also one-shot. Keep UIKit/winit, layer, audio session and system observers once on
+main (`window_macos.rs:79-98,664-697,924`); move guest boot out of the one-shot worker
+`front/src/lib.rs:692-747` into a generation supervisor with owned args and module tables.
+
+1. `Running(i)` → validate target, guest range and capped length before copying, enqueue
+   owned switch bytes/previous or fresh relaunch→0 exactly once. Reject competing requests.
+   Deliver via per-session OE state, not static POPPED/FILE or process env. Separate Quit,
+   fatal, background and switch. Pause new guest work; yield via `runtime/src/boundary.rs:
+   54-114` and guest safe points (include translated loops), wake waits, return through
+   normal Rust frames; never jump over destructors. Change exit interception before
+   `runtime/src/process.rs:253-289` and `front/src/lib.rs:177-270,327-348` watchdog/exit.
+2. `Draining` → freeze input, quiesce guest writers, finish durable saves, cancel/join
+   guest, scheduler, I/O, media, audio and prewarm workers; complete real GPU submissions,
+   cache writes and screenshots while memory is valid. Unbind callbacks by generation,
+   close mounts/handles, release pools, Metal/Vulkan resources and guest backing. Keep
+   event loop responsive; no restart while suspended. Timeout/fault → visible stopped
+   state with logs, never reuse live pointers or synthesize completion.
+3. `Starting(j)` → replace process-lifetime references with scoped owned session handles
+   and checked generations, not unsafe clearing of statics. Inventory every thread, TLS,
+   timer, callback and singleton; starting points `runtime/src/{dispatch.rs:81,225,
+   process.rs:32,79}`, `os/src/{boot.rs:29-30,207,385,mem.rs:92,sched.rs:61-76}`,
+   `graphics/src/vk/{mod.rs:109-131,pcache.rs:117}`, `config/src/lib.rs:32-55`,
+   `front/src/lib.rs:53-63`. Rebuild patches, host functions, dispatch, guest pages,
+   profile, fs, per-ID Documents state, cache and clocks before resuming. Device loss
+   stops verification. No `dlclose` reset assumption.
+4. Both existing desktop bases `0x7000000000` are wrong for iOS. Regenerate each
+   independently at `0x400000000` device (low 12 GiB) or `0x7100000000` sim (low 448 GiB).
+   Main through SDK span estimates `0x53e7000` / `0x67e7000` (SDK `0xbe7000`); verify
+   actual layout including NROs, stubs, rounding and shared views against 256 MiB **per
+   active session**. `runtime/src/ios_layout.rs:5-28`, `mem.rs:152-158,530-570,690-742`:
+   claim one non-overwriting 4,609 MiB window before graphics, keep reservation across
+   resets, reinitialize only owned pages, inaccessible host calls, kernel and ASLR bounds.
+   Both NPDMs select VAM unlike Odyssey: expect 256/512/3328 MiB stack/heap/alias at
+   default `0xcd500000` pool (`os/src/profile.rs:31-37,132-148`); measure actual static
+   allocator reservations, SetHeapSize, MapPhysicalMemory high-water and view demand.
+   Reject overflow. If insufficient, trace requests and test bounded split adjustments
+   with IOS-FIRST; larger fixed VA requires measured support, otherwise address translation
+   is a separate deep prerequisite. `guestfile.rs:1-12,53-64` reduces footprint, not VA.
+   One window leaves ~1,535 MiB of the previously measured 6 GiB VA budget for other
+   allocations; two resident guests are not viable by that evidence. Measure both native
+   text mappings, driver and thread reservations; never infer jetsam room from VA.
+
+### Publication, rollback and coordination
+
+* All builds: unique owned staging on same volume, serialize by title with launcher/CLI
+  and running-process checks (including P1), no shared wave lock files. Validate all
+  resources, cache records and external migration before commit. On Mac use tested
+  `renameatx_np(RENAME_SWAP)` for the complete directory, rename for first publish;
+  fsync journal and parent, record generation transition, recover by reading active
+  manifest after interruption. Refuse unsupported exchange rather than delete-first.
+  Keep displaced generation outside discovery under recovery name until acceptance.
+  For iOS publish complete Payload/IPA/build.json as a versioned set with atomic
+  generation selection or exchange their containing directory (separate out live log
+  and cache storage first); never announce a stale IPA. Inject failure before/after
+  every rename, disk full, denied signing, cancellation, P1 failure and stale journal.
+  Rollback by verified exchange of prior complete generation and matching records;
+  preserve newer home data and conflicting copies, recheck hashes and direction, never
+  roll back player progress. No automatic pruning of unknown or unverified data.
+* Space at inspection `df -h`: **118 GiB available shared**. Estimates are incremental,
+  not simultaneous allowances; reserve room for old+new, warm transaction, caches,
+  run evidence and other waves. Serial Mac → sim → device; remeasure before every
+  stage, account for retained rollback sets and full copies if no clones. If tight,
+  defer hardware packaging and coordinate scratch/owned artifact retention with lead,
+  never delete real outputs or another tree. No modifying A64/NSMBU worktrees.
+* `docs/waves/IOS-A64.md:38-47,74-89,91-103` and `47*:606-640` supersede optimistic
+  simulator assumptions: 16 vs 384 samplers, 62 vs 1,912 resources. Ledger line 26
+  supersedes the earlier hardware gap: Odyssey reached nnMain, **0 presents** at 33.7 s,
+  two shader write errors and missing font. Coordinate IOS-FIRST's fixes in boot, VA,
+  shader/live roots, fonts, iOS stub/signing and renderer before integrating; measure
+  Sonic separately. Agree interfaces and commit order with NSMBU-RT for scheduler,
+  audio, config, hosted teardown, graphics and harness; take reviewed merged baseline
+  via lead before overlapping edits. Keep native and portable timing separate; no
+  owner-cancelled NSMBU benchmark. Lead owns ledger, integration, other-title tests and
+  quiet-machine measurements. Release Mac separately if device proof remains blocked.
+* **Portable boundary** (`48A*:10-26,53-62,79-94`, contract 428-432,539-557,
+  `pipeline.rs:2092-2102`): native per-title IPA is not standalone USB. Format 1 and
+  format 2 currently require A32; keep explicit early refusal and test no partial export.
+  Ledger lines 20-28 supersede old A32 progress text but prove no portable A64 support.
+  Future portable Sonic requires a versioned multi-program data-only manifest, validated
+  A64 NSO loader/interpreter, relocation, SIMD/atomics, callbacks, bounded guest memory
+  without local game backing, all required prepared assets, one generic signed player,
+  session teardown above, security-scoped read-only drive through both programs, disconnect
+  recovery and device write tracing. No JIT, native code on USB, hidden local staging,
+  per-title player rebuild or assuming NSMBU performance. Coordinate that separate
+  player/format work before offering it. No portable success inferred from native gates.
