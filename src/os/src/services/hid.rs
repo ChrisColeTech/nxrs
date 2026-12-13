@@ -1171,6 +1171,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scripted_a_tap_reaches_fullkey_once() {
+        // Input startup and pad state are process-wide. Keep the real script worker
+        // isolated from other tests and disable physical device discovery.
+        const CHILD: &str = "NXRS_TEST_FULLKEY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["scripted_a_tap_reaches_fullkey_once", "--nocapture"])
+                .env(CHILD, "1")
+                .env("NXRS_TEST_RUN", "1")
+                .env("NXOS_OPMODE", "1")
+                .env("NXRS_KEYS", "0:A~0,0:!released")
+                .env_remove("NXRS_INPUT_RECORD")
+                .env_remove("NXRS_INPUT_REPLAY")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        // A tap entirely between two polls must be latched, then released.
+        let (tx, rx) = std::sync::mpsc::channel();
+        nxconfig::ctl::register("released", "", move |_| {
+            tx.send(()).unwrap();
+            String::new()
+        });
+        STYLES.store(STYLE_FULLKEY | STYLE_HANDHELD | STYLE_JOYDUAL, Ordering::Relaxed);
+        input::start();
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let mut cpu = Cpu::new_boxed();
+        let id = NPAD_NO1;
+        let mut state = [0u64; 5];
+        for expected in [1, 0] {
+            cpu.x[0] = state.as_mut_ptr() as u64;
+            cpu.x[1] = 1;
+            cpu.x[2] = &id as *const u32 as u64;
+            // SAFETY: one writable 0x28-byte report and a live npad ID for this call.
+            unsafe { states_fullkey(&mut *cpu) };
+            assert_eq!(cpu.x[0], 1);
+            assert_eq!(state[4] as u32 & ATTR_CONNECTED, ATTR_CONNECTED);
+            assert_eq!(state[1], expected);
+        }
+        input::shutdown();
+    }
+
+    #[test]
     fn npad_states_and_players() {
         STYLES.store(STYLE_FULLKEY | STYLE_HANDHELD, Ordering::Relaxed);
         input::set_keyboard(0b1, [0, 0x7000, 0, 0]);
