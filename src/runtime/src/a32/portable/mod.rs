@@ -188,6 +188,16 @@ fn step(
                 s.r[d] = u32::from_le_bytes(memory::load(mem, address)?);
             }
         }
+        Kind::FloatMath => scalar::single(s, d, n, (x & 31) as usize, (x >> 8) as usize, x & 64 != 0),
+        Kind::FloatLoad | Kind::FloatStore => {
+            let address = s.r[n].wrapping_add(x);
+            let lane = &mut s.q.as_flattened_mut()[d];
+            if op.kind == Kind::FloatStore {
+                memory::store(mem, address, lane.to_le_bytes())?;
+            } else {
+                *lane = u32::from_le_bytes(memory::load(mem, address)?);
+            }
+        }
         Kind::Vload | Kind::Vstore => {
             let address = s.r[n];
             if op.kind == Kind::Vstore {

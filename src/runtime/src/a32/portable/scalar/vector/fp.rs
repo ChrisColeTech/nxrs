@@ -26,6 +26,44 @@ fn set(s: &mut State, d: usize, wide: bool, x: f64) {
     }
 }
 
+// Common arithmetic for the raw decoder and predecoded single-precision ops.
+// Preserve separate multiply/add rounding except on explicit fused operations.
+macro_rules! arithmetic {
+    ($t:ty, $a:expr, $b:expr, $c:expr, $op:expr, $neg:expr) => {{
+        let (a, b, c) = ($a as $t, $b as $t, $c as $t);
+        let x = if $neg { -a } else { a };
+        match $op {
+            0 => c + x * b,
+            1 => -c + x * b,
+            2 => x * b,
+            3 if $neg => a - b,
+            3 => a + b,
+            8 => a / b,
+            9 => x.mul_add(b, -c),
+            10 => x.mul_add(b, c),
+            _ => unreachable!("non-arithmetic VFP operation"),
+        }
+    }};
+}
+
+// Use one host implementation even for NaN inputs: inlining into different
+// callers can reverse the operand order and select a different NaN payload.
+#[inline(never)]
+pub(in crate::a32::portable) fn single(
+    s: &mut State,
+    d: usize,
+    n: usize,
+    m: usize,
+    op: usize,
+    neg: bool,
+) {
+    let a = get(s, n, false);
+    let b = get(s, m, false);
+    let c = get(s, d, false);
+    let result = arithmetic!(f32, a, b, c, op, neg);
+    set(s, d, false, result as f64);
+}
+
 pub(super) fn execute(s: &mut State, word: u32) -> Result<(), Error> {
     let err = Error::Unsupported { pc: s.r[15], word };
     let w = word as usize;
@@ -68,30 +106,14 @@ pub(super) fn execute(s: &mut State, word: u32) -> Result<(), Error> {
             return Err(err);
         }
     } else if op != 11 {
-        macro_rules! calc {
-            ($t:ty) => {{
-                let (a, b, c) = (a as $t, b as $t, c as $t);
-                let x = if neg { -a } else { a };
-                match op {
-                    0 => c + x * b,
-                    1 => -c + x * b,
-                    2 => x * b,
-                    3 => {
-                        if neg {
-                            a - b
-                        } else {
-                            a + b
-                        }
-                    }
-                    8 if !neg => a / b,
-                    9 => x.mul_add(b, -c),
-                    10 => x.mul_add(b, c),
-                    _ => return Err(err),
-                }
-            }};
+        if op == 8 && neg {
+            return Err(err);
         }
-        let v = if wide { calc!(f64) } else { calc!(f32) as f64 };
-        set(s, d, wide, v);
+        if wide {
+            set(s, d, true, arithmetic!(f64, a, b, c, op, neg));
+        } else {
+            single(s, d, n, m, op, neg);
+        }
     } else if !neg && nb == 0 && mb == 0 {
         let x = immediate((vn * 16 + vm) as u64, wide);
         if wide {

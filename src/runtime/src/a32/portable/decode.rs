@@ -30,6 +30,9 @@ pub(super) enum Kind {
     CmpReg,
     LoadByte,
     StoreByte,
+    FloatLoad,
+    FloatStore,
+    FloatMath,
 }
 
 #[derive(Clone, Copy)]
@@ -48,7 +51,41 @@ pub(super) fn cached_scalar(word: u32) -> Option<Op> {
     let cond = (word >> 28) as u8;
     let d = (word >> 12 & 15) as u8;
     let n = (word >> 16 & 15) as u8;
-    if cond == 15 || d == 15 {
+    if cond == 15 {
+        return None;
+    }
+    // VFP single registers use the extension bit as the low bit. Exclude
+    // multiple transfers, PC-relative bases and the unconditional space.
+    let sd = d * 2 + (word >> 22 & 1) as u8;
+    if word & 0x0f20_0f00 == 0x0d00_0a00 && n != 15 {
+        let offset = (word & 255) * 4;
+        return Some(Op {
+            kind: if word & (1 << 20) != 0 {
+                FloatLoad
+            } else {
+                FloatStore
+            },
+            cond,
+            d: sd,
+            n,
+            arg: if word & (1 << 23) != 0 {
+                offset
+            } else {
+                offset.wrapping_neg()
+            },
+        });
+    }
+    let op = word >> 20 & 11;
+    if word & 0x0f00_0f10 == 0x0e00_0a00 && op != 11 && !(op == 8 && word & 64 != 0) {
+        return Some(Op {
+            kind: FloatMath,
+            cond,
+            d: sd,
+            n: n * 2 + (word >> 7 & 1) as u8,
+            arg: ((word & 15) * 2 + (word >> 5 & 1)) | (word & 64) | (op << 8),
+        });
+    }
+    if d == 15 {
         return None;
     }
     let class = word >> 20 & 255;

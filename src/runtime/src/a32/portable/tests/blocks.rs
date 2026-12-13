@@ -1,6 +1,68 @@
 use super::*;
 
 #[test]
+fn decoded_vfp_matches_scalar_for_aliases_predicates_and_faults() {
+    let mut words = vec![
+        0xed90_faff, // vldr s30,[r0,#1020]
+        0xed40_fa01, // vstr s31,[r0,#-4]
+        0xedd0_fa00, // vldr s31,[r0]
+        0xed80_0a00, // vstr s0,[r0]
+    ];
+    for op in [0, 1, 2, 3, 8, 9, 10] {
+        for sign in [0, 64] {
+            if op == 8 && sign != 0 {
+                continue;
+            }
+            for fields in [0x0001_0a02, 0x004f_faaf, 0x0040_ea2f, 0x000f_0a81] {
+                words.push(0xee00_0000 | op << 20 | fields | sign);
+            }
+        }
+    }
+    for word in words {
+        assert!(decode::cached_scalar(word).is_some(), "{word:08x}");
+        for (base, x) in [
+            (DATA, 0x7f80_0000),
+            (DATA + 1, 0x7fc0_1234),
+            (DATA + 4, 0x7f80_1234),
+            (DATA - 1020, 0x8000_0000),
+            (u32::MAX, 0x3f80_0001),
+        ] {
+            for cond in [0, 1, 14] {
+                let word = word & 0x0fff_ffff | cond << 28;
+                let mut s = entry();
+                s.r[0] = base;
+                s.q[0] = [x, x, 0xbf7f_ffff, 0];
+                s.q[1][0] = 0x3f80_0001;
+                s.q[7] = [x, 1, 0x8000_0001, x];
+                let mut reference = s.clone();
+                let mut bytes = *b"12345678";
+                let mut expected = bytes;
+                let run = execute(&mut s, &mut Window::new(DATA, &mut bytes).unwrap(), word);
+                let slow = scalar::execute(
+                    &mut reference,
+                    &mut Window::new(DATA, &mut expected).unwrap(),
+                    word,
+                );
+                assert_eq!(run, slow.map(|_| None), "{word:08x}");
+                assert_eq!((s, bytes), (reference, expected), "{word:08x}");
+            }
+        }
+    }
+    // Conditional extension space, zero comparison, reserved divide, double,
+    // PC-relative transfer and writeback remain with the existing interpreter.
+    for word in [
+        0xfe00_0a00,
+        0xeeb5_0a40,
+        0xee80_0a40,
+        0xee00_0b00,
+        0xed9f_0a00,
+        0xedb0_0a01,
+    ] {
+        assert!(decode::cached_scalar(word).is_none());
+    }
+}
+
+#[test]
 fn threads_share_decodes_across_directories_but_not_registers_or_data() {
     let cache = Cache::default();
     let start = 0x3f_fff8;
