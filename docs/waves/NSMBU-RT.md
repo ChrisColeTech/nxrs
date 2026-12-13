@@ -1,10 +1,33 @@
 # NSMBU-RT — real-time play and sound on iPad
 
 Plan for lead review · 2026-12-13 · `NSMBU-RT` from `a28637a` · USB1–4a.
-Plan only. No builds, runs, installs, title, save or drive operations this round.
-Same session owns the numbered work below after review. NSMBU only, one instance
-across all products. Mac GPU 0 by appointment, **portable runner only**; physical
-iPad belongs to IOS-FIRST until explicitly handed over. Never launch native Mac.
+Approved `e194ba0`, implementation tranche RT1. Merged `ed9d431` including
+IOS-FIRST font before code. Physical A14 and Mac GPU 0 assigned; NSMBU only,
+one instance across products, never native desktop. Return slots when idle.
+
+### Review amendments (supersede scheduling and build notes below)
+
+* Start from USB-COMBINED title evidence and first applicable matched course
+  run, not all products/modes, full route or external recording as a gate.
+  Add opt-in bounded present-indexed pad/shot input on the engine side;
+  isolated test saves, no package-provided control, no synthetic route result.
+  Automatic: counters, shot checks, ordered PCM, tests. Manual: inspect motion
+  and controls with human player; listener with iPad speaker and synchronized
+  external recorder for fidelity; verified attached media for USB. Keep missing
+  proofs open while proceeding. No drive mutation.
+* Exercise reentrant A32 native and portable, A64 boundary, priority/fairness
+  and failure exits; no blocking calls under scheduler state lock. Measure
+  instrumentation cost in real routes and keep it off by default. Compare DSP
+  and device deadlines including actual sink duration and queue drift. Budget
+  diagnostics ≤2% of one core and ≤8 MiB live state excluding existing shots;
+  no new worker pool; RT5 extra cache ≤64 MiB, trim on pressure, report peak
+  and minimum room. Use existing clock/thermal logs only. Account explicitly
+  for each RT5 alternative even if rejected. ≤35 GiB new local storage.
+* Build release front here; link unmodified mobile project Debug, generic iOS,
+  own `build/dd` and absolute `LIBRARY_SEARCH_PATHS` to this iOS release,
+  check link and signing. Debug `-play` only. No mobile checkout writes,
+  uninstall, foreign PID termination or cross-product packaging without lead.
+  Original NSMBU Documents/title backups under `build/play/rt1/original`.
 
 **First fix to test:** restore the scheduler's guest/host boundary across nested
 A32 guest calls and give a waiting higher-priority thread a safe preemption point
