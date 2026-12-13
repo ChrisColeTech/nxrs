@@ -6,6 +6,8 @@
 mod arm;
 mod decode;
 mod memory;
+#[cfg(test)]
+mod tests;
 
 use decode::{Kind, Op};
 pub use memory::{Memory, Window};
