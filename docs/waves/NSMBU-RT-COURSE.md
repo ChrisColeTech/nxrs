@@ -115,3 +115,9 @@ this tree's `target/aarch64-apple-ios/release/libnxfront.a` (SHA-256
 Strict deep signature, exact existing configured mobile profile and seed
 marker verified. Debug dylib UUID `CC2587E3-3283-3D0C-9C24-F524E912AA03`.
 Local only. No install, game launch, live data access or hardware result.
+
+Follow-up (host only): recheck recovered logs against CSV and shot clocks,
+inspect the original `device_load` and prior calibration separately, and
+exercise the actual launch parser and transaction preparation twice with
+an opt-in disposable fixture in `src/front/src/test_route.rs`. Document
+future device commands here. No device, simulator or GPU work.

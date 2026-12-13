@@ -10,10 +10,9 @@ enum Action {
     End,
 }
 
-#[cfg(target_os = "ios")]
 struct Route {
     events: Vec<(u64, Action)>,
-    save: PathBuf,
+    save: std::path::PathBuf,
 }
 
 #[cfg(target_os = "ios")]
@@ -99,17 +98,20 @@ fn isolate(tmp: &std::path::Path, pid: u32, seeded: bool) -> std::io::Result<std
     Ok(save)
 }
 
+fn prepare_at(tmp: &std::path::Path, pid: u32, spec: &str) -> std::io::Result<Route> {
+    let seeded = spec.strip_prefix("seed-user1,");
+    let events = parse(seeded.unwrap_or(spec))
+        .ok_or_else(|| std::io::Error::other("invalid device test route"))?;
+    let save = isolate(tmp, pid, seeded.is_some())?;
+    Ok(Route { events, save })
+}
+
 #[cfg(target_os = "ios")]
 pub(super) fn prepare() {
     let Some(spec) = std::env::var_os("NXRS_TEST_ROUTE") else { return };
-    let spec = spec.to_str().unwrap_or_default();
-    let seeded = spec.strip_prefix("seed-user1,");
-    let Some(events) = parse(seeded.unwrap_or(spec)) else {
-        nxrt::rt::fatal("invalid device test route");
-    };
-    let save = isolate(&std::env::temp_dir(), std::process::id(), seeded.is_some())
+    let route = prepare_at(&std::env::temp_dir(), std::process::id(), spec.to_str().unwrap_or_default())
         .unwrap_or_else(|e| nxrt::rt::fatal(&format!("cannot isolate device test save: {e}")));
-    if ROUTE.set(Route { events, save }).is_err() {
+    if ROUTE.set(route).is_err() {
         nxrt::rt::fatal("cannot isolate device test save");
     }
 }
@@ -164,9 +166,13 @@ fn restore_single_use_save_to_fresh_transactions_only() {
     fs::create_dir(&seed).unwrap();
     assert!(isolate(&tmp, 2, true).is_err());
     fs::write(seed.join("slot.dat"), b"map").unwrap();
-    let empty = isolate(&tmp, 3, false).unwrap();
-    assert!(!empty.join("user1").exists());
-    let first = isolate(&tmp, 4, true).unwrap().join("user1/slot.dat");
+    let empty = prepare_at(&tmp, 3, "1:shot,2:end").unwrap();
+    assert!(!empty.save.join("user1").exists());
+    assert!(prepare_at(&tmp, 4, "seed-user1,1:A:8").is_err());
+    let spec = "seed-user1,1:shot,2:end";
+    let restored = prepare_at(&tmp, 4, spec).unwrap();
+    assert_eq!(restored.events, empty.events);
+    let first = restored.save.join("user1/slot.dat");
     fs::write(&first, b"consumed").unwrap();
     assert!(isolate(&tmp, 4, true).is_err());
     let second = isolate(&tmp, 5, true).unwrap().join("user1/slot.dat");
@@ -186,4 +192,32 @@ fn restore_single_use_save_to_fresh_transactions_only() {
         assert!(isolate(&tmp, 8, true).is_err());
     }
     fs::remove_dir_all(tmp).unwrap();
+}
+
+// Local scratch input only. Never open a title home or the protected archive.
+#[test]
+#[ignore = "requires a disposable build/play/route-fixture/nxrs-route-seed and NXRS_TEST_ROUTE"]
+fn restore_local_route_fixture_twice() {
+    use std::fs;
+    let tmp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/play/route-fixture");
+    let spec = std::env::var("NXRS_TEST_ROUTE").unwrap();
+    let events = parse(spec.strip_prefix("seed-user1,").unwrap()).unwrap();
+    let seed = tmp.join("nxrs-route-seed");
+    let file = fs::read_dir(&seed).unwrap().next().unwrap().unwrap().file_name();
+    let source = seed.join(&file);
+    let original = fs::read(&source).unwrap();
+    let pid = std::process::id();
+    for id in [pid, pid + 1] {
+        let route = prepare_at(&tmp, id, &spec).unwrap();
+        assert_eq!(route.events, events);
+        assert_eq!(route.save, tmp.join(format!("nxrs-route-{id}")));
+        let restored = route.save.join("user1").join(&file);
+        assert_eq!(fs::read(&restored).unwrap(), original);
+        eprintln!("restored {} bytes, {} events, scratch {id}", original.len(), events.len());
+        // Simulate the one-use transaction changing only the first copy.
+        if id == pid {
+            fs::write(restored, b"consumed").unwrap();
+        }
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
 }
