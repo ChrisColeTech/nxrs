@@ -419,6 +419,7 @@ mod entry {
             .stack_size(16 << 20)
             .spawn(move || match space {
                 Some((space, mode)) => {
+                    crate::test_route::prepare();
                     crate::start_workers();
                     crate::boot32_game(space, mode);
                 }
