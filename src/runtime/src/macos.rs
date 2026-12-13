@@ -371,8 +371,10 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     let off = crate::a32::BACKING.load(Ordering::Relaxed);
     let guest = off != 0 && addr < 1 << 32;
     let addr = if guest { addr + off } else { addr };
-    let in_place = guest || crate::guestfile::contains(addr, n);
-    if !in_place {
+    if !guest && crate::guestfile::contains(addr, n) {
+        return decommit_file(addr, n);
+    }
+    if !guest {
         // SAFETY: inside a reservation of ours; FREE_REUSABLE is Darwin's release for anonymous pages
         unsafe {
             libc::madvise(addr as *mut _, n as usize, libc::MADV_FREE_REUSABLE);
@@ -381,12 +383,53 @@ pub fn decommit(addr: u64, n: u64) -> bool {
     let ok = set_prot(addr, n, VM_PROT_NONE);
     if ok {
         ps_set(addr, n, PS_RESERVED);
-        if in_place {
+        if guest {
             // in files: what the game gives back leaves the files too (anonymous: it stays, as it always has)
             crate::guestfile::decommitted(addr, n);
         }
     }
     ok
+}
+
+/// An A64 physical unmap may release only one 4 KiB guest page of a 16 KiB
+/// file page. Punch only whole pages; clear a shared edge without revoking
+/// the neighbouring mappings or leaving stale bytes for the next commit.
+fn decommit_file(addr: u64, n: u64) -> bool {
+    const HOST: u64 = 0x4000;
+    let end = addr + n;
+    let edge = |start: u64, stop: u64| {
+        if start == stop {
+            return true;
+        }
+        let page = start & !(HOST - 1);
+        let mut keep = VM_PROT_NONE;
+        for a in (page..page + HOST).step_by(PAGE as usize) {
+            if !(start..stop).contains(&a) {
+                keep = keep.max(match ps_get(a) {
+                    PS_RW => VM_PROT_READ | VM_PROT_WRITE,
+                    3 => VM_PROT_READ,
+                    _ => VM_PROT_NONE,
+                });
+            }
+        }
+        if !set_prot(page, HOST, VM_PROT_READ | VM_PROT_WRITE) {
+            return false;
+        }
+        // SAFETY: the reservation is ours and only the released guest bytes are written.
+        unsafe { core::ptr::write_bytes(start as *mut u8, 0, (stop - start) as usize) };
+        set_prot(page, HOST, keep)
+    };
+    let first = crate::mem::align_up(addr, HOST).min(end);
+    let last = (end & !(HOST - 1)).max(first);
+    if !edge(addr, first)
+        || !edge(last, end)
+        || (last > first && !set_prot(first, last - first, VM_PROT_NONE))
+    {
+        return false;
+    }
+    ps_set(addr, n, PS_RESERVED);
+    crate::guestfile::decommitted(addr, n);
+    true
 }
 
 /// 0 no access, 1 read, 2 read-write (`mem::Prot` in that order).
@@ -1259,6 +1302,28 @@ mod tests {
         assert!(!readable(a + 2 * PAGE, 8));
         release(a);
         assert_eq!(query(a), None);
+    }
+
+    #[test]
+    fn file_unmap_preserves_adjacent_guest_pages_and_clears_shared_edges() {
+        let a = reserve_anywhere(12 * PAGE, false).unwrap();
+        assert!(commit(a, 12 * PAGE));
+        // SAFETY: all three host pages are committed read-write.
+        unsafe { core::ptr::write_bytes(a as *mut u8, 42, (12 * PAGE) as usize) };
+        assert!(decommit_file(a + PAGE, 10 * PAGE));
+        assert!(!query(a + PAGE).unwrap().0);
+        assert!(!readable(a + 4 * PAGE, PAGE));
+        assert!(commit(a + PAGE, 10 * PAGE));
+        // SAFETY: the untouched pages and the recommitted edges are readable.
+        unsafe {
+            for i in [0, 11] {
+                assert_eq!(*((a + i * PAGE) as *const u8), 42);
+            }
+            for i in [1, 3, 8, 10] {
+                assert_eq!(*((a + i * PAGE) as *const u8), 0);
+            }
+        }
+        release(a);
     }
 
     #[test]

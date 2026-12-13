@@ -267,7 +267,13 @@ fn run(data: &Path, modules: Vec<Module>, hook: Option<InitHook>) -> Result<(), 
         display_version,
         modules: mods_info,
     });
-    // code the build missed runs in the interpreter and is written to <data>\discovered.tsv for the next build
+    // Code the build missed is recorded for the next build. iOS signs the whole
+    // data folder; the app stub gives us Documents for per-run output.
+    #[cfg(target_os = "ios")]
+    if let Some(root) = std::env::var_os("NXRS_DATA_DIR") {
+        nxrt::interp::set_data_dir(Path::new(&root));
+    }
+    #[cfg(not(target_os = "ios"))]
     nxrt::interp::set_data_dir(data);
 
     // the host's side, bound before relocation

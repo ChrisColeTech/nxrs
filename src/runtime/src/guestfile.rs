@@ -512,10 +512,17 @@ pub fn init(base: u64, size: u64, pool: u64) -> bool {
 /// still dirty, and they read 0 again.
 pub fn decommitted(addr: u64, n: u64) {
     let Some(f) = FILES.get() else { return };
-    if !f.punch || addr < f.base || addr + n > f.base + f.size {
+    if addr < f.base || addr + n > f.base + f.size {
         return;
     }
     let Some((lo, hi)) = whole_pages(addr, n) else { return };
+    // An A64 page must also read zero on reuse when disk reclamation is disabled.
+    if !f.punch {
+        if crate::a32::BACKING.load(Ordering::Relaxed) == 0 {
+            mark_released(f, lo, hi);
+        }
+        return;
+    }
     for (k, inside, len) in pieces(lo - f.base, hi - lo, f.chunk) {
         let ph = PunchHole { flags: 0, reserved: 0, offset: inside as i64, length: len as i64 };
         // SAFETY: fcntl on a file of ours with its argument structure
@@ -532,6 +539,10 @@ pub fn decommitted(addr: u64, n: u64) {
             }
         }
     }
+    mark_released(f, lo, hi);
+}
+
+fn mark_released(f: &Files, lo: u64, hi: u64) {
     for p in (lo - f.base) / HOST_PAGE..(hi - f.base) / HOST_PAGE {
         f.marks[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::Relaxed);
     }

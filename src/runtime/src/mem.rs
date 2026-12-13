@@ -527,6 +527,16 @@ fn module_window(mods: Range) -> Range {
     }
 }
 
+// On iOS the unused part of the module slot is the guest's free address space for
+// shared views. Claim that too, but count only the actual modules towards memory use.
+fn module_reservation(w: Range) -> u64 {
+    #[cfg(target_os = "ios")]
+    if w.base == crate::ios_layout::first(cfg!(target_abi = "sim")) {
+        return crate::ios_layout::MODULE_SIZE;
+    }
+    w.size
+}
+
 /// Reserves the regions of the guest map that cannot move (the module window for `mods`, the kernel region, the
 /// host-function window) at once, at the very start of the process: the front end creates the window and the Vulkan
 /// device before the space is built, and a GPU driver's own reservations can land there (a start died with "the kernel
@@ -539,7 +549,7 @@ pub fn claim_fixed(mods: Range) {
     for (a, n) in [
         #[cfg(target_os = "ios")]
         (crate::ios_layout::low(cfg!(target_abi = "sim")), crate::ios_layout::LOW_SIZE),
-        (w.base, w.size),
+        (w.base, module_reservation(w)),
         (kernel_base_for(w), KERNEL_SIZE),
         (crate::hostfn::HOSTFN_BASE, crate::hostfn::HOSTFN_SIZE),
     ] {
@@ -665,6 +675,27 @@ pub fn describe_taken(addr: u64) -> String {
 }
 
 impl Space {
+    #[cfg(any(target_os = "ios", test))]
+    fn ios_space(mods: Range, pool: u64, vam: bool) -> Result<Self, String> {
+        use crate::ios_layout::{LOW_SIZE, MODULE_SIZE};
+        let base = mods.base - LOW_SIZE;
+        let kernel = mods.base + MODULE_SIZE;
+        let (heap, alias) = ios_regions(pool, vam)?;
+        let mut space = Space::with(
+            mods,
+            Range { base, size: kernel - base },
+            Range { base, size: COMPACT_STACK },
+            Range { base: base + COMPACT_STACK, size: heap },
+            Range { base: mods.base - alias, size: alias },
+            kernel,
+            COMPACT_STACK + heap,
+        );
+        // GetInfo(13) and QueryMemory use `limit`, not just `aslr.size`.
+        // Never offer the SDK the kernel, host calls or the host's remaining VA.
+        space.limit = kernel;
+        Ok(space)
+    }
+
     /// Claims the address map: the module window [mods.base, mods.end), the kernel region, the host-function window,
     /// then a stack+heap block searched from 4 GiB up below the modules, and the alias region above it.
     /// `kernel_base` is `KERNEL_BASE` in a game process (tests pass their own).
@@ -683,11 +714,11 @@ impl Space {
                 mods.end()
             ));
         }
-        if !reserve_fixed(mods.base, mods.size) {
+        if !reserve_fixed(mods.base, module_reservation(mods)) {
             return Err(format!(
                 "memory: the module window {:#x}+{:#x} is taken{}",
                 mods.base,
-                mods.size,
+                module_reservation(mods),
                 describe_taken(mods.base)
             ));
         }
@@ -704,36 +735,26 @@ impl Space {
                 describe_taken(crate::hostfn::HOSTFN_BASE)
             ));
         }
-        if cfg!(target_os = "ios") {
-            #[cfg(target_os = "ios")]
-            {
-                use crate::ios_layout::{low, LOW_SIZE};
-                let base = low(cfg!(target_abi = "sim"));
-                let pool = COMPACT_POOL.load(Ordering::Relaxed);
-                let (heap, alias) = ios_regions(pool, COMPACT_VAM.load(Ordering::Relaxed))?;
-                // Darwin tracks writes by address, without a reservation flag. Only replace
-                // a complete, untouched reservation of ours with the file mappings.
-                if !reserve_fixed(base, LOW_SIZE) {
-                    return Err(format!(
-                        "iOS A64: stack/heap/alias {base:#x}+{LOW_SIZE:#x} is taken{}",
-                        describe_taken(base)
-                    ));
-                }
-                crate::guestfile::init(base, LOW_SIZE, pool);
-                eprintln!(
-                    "[mem] iOS A64: stack {base:#x}, heap {heap:#x}, alias {alias:#x}, modules {:#x}+{:#x}, kernel {kernel_base:#x}, host functions {:#x}",
-                    mods.base, mods.size, crate::hostfn::HOSTFN_BASE
-                );
-                return Ok(Space::with(
-                    mods,
-                    Range { base, size: kernel_base + KERNEL_SIZE - base },
-                    Range { base, size: COMPACT_STACK },
-                    Range { base: base + COMPACT_STACK, size: heap },
-                    Range { base: mods.base - alias, size: alias },
-                    kernel_base,
-                    COMPACT_STACK + heap,
+        #[cfg(target_os = "ios")]
+        if kernel_base == KERNEL_BASE {
+            use crate::ios_layout::LOW_SIZE;
+            let pool = COMPACT_POOL.load(Ordering::Relaxed);
+            let space = Self::ios_space(mods, pool, COMPACT_VAM.load(Ordering::Relaxed))?;
+            let base = space.stack.base;
+            // Darwin uses snapshots, without a reservation flag. Only replace a
+            // complete, untouched reservation of ours with the file mappings.
+            if !reserve_fixed(base, LOW_SIZE) {
+                return Err(format!(
+                    "iOS A64: stack/heap/alias {base:#x}+{LOW_SIZE:#x} is taken{}",
+                    describe_taken(base)
                 ));
             }
+            crate::guestfile::init(base, LOW_SIZE, pool);
+            eprintln!(
+                "[mem] iOS A64: stack {base:#x}, heap {:#x}, alias {:#x}, modules {:#x}+{:#x}, kernel {kernel_base:#x}, host functions {:#x}",
+                space.heap.size, space.alias.size, mods.base, mods.size, crate::hostfn::HOSTFN_BASE
+            );
+            return Ok(space);
         }
         if compact() {
             let (heap_size, alias_size) = compact_alias();
@@ -1385,9 +1406,16 @@ mod tests {
         use crate::ios_layout as ios;
         let pool = 0xcd50_0000;
         for vam in [false, true] {
-            let (heap, alias) = ios_regions(pool, vam).unwrap();
-            assert!((if vam { alias } else { heap }) >= pool);
-            assert_eq!(COMPACT_STACK + heap + alias, ios::LOW_SIZE);
+            let mods = Range { base: ios::first(false), size: 0x382_0000 };
+            let s = Space::ios_space(mods, pool, vam).unwrap();
+            assert!((if vam { s.alias.size } else { s.heap.size }) >= pool);
+            assert_eq!(s.stack.base, ios::low(false));
+            assert_eq!(s.stack.end(), s.heap.base);
+            assert_eq!(s.heap.end(), s.alias.base);
+            assert_eq!(s.alias.end(), s.modules.base);
+            assert_eq!(s.address_limit(), ios::kernel(false));
+            assert_eq!(s.aslr.end(), s.address_limit());
+            assert_eq!(s.kernel.base, s.address_limit());
         }
         assert!(ios_regions(9 * GIB, false).is_err());
         assert_eq!(ios::low(false), 12 * GIB);
