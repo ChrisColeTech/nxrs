@@ -427,7 +427,7 @@ pub fn start(space: nxrt::mem::Space, l: &Layout, execution: Execution) -> Resul
     }
     let mut loaded = a32::load_with(space, &files, &|s| slots.get(&s.name).copied())?;
     if portable {
-        code = CodeMap::portable(space, &loaded.modules);
+        code = CodeMap::portable(|a,n| crate::mem::get().mapped(a,n), &loaded.modules);
     }
     for (name, base, bytes) in &raws {
         loaded.modules.push(a32::load_raw(space, name, *base, bytes)?);

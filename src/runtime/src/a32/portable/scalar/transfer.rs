@@ -51,14 +51,32 @@ pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result
             a = a.wrapping_add(4);
         }
         if wb { s.r[n] = offset(size); }
-    } else if w & 0x0f800fff == 0x01800f9f && read || w & 0x0f900ff0 == 0x01800f90 {
-        if n == 15 || d == 15 || (!read && m == 15) { return Err(err); }
+    } else if w & 0x0f800cf0 == 0x01800c90 {
+        let kind = w>>8&3;
+        if n == 15 || kind == 1 || (read && m != 15) || (!read && m == 15) { return Err(err); }
+        if kind == 0 {
+            use std::sync::atomic::{fence,Ordering};
+            if !read { fence(Ordering::Release); }
+            match (read,w>>21&3) {
+                (true,0) => s.r[d] = u32::from_le_bytes(load(mem,base)?),
+                (true,2) => s.r[d] = load::<1>(mem,base)?[0] as u32,
+                (true,3) => s.r[d] = u16::from_le_bytes(load(mem,base)?) as u32,
+                (false,0) => store(mem,base,s.r[m].to_le_bytes())?,
+                (false,2) => store(mem,base,[s.r[m] as u8])?,
+                (false,3) => store(mem,base,(s.r[m] as u16).to_le_bytes())?,
+                _ => return Err(err),
+            }
+            if read { fence(Ordering::Acquire); }
+        } else {
+        if d == 15 { return Err(err); }
         match w>>21 & 3 {
             0 => exclusive::<4>(s,mem,base,d,m,read)?,
-            1 if (if read {d} else {m}) % 2 == 0 => exclusive::<8>(s,mem,base,d,m,read)?,
+            1 if (if read {d} else {m}) & 1 == 0 && (if read {d} else {m}) < 14 => exclusive::<8>(s,mem,base,d,m,read)?,
             2 => exclusive::<1>(s,mem,base,d,m,read)?,
             3 => exclusive::<2>(s,mem,base,d,m,read)?,
             _ => return Err(err),
+        }
+        if read && kind == 2 { std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire); }
         }
     } else {
         let normal = w>>26 == 1 && (w & 0x2000010 != 0x2000010);

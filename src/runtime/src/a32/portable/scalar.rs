@@ -1,6 +1,7 @@
 //! A32 data processing and transfers beyond the compact straight-line decoder.
 use super::{Error, Memory, State};
 mod transfer;
+mod vector;
 
 fn shift(x: u32, kind: u32, amount: u32, reg: bool, carry: bool) -> (u32, bool) {
     match (kind, amount) {
@@ -33,6 +34,8 @@ pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result
     let flag = w & (1<<20) != 0;
     if cond == 15 {
         match word {
+            _ if word & 0xfe000000 == 0xf2000000 || word >> 24 == 0xf4 =>
+                vector::neon(s,mem,word)?,
             0xf57ff01f => s.exclusive = None,
             _ if matches!(word & !15, 0xf57ff040 | 0xf57ff050 | 0xf57ff060) =>
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
@@ -41,6 +44,8 @@ pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result
         }
     } else if !s.holds(cond) {
         // A failed ARM predicate has no side effects.
+    } else if matches!(w>>24,12..=14) && w & 0xe00 == 0xa00 {
+        vector::vfp(s,mem,word)?;
     } else if w == 0x0320f000 {
         // NOP
     } else if matches!(w >> 20, 0x30 | 0x34) && d != 15 {
@@ -48,6 +53,58 @@ pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result
         s.r[d] = if w & 0x400000 == 0 { imm } else { s.r[d] & 65535 | imm << 16 };
     } else if w & 0x0fff0ff0 == 0x016f0f10 && d != 15 {
         s.r[d] = s.r[m].leading_zeros();
+    } else if w & 0x0fe00070 == 0x07c00010 && d != 15 {
+        let (hi,lo) = (w>>16 & 31,w>>7 & 31);
+        if hi < lo { return Err(err); }
+        let mask = (u32::MAX >> (31-hi)) & (u32::MAX << lo);
+        let src = if m == 15 { 0 } else { s.r[m] };
+        s.r[d] = (s.r[d] & !mask) | ((src << lo) & mask);
+    } else if w & 0x0fa00070 == 0x07a00050 && d != 15 {
+        let (shift,lo) = (31-(w>>16 & 31),w>>7 & 31);
+        if shift < lo { return Err(err); }
+        let v = s.r[m] << (shift-lo);
+        s.r[d] = if w & 0x400000 != 0 { v >> shift } else { ((v as i32)>>shift) as u32 };
+    } else if matches!(w & 0x0ff000d0,0x07500010|0x075000d0) && n!=15 {
+        let mul = (s.r[m] as i32 as i64 * s.r[rs] as i32 as i64) as u64;
+        let acc = if d==15 {0} else {(s.r[d] as u64)<<32};
+        let v = if w&128!=0 {acc.wrapping_sub(mul)} else {acc.wrapping_add(mul)};
+        s.r[n]=(v.wrapping_add(if w&32!=0 {1<<31} else {0})>>32) as u32;
+    } else if w & 0x0fd0f0f0 == 0x0710f010 && n != 15 {
+        let (a,b) = (s.r[m],s.r[rs]);
+        s.r[n] = if b == 0 { 0 } else if w & 0x200000 != 0 { a/b }
+            else { (a as i32).wrapping_div(b as i32) as u32 };
+    } else if w & 0x0ff000f0 == 0x00600090 && n != 15 {
+        s.r[n] = s.r[d].wrapping_sub(s.r[m].wrapping_mul(s.r[rs]));
+    } else if w & 0x0f900090 == 0x01000080 && n != 15 {
+        let half = |i:usize,bit:u32| (s.r[i] >> ((w>>bit&1)*16)) as i16 as i32;
+        let y = half(rs,6);
+        let product = half(m,5)*y;
+        match w>>21&3 {
+            0 => s.r[n]=s.r[d].wrapping_add(product as u32),
+            1 => {
+                let x = (s.r[m] as i32 as i64*y as i64>>16) as u32;
+                s.r[n]=if w&32!=0 {x} else {s.r[d].wrapping_add(x)};
+            }
+            2 if d!=15 => {
+                let x = ((s.r[n] as u64)<<32 | s.r[d] as u64).wrapping_add(product as u64);
+                s.r[n]=(x>>32) as u32;
+                s.r[d]=x as u32;
+            }
+            3 => s.r[n]=product as u32,
+            _=>return Err(err),
+        }
+    } else if w & 0x0f8003f0 == 0x06800070 && d != 15 {
+        let x = s.r[m].rotate_right((w>>10 & 3)*8);
+        let v = match w>>20 & 7 {
+            2 => x as i8 as u32, 3 => x as i16 as u32,
+            6 => x & 255, 7 => x & 65535, _ => return Err(err),
+        };
+        s.r[d] = if n == 15 { v } else { s.r[n].wrapping_add(v) };
+    } else if w & 0x0fbf0f70 == 0x06bf0f30 && d != 15 {
+        s.r[d] = match w & 0x400080 {
+            0 => s.r[m].swap_bytes(), 0x80 => s.r[m].swap_bytes().rotate_left(16),
+            0x400000 => s.r[m].reverse_bits(), _ => (s.r[m] as u16).swap_bytes() as i16 as u32,
+        };
     } else if w & 0x0fc000f0 == 0x90 && n != 15 {
         let v = s.r[m].wrapping_mul(s.r[rs]).wrapping_add(if w & 0x200000 != 0 { s.r[d] } else { 0 });
         s.r[n] = v;

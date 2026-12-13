@@ -1,21 +1,20 @@
 use super::Memory;
 use crate::a32::{host_of, regions, run, Module32};
-use crate::mem::Space;
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 pub(crate) struct Mapped {
-    space: &'static Space,
+    heap: fn(u64,u64) -> bool,
     text: Vec<std::ops::Range<u64>>,
 }
 
 impl Mapped {
-    pub(crate) fn new(space: &'static Space, modules: &[Module32]) -> Self {
+    pub(crate) fn new(heap: fn(u64,u64) -> bool, modules: &[Module32]) -> Self {
         let text = modules.iter().map(|m| {
             let (off, len) = m.image.text;
             let start = m.base as u64 + off;
             start..start + len
         }).collect();
-        Self { space, text }
+        Self { heap, text }
     }
 
     pub(crate) fn executable(&self, pc: u32) -> bool {
@@ -35,7 +34,7 @@ impl Mapped {
         // The standard A32 tables cover the entire reservation. Restrict dynamic
         // regions to active mappings; the heap commits on demand via lazy_fault.
         if a >= regions::HEAP_BASE {
-            if a + n as u64 > self.space.heap_limit() { return None; }
+            if !(self.heap)(a,n as u64) { return None; }
         } else if a >= regions::STACK_BASE && !crate::mem::readable(a, n as u64) {
             return None;
         }
