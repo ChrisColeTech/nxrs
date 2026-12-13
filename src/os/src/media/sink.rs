@@ -156,6 +156,21 @@ impl Stream {
             st.queued
         )
     }
+    /// Snapshot on the producer, never format or log from a callback.
+    pub(crate) fn progress(&self) -> String {
+        let (appended, queued, played, slowed, dry, rate) = {
+            let st = self.st.lock().unwrap();
+            (st.appended, st.queued as u64, st.played, st.slowed, st.underruns, st.rate)
+        };
+        let device = sink();
+        let taken = appended.saturating_sub(queued);
+        format!(
+            "source {appended} taken {taken} queued {queued} played {played} slowed {slowed} dry {dry} rate {rate:.5} mix {} callbacks {} device_us {} callback_us {} over_budget {}",
+            device.frames.load(Ordering::Relaxed), device.callbacks.load(Ordering::Relaxed),
+            DEVICE_NS.load(Ordering::Relaxed) / 1000, CALLBACK_NS.load(Ordering::Relaxed) / 1000,
+            LATE.load(Ordering::Relaxed)
+        )
+    }
     /// Blocks queued and not released yet.
     pub fn blocks(&self) -> usize {
         self.st.lock().unwrap().pending.len()
@@ -1030,6 +1045,12 @@ fn pick_device(names: &[String], want: &str) -> Option<usize> {
     names.iter().position(|n| n.to_lowercase().contains(&w))
 }
 
+// The mixer's fixed chunks can run ahead of the device. Count the frames
+// actually requested at its negotiated rate separately from mixed frames.
+static DEVICE_NS: AtomicU64 = AtomicU64::new(0);
+static CALLBACK_NS: AtomicU64 = AtomicU64::new(0);
+static LATE: AtomicU64 = AtomicU64::new(0);
+
 fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
@@ -1066,6 +1087,8 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
     let fmt = cfg.sample_format();
     let config: cpal::StreamConfig = cfg.into();
     let ch = config.channels as usize;
+    let rate = config.sample_rate as u64;
+    let metrics = nxconfig::metrics::enabled();
     let mut rs = Resampler::new(config.sample_rate);
     let l2 = lost.clone();
     let err = move |e: cpal::Error| {
@@ -1077,6 +1100,7 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
             dev.build_output_stream(
                 config.clone(),
                 move |data: &mut [$t], _: &cpal::OutputCallbackInfo| {
+                    let start = metrics.then(Instant::now);
                     sink().callbacks.fetch_add(1, Ordering::Relaxed);
                     for f in data.chunks_mut(ch) {
                         let s = rs.frame();
@@ -1091,6 +1115,15 @@ fn open_device(lost: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> 
                             } else {
                                 v
                             });
+                        }
+                    }
+                    if let Some(start) = start {
+                        let budget = (data.len() / ch) as u64 * 1_000_000_000 / rate;
+                        let elapsed = start.elapsed().as_nanos() as u64;
+                        DEVICE_NS.fetch_add(budget, Ordering::Relaxed);
+                        CALLBACK_NS.fetch_add(elapsed, Ordering::Relaxed);
+                        if elapsed > budget {
+                            LATE.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 },

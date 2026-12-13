@@ -28,6 +28,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
+mod cadence;
+
+fn cadence_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(nxconfig::metrics::enabled)
+}
+
 const P_DEVICE: u64 = 0x2c;
 const P_MODE: u64 = 0x30;
 const P_SIZE: u64 = 0x40;
@@ -501,6 +508,7 @@ unsafe fn render_main(c: *mut Cpu) {
     *a.out.lock().unwrap() = Some(out.clone());
     let mut free: Vec<u64> = (0..NBUF as u64).collect();
     out.start_renderer();
+    let mut period = cadence_enabled().then(cadence::Cadence::new);
     while a.open.load(Ordering::Relaxed) {
         while free.is_empty() {
             if let Some(b) = out.released() {
@@ -513,7 +521,9 @@ unsafe fn render_main(c: *mut Cpu) {
             }
         }
         let Some(tag) = free.pop() else { break };
+        let ready = period.as_ref().map(|_| Instant::now());
         let queued = a.cq.lock().unwrap().pop_front();
+        let fifo = queued.is_some();
         let pcm = match queued {
             Some(f) => {
                 a.cq_cv.notify_all();
@@ -527,10 +537,14 @@ unsafe fn render_main(c: *mut Cpu) {
                 std::mem::take(&mut *a.frame.lock().unwrap())
             }
         };
+        let rendered = period.as_ref().map(|_| Instant::now());
         if pcm.is_empty() {
             out.append_i16(tag, &[0i16; 480]);
         } else {
             out.append_i16(tag, &pcm);
+        }
+        if let (Some(p), Some(t0), Some(t1)) = (&mut period, ready, rendered) {
+            p.append(t0, t1, fifo, pcm.is_empty(), &out);
         }
     }
     out.close();
@@ -1263,6 +1277,9 @@ unsafe fn render_once(c: *mut Cpu, a: &Ar, sys: u64, dest: Destination) -> Optio
     let processed = Instant::now();
     a.publish(dest, capture(a, cl, n));
     drop(guard);
+    if matches!(dest, Destination::Playback) && cadence_enabled() {
+        cadence::processed(start.elapsed());
+    }
     let stages = [
         t0 - start,
         locked - t0,
