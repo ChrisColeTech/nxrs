@@ -57,3 +57,52 @@ after creating 96 MiB transfer memory it calls `am::GetApplicationFunctions` thr
 `sdk+0x9143f0` and reads its vtable. The engine owns `oe::Initialize`; no console
 application-functions object exists. The iOS A64 host must own this API too: report
 recording unsupported, log void requests, never claim the guest's buffer.
+
+## Verification
+
+Release tests: `cargo test --release -p nxrs-cli -p runtime -p os`, then the affected
+packages after changes. CLI 92 passed / 3 ignored, runtime 111 passed / 1 ignored
+(including ABI and doc test), OS 237 passed. New tests cover the selected SDK and
+triple, crossed target bases and module overflow, both memory splits and ASLR limit,
+partial-page unmap and reuse, NPDM precedence and the iOS recording capability.
+They were added with the changes, not run red beforehand. The old CLI refusal and
+the pre-fix SDK fault above were observed on the NSP. Cross-build:
+`cargo build --release -p front --target aarch64-apple-ios --target aarch64-apple-ios-sim`.
+
+Simulator iPad (A16), iOS 26.0, no pre-existing container for this title. All runs
+`scripts/play.py smoke --ios-sim 033DF7FE-BC8B-4641-BEB4-C066E631F028 --exe "<sim app>" --env NXGFX_GPU=0`.
+`build/play/20261213-072513-ios-a64-oe` added `--env NXRS_GUEST_FILE=1 --env NXRT_TRACE=host --diag render`.
+The log confirms four 1 GiB files, 351 bindings, all three initializers, `nnMain`,
+mounting the RomFS and initializing graphics. The report has one pipeline anomaly
+at 2.54 s: `nvnDeviceInitialize` fails on the simulator GPU (384 samplers required vs
+16; 1912 resources vs 62). Then a fatal read at `0x30` near main+`0x775bc8`.
+No metrics or frames, nothing near screenshots, no route checks. No save existed.
+
+`build/play/20261213-072735-ios-a64-final` after limiting the recording API to A64:
+normal simulator defaults, anonymous; same result (one pipeline line, 1.83 s).
+Final layout claims **one** contiguous 4609 MiB reservation before the Darwin page
+state allocation can take a later span. `build/play/20261213-073046-ios-a64-window`
+(`--env NXRS_GUEST_FILE=1 --diag render`) verified the single claim with file backing:
+`nnMain` at OS 1.909 s, same simulator limit (one pipeline line at graphics 1.71 s)
+and same fatal read. Read all reports and logs: neither run presented a frame or
+produced a screenshot, sheet, route check or metrics. Simulator Documents contained
+only the ini, no saves; returned simulator to shutdown. No physical device used.
+
+## Device handoff
+
+`/Users/chris/games/Super Mario Odyssey [0100000000010000]/nxrs-ios/SuperMarioOdyssey/SuperMarioOdyssey.ipa`
+from `a4e2e63`, 5,291,250,932 bytes. The unpacked app is beside it in `Payload`.
+`unzip -tq` passed. ZIP64, 59,155 unique entries, executable 0755, no dylibs or
+build objects. `vtool`: IOS 17.0 arm64; bundle `com.nxrs.t0100000000010000`.
+Unsigned per `--sign none`: ad-hoc executable with increased-memory-limit entitlement,
+no team or resource seal (`ios::finish_app` removes it intentionally). `codesign`
+verified the executable with `--ignore-resources`; strict device bundle verification
+fails without that seal. The simulator bundle passed strict verification. Lead must
+sign the complete device app with its profile before installing. Check `[mem] iOS A64`,
+guest file decision, host thread reservations and first present. Hardware VA availability,
+memory pressure, rendering, audio and gameplay remain unproven.
+
+Final evidence: `build/{cross,device,sim,test}-window.log`, `build/test-{cli,oe}.log`,
+`build/ipa-test.log` and the run directories above. Disk: about 32 GiB including the
+installed simulator app (target 6.4 GiB, device 12 GiB, simulator build 6.9 GiB,
+installed app 6.4 GiB); 93 GiB free at finish vs 123 GiB at start on the shared disk.

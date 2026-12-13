@@ -438,7 +438,7 @@ once F9 lands).
 | I3 | The renderer stays NVN on Vulkan, through MoltenVK 1.4.2 linked statically | One renderer on every platform; nxnative's NVN on Metal would be a second one |
 | I4 | The window is winit's iOS backend, shared with macOS (`window_macos.rs`), with a UIKit Metal-layer view inside its view | It gives the life-cycle events and the safe area; the fallback is an own shell shaped like nxnative's |
 | I5 | Nothing is written into the bundle: log, settings, save, captures in `Documents`; caches in `Library/Caches` | A device's bundle is read-only and signed; `Documents` is what the Files app shows |
-| I6 | Only 32-bit titles are built for iOS so far; a 64-bit title is refused by name | A 64-bit guest address is a host address fixed at build time, and a device has no place for the module window; the layout waits for a device's probe log |
+| I6 | A64 apps use a fixed 4609 MiB map from 12 GiB on device, 448 GiB in the simulator (IOS-A64, docs/47 §B2 option 1) | The lead's iPad probe found 5 GiB free at 12 GiB; macOS reserves that range. Keep absolute addresses in translated code and fail on a collision. Simulator startup through `nnMain`; device startup unverified |
 | I7 | The iOS simulator is a vehicle for everything before the renderer, never for a picture | Its GPU's descriptor limits are under the shared pipeline layout's (docs/47 C2.6) |
 | I8 | Unsigned is the default output; `--sign <sha1>` signs with exactly that identity or fails | The launcher's contract (docs/LAUNCHER_CONTRACT.md, iOS builds); no team or fingerprint is in source |
 | I9 | Deployment target iOS 17.0, compiled for `-mcpu=apple-m1` | MoltenVK asks 15.0; the device floor (A17 Pro, M1) runs 17; a newer CPU target makes dav1d use instructions an M1 lacks |
