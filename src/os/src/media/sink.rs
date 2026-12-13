@@ -56,6 +56,7 @@ struct St {
     paced: u64,                    // the release clock: frames due by now (never past `appended`)
     clock0: Option<(Instant, u64)>, // the release clock's start (time, `paced` then); None while it waits for frames
     high: f64, // the queue's high-water mark, decaying (the slowdown's reserve)
+    renderer: bool,
     primed: bool,
     waiting: u32,
     phase: f64,
@@ -107,6 +108,12 @@ impl Stream {
         }
         st.blocks.push_back(Block { pcm, at: 0 });
     }
+    /// SDK rendering produces one 5 ms block at a time, even when the
+    /// guest runs substantially slower than the device.
+    pub fn start_renderer(&self) {
+        self.st.lock().unwrap().renderer = true;
+        self.start();
+    }
     pub fn start(&self) {
         let mut st = self.st.lock().unwrap();
         if !st.started {
@@ -140,6 +147,14 @@ impl Stream {
     /// Frames queued and not played yet.
     pub fn queued(&self) -> usize {
         self.st.lock().unwrap().queued
+    }
+    pub(crate) fn stats(&self) -> String {
+        let st = self.st.lock().unwrap();
+        format!(
+            "{}, {} frames queued",
+            stats_line(&self.name, &st),
+            st.queued
+        )
     }
     /// Blocks queued and not released yet.
     pub fn blocks(&self) -> usize {
@@ -236,9 +251,24 @@ impl Stream {
             // the reserve: a quarter of the queue's usual fill (at most 100 ms): a producer paced by its releases
             // keeps its queue near full, so only one that falls behind plays slower
             st.high = (st.high * 0.99999).max(st.queued as f64);
-            let reserve = (st.high * 0.25).clamp(240.0, 4800.0);
+            // For the renderer a collapsing high-water mark used to leave
+            // just 5 ms to react with a 42 ms filter. One 512-frame device
+            // callback could drain that twice over. React over 10 ms while
+            // 35 ms of the existing 50 ms prime remains, allowing for the
+            // callback's burst (up to three whole 5 ms mixer chunks).
+            let floor = if st.renderer { 1680.0 } else { 240.0 };
+            let reserve = (st.high * 0.25).clamp(floor, 4800.0);
             let target = (st.queued as f64 / reserve).clamp(0.02, 1.0);
-            st.rate += (target - st.rate) * 0.0005;
+            // Keep the slower recovery: a single arrival isn't a return
+            // to steady production.
+            let ease = if !st.renderer {
+                0.0005
+            } else if target < st.rate {
+                1.0 / 480.0 // 10 ms
+            } else {
+                1.0 / 1440.0 // 30 ms
+            };
+            st.rate += (target - st.rate) * ease;
             if st.rate < 0.999 {
                 st.slowed += 1;
                 crate::metric!("audio_slowed_frames", 1);
@@ -1267,6 +1297,64 @@ mod tests {
             n += 1;
         }
         assert!(n >= 2399, "every sample played ({n} pulls)");
+    }
+
+    #[test]
+    fn renderer_callback_reserve() {
+        for extra in [0, 114, 480, 714] {
+            callback_reserve(extra, 0);
+        }
+        // A 46 ms block instead of 5 ms, with no compensating burst.
+        callback_reserve(0, 41 * 48);
+    }
+
+    fn callback_reserve(extra: usize, stall: usize) {
+        // One second of 5 ms blocks in 1, 1.475 (Mac course), 3 or 3.975 seconds,
+        // then real time. Times in 48 kHz frames.
+        // A 512-frame callback pulls whole mixer chunks, including a partial
+        // chunk's worth of lookahead. No device, timers or producer threads.
+        let s = st();
+        s.start_renderer();
+        let mut sent = 0;
+        let mut pulled = 0;
+        let mut last = 0.0;
+        let mut peak = 0;
+        for callback in 0..400 {
+            let now = callback * 512;
+            while sent * 240 + sent.min(200) * extra + if sent >= 100 { stall } else { 0 } <= now {
+                let pcm = (1..=240).flat_map(|i| {
+                    let x = (sent * 240 + i) as f32 / 131072.0;
+                    [x, -x]
+                });
+                s.append(sent as u64, pcm.collect());
+                sent += 1;
+            }
+            let mut state = s.st.lock().unwrap();
+            peak = peak.max(state.queued);
+            while pulled < now + 512 {
+                for _ in 0..CHUNK {
+                    let mut out = [0.0; 2];
+                    s.pull(&mut state, &mut out, true);
+                    assert_eq!(out[0], -out[1]);
+                    if state.primed && !state.dry && state.env == 1.0 {
+                        assert!(out[0] > last && out[0] - last <= 1.01 / 131072.0);
+                        last = out[0];
+                    }
+                }
+                pulled += CHUNK;
+            }
+        }
+        let state = s.st.lock().unwrap();
+        eprintln!(
+            "extra={extra}, stall={stall}, dry={}, peak={peak}, rate={}, slowed={}",
+            state.underruns, state.rate, state.slowed
+        );
+        assert_eq!(state.underruns, 0);
+        if extra == 0 && stall == 0 {
+            assert_eq!(state.slowed, 0);
+        }
+        assert!(peak <= PRIME as usize + CHUNK);
+        assert!(state.rate > 0.999);
     }
 
     #[test]
