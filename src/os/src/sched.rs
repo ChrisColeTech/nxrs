@@ -36,6 +36,7 @@ struct Th {
     core: Option<usize>,
     waiting: bool,
     wseq: u64,
+    ready_since: Option<Instant>,
     /// A waiter took its core: it gives up the claim at its next checkpoint.
     displaced: bool,
     /// The kernel's thread ID (unique in the run): what the kernel names the thread by. The handle is for logs only
@@ -164,6 +165,7 @@ fn new_thread(st: &mut State, prio: i32, ideal: i32, mask: u64, id: u64, handle:
         core: None,
         waiting: false,
         wseq: 0,
+        ready_since: None,
         displaced: false,
         id,
         handle,
@@ -247,6 +249,7 @@ fn acquire(i: usize) {
     }
     let _mark = Mark(nxrt::profile::mark(nxrt::profile::W_CORE));
     let t0 = Instant::now();
+    st.threads[i].ready_since = Some(t0);
     // wait accounting: the time until a core is taken (any return below)
     struct Acct(Instant);
     impl Drop for Acct {
@@ -389,12 +392,16 @@ fn host_wait_done(t0: Option<Instant>) {
 
 /// A checkpoint: hand the core to a better waiter (or anyone, with `to_any`), or take a core back after a steal.
 pub fn checkpoint(to_any: bool) {
+    offer_core(to_any, false);
+}
+
+fn offer_core(to_any: bool, quantum: bool) {
     let Some(i) = ME.get() else { return };
     if off() {
         return;
     }
     // Drop ST before either release or the potentially blocking acquire.
-    let yield_now = should_yield(&ST.lock().unwrap(), i, to_any);
+    let yield_now = should_yield(&ST.lock().unwrap(), i, to_any, quantum);
     if yield_now {
         HANDOFFS.fetch_add(1, Ordering::Relaxed);
         release(i);
@@ -402,12 +409,19 @@ pub fn checkpoint(to_any: bool) {
     }
 }
 
-fn should_yield(st: &State, i: usize, to_any: bool) -> bool {
+fn should_yield(st: &State, i: usize, to_any: bool, quantum: bool) -> bool {
     let t = &st.threads[i];
     match t.core {
         _ if t.displaced => true,
         None => true,
-        Some(c) => best_waiter(st, c).is_some_and(|w| to_any || st.threads[w].prio < t.prio),
+        Some(c) => best_waiter(st, c).is_some_and(|w| {
+            let waiter = &st.threads[w];
+            // A busy interpreted main loop can otherwise make progress
+            // indefinitely while its equal-priority loader cannot. Rotate
+            // by FIFO only at a full slice, never at every SVC or host exit.
+            to_any || waiter.prio < t.prio || (quantum && waiter.prio == t.prio
+                && waiter.ready_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(2)))
+        }),
     }
 }
 
@@ -520,7 +534,7 @@ impl nxrt::kernel::Scheduler for Cores {
         checkpoint(true);
     }
     fn guest_quantum(&self) {
-        checkpoint(false);
+        offer_core(false, true);
     }
     fn host_enter(&self) {
         ME_HOST.with(|m| {
@@ -647,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn quantum_preempts_only_for_an_eligible_better_waiter_or_displacement() {
+    fn quantum_preempts_better_and_rotates_only_waiting_equals() {
         let mut st = empty();
         let main = new_thread(&mut st, 44, 0, 1, 1, 1);
         st.threads[main].waiting = true;
@@ -656,13 +670,28 @@ mod tests {
         let higher = new_thread(&mut st, 37, 1, 2, 3, 3);
         st.threads[equal].waiting = true;
         st.threads[higher].waiting = true;
-        assert!(!should_yield(&st, main, false));
-        assert!(should_yield(&st, main, true));
+        assert!(!should_yield(&st, main, false, true));
+        assert!(should_yield(&st, main, true, false));
+        st.threads[equal].ready_since = Some(Instant::now() - Duration::from_millis(3));
+        assert!(should_yield(&st, main, false, true));
+        assert!(!should_yield(&st, main, false, false));
+        // After the owner requeues, its earlier table slot must not let
+        // it reclaim the core ahead of the peer it just yielded to.
+        st.owner[0] = None;
+        st.threads[main].core = None;
+        st.threads[main].waiting = true;
+        st.threads[main].wseq = 2;
+        st.threads[equal].wseq = 1;
+        assert!(!try_take(&mut st, main));
+        assert_eq!(best_waiter(&st, 0), Some(equal));
+        st.threads[equal].prio = 45;
+        assert!(try_take(&mut st, main));
+        assert!(!should_yield(&st, main, false, true));
         st.threads[higher].mask = 1;
-        assert!(should_yield(&st, main, false));
+        assert!(should_yield(&st, main, false, true));
         st.threads[higher].waiting = false;
         st.threads[main].displaced = true;
-        assert!(should_yield(&st, main, false));
+        assert!(should_yield(&st, main, false, true));
     }
 
     #[test]

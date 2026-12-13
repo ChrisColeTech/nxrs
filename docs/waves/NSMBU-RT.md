@@ -443,6 +443,15 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   the block-size switch; dedicated buffers previously lost Metal resources.
   Test changed build on Handheld first. If it reaches course, still no
   paired pre-change Handheld course; compare shared phases and isolate changes.
+* `cc1f2b2`, PID 9820 Handheld: **off route**. `fix-hh-intro/intro.png`
+  shows title then black at 1241 and 3592, `hh-starved` still 39 draws
+  in the transition. 0x100b now created on core 2 (r4=2), but loader
+  0x1005 priority 44 core 0 against main 44: 980–997 ms/s core wait,
+  max 730 ms, main ~99% CPU. Without the renderer breaking up core 0
+  ownership the existing better-only rule starves equal peers. Add timed
+  FIFO rotation **only** on full interpreted quanta when an eligible
+  equal waiter has waited ≥2 ms. Preserve strict better preemption and
+  SVC rules, no steal threshold change. Verify queue order and real captures.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
