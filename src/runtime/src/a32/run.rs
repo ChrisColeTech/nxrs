@@ -1034,6 +1034,9 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
     };
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod mapped_test;
+
 #[cfg(test)]
 mod tests {
     use super::*;
