@@ -23,6 +23,9 @@ pub fn outside(root: &str, data_dir: &str) -> Option<String> {
 /// The save folder to show for a game: with `per_user` (macOS) the one outside the build when it
 /// exists, else the build's (a save the engine has not moved out yet, or a game that has none).
 pub fn folder_in(root: &str, game: &Game, per_user: bool) -> String {
+    if let Some(p) = &game.programs {
+        return join(&p.state, e::SAVE_FOLDER);
+    }
     let in_build = join(&game.data_dir(), e::SAVE_FOLDER);
     if !per_user {
         return in_build;

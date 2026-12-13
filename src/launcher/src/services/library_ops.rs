@@ -43,6 +43,7 @@ pub fn import_build(lib: &mut Library, game: &Game) -> String {
     g.output_name = game.output_name.clone();
     g.built_source = game.built_source.clone();
     g.build_incomplete = false;
+    g.programs = game.programs.clone();
     g.renderer = game.renderer.clone();
     g.engine = game.engine.clone();
     g.built_update = game.built_update.clone();

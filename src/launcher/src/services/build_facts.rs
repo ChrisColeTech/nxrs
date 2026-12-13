@@ -56,6 +56,9 @@ pub fn facts(g: &Game) -> Facts {
 /// One of its build folders (`<name>_build`, `_build_v<N>`, `_build_base`) holds the link record
 /// nxrs-build writes when a full build's link succeeded (what `relink` links again).
 pub fn has_link_record(g: &Game) -> bool {
+    if g.programs.is_some() || super::programs::protected(g) {
+        return false;
+    }
     let base = format!("{}{}", g.output_name, e::BUILD_FOLDER_SUFFIX);
     g.nxrs()
         && !g.output_name.is_empty()

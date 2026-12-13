@@ -9,6 +9,8 @@ use serde_json::{Map, Value};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Game {
+    /// Derived from disk only; never serialized into the Qt library.
+    pub programs: Option<super::programs::Programs>,
     pub id: String,
     pub title: String,
     pub source: String,
@@ -47,6 +49,7 @@ pub struct Game {
 impl Default for Game {
     fn default() -> Self {
         Game {
+            programs: None,
             id: String::new(),
             title: String::new(),
             source: String::new(),
@@ -112,18 +115,10 @@ impl Game {
         )
     }
     pub fn data_dir(&self) -> String {
-        join(&self.run_dir(), &format!("{}_data", self.output_name))
+        join(&self.resource_dir(), &format!("{}_data", self.output_name))
     }
     pub fn ini_path(&self) -> String {
-        join(&self.run_dir(), &format!("{}.ini", self.output_name))
-    }
-    /// The loader a build made before the bundle layout runs from; process matching accepts it too.
-    #[cfg(target_os = "macos")]
-    pub fn flat_executable(&self) -> String {
-        join(
-            &self.build_dir,
-            &format!("{}{}", self.output_name, e::EXECUTABLE_SUFFIX),
-        )
+        join(&self.state_dir(), &format!("{}.ini", self.output_name))
     }
     pub fn build_log(&self) -> String {
         join(&self.build_dir, &format!("{}.build.log", self.output_name))

@@ -120,7 +120,7 @@ impl App {
         }
         self.bar = None;
         let id = run.game_id;
-        let Some(data) = self.lib.find(&id).map(|g| g.data_dir()) else {
+        let Some(data) = self.lib.find(&id).map(|g| g.content_dir()) else {
             return self.job_label.clear();
         };
         // what the data folder holds now is the truth: a package the engine refused leaves the list

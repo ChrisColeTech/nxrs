@@ -101,6 +101,7 @@ pub fn from_json(value: &Value) -> Game {
         }
     }
     let mut g = Game {
+        programs: None,
         id: str_of(o, "id"),
         title: str_of(o, "title"),
         source: str_of(o, "source"),

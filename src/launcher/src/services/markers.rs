@@ -11,6 +11,23 @@ use crate::model::path_text::{from_native, join, same_path};
 /// The marker text the build left: (the marker's file name, its text). `romfs.source` names the marker
 /// it replaced in its `marker` row.
 fn record(data_dir: &str) -> Option<(String, String)> {
+    let data = std::path::Path::new(data_dir);
+    if data.parent()?.join(e::PROGRAM_MANIFEST).is_file() {
+        let stem = data.file_name()?.to_str()?.strip_suffix("_data")?;
+        let mut g = Game {
+            output_name: stem.into(),
+            build_dir: data.ancestors().nth(4)?.to_str()?.into(),
+            ..Game::default()
+        };
+        super::programs::refresh(&mut g);
+        let cache = g.programs.as_ref()?.caches.first()?;
+        let path = g.program_cache(cache);
+        return source_record(&path);
+    }
+    source_record(data_dir)
+}
+
+fn source_record(data_dir: &str) -> Option<(String, String)> {
     if let Some(text) = read_text(&join(data_dir, e::ROMFS_SOURCE)) {
         let kind = text
             .split('\n')

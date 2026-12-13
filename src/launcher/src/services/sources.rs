@@ -187,6 +187,7 @@ pub fn game_from_executable(path: &str) -> Result<Game, String> {
         build_dir: super::build_paths::build_dir_of(path),
         ..Game::default()
     };
+    super::programs::refresh(&mut g);
     if !super::build_facts::has_build(&g) {
         return Err(w::INCOMPLETE_BUILD.into());
     }

@@ -64,7 +64,23 @@ Lines end in CRLF (Python's text mode); the launcher trims them. Exit codes: 0 d
 `<outdir>` defaults to `<the input's folder>\nxrs\<name>` (the launcher always passes it: the same folder, or
 `<Build location>\nxrs\<name>` when Settings > Build location is set).
 
-**macOS (SAVE-HOME, 2026-12-11).** The loader, the code module, `<name>_data` and `<name>.ini` are inside
+**macOS multi-program builds (SXSG-PACK).** A full desktop build with multiple programs
+publishes one `<name>.app`. `Contents/MacOS/<name>` is the public entry; sibling
+`<name>_p<index>` loaders are private. Both use adjacent `_code.dylib` modules.
+`Contents/Resources/programs.json` format 1 lists ascending indices starting at zero,
+`application`, `name`, 32-hex `generation`, and each program's `id`, `main`, `saveOwner`,
+`loader`, `code`, `data`, cache family and hashes. Derive names and check NPDM, generation
+and file presence before use. `<stem>_data` is in Resources; no writes inside the app.
+The selected `<output>/.nxrs/<generation>/<cache>` holds private `romfs.source`, link,
+layout, object and resource records. Do not discover staging or recovery as builds, or
+delete or move output containing them. No new library keys. Watch both loaders by path
+and recheck before Stop. The engine locks output and the application home during
+play/build; it alone publishes by atomic exchange. Keep displaced bundles for recovery.
+Settings live under `<data root>/games/<program id>/<stem>.ini`; DLC under the
+application's `content`, saves under the validated owner's `save`. A non-self save
+owner needs both NACP and NPDM access, and import stops on conflicting state.
+
+**macOS single-program and legacy (SAVE-HOME, 2026-12-11).** The loader, the code module, `<name>_data` and `<name>.ini` are inside
 `<outdir>/<name>.app/Contents/MacOS`, and every build replaces that bundle. Two rules keep the player's files:
 
 - **The save is outside the build:** `<data folder>/games/<title id>/save`, `<data folder>` being `NXRS_DATA_DIR`

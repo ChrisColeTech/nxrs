@@ -25,6 +25,7 @@ pub mod pad_bridge;
 pub mod pickers;
 pub mod piped_run;
 pub mod platform;
+pub mod programs;
 pub mod psxrs;
 pub mod psxrs_source;
 pub mod run;
