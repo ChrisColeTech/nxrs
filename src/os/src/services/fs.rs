@@ -936,6 +936,9 @@ impl translator::package::storage::Storage for ImageFile {
 /// The data folder of program `index` of the same application, beside this program's: `<name>_data` is program 0,
 /// `<name>_p<N>_data` program N (what `nxrs-build` writes for every program of a package).
 pub fn program_data_dir(data: &Path, index: u32) -> Option<PathBuf> {
+    if data.parent()?.join("programs.json").try_exists().ok()? {
+        return translator::package::apple::sibling(data, index).ok().map(|(_, path)| path);
+    }
     let file = data.file_name()?.to_str()?;
     let stem = file.strip_suffix("_data")?;
     let base = match stem.rsplit_once("_p") {
@@ -1157,7 +1160,12 @@ fsfn!(mount_rom_index, |a| {
         crate::log!("fs: {name}: -> the RomFS of program {idx}");
         return mount(&name, Backing::Rom(r));
     }
-    if idx != 0 {
+    if let Some(paths) = crate::boot::try_process().and_then(|p| p.apple.as_ref()) {
+        if i64::from(idx) != (paths.program - paths.application) as i64 {
+            crate::log!("[RED] fs: MountRom({name}): unavailable program {idx}");
+            return RES_FAIL;
+        }
+    } else if idx != 0 {
         crate::log!("[RED] fs: MountRom({name}, program index {idx}): no romfs_programs/{idx}.img beside the game's data: this program's own");
     }
     match romfs() {

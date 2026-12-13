@@ -127,6 +127,27 @@ pub fn locate(data: &Path) -> Result<Option<Paths>> {
     resolve(data, &std::fs::read(manifest)?, &root, &caches).map(Some)
 }
 
+/// Resolve a sibling by manifest index, never by splitting a possibly ambiguous
+/// `_pN` suffix. Recheck both identities before opening code or mounting data.
+pub fn sibling(data: &Path, index: u32) -> Result<(u32, PathBuf)> {
+    let dir = data.parent().ok_or_else(bad)?;
+    let bytes = std::fs::read(dir.join("programs.json"))?;
+    let m: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    let name = m["name"].as_str().ok_or_else(bad)?;
+    let stem = if index == 0 { name.to_owned() } else { format!("{name}_p{index}") };
+    let (root, caches) = roots()?;
+    let current = resolve(data, &bytes, &root, &caches)?;
+    let target = dir.join(format!("{stem}_data"));
+    if index > 255 || !target.symlink_metadata()?.is_dir() {
+        return Err(bad());
+    }
+    let next = resolve(&target, &bytes, &root, &caches)?;
+    if next.program != current.application + u64::from(index) {
+        return Err(bad());
+    }
+    Ok(((current.program - current.application) as u32, target))
+}
+
 fn resolve(data: &Path, manifest: &[u8], root: &Path, caches: &Path) -> Result<Paths> {
     use std::fs::read;
     let info: serde_json::Value = serde_json::from_slice(manifest).map_err(|_| bad())?;
@@ -239,7 +260,27 @@ mod tests {
         assert!(check(&bad).is_err());
         #[cfg(target_os = "macos")]
         {
+            let mut info = info;
+            info["programs"][0]["main"] = "ab".into();
+            info["programs"][0]["saveOwner"] = format!("{BASE:016x}").into();
+            let p0 = root.join("Game_data");
+            std::fs::create_dir_all(p0.join("exefs")).unwrap();
+            let (mut npdm, control) = meta();
+            npdm[0x90..0x98].copy_from_slice(&BASE.to_le_bytes());
+            std::fs::write(p0.join("exefs/main.npdm"), npdm).unwrap();
+            std::fs::write(p0.join("exefs/main"), header).unwrap();
+            std::fs::write(p0.join("control.nacp"), control).unwrap();
             std::fs::write(root.join("programs.json"), info.to_string()).unwrap();
+            for (from, to, i, text) in [(&p0, &data, 1, "second"), (&data, &p0, 0, "first")] {
+                std::fs::create_dir(to.join("romfs")).unwrap();
+                std::fs::write(to.join("romfs/check"), text).unwrap();
+                let (cur, dir) = sibling(from, i).unwrap();
+                assert_eq!(cur, 1-i);
+                assert_eq!(dir, *to);
+                let rom = super::super::open_data_dir(&dir, None).unwrap();
+                assert_eq!(rom.read("check", 0, 30).unwrap(), text.as_bytes());
+                assert!(sibling(from, 2).is_err());
+            }
             let initial = std::fs::metadata(&data).unwrap().permissions();
             let mut sealed = initial.clone();
             sealed.set_readonly(true);

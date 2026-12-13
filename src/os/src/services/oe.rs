@@ -288,7 +288,14 @@ oefn!(prev_program, |a| { previous_program() as i64 as u64 });
 /// and removed: nothing else reads it, and each ExecuteProgram of a run left one behind.
 fn launch_param_file() -> Option<Vec<u8>> {
     static FILE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    FILE.get_or_init(|| std::env::var_os("NXRS_LAUNCH_PARAM").and_then(|p| take_file(std::path::Path::new(&p))))
+    FILE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        if let Ok(fd) = std::env::var("NXRS_PARAM_FD") {
+            let fd = fd.parse::<u32>().ok().filter(|&n| n >= 3)?;
+            return std::fs::read(format!("/dev/fd/{fd}")).ok();
+        }
+        std::env::var_os("NXRS_LAUNCH_PARAM").and_then(|p| take_file(std::path::Path::new(&p)))
+    })
         .clone()
 }
 
@@ -309,6 +316,14 @@ fn previous_program() -> i32 {
 /// without the `.exe`.
 fn program_exe(index: i32) -> Option<(i32, std::path::PathBuf)> {
     let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "macos")]
+    if crate::boot::try_process().is_some_and(|p| p.apple.is_some()) {
+        let data = std::path::PathBuf::from(std::env::var_os("NXRS_DATA")?);
+        let (cur, target) = translator::package::apple::sibling(&data, index.try_into().ok()?).ok()?;
+        let stem = target.file_name()?.to_str()?.strip_suffix("_data")?;
+        let loader = exe.with_file_name(stem);
+        return loader.symlink_metadata().ok()?.is_file().then_some((cur as i32, loader));
+    }
     let stem = exe.file_stem()?.to_string_lossy().into_owned();
     let (base, cur) = match stem.rsplit_once("_p") {
         Some((b, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => (b.to_string(), n.parse().unwrap_or(0)),
@@ -417,6 +432,10 @@ oefn!(demo_exit, |a| {
 // harness follows it by the `exec:` line)
 oefn!(execute_program, |a| {
     let (index, param, size) = (a.i(0), a.x(1), a.x(2));
+    if size > 0x10000 && crate::boot::try_process().is_some_and(|p| p.apple.is_some()) {
+        crate::log!("[RED] oversized ExecuteProgram parameter: {size}");
+        nxrt::process::exit(2);
+    }
     crate::log::report_gaps("ExecuteProgram");
     let bytes = if param != 0 && size != 0 { crate::guest::bytes(param, size).to_vec() } else { vec![] };
     start_successor(index, Some(bytes));
@@ -460,16 +479,58 @@ fn successor_args(exe: &std::path::Path, args: impl IntoIterator<Item = std::ffi
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+fn managed_spawn(mut cmd: std::process::Command, param: Option<&[u8]>) -> std::io::Result<std::process::Child> {
+    use std::io::{Seek, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+    cmd.env("NXRS_HANDOFF_PID", std::process::id().to_string())
+        .env_remove("NXRS_INI").env_remove("NXRS_PARAM_FD").env_remove("NXRS_LAUNCH_PARAM");
+    let Some(bytes) = param else { return cmd.spawn() };
+    // No named parameter survives an unsuccessful spawn or a child which never pops it.
+    let path = std::env::temp_dir().join(format!("nxrs-param-{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
+    std::fs::remove_file(path)?;
+    f.write_all(bytes)?;
+    f.rewind()?;
+    let fd = f.as_raw_fd();
+    cmd.env("NXRS_PARAM_FD", fd.to_string());
+    // SAFETY: f lives through spawn. Only the child changes its descriptor flag;
+    // fcntl is async-signal-safe and no allocator or lock is used after fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+fn spawn_program(cur: i32, index: i32, exe: &std::path::Path, param: Option<&[u8]>) -> std::io::Result<std::process::Child> {
+    let pfile = std::env::temp_dir().join(format!("nxrs_launch_{}_{index}.bin", std::process::id()));
+    let mut cmd = successor(cur, exe, param.map(|_| pfile.as_path()));
+    #[cfg(target_os = "macos")]
+    if crate::boot::try_process().is_some_and(|p| p.apple.is_some()) {
+        return managed_spawn(cmd, param);
+    }
+    if let Some(b) = param {
+        std::fs::write(&pfile, b)?;
+    }
+    cmd.spawn().inspect_err(|_| {
+        if param.is_some() {
+            let _ = std::fs::remove_file(pfile);
+        }
+    })
+}
+
 /// Starts the successor (`successor`) and says so with the `exec:` line the harness follows; the caller ends this run.
 fn start_successor(index: i32, param: Option<Vec<u8>>) {
     let what = if param.is_some() { "oe::ExecuteProgram" } else { "oe::RequestToRelaunchApplication" };
     match program_exe(index) {
         Some((cur, exe)) if exe.is_file() => {
-            let pfile = std::env::temp_dir().join(format!("nxrs_launch_{}_{index}.bin", std::process::id()));
-            if let Some(b) = &param {
-                let _ = std::fs::write(&pfile, b);
-            }
-            match successor(cur, &exe, param.as_ref().map(|_| pfile.as_path())).spawn() {
+            match spawn_program(cur, index, &exe, param.as_deref()) {
                 Ok(child) => {
                     let n = param.as_ref().map_or(0, |b| b.len());
                     crate::log!("exec: program {cur} -> program {index} ({n} bytes of parameters{}): {} started as process {}", if param.is_none() { ", a relaunch" } else { "" }, exe.display(), child.id());
@@ -657,6 +718,25 @@ mod tests {
         let e = envs(&x);
         assert!(e.contains(&("NXRS_LAUNCH_PARAM".into(), Some("p.bin".into()))) && e.contains(&("NXRS_PREV_PROGRAM".into(), Some("2".into()))));
         assert!(e.contains(&("NXRS_RELAUNCH".into(), None)));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn private_parameter_survives_exec_including_empty() {
+        if std::env::var_os("NXRS_TEST_PARAMETER_CHILD").is_some() {
+            let expected = std::env::var("NXRS_TEST_PARAMETER_CHILD").unwrap();
+            assert_eq!(launch_param_file().unwrap(), expected.as_bytes());
+            assert_eq!(previous_program(), 1);
+            return;
+        }
+        for text in ["", "incoming"] {
+            let exe = std::env::current_exe().unwrap();
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["--exact", "services::oe::tests::private_parameter_survives_exec_including_empty"])
+                .env("NXRS_PREV_PROGRAM", "1").env("NXRS_TEST_PARAMETER_CHILD", text);
+            assert!(managed_spawn(cmd, Some(text.as_bytes())).unwrap().wait().unwrap().success());
+        }
+        assert!(managed_spawn(std::process::Command::new("/no-such-loader"), Some(b"x")).is_err());
     }
 
     #[test]
