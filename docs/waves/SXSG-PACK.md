@@ -4,7 +4,7 @@
 `docs/32-REMAINING-WORK-PLAN.md:22`. No implementation, game launch, build, device access or
 change to the library in the initial investigation (`7ecc3b0`). Work stays in
 `/Users/chris/Projects/nxrs-sxsg-pack`, title exclusive. Mac GPU 0 and iPad reserved
-NSMBU-RT until explicit handoff. Check off and commit each gate with evidence in this file. The work is
+NSMBU-RT until explicit handoff (see W0c below). Check off and commit each gate with evidence in this file. The work is
 not done at the first smaller bundle, successful link, menu, simulator boot or device install.
 
 ### Review disposition and subgates (supersede initial plan below)
@@ -19,7 +19,7 @@ and coordinate integration before W6. Portable A64 work stops at contract guards
   compare FS metadata to save paths, don't merge saves by assumption.
 - [x] W0b isolated save-root harness and legacy write protection fixtures. Deny app writes
   for both PIDs during baseline; pre/post hashes incl. signatures and recovery inventory.
-- [ ] W0c **GPU handoff pending**: protected real diagnostic M pair, inspect and checkpoint.
+- [x] W0c protected diagnostic M pair, all sheets inspected and references recorded.
 - [x] W1a explicit per-index source selection, validated family/update planning, `--program`.
 - [x] W1b per-program preparation, cache and shader isolation, finalizer boundary and failures
   (private staging API only; real publication and failure injection W3).
@@ -60,6 +60,45 @@ Baseline reproduces legacy per-ID behavior on copies, without a shared `NXOS_SAV
 For managed builds require matching NACP owner and FS grant within verified family
 before sharing save access. Preserve divergent P1 state; never auto-merge. Verify with
 isolated writes and mount logs at M. All non-save state stays per-program.
+
+**W0c, 2026-12-13 at `199d45f`.** Lead transferred Mac GPU 0 only. 119 GiB free
+at transfer, extra cap 55 GiB, keep >35 GiB free. GPU released after these runs,
+112 GiB free (465 MiB `build/play`); request reassignment for the next real pair.
+No game rebuild or relink. Never publish with the legacy writer. iPad stays NSMBU-RT.
+`NXRS_TEST_PROGRAM_SAVES="$PWD/build/backup/sxsg-pre"` in the external environment
+for both wrapper commands below, render diagnostics and GPU 0 verified in run.json.
+All five pre/post inventories matched including signatures/modes, original P1 absent.
+Seatbelt denied legacy INI and pipeline-cache writes for each process as expected.
+Run-local P0 `system/systemdata` (2872 bytes) and P1 `gene_NX` (129908 bytes)
+in user1 and work copies confirm different files; legacy behavior only. No original
+save touched. Read all nine sheets and anomaly/near-shot tables. Times below use the
+program's clock. Measurements indicative, shared-machine load unknown.
+
+* `build/play/20261213-082500-sxsg-base-shadow-mac`: ARK, 30/30, 25.0/9.0 FPS,
+  [278,350]. `083137` Sonic: 95/103 s presses hit loading/logos. Rejected; five
+  OFF-ROUTE shots on re-report. `083901` with 165 s wait reached Green Hill, 41/41;
+  added slot shot, extra Shadow dash and step-right shots and matched title waits.
+* `build/play/20261213-084807-sxsg-base-shadow-mac`: PID 90794 only, first present
+  1.981 s, 33/33, normal exit. Combined title, Shadow, Story, New Game movie, loading
+  at shot 05, rail at 06, boost, side ledge, rightward camera and fall/restart, 0→13→0→27
+  rings. **Existing visual limitation:** missing or hard-to-see player and foreground
+  road in ARK; no claim of correct geometry. 5/5 references, [348,420] (original window
+  shifted 70 s), 21.3/7.0 FPS mean/5% low, frame p95 91.12 ms, 3304→3123 MB peak
+  3751, 41 underruns. Stand-ins 5 (near dash/restart/end), gates 207 (76 near run 2),
+  held-back 1720 KB, four red lines including two texture 356 target mismatches.
+* `build/play/20261213-085556-sxsg-base-sonic-mac`: 43/43, PID 91886→92011,
+  ExecuteProgram 176.123 s, control followed 176.3 s, first presents 1.863/1.770 s.
+  Title/select, P1 title, moving movie (1122 pictures, 1120 nonblack), repeat interrupted
+  at 584, New Game, slots, Green Hill 13.01→55.96 s, 0→22 rings through run/jumps.
+  6/6 references, P1 [226,270], 21.9/9.0 FPS, p95 102.80 ms, 2923→2191 MB peak
+  3030, 5 P1 underruns. Gates 27 (5 near select and 5 near after hold), no stand-ins,
+  four sandbox red lines. P1 logged ctl quit and Exit; `-1` is unknown non-child
+  status (`play.py:87`), not a measured exit code. No surviving game PID.
+* Mean frame CSV replay/prep(pool)/descriptor/pipeline/GPU ms: P0 5.39/37.63(37.46)/
+  2.88/5.76/7.54; P1 4.43/38.79(38.78)/6.56/0.96/6.56. Zero skipped draws in both
+  windows, no blacklist notices. Both below target 30. Checkpoints are self-comparisons
+  plus the negative replay above; require every shot and inspect gameplay again at W3.
+  `python3 -B -m unittest scripts.test_play scripts.test_play_programs`: 29 passed.
 
 **W1 CPU evidence.** `8cb9bb9` explicit open, CLI `programs.rs` preflight and
 `pipeline::Product::Stage`. No environment mutations for program selection. Production
