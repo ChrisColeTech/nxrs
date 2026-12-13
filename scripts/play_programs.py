@@ -66,6 +66,15 @@ def isolated_home(snapshot, run, env):
     """Only copies of each program's own save; preserve absent and empty saves."""
     root = run / 'home'
     root.mkdir()
+    if snapshot.get('managed'):
+        for pid in snapshot['ids']:
+            for part in ['games', 'Caches']:
+                src = Path(snapshot['home']) / part / pid
+                if inventory(src):
+                    copy_checked(src, root / part / pid)
+        env.pop('NXOS_SAVE', None)
+        env['NXRS_DATA_DIR'] = str(root.resolve())
+        return root
     for pid in snapshot['ids']:
         src = Path(snapshot['home']) / 'games' / pid / 'save'
         dest = root / 'games' / pid / 'save'
@@ -124,6 +133,41 @@ def verify(info):
         print(path, len(after), 'entries,', sum(r.get('bytes', 0) for r in after.values()), 'bytes')
 
 
+def managed_snapshot(pre, home, backup):
+    """Freeze the published inventory and prove the displaced W0 app is intact."""
+    output = Path(pre['output'])
+    bundle = output / (output.name + '.app')
+    manifest = json.loads((bundle / 'Contents/Resources/programs.json').read_text())
+    generation = manifest['generation']
+    if len(generation) != 32 or not all(c in '0123456789abcdef' for c in generation):
+        raise ValueError('invalid generation')
+    if [row['id'] for row in manifest['programs']] != pre['ids']:
+        raise ValueError('unexpected program set')
+    subprocess.run(['codesign', '--verify', '--deep', '--strict', str(bundle)], check=True)
+    before = pre['records'][str(output)]
+    after = inventory(output)
+    for path, value in before.items():
+        parts = Path(path).parts
+        if parts and parts[0] == bundle.name:
+            path = str(Path('.nxrs', generation, 'rollback', *parts[1:]))
+        if after.get(path) != value:
+            raise ValueError(f'displaced W0 mismatch: {path}')
+    records = {str(output): after}
+    for pid in pre['ids']:
+        original = Path(pre['home']) / 'games' / pid
+        records[str(original)] = inventory(original)
+        if records[str(original)] != pre['records'][str(original)]:
+            raise ValueError(f'original changed: {original}')
+        for part in ['games', 'Caches']:
+            source = home / part / pid
+            records[str(source)] = inventory(source)
+    info = dict(output=str(output), home=str(home), ids=pre['ids'], records=records,
+                managed=generation, original=pre['home'])
+    backup.mkdir(mode=0o700, parents=True)
+    (backup / 'inventory.json').write_text(json.dumps(info, sort_keys=True), encoding='utf-8')
+    return info
+
+
 def sandbox(output, home):
     return ['/usr/bin/sandbox-exec', '-D', f'OUTPUT={output}', '-D', f'HOME_ROOT={home}',
             '-p', '(version 1)(allow default)(deny file-write* (subpath (param "OUTPUT"))'
@@ -132,17 +176,21 @@ def sandbox(output, home):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['snapshot', 'verify', 'shadow-mac', 'sonic-mac'])
+    parser.add_argument('action', choices=['snapshot', 'managed', 'verify', 'shadow-mac', 'sonic-mac'])
     parser.add_argument('backup', type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--pre', type=Path)
     a = parser.parse_args()
     if a.action == 'snapshot':
         home = Path(os.environ.get('NXRS_DATA_DIR') or Path.home() / 'Library/Application Support/nxrs')
         info = snapshot(a.output.resolve(strict=True), home.resolve(), a.backup.resolve())
+    elif a.action == 'managed':
+        pre = json.loads((a.pre / 'inventory.json').read_text(encoding='utf-8'))
+        info = managed_snapshot(pre, Path(os.environ['NXRS_DATA_DIR']).resolve(strict=True), a.backup.resolve())
     else:
         info = json.loads((a.backup / 'inventory.json').read_text(encoding='utf-8'))
     verify(info)
-    if a.action in ('snapshot', 'verify'):
+    if a.action in ('snapshot', 'managed', 'verify'):
         return
     output = Path(info['output'])
     exe = output / (output.name + '.app') / 'Contents/MacOS' / output.name
@@ -151,9 +199,10 @@ def main():
                 'NXGFX_SHADERS', 'NXGFX_CACHE', 'NXRS_CACHE_DIR'):
         env.pop(key, None)
     try:
-        subprocess.run([*sandbox(output, info['home']), sys.executable, '-B',
+        label = 'sxsg-after-' if info.get('managed') else 'sxsg-base-'
+        subprocess.run([*sandbox(output, info.get('original', info['home'])), sys.executable, '-B',
                         str(Path(__file__).with_name('play.py')), a.action, '--exe', str(exe),
-                        '--env', 'NXGFX_GPU=0', '--diag', 'render', '--label', 'sxsg-base-' + a.action],
+                        '--env', 'NXGFX_GPU=0', '--diag', 'render', '--label', label + a.action],
                        env=env, check=True)
     finally:
         verify(info)

@@ -40,6 +40,22 @@ class ProgramSaves(unittest.TestCase):
         with self.assertRaises(ValueError):
             programs.inventory(self.output)
 
+    def test_managed_pair_preserves_migrated_state_and_absent_successor_save(self):
+        info = dict(home=str(self.home), ids=['a', 'b'], managed='generation')
+        files = ['games/a/save/user1/system/systemdata', 'games/b/program.ini', 'Caches/b/v1/astc.idx']
+        for name in files:
+            path = self.home / name
+            path.parent.mkdir(parents=True)
+            path.write_text(name)
+        env = dict(NXOS_SAVE='wrong')
+        run = programs.isolated_home(info, self.base, env)
+        self.assertFalse((run / 'games/b/save').exists())
+        self.assertEqual(env, dict(NXRS_DATA_DIR=str(run)))
+        for name in files:
+            self.assertEqual((run / name).read_text(), name)
+            (run / name).write_text('changed')
+            self.assertEqual((self.home / name).read_text(), name)
+
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS Seatbelt')
     def test_legacy_child_cannot_mutate_home_or_bundle(self):
         self.home.mkdir()
