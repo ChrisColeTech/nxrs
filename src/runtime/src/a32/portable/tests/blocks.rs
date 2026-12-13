@@ -44,6 +44,60 @@ fn cached_integer_dsp_forms_match_scalar_and_preserve_faults() {
 }
 
 #[test]
+fn dsp_chains_match_raw_steps_at_page_and_fault_boundaries() {
+    let start = PC + 4096 - 16;
+    let mut seed = 0x63b4_34a9u32;
+    for cond in 0..15 {
+        for half in 0..4 {
+            let cache = Cache::default();
+            let words = [
+                0x01a0_3742,             // asr r3,r2,#14
+                0x07df_171f,             // bfc r1,#14,#18
+                0x0161_0182 | half << 5, // smulxy r1,r2,r1
+                0x0002_0692,             // mul r2,r2,r6
+                0x0020_0093,             // mla r0,r3,r0,r0
+                0x0080_0721,             // add r0,r0,r1,lsr #14
+                0x0799_9105,             // ldr r9,[r9,r5,lsl #2]
+            ].map(|w| w | cond << 28);
+            for flags in 0..16 {
+                for index in [0, 1, 2, u32::MAX] {
+                    let mut s = entry();
+                    for r in &mut s.r[..15] {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *r = seed;
+                    }
+                    s.r[5] = index;
+                    s.r[9] = DATA;
+                    s.r[15] = start;
+                    s.n = flags & 8 != 0;
+                    s.z = flags & 4 != 0;
+                    s.c = flags & 2 != 0;
+                    s.v = flags & 1 != 0;
+                    s.saturated = true;
+                    s.fpscr = 0x8100_001f;
+                    s.exclusive = Some((DATA, 4, 0x0403_0201));
+                    let mut reference = s.clone();
+                    let mut bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+                    let mut expected = bytes;
+                    let mut raw = Window::new(DATA, &mut expected).unwrap();
+                    let result = words.iter().try_for_each(|&word| {
+                        scalar::execute(&mut reference, &mut raw, word)
+                    });
+                    let got = cache.dispatch(
+                        &mut s,
+                        &mut Window::new(DATA, &mut bytes).unwrap(),
+                        |pc| words.get(((pc - start) / 4) as usize).copied(),
+                        |pc| pc == start + words.len() as u32 * 4,
+                    );
+                    assert_eq!(got, result.map(|_| None), "cond {cond}, NZCV {flags}, index {index}");
+                    assert_eq!((s, bytes), (reference, expected), "cond {cond}, half {half}, NZCV {flags}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn sequential_pc_reaches_raw_operands_links_and_mid_page_takeovers() {
     let cache = Cache::default();
     let code = [

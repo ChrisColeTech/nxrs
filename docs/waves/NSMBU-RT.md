@@ -703,11 +703,24 @@ stage goals are proposed decision criteria, not permission to call 60 achieved.
   sample of completed requests. Harness (33 pass) rejects absent callbacks,
   rate or route changes and even one frame of duration mismatch. Old
   `batch-intro` still reports 39413.36 source/s without guessing device Hz.
-* [ ] RT3/5 differential: exercise the cached integer DSP forms with
+* [x] RT3/5 differential: exercise the cached integer DSP forms with
   independent operands, mixed half selection, all 15 predicates × all
   NZCV combinations and aliased destinations, crossing a decode page.
   Compare cold and warm dispatch to raw execution including precise fault
   state. No block fusion or flag liveness assumptions before device samples.
+  `dsp-chains.log`: 3840 combinations of predicate, half selectors, NZCV
+  and valid/invalid indexed loads. Zero state, result or byte differences;
+  runtime 121 pass, 1 ignored.
+* `f4cf253` engine, CPU cross-build and generic Debug iOS relink only:
+  `cpu-cross.log`, `cpu-link.log`, own absolute `-L` and `-lnxfront`,
+  strict signature, `_sys_cache_control`, route, span and phase markers
+  checked. SHA-256 release archive
+  `aa4819a880bc0830e4f64a650ca69808e6fe3dc116b883abb076e46c3c6eb6bd`,
+  linked dylib
+  `530ebca1cc856a00da2005292460532af21add781bd7de96fcd9e6d24a804ad8`.
+  No install or game launch. Native signed artifact above predates this
+  tranche. Rebuild it separately before native comparisons. Local build
+  and target ~17.6 GiB. Hold device activity for explicit lead release.
 
 Use applicable rows each wave, every changed crate in release, record before-fix
 failures and results. Proposed harness timing support in RT1; `--seconds` alone
