@@ -81,7 +81,7 @@ fn portable_boot(root: &Path, seconds: u64) -> Result<(), String> {
 }
 
 fn run(dir: &Path, seconds: u64, l: boot32::Layout, mode: boot32::Execution) -> Result<(), String> {
-    let space = nxrt::a32::space()?;
+    let space = mode.space()?;
     boot32::start(space, &l, mode)?;
     let began = std::time::Instant::now();
     let ended = nxrt::a32::run::wait_done(std::time::Duration::from_secs(seconds));

@@ -138,12 +138,47 @@ mod tests {
 impl Memory for &Mapped {
     fn read<const N: usize>(&self, a: u32) -> Option<[u8; N]> {
         let p = self.span(a, N, false)?;
+        // Aligned scalar accesses can share a location with an exclusive
+        // store. Acquire/release instructions add fences in the decoder.
+        if p.is_multiple_of(N) && (a as u64 >= regions::STACK_BASE || run::mapped(a, N as u32, true)) {
+            macro_rules! read {
+                ($atomic:ty) => {{
+                    // SAFETY: span checked access, N is the aligned atomic's size.
+                    let cell = unsafe { <$atomic>::from_ptr(p as *mut _) };
+                    return cell.load(Relaxed).to_le_bytes().as_slice().try_into().ok();
+                }};
+            }
+            match N {
+                1 => read!(AtomicU8),
+                2 => read!(AtomicU16),
+                4 => read!(AtomicU32),
+                8 => read!(AtomicU64),
+                _ => {}
+            }
+        }
         // SAFETY: span checked every page; the backing is contiguous even at page boundaries.
         Some(unsafe { (p as *const [u8; N]).read_unaligned() })
     }
 
     fn write<const N: usize>(&mut self, a: u32, bytes: [u8; N]) -> Option<()> {
         let p = self.span(a, N, true)?;
+        if p.is_multiple_of(N) {
+            macro_rules! write {
+                ($atomic:ty, $int:ty) => {{
+                    // SAFETY: checked span and alignment as in read.
+                    let cell = unsafe { <$atomic>::from_ptr(p as *mut $int) };
+                    cell.store(<$int>::from_le_bytes(bytes.as_slice().try_into().ok()?), Relaxed);
+                    return Some(());
+                }};
+            }
+            match N {
+                1 => write!(AtomicU8, u8),
+                2 => write!(AtomicU16, u16),
+                4 => write!(AtomicU32, u32),
+                8 => write!(AtomicU64, u64),
+                _ => {}
+            }
+        }
         // SAFETY: as above, with write access.
         unsafe { (p as *mut [u8; N]).write_unaligned(bytes) };
         Some(())

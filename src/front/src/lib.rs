@@ -785,7 +785,7 @@ pub fn portable_game(root: &Path, mut args: Vec<String>) -> i32 {
 }
 
 fn start32(args: Vec<String>, mode: nxos::boot32::Execution) -> i32 {
-    let space = match nxrt::a32::space() {
+    let space = match mode.space() {
         Ok(s) => s,
         Err(e) => nxrt::rt::fatal(&format!("the 32-bit program's address space: {e}")),
     };

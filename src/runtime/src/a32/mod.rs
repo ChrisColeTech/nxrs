@@ -102,6 +102,15 @@ fn back_the_space() -> bool {
 
 /// The a32 regions as the runtime's space (`Space::a32`).
 pub fn space() -> Result<Space, String> {
+    reserve_space(true)
+}
+
+/// Portable games use anonymous working memory even on a memory-limited host.
+pub fn portable_space() -> Result<Space, String> {
+    reserve_space(false)
+}
+
+fn reserve_space(_allow_files: bool) -> Result<Space, String> {
     use regions::*;
     let r = |a: u64, b: u64| Range { base: a, size: b - a };
     // macOS cannot reserve the regions at the guest addresses (R15: every fixed mapping below 4 GiB refuses), so
@@ -120,7 +129,9 @@ pub fn space() -> Result<Space, String> {
         // most the guest may touch is its heap region and what is in use beside it, the rest of the window is
         // address space
         #[cfg(target_vendor = "apple")]
-        crate::guestfile::init(off, regions::SPACE_END, HEAP_END - HEAP_BASE + (CODE_END - CODE_BASE).min(64 << 20));
+        if _allow_files {
+            crate::guestfile::init(off, regions::SPACE_END, HEAP_END - HEAP_BASE + (CODE_END - CODE_BASE).min(64 << 20));
+        }
         BACKING.store(off, std::sync::atomic::Ordering::Relaxed);
         eprintln!(
             "[a32] the guest map is backed at {off:#x} (a 32-bit guest address is guest + {off:#x}){}",

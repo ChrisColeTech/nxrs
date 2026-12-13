@@ -389,7 +389,7 @@ mod entry {
         let space = if probe {
             None
         } else if let Some(mode) = execution(kind) {
-            match nxrt::a32::space() {
+            match mode.space() {
                 Ok(s) => Some((s, mode)),
                 Err(e) => {
                     eprintln!("[RED] hosted: the 32-bit program's address space: {e}");

@@ -28,6 +28,17 @@ pub enum Execution {
     PortableLegacyTable,
 }
 
+impl Execution {
+    /// Reserve before graphics starts. Portable boots must never create a
+    /// file-backed guest window, including under iOS memory pressure.
+    pub fn space(self) -> Result<nxrt::mem::Space, String> {
+        match self {
+            Self::Native => a32::space(),
+            Self::Portable | Self::PortableLegacyTable => a32::portable_space(),
+        }
+    }
+}
+
 /// Where a 32-bit program's files are.
 pub struct Layout {
     /// `a32.tsv`; the code libraries it names are relative to its folder
