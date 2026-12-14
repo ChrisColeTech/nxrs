@@ -86,6 +86,36 @@ loaders and data unchanged). The installed app was not touched.
 - Scratch restore route for Sonic: title, A, A, Sonic title, A, Down to
   Continue (preselected), A, slot 1, A; about 235 s from launch to the hub.
 
+## Send-back (13 Dec, 20:07 on)
+
+**Return to Game Select, fixed (`0b5b530`).** `Sonic::CApplicationPS3+0x1b` is
+set only when `nn::account::PopOpenUsers` returns a user; `+0x1c` defaults to 1.
+`PushOpenUsers` did nothing and `PopOpenUsers` answered none, so program 1
+called `exit()` instead of `ExecuteProgram(0)`. The users now cross to the
+successor in `NXRS_OPEN_USERS`. Game proof, one process chain
+(`20261213-201358-w3r-roundtrip`): title, Sonic, Return to Game Select
+(`exec: program 1 -> program 0`, `--skiplogo --TL=0 --VL=0`), Shadow, New Game,
+ARK with rings and timer.
+
+**Invisible skinned characters, not fixed.** Measured in White Space
+(`cap-hub*` dumps, APFS diag clone, since removed):
+
+- The character draws (VS `71a90c`, `831d62`, `a63d70`; vertex-input variants of
+  `187343a39afdd569`, `ac7d9e34b9e31fb6`, `419dbf2feaa6a1b1`) are issued with
+  full vertex and index buffers, a finite world matrix and finite bones.
+- No fragment reaches the target with depth, stencil and culling off, with
+  either depth clip range, or with the pixel shader forced to magenta (the same
+  patch turns Sonic magenta on his title).
+- With the vertex shader patched to output the model position, the silhouette
+  appears in White Space. So draws and vertex fetch work and the shader's
+  transform yields no rasterizable position there (clamped x/w, y/w: nothing).
+- Position reads attributes, bones `c4`, world `c6`, `c3[16..23]` and
+  `c3[56].x`. The character's `c3` block has NaN in vec4 0 and 2, which this
+  slice does not read. Next step: capture `c3[16..23]`, `c3[56]` and the
+  intermediate skinned position at a failing draw (compute or CPU evaluation).
+
+**Shadow save, blocked** on the above.
+
 ## Intake and fixture results
 
 Installed `000000000000000018f0df599db8a0d0`, no publication required.
