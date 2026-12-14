@@ -33,6 +33,46 @@ threads are bound by interpreted A32.
    counts only from a device course run in Handheld and Docked on the
    NSMBU-RT-COURSE route, against the table above.
 
+## Built
+
+* `portable/forms.rs`: data processing, single and halfword transfers,
+  LDM/STM, multiplies, the media forms, VFP, VMRS flags and exclusives keep
+  their decode in the shared cache instead of walking `scalar`'s decode chain
+  on every execution.
+* `portable/neon.rs`: VLD1/VST1 of whole D registers, integer
+  VADD/VSUB/VQADD/VQSUB, VMULL/VMLAL/VMLSL and the narrowing right shifts, on
+  whole host lanes (the reference works lane by lane in `i128`).
+* `Memory::{read_words,write_words}`: one permission check for a multi-word
+  transfer. A declined span takes the old word-by-word path, so faults and
+  partial writes are unchanged.
+
+Of the sampled extended words 98.9% by occurrence now have a cached form,
+and 98.5% of all words in NSMBU's `main` text no longer use the reference.
+
+## Host timing (this Mac, shared with other waves; not a device number)
+
+`tests/timing.rs`, ns per guest instruction, before and after:
+
+| loop | before | after |
+|---|---|---|
+| decoded ALU | 1.05 | 1.0 |
+| decoded load/store | 2.3 | 2.3 |
+| push/pop | 15.1 | 5.9 |
+| renderer Q31 mix (NEON) | 10.9 | 4.0 |
+| renderer ramp mix (NEON) | 8.8 | 3.7 |
+| resampler | 4.4 | 1.9 |
+| sum of squares | 5.1 | 2.4 |
+| VFP compare | 2.9 | 2.2 |
+| main thread mix | 5.7 | 2.6 |
+
+## Differential coverage
+
+`tests/forms.rs` runs generated words of every cached kind through the cached
+path and through `scalar` (with the bulk copies declined), comparing result,
+registers, flags, NEON registers, FPSCR and every memory byte, faults
+included. `run/mapped_test.rs` checks the bulk copies against live
+permissions on backed pages.
+
 ## Expected files
 
 `src/runtime/src/a32/portable/{mod,decode,cache,mapped,scalar}.rs`, new
