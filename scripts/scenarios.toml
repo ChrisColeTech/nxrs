@@ -784,6 +784,14 @@ route = "850:shot,1600:shot,1950:shot,2000:L+R:9,3240:shot,3900:shot,4500:shot,4
 checks = { title = 1950, after_start = 4500, map = 16850, course = 18720, hop_1 = 19160 }
 window = ["course", "hop_1"]
 
+[nsmbu.device_seed]
+# Launched as `seed-user1,` + route: the one-use Quick Save beside Acorn Plains-1, restored into scratch.
+# L+R, file 1, one player, Mario, OK; the course-relative inputs are device_menu's. No after_start
+# reference: file 1 has progress, so read that shot by eye.
+route = "850:shot,1000:L+R:9,1500:shot,1800:A:8,1950:shot,2400:A:8,2550:shot,3000:A:8,3150:shot,3400:A:8,5000:shot,5100:Right:45,5160:shot,5190:A:8,5500:shot,5700:shot,5750:shot,5800:shot,5840:shot,5870:Right:30,5898:shot,5906:A:18,5920:shot,5930:Right+A:48,5990:Right+A:48,6050:shot,6051:Right+A:48,6111:Right+A:48,6171:Right+A:48,6231:Right+A:48,6280:shot,6300:end"
+checks = { title = 850, map = 5000, course = 5840, hop_1 = 6280 }
+window = ["course", "hop_1"]
+
 [nsmbu.checks]
 # A32-W8 references (sheets read, `20261129-033632-nsmbu`, the launcher's build)
 title = "the title screen: the New Super Mario Bros. U Deluxe logo, 'Press L + R to start', Toadette, Toad, Luigi and Mario on the flower field"

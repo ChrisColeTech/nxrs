@@ -152,6 +152,89 @@ python3 -B scripts/play_device.py nsmbu "$OUT/title" --route device_menu
 Read `device-sheet.png` and the report before any number. After both, compare
 the originals with `$BK` again.
 
+### Device session, 13 December evening
+
+The empty-save `device_menu` run on Handheld reached Acorn Plains-1 but is
+INVALID: the file-select shot showed the intro movie, and the course
+arrived before the route's anchor, so Mario stood idle and was lost. Add
+`nsmbu.device_seed` (launched with the `seed-user1,` prefix): the restored
+Quick Save, the same course-relative inputs as `device_menu`, and the four
+references that still apply (title, map, course, hop_1). The empty-save
+routes and their five checks are unchanged.
+
+**Throughput candidate.** Indicative Handheld course (seeded, stretch
+before the loss): 23.5 FPS, GPU 10.7 ms, replay 4.0 ms of a 41.9 ms
+frame; 169 audio blocks/s of 200; threads `0x1001` and `0x100b` each near
+a full core of interpreted A32. The deficit is interpreter speed. The
+release profile is Cargo's default (no LTO, 16 codegen units). Try
+`lto = "fat"`, `codegen-units = 1` in the root `Cargo.toml`: no behaviour
+change. Keep it only if the same seeded route on the same iPad moves frame
+time or blocks/s beyond run spread; otherwise take it out.
+
+**Result: no gain, removed.** Same route, Handheld, same iPad, median
+frame ms baseline / LTO: title 34.5 / 36.3, file and player select 37.2 /
+38.3, "Is this OK" 39.8 / 40.1, idle map 117.3 / 120.1; audio 200 and 199
+blocks/s in the same menu stretches on both. The LTO run missed its course
+anchors (its black loading screen presents faster), so the course was not
+measured with it. `Cargo.toml` is as before and the committed build is
+back on the iPad.
+
+### Measured course runs (build `031a898`, image `E25915EA…`)
+
+Seeded route, presents 5840–6281, checks pass, sheets read, positions
+identical in both modes: file 1 restored, Continue, map, Acorn Plains-1,
+movement past the tree, four coins, the cliff and the pipe.
+
+| | Handheld `seed-hh.9JiDdBJA` | Docked `seed-docked.c2OE6hSG` |
+|---|---|---|
+| FPS | 22.93 | 20.24 |
+| frame ms p50 / p95 / p99 | 42.7 / 46.7 / 56.6 | 48.1 / 52.9 / 58.9 |
+| GPU mean ms | 10.95 | 13.33 |
+| replay p50 ms | 4.15 | 4.14 |
+| audio blocks/s (of 200) | 167.3 | 147.5 |
+| source frames/s (of 48,000) | 40,160 | 35,404 |
+| dry / late / over budget | 0 / 0 / 0 | 0 / 0 / 0 |
+| underruns, whole run | 0 | 0 |
+| sound slowed, whole run | 80 of 270 s | 122 of 326 s |
+
+Menus before the course reach 200 blocks/s; in the course every played
+frame is slowed.
+
+### Next candidate (sampled course run `sample-hh.*`, not a timing)
+
+`NXRS_A32_SAMPLE=1`, instruction counts, not time. Audio renderer
+`0x100b`: 138,622 of 1,013,642 sampled ops go through the extended path,
+led by NEON integer forms `f26220b0`, `f2e20974`, `f2e04ca1`, `f26118a0`
+and NEON load/store `f460278f`, `f440278f`, `f440278d`, `f461278d`,
+`f442278f`, `f462278f`; 57% of its ops sit in straight runs of 8 or more.
+Main `0x1001`: 142,234 of 1,003,516 extended, led by `e79f0000` (load
+relative to pc) and `eef1fa10` (FP flags to CPSR). Cached forms for the
+renderer's NEON set, then block execution of its long runs, are the next
+things to measure.
+
+### Other apps seen on the iPad (host clock, EST)
+
+None of these were started or closed by this wave. PID 10509 (native
+NSMBU) before the install at 19:23, gone after it. 10808 (native NSMBU)
+beside launch 10812 at 19:55; that launch wrote no `run.log` for eight
+minutes and was replaced (cause not established). 10881 (NSMBU) and 10886
+(Odyssey) appeared within 40 s of the launch at 20:09:36 and stayed: same
+PIDs after the install, a 2-minute quiet watch, and at 10, 60 and 180 s
+after the 20:17:38 launch, which added only its own 10982. Their own
+`Documents/run.log` were last written at 6:53 and 7:46 that morning, so no
+engine code ran in them; an iPadOS prewarm would look like this, unproven.
+The route sets the pad inside the game's process and cannot touch the home
+screen. The Handheld baseline ran with neither present; the Docked baseline
+ran with both resident. After the reinstall and the 20:23:09 launch (PID
+11032) both showed new PIDs, Odyssey 11045 and NSMBU 11046, their logs
+still unchanged. Left running.
+
+After all runs the launcher's save tree and INI match the pre-install
+backup byte for byte, `library.json` differs only in `lastPlayed` and
+`lastSessionSeconds`, and the staged seed still hashes to `b1243a2c…`.
+Left on the device: `tmp/nxrs-route-seed` and this session's
+`tmp/nxrs-route-<pid>` scratch saves.
+
 ## Save recovered and protected; cold gameplay pending
 
 Master: `/Users/chris/Projects/nxrs/build/saves/NSMBU-RT-COURSE/Acorn-Plains-Quick-Save-1.0.2.6HPpdaKe/master/`.
