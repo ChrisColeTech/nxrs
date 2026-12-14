@@ -235,7 +235,7 @@ backup byte for byte, `library.json` differs only in `lastPlayed` and
 Left on the device: `tmp/nxrs-route-seed` and this session's
 `tmp/nxrs-route-<pid>` scratch saves.
 
-## Save recovered and protected; cold gameplay pending
+## Save recovered and protected (cold gameplay measured above)
 
 Master: `/Users/chris/Projects/nxrs/build/saves/NSMBU-RT-COURSE/Acorn-Plains-Quick-Save-1.0.2.6HPpdaKe/master/`.
 The parent holds `README.md`, `SHA256SUMS` and eight scaled captures.
