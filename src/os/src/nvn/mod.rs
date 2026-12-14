@@ -362,10 +362,17 @@ fn bind_graphics(resolver: fn(&str) -> u64) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4);
-    std::thread::spawn(move || {
+    let prewarm = move || {
         let r = nxgfx::prewarm(threads);
         crate::log!("graphics: pipeline prewarm {r:?}");
-    });
+    };
+    // MoltenVK: the pipelines are built before the game's first frame, not beside it. An A14 iPad lost the device
+    // (GPU timeout, about 10 s into boot) in 3 of 10 launches that compiled them while frames were being drawn
+    if cfg!(target_vendor = "apple") {
+        prewarm();
+    } else {
+        std::thread::spawn(prewarm);
+    }
 }
 
 fn attach_caches(data: &std::path::Path) {

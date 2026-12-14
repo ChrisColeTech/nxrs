@@ -137,7 +137,28 @@ pub enum Key {
     Compute(ShaderKey),
 }
 
+/// Key-file record tags after 0 (graphics) and 1 (compute), written only where the driver bakes the vertex input or
+/// the blend state into each pipeline (MoltenVK): a graphics key with its static state's hashes and clip range, and
+/// the vertex input layout and blend state those hashes name.
+const REC_STATIC_GFX: u8 = 2;
+const REC_VIN: u8 = 3;
+const REC_BLEND: u8 = 4;
+
 impl Key {
+    /// The key file's record: `to_bytes` (also the crash list's form), or with a static state the tag 2 record that
+    /// keeps it, so the next run's prewarm can build the pipeline a draw will ask for.
+    fn file_bytes(self) -> Vec<u8> {
+        let mut v = self.to_bytes();
+        if let Key::Gfx(k) = self {
+            if k.vin != 0 || k.blend != 0 || k.clip != 0 {
+                v[0] = REC_STATIC_GFX;
+                v.extend_from_slice(&k.vin.to_le_bytes());
+                v.extend_from_slice(&k.blend.to_le_bytes());
+                v.push(k.clip);
+            }
+        }
+        v
+    }
     fn to_bytes(self) -> Vec<u8> {
         let mut v = Vec::new();
         match self {
@@ -162,6 +183,18 @@ impl Key {
     }
     fn from_bytes(b: &[u8]) -> Option<(Key, usize)> {
         match *b.first()? {
+            REC_STATIC_GFX => {
+                let mut plain = b.get(..79)?.to_vec();
+                plain[0] = 0;
+                let (Key::Gfx(mut k), n) = Key::from_bytes(&plain)? else {
+                    return None;
+                };
+                let tail = b.get(n..n + 17)?;
+                k.vin = u64::from_le_bytes(tail[..8].try_into().ok()?);
+                k.blend = u64::from_le_bytes(tail[8..16].try_into().ok()?);
+                k.clip = tail[16];
+                Some((Key::Gfx(k), n + 17))
+            }
             0 => {
                 let n = 1 + 40 + 32 + 1 + 4 + 1;
                 if b.len() < n {
@@ -192,7 +225,165 @@ impl Key {
     }
 }
 
+/// Reads the little-endian words of a state record.
+struct Words<'a>(&'a [u8], usize);
+
+impl Words<'_> {
+    fn u8(&mut self) -> Option<u8> {
+        let v = *self.0.get(self.1)?;
+        self.1 += 1;
+        Some(v)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let v = self.0.get(self.1..self.1 + 4)?;
+        self.1 += 4;
+        Some(u32::from_le_bytes(v.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(self.u32()? as u64 | (self.u32()? as u64) << 32)
+    }
+}
+
+fn vin_record(hash: u64, vin: &StaticVin) -> Vec<u8> {
+    let mut v = vec![REC_VIN];
+    v.extend_from_slice(&hash.to_le_bytes());
+    let mut put = |w: u32| v.extend_from_slice(&w.to_le_bytes());
+    put(vin.binds.len() as u32);
+    for b in &vin.binds {
+        put(b.binding);
+        put(b.stride);
+        put(b.input_rate.as_raw() as u32);
+    }
+    put(vin.attrs.len() as u32);
+    for a in &vin.attrs {
+        put(a.location);
+        put(a.binding);
+        put(a.format.as_raw() as u32);
+        put(a.offset);
+    }
+    put(vin.divisors.len() as u32);
+    for d in &vin.divisors {
+        put(d.binding);
+        put(d.divisor);
+    }
+    v
+}
+
+fn blend_record(hash: u64, blend: &StaticBlend) -> Vec<u8> {
+    let mut v = vec![REC_BLEND];
+    v.extend_from_slice(&hash.to_le_bytes());
+    v.push(blend.atts.len() as u8);
+    for a in &blend.atts {
+        for w in [
+            a.blend_enable,
+            a.src_color_blend_factor.as_raw() as u32,
+            a.dst_color_blend_factor.as_raw() as u32,
+            a.color_blend_op.as_raw() as u32,
+            a.src_alpha_blend_factor.as_raw() as u32,
+            a.dst_alpha_blend_factor.as_raw() as u32,
+            a.alpha_blend_op.as_raw() as u32,
+            a.color_write_mask.as_raw(),
+        ] {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    v
+}
+
+fn read_vin(w: &mut Words) -> Option<(u64, StaticVin)> {
+    // more entries than any device's limit is a torn or foreign record
+    let count = |w: &mut Words| w.u32().filter(|&n| n <= 64);
+    let hash = w.u64()?;
+    let mut vin = StaticVin::default();
+    for _ in 0..count(w)? {
+        vin.binds.push(vk::VertexInputBindingDescription {
+            binding: w.u32()?,
+            stride: w.u32()?,
+            input_rate: vk::VertexInputRate::from_raw(w.u32()? as i32),
+        });
+    }
+    for _ in 0..count(w)? {
+        vin.attrs.push(vk::VertexInputAttributeDescription {
+            location: w.u32()?,
+            binding: w.u32()?,
+            format: vk::Format::from_raw(w.u32()? as i32),
+            offset: w.u32()?,
+        });
+    }
+    for _ in 0..count(w)? {
+        vin.divisors.push(vk::VertexInputBindingDivisorDescriptionEXT {
+            binding: w.u32()?,
+            divisor: w.u32()?,
+        });
+    }
+    Some((hash, vin))
+}
+
+fn read_blend(w: &mut Words) -> Option<(u64, StaticBlend)> {
+    let hash = w.u64()?;
+    let mut blend = StaticBlend::default();
+    for _ in 0..w.u8()?.min(8) {
+        blend.atts.push(vk::PipelineColorBlendAttachmentState {
+            blend_enable: w.u32()?,
+            src_color_blend_factor: vk::BlendFactor::from_raw(w.u32()? as i32),
+            dst_color_blend_factor: vk::BlendFactor::from_raw(w.u32()? as i32),
+            color_blend_op: vk::BlendOp::from_raw(w.u32()? as i32),
+            src_alpha_blend_factor: vk::BlendFactor::from_raw(w.u32()? as i32),
+            dst_alpha_blend_factor: vk::BlendFactor::from_raw(w.u32()? as i32),
+            alpha_blend_op: vk::BlendOp::from_raw(w.u32()? as i32),
+            color_write_mask: vk::ColorComponentFlags::from_raw(w.u32()?),
+        });
+    }
+    Some((hash, blend))
+}
+
+/// The key file's keys in order, the static states it holds recorded for the pipeline builds (`store_vin`,
+/// `store_blend`). Stops at the first record it cannot read (a torn end).
+fn read_key_file(data: &[u8]) -> Vec<Key> {
+    let mut keys = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            REC_VIN => {
+                let mut w = Words(data, i + 1);
+                let Some((hash, vin)) = read_vin(&mut w) else { break };
+                store_vin(hash, vin);
+                i = w.1;
+            }
+            REC_BLEND => {
+                let mut w = Words(data, i + 1);
+                let Some((hash, blend)) = read_blend(&mut w) else { break };
+                store_blend(hash, blend);
+                i = w.1;
+            }
+            _ => {
+                let Some((k, n)) = Key::from_bytes(&data[i..]) else { break };
+                keys.push(k);
+                i += n;
+            }
+        }
+    }
+    keys
+}
+
+/// Whether a key read from the key file can be built into a pipeline a draw will ask for: where the driver lacks the
+/// dynamic vertex input or the dynamic blend trio (MoltenVK), a draw's key carries the layout's and the blend state's
+/// hashes, so the file's key must carry them and their records must have been read. A key without them would match no
+/// draw, and built without a vertex layout it is a pipeline Metal refuses (seen on an A14 iPad: 267 keys, 267
+/// `Render pipeline compile failed`).
+fn key_buildable(k: &Key, vin_dynamic: bool, blend_dynamic: bool) -> bool {
+    match k {
+        Key::Compute(_) => true,
+        Key::Gfx(k) => {
+            (vin_dynamic || (k.vin != 0 && vin_of(k.vin).is_some()))
+                && (blend_dynamic || (k.blend != 0 && blend_of(k.blend).is_some()))
+        }
+    }
+}
+
 pub struct Pipes {
+    /// static states (record tag, hash) this session has written to the key file
+    stated: Mutex<std::collections::HashSet<(u8, u64)>>,
     map: Mutex<HashMap<Key, vk::Pipeline>>,
     /// pipeline-library parts by what they depend on (vk::Pipeline::null(): it could not be made)
     parts: Mutex<HashMap<Vec<u8>, vk::Pipeline>>,
@@ -232,6 +423,7 @@ impl Pipes {
             })
             .expect("pipeline cache");
         Pipes {
+            stated: Mutex::new(Default::default()),
             map: Mutex::new(HashMap::new()),
             parts: Mutex::new(HashMap::new()),
             retired: Mutex::new(Vec::new()),
@@ -263,9 +455,31 @@ impl Pipes {
                 .append(true)
                 .open(d.join("pipeline-keys.bin"))
             {
-                let _ = f.write_all(&k.to_bytes());
+                let mut record = self.state_records(k);
+                record.extend_from_slice(&k.file_bytes());
+                let _ = f.write_all(&record);
             }
         }
+    }
+
+    /// The records of the static states `k` names that this session has not written yet.
+    fn state_records(&self, k: Key) -> Vec<u8> {
+        let mut v = Vec::new();
+        let Key::Gfx(k) = k else {
+            return v;
+        };
+        let mut stated = self.stated.lock().unwrap();
+        if let Some(vin) = vin_of(k.vin) {
+            if stated.insert((REC_VIN, k.vin)) {
+                v.extend_from_slice(&vin_record(k.vin, &vin));
+            }
+        }
+        if let Some(blend) = blend_of(k.blend) {
+            if stated.insert((REC_BLEND, k.blend)) {
+                v.extend_from_slice(&blend_record(k.blend, &blend));
+            }
+        }
+        v
     }
 
     /// Writes the pipeline cache now (it is also saved incrementally, `pcache`).
@@ -1896,17 +2110,13 @@ fn prewarm_budget(total_phys: u64) -> u64 {
     (total_phys / 16).clamp(2 << 30, 8 << 30)
 }
 
-/// Whether a key read from `pipeline-keys.bin` can be built into a pipeline a draw will ask for. The file's keys
-/// have `vin` 0 and `blend` 0 (`GfxKey`): where the driver lacks the dynamic vertex input or the dynamic blend
-/// trio (MoltenVK), a draw's key carries the layout's and the blend state's hashes, so a disk key matches no draw,
-/// and built without a vertex layout it is a pipeline Metal refuses.
-pub fn disk_keys_buildable(vin_dynamic: bool, blend_dynamic: bool) -> bool {
-    vin_dynamic && blend_dynamic
-}
-
-/// `disk_keys_buildable` for this device.
-pub fn prewarm_possible(g: &Gpu) -> bool {
-    disk_keys_buildable(g.d.caps.vin, g.d.caps.blend_dyn)
+/// The pipelines built ahead at most. An iPad has no private-memory figure here (`private_bytes`) and the key file
+/// grows with every area the game has shown, so its count is bounded: the latest runs' 1,024.
+fn prewarm_cap() -> usize {
+    std::env::var("NXGFX_PREWARM_MAX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(if cfg!(target_os = "ios") { 1024 } else { 50_000 })
 }
 
 /// Builds the pipelines of the key file on `threads` background threads until done or over the memory budget, and
@@ -1920,26 +2130,20 @@ pub fn prewarm(g: &'static Gpu, threads: usize) -> PrewarmReport {
         return PrewarmReport::default();
     };
     let data = std::fs::read(dir.join("pipeline-keys.bin")).unwrap_or_default();
-    let mut keys = Vec::new();
-    let mut i = 0;
-    while i < data.len() {
-        match Key::from_bytes(&data[i..]) {
-            Some((k, n)) => {
-                keys.push(k);
-                i += n;
-            }
-            None => break,
-        }
+    let mut keys = newest_last(read_key_file(&data));
+    let known = keys.len();
+    keys.retain(|k| key_buildable(k, g.d.caps.vin, g.d.caps.blend_dyn));
+    if keys.len() != known {
+        crate::vklog!(
+            "prewarm: {} of {known} keys carry no vertex layout or blend state this driver needs: made at their draws",
+            known - keys.len()
+        );
     }
-    let keys = newest_last(keys);
     let budget = std::env::var("NXGFX_PREWARM_BUDGET_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map_or_else(|| prewarm_budget(super::total_phys()), |mb| mb << 20);
-    let cap = std::env::var("NXGFX_PREWARM_MAX")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(50_000);
+    let cap = prewarm_cap();
     let base = engine_private_bytes();
     let queue = Arc::new(Mutex::new(keys.clone()));
     let built = Arc::new(AtomicU64::new(0));
@@ -2009,7 +2213,7 @@ pub fn prewarm(g: &'static Gpu, threads: usize) -> PrewarmReport {
         let _ = h.join();
     }
     let r = PrewarmReport {
-        keys: keys.len(),
+        keys: known,
         built: built.load(Ordering::Relaxed) as usize,
         skipped: skipped.load(Ordering::Relaxed) as usize,
         private_growth: engine_private_bytes().saturating_sub(base),
@@ -2056,14 +2260,72 @@ mod pipeline_identity_tests {
         assert_eq!(newest_last(vec![]), vec![]);
     }
 
-    /// The key file's keys carry no vertex layout and no blend state: only a driver with both dynamic can build
-    /// them (an A14 iPad built 267 of them into 267 Metal compile failures over 16 s).
+    /// A key without the static state's hashes is built ahead only by a driver with that state dynamic (an A14 iPad
+    /// built 267 of them into 267 Metal compile failures over 16 s).
     #[test]
-    fn disk_keys_are_built_ahead_only_where_vertex_input_and_blend_are_dynamic() {
-        assert!(disk_keys_buildable(true, true));
-        assert!(!disk_keys_buildable(false, true));
-        assert!(!disk_keys_buildable(true, false));
-        assert!(!disk_keys_buildable(false, false));
+    fn a_key_without_its_static_state_is_built_ahead_only_where_that_state_is_dynamic() {
+        let plain = Key::Gfx(GfxKey::default());
+        assert!(key_buildable(&plain, true, true));
+        assert!(!key_buildable(&plain, false, true));
+        assert!(!key_buildable(&plain, true, false));
+        assert!(!key_buildable(&plain, false, false));
+        // hashes whose records were never read: still not buildable
+        let lost = Key::Gfx(GfxKey { vin: 0x1234_5678, blend: 0x8765_4321, ..Default::default() });
+        assert!(!key_buildable(&lost, false, false));
+        assert!(key_buildable(&Key::Compute([1; 8]), false, false));
+    }
+
+    /// The key file as a driver with a static vertex input and blend writes it (MoltenVK): the next run reads the
+    /// keys with their hashes and clip range, finds the layout and the blend state under them and can build them.
+    #[test]
+    fn static_state_keys_and_their_records_come_back_from_the_key_file() {
+        let (vin_hash, blend_hash) = (0x51a7_0000_0000_0001u64, 0xb1e4_d000_0000_0002u64);
+        let vin = StaticVin {
+            binds: vec![vk::VertexInputBindingDescription { binding: 2, stride: 24, input_rate: vk::VertexInputRate::INSTANCE }],
+            attrs: vec![vk::VertexInputAttributeDescription { location: 3, binding: 2, format: vk::Format::R32G32_SFLOAT, offset: 8 }],
+            divisors: vec![vk::VertexInputBindingDivisorDescriptionEXT { binding: 2, divisor: 4 }],
+        };
+        let blend = StaticBlend {
+            atts: vec![vk::PipelineColorBlendAttachmentState {
+                blend_enable: 1,
+                src_color_blend_factor: vk::BlendFactor::SRC_ALPHA,
+                dst_color_blend_factor: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+                color_blend_op: vk::BlendOp::MAX,
+                src_alpha_blend_factor: vk::BlendFactor::ONE,
+                dst_alpha_blend_factor: vk::BlendFactor::ZERO,
+                alpha_blend_op: vk::BlendOp::SUBTRACT,
+                color_write_mask: vk::ColorComponentFlags::R | vk::ColorComponentFlags::A,
+            }],
+        };
+        let mut k = GfxKey { vin: vin_hash, blend: blend_hash, clip: CLIP_MINUS_ONE, ncolor: 1, samples: 1, ..Default::default() };
+        k.shaders[0] = [9; 8];
+        k.colors[0] = 37;
+        let mut file = vin_record(vin_hash, &vin);
+        file.extend(blend_record(blend_hash, &blend));
+        file.extend(Key::Gfx(k).file_bytes());
+        file.extend(Key::Compute([4; 8]).file_bytes());
+        // a record torn off by a kill ends the reading, keeping what came before
+        file.extend(&Key::Gfx(k).file_bytes()[..40]);
+
+        assert_eq!(read_key_file(&file), vec![Key::Gfx(k), Key::Compute([4; 8])]);
+        let got = vin_of(vin_hash).unwrap();
+        assert_eq!((got.binds[0].binding, got.binds[0].stride, got.binds[0].input_rate), (2, 24, vk::VertexInputRate::INSTANCE));
+        assert_eq!((got.attrs[0].location, got.attrs[0].format, got.attrs[0].offset), (3, vk::Format::R32G32_SFLOAT, 8));
+        assert_eq!(got.divisors[0].divisor, 4);
+        let got = blend_of(blend_hash).unwrap();
+        assert_eq!(format!("{:?}", got.atts[0]), format!("{:?}", blend.atts[0]));
+        assert!(key_buildable(&Key::Gfx(k), false, false));
+    }
+
+    /// Without a static state (Windows, Linux) the key file's bytes and the crash list's are as before.
+    #[test]
+    fn a_dynamic_state_key_is_written_as_before() {
+        let mut k = GfxKey { samples: 1, ..Default::default() };
+        k.shaders[1] = [3; 8];
+        assert_eq!(Key::Gfx(k).file_bytes(), Key::Gfx(k).to_bytes());
+        assert_eq!(Key::Gfx(k).to_bytes()[0], 0);
+        let with = GfxKey { clip: CLIP_ZERO, ..k };
+        assert_eq!(Key::Gfx(with).to_bytes(), Key::Gfx(k).to_bytes(), "the crash list keeps its form");
     }
 
     #[test]
