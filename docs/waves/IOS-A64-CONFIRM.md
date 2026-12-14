@@ -198,7 +198,38 @@ logs, captures, sheets, frame CSV, audio dump, pulled saves).
 - Stalls: pipelines made at first use (one frame of 20.7 s making 200, one of
   6.6 s making 124, run3).
 
-### Pending: one device run of the decoder
+### Decoder run and gameplay (20:31 to 20:47, second slot): goal shown
+
+- run6 (relinked app installed in place, fresh process, Resume from the
+  master's files): the movie decodes (`1452 packets in, 1398 pictures out,
+  1398 of them not black`), and the tutorial it belongs to now appears:
+  "R Look Around" with the Joy-Con video. The "scene that does not end" of
+  run5 was the game waiting for the right stick with its prompt missing.
+- run7: right stick (game 104 s) ends the tutorial; Mario stands in Cap
+  Kingdom with the HUD ("L Run, B Jump"), walks and runs on the left stick
+  (148 to 184 s) and jumps on B (202, 208 s). `run6/`, `run7/` captures.
+- So the Continue route is: Start guide, A at 27 s, "Resume", A at 60 s,
+  wait for "Look Around" (about 90 s), right stick 2.5 s, then walk.
+- The blurred and black pictures of run5 did not recur; they were not
+  diagnosed (run5 drove both sticks into a scene with no prompt shown).
+  Flat cloud sheets with a straight edge fill some views (run7 214, 220 s);
+  not compared with the console.
+
+- run7 also committed a save in gameplay (game 138 s). It is kept as
+  `nxrs/build/saves/IOS-A64-CONFIRM/odyssey-v0-gameplay-22deeef/` (`user1/`,
+  `SHA256SUMS`, read-only).
+- run8 (that save's files in another scratch folder, new process, no
+  replay file): A at 27 s, A on "Resume" at 60 s, the scene is Cap Kingdom
+  gameplay with no tutorial; left stick at 98 and 106 s walks and runs, B
+  from 111 s jumps. This is the short route. Exit by its own timer.
+  Frame intervals in gameplay: median 29.1 ms, p95 32.5 ms (run7: 24.8 /
+  29.5): below the game's 60. Footprint peak 2639 MB.
+- Device: Documents after run6 matched every hash taken before the first
+  run. NxrsMobile, Safari, LoadProbe and NSMBU appeared about 20:41, during
+  run7's idle tail, and dropped `devicectl`'s console; the evidence used
+  from run7 ends at game 232 s. Released 20:49.
+
+### The request the decoder run answered
 
 Relinked from `0e677bd` and signed by `nxrs-build --sign` (19:24): executable
 UUID `0EB51995-530C-32BB-95A9-C98B83BDE35B`, the profile's extended-addressing
