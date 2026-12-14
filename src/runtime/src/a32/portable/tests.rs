@@ -248,6 +248,31 @@ fn signed_mix_and_sticky_saturation() {
 }
 
 #[test]
+fn halfword_multiply_accumulate_sets_q_on_overflow_only() {
+    const SMLABB: u32 = 0xe101_4c81; // smlabb r1,r1,r12,r4
+    let mut mem = Window::new(DATA, &mut []).unwrap();
+    for (factor, accumulate, sum, q) in [
+        (1i32, i32::MAX - 1, i32::MAX, false),
+        (1, i32::MAX, i32::MIN, true),
+        (-1, i32::MIN + 1, i32::MIN, false),
+        (-1, i32::MIN, i32::MAX, true),
+    ] {
+        let mut s = entry();
+        (s.r[1], s.r[12], s.r[4]) = (factor as u32, 1, accumulate as u32);
+        let mut reference = s.clone();
+        execute(&mut s, &mut mem, SMLABB).unwrap();
+        scalar::execute(&mut reference, &mut mem, SMLABB).unwrap();
+        for s in [&s, &reference] {
+            assert_eq!((s.r[1], s.saturated), (sum as u32, q), "{accumulate:#x}");
+        }
+        // Q is sticky.
+        (s.r[1], s.r[4], s.saturated) = (0, 0, true);
+        execute(&mut s, &mut mem, SMLABB).unwrap();
+        assert!(s.saturated);
+    }
+}
+
+#[test]
 fn lazy_call_stack_literals_and_fault() {
     let mut s = entry();
     let mut bytes = [0u8; 32];

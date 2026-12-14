@@ -445,5 +445,8 @@ pub(super) fn extend(s: &mut State, w: u32) {
 pub(super) fn mla_half(s: &mut State, w: u32) {
     let half = |i: u32, bit: u32| (s.r[i as usize] >> ((w >> bit & 1) * 16)) as i16 as i32;
     let product = half(w & 15, 5) * half(w >> 8 & 15, 6);
-    s.r[(w >> 16 & 15) as usize] = s.r[(w >> 12 & 15) as usize].wrapping_add(product as u32);
+    let (sum, overflow) = product.overflowing_add(s.r[(w >> 12 & 15) as usize] as i32);
+    s.r[(w >> 16 & 15) as usize] = sum as u32;
+    // Q: the accumulate overflowed (the result wraps).
+    s.saturated |= overflow;
 }

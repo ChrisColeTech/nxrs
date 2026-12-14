@@ -68,20 +68,71 @@ fn loops() -> Vec<(&'static str, Vec<u32>)> {
     ]
 }
 
+/// Many short distinct functions called in a scrambled order, like the main
+/// guest thread: a taken branch every few instructions and no sequence short
+/// enough for the host to learn.
+fn short_blocks(functions: usize, calls: usize) -> Vec<u32> {
+    const BODY: [u32; 18] = [
+        0xe280_0001, 0xe041_1002, 0xe1a0_2001, 0xe021_3002, 0xe082_4103, 0xe598_1000,
+        0xe588_1004, 0xe598_3010, 0xe5d8_2001, 0xe350_0000, 0x03a0_5001, 0x11a0_6000,
+        0xe7e0_21d1, 0xe009_2730, 0xe110_0411, 0xe1a0_1730, 0xe023_1092, 0xe1d8_10b0,
+    ];
+    let mut seed = 0x9e37_79b9u32;
+    let mut random = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    let mut words = vec![0u32; calls + 1];
+    let mut starts = vec![];
+    for _ in 0..functions {
+        starts.push(words.len());
+        let frame = random(3) == 0;
+        if frame {
+            words.push(0xe92d_4010);
+        }
+        for _ in 0..2 + random(5) {
+            words.push(BODY[random(BODY.len() as u32) as usize]);
+        }
+        if random(2) == 0 {
+            // CMP r0, #n; BEQ over one instruction.
+            words.push(0xe350_0000 | random(4));
+            words.push(0x0a00_0000);
+            words.push(BODY[random(BODY.len() as u32) as usize]);
+        }
+        words.push(if frame { 0xe8bd_8010 } else { 0xe12f_ff1e });
+    }
+    let branch = |from: usize, to: usize| (to as i64 - from as i64 - 2) as u32 & 0x00ff_ffff;
+    for at in 0..calls {
+        let to = starts[random(functions as u32) as usize];
+        words[at] = 0xeb00_0000 | branch(at, to);
+    }
+    words[calls] = 0xea00_0000 | branch(calls, 0);
+    words
+}
+
 #[test]
 #[ignore = "timing; run alone"]
 fn a32_loop_timing() {
     let _space = portable_space().unwrap();
     let code = CODE_BASE;
     let (heap, stack) = (HEAP_BASE, STACK_BASE);
-    let pages = [(code, 65536), (heap, 65536), (stack, 65536)];
+    const TEXT: u64 = 0x10_0000;
+    let pages = [(code, TEXT), (heap, 65536), (stack, 65536)];
     for &(base, size) in &pages {
         assert!(crate::mem::commit(base, size));
     }
-    let loops = loops();
+    let mut loops = loops();
+    loops.push(("short-blocks", short_blocks(600, 900)));
+    // A code footprint past the first-level data cache, as the main thread's is.
+    loops.push(("cold-blocks", short_blocks(5000, 3000)));
+    // The small loops have a 4 KiB page each; the last two span many.
+    let offset = |i: usize| if i < 10 { i * 4096 } else { 0x1_0000 * (i - 8) };
     for (i, (_, words)) in loops.iter().enumerate() {
+        assert!(offset(i) + words.len() * 4 <= TEXT as usize);
         for (j, &word) in words.iter().enumerate() {
-            let at = code + (i * 1024 + j * 4) as u64;
+            let at = code + (offset(i) + j * 4) as u64;
             // SAFETY: the just-committed code page; no guest thread is running.
             unsafe { (host_of(at) as *mut u32).write(word) };
         }
@@ -89,9 +140,9 @@ fn a32_loop_timing() {
     let mut mapped = Mapped::new(&[Module32 {
         name: "timing".into(),
         base: code as u32,
-        size: 65536,
+        size: TEXT as u32,
         image: crate::loader::Image {
-            text: (0, 65536),
+            text: (0, TEXT),
             rodata: (0, 0),
             data: (0, 0),
             bss: 0,
@@ -103,15 +154,20 @@ fn a32_loop_timing() {
     let (read, write) = run::page_tables(&pages, &pages[1..]);
     mapped.bind_pages(&read, &write);
     mapped.resize(65536);
-    let quanta = 2000;
+    // `NXRS_A32_TIMING=name` runs one loop for long enough to sample it.
+    let only = std::env::var("NXRS_A32_TIMING").ok();
+    let quanta = if only.is_some() { 200_000 } else { 2000 };
     for (i, (name, words)) in loops.iter().enumerate() {
+        if only.as_deref().is_some_and(|o| o != *name) {
+            continue;
+        }
         let mut s = entry();
         s.r[8] = heap as u32 + 256;
         s.r[9] = heap as u32 + 1024;
         s.r[7] = heap as u32 + 2048;
         // "resample" writes below-to-above from SP; "stack" pushes below it.
         s.r[13] = stack as u32 + 32768;
-        s.r[15] = code as u32 + i as u32 * 1024;
+        s.r[15] = code as u32 + offset(i) as u32;
         s.r[5] = 3;
         s.q[8] = [0x1234_5678, 0x9abc_def0, 0x4000_0000, 0x2000_0000];
         // Warm the decode cache outside the timed region.

@@ -122,7 +122,11 @@ pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result
         let y = half(rs, 6);
         let product = half(m, 5) * y;
         match w >> 21 & 3 {
-            0 => s.r[n] = s.r[d].wrapping_add(product as u32),
+            0 => {
+                let (sum, overflow) = product.overflowing_add(s.r[d] as i32);
+                s.r[n] = sum as u32;
+                s.saturated |= overflow;
+            }
             1 => {
                 let x = (s.r[m] as i32 as i64 * y as i64 >> 16) as u32;
                 s.r[n] = if w & 32 != 0 {
