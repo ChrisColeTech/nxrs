@@ -12,6 +12,7 @@ pub mod ff;
 #[cfg(target_os = "linux")]
 pub use ff as mf;
 pub mod annexb;
+pub mod h264;
 #[cfg(windows)]
 pub mod mf;
 // the web: the browser's WebCodecs (H.264 in the page's media worker; AAC not wired: it refuses to open, with the

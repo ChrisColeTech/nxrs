@@ -24,6 +24,20 @@ use std::process::Command;
 pub const IOS_MIN: &str = "17.0";
 /// The entitlement an unsigned device build asks for (nxnative's one: the bigger titles pass the default limit).
 pub const ENTITLEMENT_MEMORY: &str = "com.apple.developer.kernel.increased-memory-limit";
+/// More address space than the about 6 GiB iOS gives a process. A 64-bit title needs it: its guest window alone
+/// holds 4.5 GiB, and the GPU's allocations failed in what was left (Odyssey's opening, A14 iPad). Only a paid
+/// team's explicit app id can be granted it.
+pub const ENTITLEMENT_ADDRESSES: &str = "com.apple.developer.kernel.extended-virtual-addressing";
+
+/// What a title's device build asks for. A 64-bit title's code is in the executable (no code libraries); a 32-bit
+/// title's 4 GiB map fits without extended addressing.
+pub fn device_entitlements(code_libraries: &[String]) -> &'static [&'static str] {
+    if code_libraries.is_empty() {
+        &[ENTITLEMENT_MEMORY, ENTITLEMENT_ADDRESSES]
+    } else {
+        &[ENTITLEMENT_MEMORY]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -875,7 +889,7 @@ pub fn build_json(
         "code_libraries": libraries,
         "signature": signature,
         // (a signed app's entitlements are its profile's)
-        "entitlements": if t == Target::Device && signed.is_none() { vec![ENTITLEMENT_MEMORY] } else { vec![] },
+        "entitlements": if t == Target::Device && signed.is_none() { device_entitlements(libraries) } else { &[] },
         "ipa": ipa.map(|p| p.display().to_string()),
         "ipa_bytes": ipa.map(size),
     }))
@@ -1541,6 +1555,9 @@ mod tests {
         assert_eq!(j["entitlements"], serde_json::json!([ENTITLEMENT_MEMORY]));
         assert_eq!(j["ipa_bytes"], 1234);
         assert!(j["ipa"].as_str().unwrap().ends_with("t.ipa"));
+        // a 64-bit title (no code libraries) also asks for the address space its guest window leaves too little of
+        let j = read(build_json(Target::Device, &info, &app, Some(&ipa), &[], None));
+        assert_eq!(j["entitlements"], serde_json::json!([ENTITLEMENT_MEMORY, ENTITLEMENT_ADDRESSES]));
         // a simulator app: no .ipa, no entitlement
         let j = read(build_json(Target::Sim, &info, &app, None, &libs, None));
         assert_eq!(j["target"], "ios-sim");
