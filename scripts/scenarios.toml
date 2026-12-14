@@ -656,6 +656,56 @@ steps = ["wait 165", "shot title", "press A ; 8", "shot select", "press A ; 60",
          "replay classic_run_jump.txt ; 12", "shot run 1", "replay classic_run_jump.txt ; 12", "shot run 2",
          "replay classic_run_jump.txt ; 12", "shot run 3", "replay classic_run_jump.txt ; 12", "shot end"]
 
+[sxsg-return-mac]
+title = "SONIC X SHADOW GENERATIONS"
+about = "Sonic title: Return to Game Select through the public Mac loader"
+seconds = 380
+window = [125, 380]
+fps = 30
+steps = ["wait 125", "shot title", "press A ; 8", "shot select", "press A ; 61", "shot sonic title",
+         "press B~2 ; 4", "shot return", "wait 30", "shot transition", "wait 90", "shot game select"]
+
+[sxsg-p1-return]
+title = "SONIC X SHADOW GENERATIONS"
+about = "run the _p1 loader: Sonic title, Return to Game Select, the successor's own title"
+seconds = 420
+window = [61, 280]
+fps = 30
+steps = ["wait 61", "shot sonic title", "press B~2 ; 4", "shot return", "wait 170", "shot after return",
+         "wait 20", "shot end"]
+
+[sxsg-sonic-continue]
+title = "SONIC X SHADOW GENERATIONS"
+about = "Sonic: first Continue slot on an isolated managed P0 save"
+seconds = 360
+window = [234, 290]
+fps = 30
+steps = ["wait 112", "shot title", "press A ; 6", "shot select", "press A ; 62", "shot sonic title",
+         "press A ; 5", "shot menu", "press A ; 4", "shot slots", "press A ; 6", "shot loading",
+         "wait 38", "shot loaded", "press LRight~1 ; 0.4", "shot right", "wait 3", "shot right rest",
+         "press LLeft~2 ; 0.4", "shot left", "wait 3", "shot left rest", "press B~0.5 ; 0.2", "shot jump",
+         "replay classic_run_jump.txt ; 12", "shot movement", "wait 30", "shot end"]
+
+[sxsg-sonic-progress]
+title = "SONIC X SHADOW GENERATIONS"
+about = "Sonic: Green Hill act completion, isolated first slot"
+seconds = 1800
+window = [215, 250]
+fps = 30
+steps = ["wait 112", "shot title", "press A ; 6", "shot select", "press A ; 62", "shot sonic title",
+         "press A ; 5", "shot menu", "press A ; 4", "shot slots", "press A ; 24", "shot loaded",
+         "replay classic_run_jump.txt ; 12 * 3", "shot run", "wait 1400"]
+
+[sxsg-shadow-progress]
+title = "SONIC X SHADOW GENERATIONS"
+about = "Shadow: New Game, intro skipped, then an open session driven over the control socket"
+seconds = 2400
+window = [348, 420]
+fps = 30
+steps = ["wait 165", "shot title", "press R ; 12", "press R ; 3", "press Right ; 3", "shot shadow",
+         "press A ; 60", "shot story menu", "press Down ; 3", "press A ; 30", "press A ; 40", "shot new game",
+         "replay skip_hold.txt ; 32", "shot rail", "replay shadow_boost.txt ; 12", "shot run 1", "wait 1800"]
+
 [sonic3ds]
 title = "Sonic Generations"
 about = "3DS: logos, title, Start, main menu, A on Play Game, the Green Hill ACT 1 load, a short run (run, jump, spin dash, boost)"

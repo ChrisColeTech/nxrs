@@ -272,7 +272,7 @@ oefn!(launch_param, |a| {
             if from_profile {
                 crate::log!("oe::TryPopLaunchParameter: {n} bytes from the profile ({spec})");
             } else {
-                crate::log!("oe: launch parameter of {} bytes from program {}", d.len(), previous_program());
+                crate::log!("oe: launch parameter of {} bytes from program {}: {}", d.len(), previous_program(), d.escape_ascii());
             }
             1
         }

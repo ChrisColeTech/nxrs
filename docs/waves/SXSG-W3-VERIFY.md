@@ -33,6 +33,23 @@ attempt Continue, verify movement, document timing and any persistence limits.
 Preserve startup routes. Additional expected files: gameplay replay inputs and
 isolated Continue scenarios if reproducible.
 
+## Second agent plan (13 Dec 18:45, deadline 21:45)
+
+Found on review: the installed generation was built at 12:28, before the 15:57
+merge. Every run to 18:39 therefore executed the pre-merge (`f2fec87`) engine.
+Relink has no managed layout yet (W4), so without touching the installed app:
+
+1. Build the engine from this tree. APFS-clone the installed app into
+   `build/w3/merged/`, relink both programs' kept objects in a flat scratch
+   folder, put the two dylibs into the clone and sign it. Loader sources and
+   translator headers are unchanged since `f2fec87`.
+2. On the merged clone run `sonic-mac`, `shadow-mac` (new baselines), the
+   launcher smoke, Launch Services activation and audio checks.
+3. Save masters: Sonic from the earlier Green Hill completion
+   (`20261213-181613`); Shadow by playing to its first game-written progress.
+   Full exit, fresh scratch restore, Continue, movement, for each.
+4. Launcher tests, clippy, release tests, then the report.
+
 ## Intake and fixture results
 
 Installed `000000000000000018f0df599db8a0d0`, no publication required.

@@ -476,7 +476,12 @@ unsafe fn svc(cpu: &mut Cpu, imm: u32, pc: u64) -> bool {
             cpu.x[0] = 0;
         }
         // ExitProcess, ExitThread: the runtime's (the scheduler hears of the thread's end in `thread_exit`)
-        0x07 | 0x0A => return false,
+        0x07 => {
+            // a game that ends itself leaves no other trace (no `Exit.` line): say who asked
+            crate::log!("svc: ExitProcess by the guest, {}", crate::wwatch::writer());
+            return false;
+        }
+        0x0A => return false,
         0x16 => {
             crate::services::os::handle_closed(cpu.x[0] as u32);
             return kernel(cpu, imm);
