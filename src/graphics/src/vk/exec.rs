@@ -8994,11 +8994,35 @@ struct VinLayout<'a> {
     divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT>,
     streams_used: u32,
     need_zero: bool,
-    /// the vertex buffer the unused attributes read (the highest binding the device allows, docs/43 R17): 31 on
-    /// NVIDIA (`maxVertexInputBindings` 32), 30 on MoltenVK (31 — binding 31 crossed Metal's 31 vertex buffers and
-    /// its vertex descriptor asserted)
+    /// the vertex buffer the unused attributes read (`zero_binding`, docs/43 R17)
     zero_bind: u32,
     hash: u64,
+}
+
+/// The vertex binding of the buffer the unused attributes read, on a device with `max` vertex input bindings: the
+/// first one past the sixteen NVN streams. Not the highest: MoltenVK puts vertex binding b in Metal's buffer 30 - b,
+/// so binding 30 landed in buffer 0, the vertex stage's descriptor argument buffer, and the shader read every constant
+/// bank as null (SXSG-VIS: skinned characters not drawn).
+fn zero_binding(max: u32) -> u32 {
+    max.min(32).saturating_sub(1).min(16)
+}
+
+#[cfg(test)]
+mod zero_binding_tests {
+    use super::zero_binding;
+
+    #[test]
+    fn unused_attributes_leave_moltenvks_descriptor_buffers_alone() {
+        // MoltenVK puts vertex binding b in Metal's buffer 30 - b (31 bindings reported), and the descriptor
+        // sets' argument buffers in the buffers from 0 up: the stage sets, the pool set, the push constants
+        let metal = 30 - zero_binding(31);
+        assert!(metal > crate::vk::layout::STAGE_SETS + 1, "Metal buffer {metal} is a descriptor buffer's");
+        // past the sixteen NVN vertex streams, so it never replaces a stream's binding
+        assert_eq!(zero_binding(31), 16);
+        assert_eq!(zero_binding(32), 16);
+        // a device with sixteen bindings only has none to spare: the last one, as before
+        assert_eq!(zero_binding(16), 15);
+    }
 }
 
 /// The layout of the current draw, taken from the shader's inputs and the queue's attribute/stream state.
@@ -9010,14 +9034,8 @@ fn vin_layout(g: &Gpu, qs: &QState, vs: &Module) -> VinLayout<'static> {
     let mut divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> = Vec::new();
     let mut streams_used = 0u32;
     let mut need_zero = false;
-    // the highest vertex binding the device allows: the unused attributes' buffer (see VinLayout::zero_bind)
-    let zero_bind = g
-        .d
-        .props
-        .limits
-        .max_vertex_input_bindings
-        .min(32)
-        .saturating_sub(1);
+    // the unused attributes' buffer (see VinLayout::zero_bind)
+    let zero_bind = zero_binding(g.d.props.limits.max_vertex_input_bindings);
     for &(loc, kind) in &vs.inputs {
         let a = va_st(if (loc as usize) < qs.nvattr {
             qs.vattr[loc as usize]

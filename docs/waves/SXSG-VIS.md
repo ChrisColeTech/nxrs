@@ -1,0 +1,48 @@
+# SXSG-VIS: skinned characters are not drawn on the Mac
+
+Base `dcf4a61` (`macos`), branch `SXSG-VIS`, both SXSG programs, Mac GPU 0. Started 13 Dec 21:47, five hours.
+87 GiB free at intake. Ledger SXSG2 (characters) and SXSG3 (Shadow route underruns).
+
+## Where W3 left it
+
+The character draws are issued with full buffers and finite world, bones, view and projection. Nothing is
+rasterized, with depth, stencil and culling off or with a magenta pixel shader; a model-position vertex shader
+shows the silhouette. The vertex shaders draw correctly on the title screen.
+
+## Plan
+
+1. Capture a White Space frame (`NXGFX_CAPTURE`) from the W3 merged app clone, with copied saves in an isolated
+   home, and replay it here with `nxgfx-replay`, so the failing draw can be measured without the game.
+2. At the failing draw, read what the vertex shader is given (attribute formats, streams, vertex data, constant
+   banks) and evaluate the intermediate skinned position; compare with the same shader's working title draw.
+3. Correct the translation or binding at its cause. A test in the changed crate that fails before the change.
+4. Relink an APFS clone of the merged app (installed app untouched), run `sonic-mac` and `shadow-mac`, view White
+   Space and the ARK prologue.
+5. Shadow: first game-written progress save, full exit, restore into a fresh scratch home, Continue, movement.
+6. `shadow-mac` underruns once on a quiet machine if one is available.
+
+## Cause (23:20)
+
+Not the shader translation. The engine bound the buffer for attributes the game leaves unset at the device's
+highest vertex binding, 30 on MoltenVK. MoltenVK places vertex binding `b` in Metal buffer `30 - b`, so that buffer
+went into Metal buffer 0, where the vertex stage's descriptor argument buffer is. When it was bound after the set,
+every constant bank the vertex shader read was null: position collapsed to zero and nothing was rasterized. The
+character shaders leave attributes 2 to 4 unset, which is why they were hit; the title screen's emblem was too.
+
+Evidence, in order:
+
+- CPU evaluation of the vertex SPIR-V on the dumped White Space draws gives on-screen positions, where Sonic's
+  shadow is (`vis-gpu` run: GPU buffer contents also equal guest memory).
+- A patched shader that places the model silhouette by uniform values showed `c3`, `c4` and `c6` all read as zero.
+- Metal shader validation (`MTL_SHADER_VALIDATION=1`) reported vertex functions loading from GPU addresses 0x10 and
+  0x20, a null constant-bank pointer.
+- Ruled out on the way: pool upload (`NXGFX_POOL=host`), Metal fast math, descriptor pool sizing.
+
+Fix: `zero_binding` in `src/graphics/src/vk/exec.rs` uses binding 16, the first past the sixteen NVN streams. Its
+test failed with the old value (`Metal buffer 0 is a descriptor buffer's`). Game result: `20261213-231407-vis-fix`,
+Sonic standing in White Space and both Sonics back in the title emblem.
+
+Seen, not addressed here: the palm crowns and flowers in White Space have black triangles, unchanged by the fix.
+
+Expected files: this record, `src/graphics/src/vk/*` (or `src/shaders/src/*`) at the cause, their tests, and
+scenario lines only if the Shadow route needs one.
