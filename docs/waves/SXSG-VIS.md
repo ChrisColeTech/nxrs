@@ -57,5 +57,16 @@ The fault hid more than characters: any vertex shader reading an unset attribute
 - Both references in `scripts/checkpoints.json` need re-capturing from a fixed run.
 - Release tests of `graphics`: all passed.
 
+## Final build (`cd633c9` engine, 14 Dec)
+
+- Sonic Continue, `20261214-004825-vis-continue`: the W3 game-written save loads (slot 1, 15:27), Sonic stands in
+  White Space, runs right and left and jumps, visible in every gameplay shot. 0 underruns.
+- **Shadow save: not obtained.** Two sessions driven over the control socket (`20261213-234156-vis-shadow-progress`,
+  `20261214-001723-vis-long2`) played about eight minutes of the prologue with Shadow visible: rails, homing
+  attacks, the springs, Chaos Control past the rolling drums, the hook lift. Both stayed in the prologue stage; the
+  last one kept falling at the second drum gap. The game wrote only `system/systemdata` (hash `32946f1242f8...`,
+  the same as the seed), so there is no progress save to restore and Continue. A person with a controller on a
+  copied home is still the way to get it. No engine fault was seen that stops the stage.
+
 Expected files: this record, `src/graphics/src/vk/*` (or `src/shaders/src/*`) at the cause, their tests, and
 scenario lines only if the Shadow route needs one.
