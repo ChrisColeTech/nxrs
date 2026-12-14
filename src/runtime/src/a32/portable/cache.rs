@@ -1,15 +1,23 @@
 //! Immutable NSO text and takeover addresses are shared by all guest threads.
 //! Allocate only the directory branches and decode pages reached by execution.
 use super::{execute_at, lower, Error, Flow, Memory, Op, State};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 type Table<T> = Box<[OnceLock<T>; 1024]>;
-type Page = Table<Op>;
+/// One decoded op per text word, or zero. The op is all of the published data
+/// (it points at nothing), so relaxed loads and stores are enough, and a
+/// slot's one load both tests and fetches it. Only `Op::pack` words are stored.
+type Page = Box<[AtomicU64; 1024]>;
 
 pub(super) struct Cache(Table<Table<Page>>);
 
 fn empty<T>() -> Table<T> {
     Box::new(std::array::from_fn(|_| OnceLock::new()))
+}
+
+fn blank() -> Page {
+    Box::new(std::array::from_fn(|_| AtomicU64::new(0)))
 }
 
 impl Default for Cache {
@@ -52,15 +60,15 @@ impl Cache {
             }
             let base = pc & !4095;
             let directory = self.0[(pc >> 22) as usize].get_or_init(empty);
-            let page = directory[(pc >> 12 & 1023) as usize].get_or_init(empty);
+            let page = directory[(pc >> 12 & 1023) as usize].get_or_init(blank);
             // Chain branches in this page. Include the alignment bits in the guard
             // so a BX to the middle of a cached instruction goes back to fetch.
             while pc & !0xffc == base {
                 let slots = &page[(pc >> 2 & 1023) as usize..];
                 let count = slots.len().min(left);
                 for slot in &slots[..count] {
-                    let original;
-                    let op = match slot.get() {
+                    // SAFETY: the page holds zeros and `pack` words only.
+                    let op = match unsafe { Op::unpack(slot.load(Relaxed)) } {
                         Some(op) => op,
                         None => {
                             s.r[15] = pc;
@@ -69,18 +77,17 @@ impl Cache {
                                 return Ok(None);
                             }
                             let word = fetch(pc).ok_or(Error::Target(pc))?;
-                            if host {
-                                // Explicit call of a taken-over original. Never publish it.
-                                original = lower(pc, word);
-                                &original
-                            } else {
-                                slot.get_or_init(|| lower(pc, word))
+                            let op = lower(pc, word);
+                            // Explicit call of a taken-over original. Never publish it.
+                            if !host {
+                                slot.store(op.pack(), Relaxed);
                             }
+                            op
                         }
                     };
                     left -= 1;
-                    observe(s, pc, op);
-                    match execute_at(s, mem, op, pc, |_| Ok(())) {
+                    observe(s, pc, &op);
+                    match execute_at(s, mem, &op, pc, |_| Ok(())) {
                         Ok(Flow::Next) => pc = pc.wrapping_add(4),
                         Ok(Flow::Branch) => {
                             pc = s.r[15];

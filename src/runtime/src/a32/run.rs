@@ -18,6 +18,7 @@ use super::regions::{HOSTFN_BASE, HOSTFN_END};
 use crate::cpu::Cpu;
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 /// Where a host call returns: `call`'s link register.
@@ -215,12 +216,17 @@ pub struct Process32 {
     boot: Boot,
     watch: AddrMap<String>,
     returns: AddrMap<String>,
-    hosts: AddrMap<HostEntry>,
+    hosts: AddrMap<Bound>,
     /// every address `watch`, `returns` or `hosts` holds: the run loop asks this one table at each entry into
     /// generated code, and the three only where it answers yes
     special: AddrMap<()>,
-    /// calls per host entry address (the first is traced)
-    host_calls: Mutex<AddrMap<u64>>,
+}
+
+/// An installed host entry and its calls so far (the first is traced). A game makes tens of thousands of host
+/// calls a frame, so the count takes no lock and no second lookup.
+struct Bound {
+    entry: HostEntry,
+    calls: AtomicU64,
 }
 
 static PROCESS: OnceLock<Process32> = OnceLock::new();
@@ -290,7 +296,7 @@ pub fn install(
     for h in hosts {
         let in_window = (HOSTFN_BASE..HOSTFN_END).contains(&(h.address as u64));
         if in_window || code.take_over(h.address) {
-            by_address.insert(h.address, h);
+            by_address.insert(h.address, Bound { entry: h, calls: AtomicU64::new(0) });
         } else {
             missed.push(h.name);
         }
@@ -305,7 +311,6 @@ pub fn install(
         watch,
         returns,
         hosts: by_address,
-        host_calls: Mutex::new(AddrMap::default()),
     };
     if PROCESS.set(process).is_err() {
         crate::rt::fatal("a32: the process is installed twice");
@@ -593,15 +598,17 @@ impl Thread32 {
             }
             // the three tables of addresses that are not plain code, asked only where one of them holds this one
             let special = p.special.contains_key(&pc);
-            if let Some(name) = p.returns.get(&pc).filter(|_| special && !own) {
-                // a function the host took over: it unwound to here at its start, with lr its caller's
-                note(&format!("[t{:x}] takeover {name} ({pc:#010x}): returns at once", self.handle));
-                return_to_lr(ctx);
-                continue;
-            }
-            if let Some(h) = p.hosts.get(&pc).filter(|_| special && !own) {
-                self.host_call(p, h);
-                continue;
+            if special && !own {
+                if let Some(name) = p.returns.get(&pc) {
+                    // a function the host took over: it unwound to here at its start, with lr its caller's
+                    note(&format!("[t{:x}] takeover {name} ({pc:#010x}): returns at once", self.handle));
+                    return_to_lr(ctx);
+                    continue;
+                }
+                if let Some(h) = p.hosts.get(&pc) {
+                    self.host_call(p, h);
+                    continue;
+                }
             }
             if let Some(at) = host64_at(pc) {
                 self.host64(at);
@@ -689,17 +696,12 @@ impl Thread32 {
     /// Runs a host call where the guest entered it (lr = its caller), as `nxrt_host_invoke` runs a 64-bit host
     /// function (panic guard, the scheduler's host section), then returns to lr unless a guest call it made ended
     /// the thread.
-    fn host_call(&mut self, p: &Process32, h: &HostEntry) {
+    fn host_call(&mut self, p: &Process32, host: &Bound) {
+        let h = &host.entry;
         let pc = h.address;
         let lr = self.s.ctx.r[14];
         self.eventful = true;
-        let first = {
-            let mut calls = p.host_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let n = calls.entry(pc).or_insert(0);
-            *n += 1;
-            *n == 1
-        };
-        if first {
+        if host.calls.fetch_add(1, Ordering::Relaxed) == 0 {
             note(&format!("[t{:x}] host {} ({pc:#010x}) first call, lr {}", self.handle, h.name, named(lr)));
             if p.boot.milestones.contains(&h.name) {
                 milestone(format!("host {} (first call, lr {})", h.name, named(lr)));
@@ -788,9 +790,12 @@ impl Thread32 {
 /// The host calls the guest made: (name, calls), by name.
 pub fn host_calls() -> Vec<(String, u64)> {
     let Some(p) = PROCESS.get() else { return vec![] };
-    let calls = p.host_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut v: Vec<(String, u64)> =
-        calls.iter().filter_map(|(a, n)| p.hosts.get(a).map(|h| (h.name.clone(), *n))).collect();
+    let mut v: Vec<(String, u64)> = p
+        .hosts
+        .values()
+        .map(|h| (h.entry.name.clone(), h.calls.load(Ordering::Relaxed)))
+        .filter(|&(_, n)| n != 0)
+        .collect();
     v.sort();
     v
 }
@@ -1068,6 +1073,8 @@ unsafe extern "C" fn host_svc(ctx: *mut Context, number: u32) {
 
 #[cfg(all(test, target_os = "macos"))]
 mod mapped_test;
+#[cfg(all(test, target_os = "macos"))]
+mod timing_test;
 
 #[cfg(test)]
 mod tests {

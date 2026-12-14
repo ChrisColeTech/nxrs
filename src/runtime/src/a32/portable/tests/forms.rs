@@ -148,6 +148,77 @@ fn cached_forms_match_the_reference_on_generated_words() {
     }
 }
 
+/// Straight runs of generated words through the shared cache, filled and then
+/// reused, against the reference stepping the same words: the stop, registers,
+/// flags and memory, with the faulting word left in r15.
+#[test]
+fn shared_cache_runs_match_the_reference_cold_and_warm() {
+    const LENGTH: usize = 8;
+    const SVC: u32 = 0xef00_002a;
+    let mut random = Random(0x1d87_2b41_6c5f_93a7);
+    let (mut completed, mut faulted) = (0, 0);
+    for program in 0..6000 {
+        let mut words = vec![];
+        while words.len() < LENGTH {
+            let (fixed, varying) = CLASSES[random.next() as usize % CLASSES.len()];
+            let mut word = fixed | random.next() & varying;
+            if fixed >> 28 != 15 {
+                word |= (random.next() % 20).min(14) << 28;
+            }
+            // Only words `scalar` executes and that fall through, and mostly
+            // ones that can run: the reference tries each on a scratch state.
+            let op = lower(PC, word);
+            let loads_pc = op.kind == Kind::Block && word & 0x10_8000 == 0x10_8000
+                || op.kind == Kind::Single && word & 0x10_f000 == 0x10_f000;
+            let cached = !matches!(op.kind, Kind::Branch | Kind::Bx | Kind::LoadPcPre | Kind::Svc);
+            let mut scratch = entry();
+            scratch.r[..15].fill(DATA + 64);
+            let mut bytes = [0u8; SIZE];
+            let mut mem = Plain(Window::new(DATA, &mut bytes).unwrap());
+            let always = if word >> 28 == 15 { word } else { word & 0x0fff_ffff | 0xe000_0000 };
+            let trial = scalar::execute(&mut scratch, &mut mem, always);
+            let runs = !matches!(trial, Err(Error::Unsupported { .. }));
+            if cached && !loads_pc && runs && (trial.is_err() || scratch.r[15] == PC + 4) {
+                words.push(word);
+            }
+        }
+        words.push(SVC);
+        let entry_state = random.state();
+        let mut bytes = [0u8; SIZE];
+        for b in &mut bytes {
+            *b = random.next() as u8;
+        }
+        let mut reference = entry_state.clone();
+        let mut expected_bytes = bytes;
+        let mut plain = Plain(Window::new(DATA, &mut expected_bytes).unwrap());
+        let mut expected = Ok(Some(0x2a));
+        for &word in &words[..LENGTH] {
+            if let Err(e) = scalar::execute(&mut reference, &mut plain, word) {
+                expected = Err(e);
+                break;
+            }
+        }
+        if expected.is_ok() {
+            reference.r[15] = PC + 4 * (LENGTH as u32 + 1);
+            completed += 1;
+        } else {
+            faulted += 1;
+        }
+        let cache = Cache::default();
+        let fetch = |pc: u32| words.get((pc.wrapping_sub(PC) / 4) as usize).copied();
+        for pass in ["cold", "warm"] {
+            let mut s = entry_state.clone();
+            let mut actual_bytes = bytes;
+            let mut mem = Window::new(DATA, &mut actual_bytes).unwrap();
+            let result = cache.dispatch(&mut s, &mut mem, fetch, |_| false);
+            assert_eq!(result, expected, "{pass} {program}: {words:08x?}");
+            assert_eq!(s, reference, "{pass} {program}: {words:08x?}");
+            assert_eq!(actual_bytes, expected_bytes, "{pass} {program}: {words:08x?}");
+        }
+    }
+    assert!(completed >= 500 && faulted >= 500, "{completed} completed, {faulted} faulted");
+}
+
 /// The words the NSMBU course sample named, which must not fall back to the
 /// reference's decode chain.
 #[test]

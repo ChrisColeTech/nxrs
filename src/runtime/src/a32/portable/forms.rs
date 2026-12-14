@@ -26,6 +26,10 @@ pub(super) fn lower(word: u32) -> Option<Op> {
             arg: w,
         })
     };
+    // The forms that read a register straight from the file cannot take PC:
+    // the file holds it only on a word's first run. Those (UNPREDICTABLE)
+    // encodings stay in `scalar`, which is given the PC.
+    let (rm_pc, rs_pc) = (w & 15 == 15, w >> 8 & 15 == 15);
     if matches!(w >> 24, 12..=14) && w & 0xe00 == 0xa00 {
         if w == 0x0ef1_fa10 {
             return op(FlagsFromFpscr);
@@ -46,7 +50,7 @@ pub(super) fn lower(word: u32) -> Option<Op> {
     }
     // Media: each pattern is one `scalar` tests before its transfer fallback.
     if w >> 25 == 3 && w & 16 != 0 {
-        if d == 15 {
+        if d == 15 || rm_pc {
             return None;
         }
         if w & 0x0fa0_0030 == 0x06a0_0010 {
@@ -91,7 +95,10 @@ pub(super) fn lower(word: u32) -> Option<Op> {
             // MUL/MLA/MLS and the long multiplies; `scalar`'s own guards.
             let short = w & 0x0fc0_00f0 == 0x90 || w & 0x0ff0_00f0 == 0x0060_0090;
             let long = w & 0x0f80_00f0 == 0x0080_0090 && d != 15;
-            return ((short || long) && n != 15).then(|| op(Multiply)).flatten();
+            // `d` is the accumulator (MLA, MLS) or the low half.
+            return ((short || long) && n != 15 && d != 15 && !rm_pc && !rs_pc)
+                .then(|| op(Multiply))
+                .flatten();
         }
         if d == 15 || dual && d >= 14 || (writeback || !pre) && n == 15 {
             return None;
@@ -103,11 +110,14 @@ pub(super) fn lower(word: u32) -> Option<Op> {
     }
     if w & 0x0f90_0090 == 0x0100_0080 {
         // SMLAxy only; the other halfword multiplies keep their path.
-        return (w >> 21 & 3 == 0 && n != 15).then(|| op(MlaHalf)).flatten();
+        return (w >> 21 & 3 == 0 && n != 15 && d != 15 && !rm_pc && !rs_pc)
+            .then(|| op(MlaHalf))
+            .flatten();
     }
     let alu = w >> 21 & 15;
     let test = (8..12).contains(&alu);
-    if test && (w & 0x10_0000 == 0 || d != 0) || d == 15 {
+    let shift_by_pc = w & 0x0200_0010 == 0x10 && rs_pc;
+    if test && (w & 0x10_0000 == 0 || d != 0) || d == 15 || shift_by_pc {
         return None;
     }
     op(if w & 0x0200_0000 != 0 {
@@ -445,5 +455,8 @@ pub(super) fn extend(s: &mut State, w: u32) {
 pub(super) fn mla_half(s: &mut State, w: u32) {
     let half = |i: u32, bit: u32| (s.r[i as usize] >> ((w >> bit & 1) * 16)) as i16 as i32;
     let product = half(w & 15, 5) * half(w >> 8 & 15, 6);
-    s.r[(w >> 16 & 15) as usize] = s.r[(w >> 12 & 15) as usize].wrapping_add(product as u32);
+    let (sum, overflow) = product.overflowing_add(s.r[(w >> 12 & 15) as usize] as i32);
+    s.r[(w >> 16 & 15) as usize] = sum as u32;
+    // Q: the accumulate overflowed (the result wraps).
+    s.saturated |= overflow;
 }
