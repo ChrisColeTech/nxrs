@@ -1,22 +1,34 @@
-//! H.264 Annex B access units as the web's decoder needs them (`webcodec.rs`): which NAL units a unit carries.
-//! A WebCodecs chunk is one coded picture, so units with parameter sets only are held for the next picture, and a
-//! chunk is `key` when it carries an IDR slice. Built on every target so its tests run on the host.
+//! H.264 Annex B access units as the web's decoder (`webcodec.rs`) and Apple's (`macos.rs`) need them: which NAL
+//! units a unit carries. A WebCodecs chunk is one coded picture, so units with parameter sets only are held for the
+//! next picture, and a chunk is `key` when it carries an IDR slice. Built on every target so its tests run on the host.
 
-/// The NAL unit types of an Annex B byte stream, in order (start codes of 3 or 4 bytes).
-pub fn nal_types(au: &[u8]) -> Vec<u8> {
-    let mut v = vec![];
+/// The NAL units of an Annex B byte stream, without their start codes (and the zeros before the next one).
+pub fn units(au: &[u8]) -> Vec<&[u8]> {
+    let mut starts = vec![];
     let mut i = 0;
     while i + 3 <= au.len() {
-        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
-            if let Some(&h) = au.get(i + 3) {
-                v.push(h & 31);
-            }
+        if au[i..i + 3] == [0, 0, 1] {
+            starts.push(i + 3);
             i += 3;
         } else {
             i += 1;
         }
     }
-    v
+    let ends = starts.iter().skip(1).map(|s| s - 3).chain([au.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&s, e)| {
+            let zeros = au[s..e].iter().rev().take_while(|&&b| b == 0).count();
+            &au[s..e - zeros]
+        })
+        .filter(|u| !u.is_empty())
+        .collect()
+}
+
+/// The NAL unit types of an Annex B byte stream, in order (start codes of 3 or 4 bytes).
+pub fn nal_types(au: &[u8]) -> Vec<u8> {
+    units(au).iter().map(|u| u[0] & 31).collect()
 }
 
 /// Whether the unit carries a coded slice (NAL types 1 to 5): a picture.
@@ -42,6 +54,12 @@ mod tests {
     const PPS: &[u8] = &[0, 0, 0, 1, 0x68, 0xee];
     const IDR: &[u8] = &[0, 0, 1, 0x65, 0x88, 0x80];
     const P: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a];
+
+    #[test]
+    fn annexb_units_are_cut_at_both_start_codes() {
+        let au = [SPS, PPS, IDR, &[0, 0]].concat();
+        assert_eq!(units(&au), vec![&SPS[4..], &PPS[4..], &IDR[3..]]);
+    }
 
     #[test]
     fn annexb_parameter_sets_alone_are_not_a_picture() {
