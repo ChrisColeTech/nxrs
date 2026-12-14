@@ -1,10 +1,11 @@
 //! A32 data processing and transfers beyond the compact straight-line decoder.
 use super::{Error, Memory, State};
-mod transfer;
-mod vector;
+pub(super) mod transfer;
+pub(super) mod vector;
 pub(super) use vector::single;
 
-fn shift(x: u32, kind: u32, amount: u32, reg: bool, carry: bool) -> (u32, bool) {
+#[inline(always)]
+pub(super) fn shift(x: u32, kind: u32, amount: u32, reg: bool, carry: bool) -> (u32, bool) {
     match (kind, amount) {
         (_, 0) if reg || kind == 0 => (x, carry),
         (0, n @ 1..=32) => (x.checked_shl(n).unwrap_or(0), x >> (32 - n) & 1 != 0),

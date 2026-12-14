@@ -66,7 +66,10 @@ impl Sampler {
     pub(super) fn visit(&mut self, state: &State, pc: u32, op: &Op) {
         self.ops += 1;
         // Count possible straight-line spans, not just taken branches.
-        let branch = matches!(op.kind, Kind::Branch | Kind::Bx | Kind::LoadPcPre);
+        let branch = matches!(op.kind, Kind::Branch | Kind::Bx | Kind::LoadPcPre)
+            // A cached LDM with PC in its list, or LDR into PC.
+            || op.kind == Kind::Block && op.arg & 0x10_8000 == 0x10_8000
+            || op.kind == Kind::Single && op.arg & 0x10_f000 == 0x10_f000;
         let barrier = branch || matches!(op.kind, Kind::Extended | Kind::Svc);
         if barrier || pc != self.next_pc || pc & 4095 == 0 {
             self.end_run();

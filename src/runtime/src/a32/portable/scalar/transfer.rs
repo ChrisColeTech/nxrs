@@ -48,7 +48,11 @@ fn exclusive<const N: usize>(
     Ok(())
 }
 
-pub(super) fn execute(s: &mut State, mem: &mut impl Memory, word: u32) -> Result<(), Error> {
+pub(in crate::a32::portable) fn execute(
+    s: &mut State,
+    mem: &mut impl Memory,
+    word: u32,
+) -> Result<(), Error> {
     let pc = s.r[15];
     let w = word & 0x0fffffff;
     let err = Error::Unsupported { pc, word };

@@ -7,8 +7,10 @@
 mod arm;
 mod cache;
 mod decode;
+mod forms;
 mod mapped;
 mod memory;
+mod neon;
 mod scalar;
 mod sample;
 pub(crate) use sample::Sampler;
@@ -121,6 +123,7 @@ fn lower(pc: u32, word: u32) -> Op {
     }
     decode::lower(pc, word)
         .or_else(|| decode::cached_scalar(word))
+        .or_else(|| forms::lower(word))
         .unwrap_or(Op {
             kind: Kind::Extended,
             cond: 14,
@@ -312,6 +315,31 @@ fn execute_at(
             s.r[15] = next;
             return Ok(Flow::Svc(x));
         }
+        Kind::AluImm => forms::alu_imm(s, x, pc),
+        Kind::AluReg => forms::alu_reg(s, x, pc),
+        Kind::AluShifted => forms::alu_shifted(s, x, pc),
+        Kind::Single => return forms::single(s, mem, x, pc),
+        Kind::Half => forms::half(s, mem, x, pc)?,
+        Kind::Block => return forms::block(s, mem, x, pc),
+        Kind::Vfp => {
+            s.r[15] = pc;
+            scalar::vector::vfp(s, mem, x)?;
+        }
+        Kind::FlagsFromFpscr => forms::flags_from_fpscr(s),
+        Kind::Saturate => forms::saturate(s, x),
+        Kind::BitField => forms::bit_field(s, x),
+        Kind::Extend => forms::extend(s, x),
+        Kind::MlaHalf => forms::mla_half(s, x),
+        Kind::Multiply => forms::multiply(s, x),
+        Kind::Synchronise => {
+            s.r[15] = pc;
+            scalar::transfer::execute(s, mem, x)?;
+        }
+        Kind::Neon => return neon::other(s, mem, x, pc),
+        Kind::VecMem => return neon::transfer(s, mem, x, d, n, pc),
+        Kind::VecAdd => neon::add(s, x, d, n),
+        Kind::VecLong => neon::long(s, x, d, n),
+        Kind::VecNarrow => neon::narrow(s, x, d),
     }
     Ok(Flow::Next)
 }

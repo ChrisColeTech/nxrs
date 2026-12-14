@@ -24,10 +24,19 @@ fn words(
             address: start,
             write: !read,
         })?;
-    for (i, x) in s.q.as_flattened_mut()[first..first + count]
-        .iter_mut()
-        .enumerate()
-    {
+    let lanes = &mut s.q.as_flattened_mut()[first..first + count];
+    if read {
+        // Into a copy: a declined span must leave the registers alone.
+        let mut copy = [0u32; 64];
+        if mem.read_words(start, &mut copy[..count]).is_some() {
+            lanes.copy_from_slice(&copy[..count]);
+            return Ok(());
+        }
+    } else if mem.write_words(start, lanes).is_some() {
+        return Ok(());
+    }
+    // An unmapped or unaligned span: word by word, up to the faulting one.
+    for (i, x) in lanes.iter_mut().enumerate() {
         let a = start + i as u32 * 4;
         if read {
             *x = u32::from_le_bytes(load(mem, a)?);
@@ -49,7 +58,11 @@ fn put(s: &mut State, i: usize, v: u64) {
     r[i * 2 + 1] = (v >> 32) as u32;
 }
 
-pub(super) fn neon(s: &mut State, mem: &mut impl Memory, word: u32) -> Result<(), Error> {
+pub(in crate::a32::portable) fn neon(
+    s: &mut State,
+    mem: &mut impl Memory,
+    word: u32,
+) -> Result<(), Error> {
     let err = Error::Unsupported { pc: s.r[15], word };
     let w = word as usize;
     let d = (w >> 12 & 15) | (w >> 18 & 16);
@@ -385,7 +398,11 @@ pub(super) fn neon(s: &mut State, mem: &mut impl Memory, word: u32) -> Result<()
     Ok(())
 }
 
-pub(super) fn vfp(s: &mut State, mem: &mut impl Memory, word: u32) -> Result<(), Error> {
+pub(in crate::a32::portable) fn vfp(
+    s: &mut State,
+    mem: &mut impl Memory,
+    word: u32,
+) -> Result<(), Error> {
     let err = Error::Unsupported { pc: s.r[15], word };
     let w = word as usize & 0x0fffffff;
     let (d, n, m) = (w >> 12 & 15, w >> 16 & 15, w & 15);
