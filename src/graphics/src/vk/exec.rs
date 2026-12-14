@@ -9480,7 +9480,8 @@ fn raster_probe_index(qs: &QState, d: &p_draw_idx, room: u64, span: Option<u64>,
                     .unwrap_or(0),
             );
             let s = a.stream().min(15) as usize;
-            let binding = if a.fmt() == 0 { 31 } else { s };
+            let zero = zero_binding(32) as usize;
+            let binding = if a.fmt() == 0 { zero } else { s };
             let (buffer, offset) = bound.2[binding];
             (
                 loc,
@@ -9488,7 +9489,7 @@ fn raster_probe_index(qs: &QState, d: &p_draw_idx, room: u64, span: Option<u64>,
                 a.fmt(),
                 a.offset(),
                 binding,
-                if binding == 31 {
+                if binding == zero {
                     0
                 } else {
                     qs.vstream[s].stride
