@@ -74,10 +74,26 @@ pub(super) fn lower(word: u32) -> Option<Op> {
     if w >> 26 != 0 || w == 0x0320_f000 || matches!(w >> 20, 0x30 | 0x34) {
         return None;
     }
+    // Exclusive and acquire/release transfers: their own routine, directly.
+    if w & 0x0f80_0cf0 == 0x0180_0c90 {
+        return Some(Op {
+            kind: Synchronise,
+            cond,
+            d: d as u8,
+            n: n as u8,
+            arg: word,
+        });
+    }
     if w & 0x0e00_0090 == 0x90 {
         let kind = w >> 5 & 3;
         let dual = w & 0x10_0000 == 0 && kind >= 2;
-        if kind == 0 || d == 15 || dual && d >= 14 || (writeback || !pre) && n == 15 {
+        if kind == 0 {
+            // MUL/MLA/MLS and the long multiplies; `scalar`'s own guards.
+            let short = w & 0x0fc0_00f0 == 0x90 || w & 0x0ff0_00f0 == 0x0060_0090;
+            let long = w & 0x0f80_00f0 == 0x0080_0090 && d != 15;
+            return ((short || long) && n != 15).then(|| op(Multiply)).flatten();
+        }
+        if d == 15 || dual && d >= 14 || (writeback || !pre) && n == 15 {
             return None;
         }
         return op(Half);
@@ -332,6 +348,46 @@ pub(super) fn original(
     } else {
         Flow::Branch
     })
+}
+
+/// MUL, MLA, MLS, UMULL, UMLAL, SMULL and SMLAL.
+#[inline(always)]
+pub(super) fn multiply(s: &mut State, w: u32) {
+    let hi = (w >> 16 & 15) as usize;
+    let lo = (w >> 12 & 15) as usize;
+    let (a, b) = (s.r[(w & 15) as usize], s.r[(w >> 8 & 15) as usize]);
+    let flag = w & 0x10_0000 != 0;
+    if w & 0x80_0000 == 0 {
+        if w & 0x0ff0_00f0 == 0x0060_0090 {
+            s.r[hi] = s.r[lo].wrapping_sub(a.wrapping_mul(b));
+            return;
+        }
+        let acc = if w & 0x20_0000 != 0 { s.r[lo] } else { 0 };
+        let v = a.wrapping_mul(b).wrapping_add(acc);
+        s.r[hi] = v;
+        if flag {
+            s.n = v >> 31 != 0;
+            s.z = v == 0;
+        }
+        return;
+    }
+    let widen = |x: u32| {
+        if w & 0x40_0000 != 0 {
+            x as i32 as u64
+        } else {
+            x as u64
+        }
+    };
+    let mut v = widen(a).wrapping_mul(widen(b));
+    if w & 0x20_0000 != 0 {
+        v = v.wrapping_add((s.r[hi] as u64) << 32 | s.r[lo] as u64);
+    }
+    s.r[lo] = v as u32;
+    s.r[hi] = (v >> 32) as u32;
+    if flag {
+        s.n = v >> 63 != 0;
+        s.z = v == 0;
+    }
 }
 
 /// VMRS APSR_nzcv, FPSCR.

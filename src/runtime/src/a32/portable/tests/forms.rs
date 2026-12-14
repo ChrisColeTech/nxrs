@@ -63,7 +63,7 @@ impl Random {
 const SIZE: usize = 320;
 
 /// Fixed bits and the bits to randomise, one row per instruction class.
-const CLASSES: [(u32, u32); 9] = [
+const CLASSES: [(u32, u32); 12] = [
     (0x0200_0000, 0x01ff_ffff), // data processing, immediate
     (0x0000_0000, 0x01ff_ffff), // data processing, register and halfword
     (0x0400_0000, 0x03ff_ffff), // single transfer and media
@@ -73,6 +73,9 @@ const CLASSES: [(u32, u32); 9] = [
     (0xf200_0000, 0x01ff_ffff), // NEON data processing
     (0xf400_0000, 0x00ff_ffff), // NEON load/store
     (0x0100_0080, 0x0006_ff6f), // SMLAxy
+    (0x0000_0090, 0x00ff_ff0f), // multiplies
+    (0x0180_0c90, 0x007f_f30f), // exclusive, acquire and release
+    (0xfe00_0a00, 0x00ff_f1ef), // VSEL, VMINNM and the other unconditional VFP
 ];
 
 #[test]
@@ -94,9 +97,11 @@ fn cached_forms_match_the_reference_on_generated_words() {
         Kind::VecAdd,
         Kind::VecLong,
         Kind::VecNarrow,
+        Kind::Multiply,
+        Kind::Synchronise,
     ];
     // Per kind: runs that completed, runs that faulted or were refused.
-    let mut seen = [[0u32; 2]; 16];
+    let mut seen = [[0u32; 2]; 18];
     let mut random = Random(0x5392_841a_c0de_f00d);
     for i in 0..1_500_000u32 {
         let (fixed, varying) = CLASSES[i as usize % CLASSES.len()];
@@ -138,7 +143,7 @@ fn cached_forms_match_the_reference_on_generated_words() {
         assert!(counts[0] >= 500, "kind {kind} completed only {counts:?}");
     }
     // Single, Half, Block, Vfp, VecMem must also have met faults.
-    for kind in [3, 4, 5, 6, 12] {
+    for kind in [3, 4, 5, 6, 12, 17] {
         assert!(seen[kind][1] >= 200, "kind {kind} faulted only {:?}", seen[kind]);
     }
 }
@@ -174,6 +179,11 @@ fn sampled_course_words_have_cached_forms() {
         (0xe6af_5015, Kind::Saturate),
         (0xe6ef_4073, Kind::Extend),
         (0xe101_4c81, Kind::MlaHalf),
+        (0xe0e1_0297, Kind::Multiply),
+        (0xe0c3_1193, Kind::Multiply),
+        (0xe180_2e93, Kind::Synchronise),
+        (0xe190_2e9f, Kind::Synchronise),
+        (0xfe80_1a49, Kind::Vfp),
     ] {
         assert!(lower(PC, word).kind == kind, "{word:08x}");
     }

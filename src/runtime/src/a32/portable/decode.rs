@@ -56,6 +56,8 @@ pub(super) enum Kind {
     BitField,
     Extend,
     MlaHalf,
+    Multiply,
+    Synchronise,
     // `neon`: `arg` is the whole word.
     Neon,
     VecMem,

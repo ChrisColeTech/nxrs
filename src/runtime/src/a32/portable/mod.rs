@@ -330,6 +330,11 @@ fn execute_at(
         Kind::BitField => forms::bit_field(s, x),
         Kind::Extend => forms::extend(s, x),
         Kind::MlaHalf => forms::mla_half(s, x),
+        Kind::Multiply => forms::multiply(s, x),
+        Kind::Synchronise => {
+            s.r[15] = pc;
+            scalar::transfer::execute(s, mem, x)?;
+        }
         Kind::Neon => return neon::other(s, mem, x, pc),
         Kind::VecMem => return neon::transfer(s, mem, x, d, n, pc),
         Kind::VecAdd => neon::add(s, x, d, n),

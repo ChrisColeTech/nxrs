@@ -1,6 +1,6 @@
 //! A32 data processing and transfers beyond the compact straight-line decoder.
 use super::{Error, Memory, State};
-mod transfer;
+pub(super) mod transfer;
 pub(super) mod vector;
 pub(super) use vector::single;
 

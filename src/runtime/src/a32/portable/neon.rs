@@ -11,7 +11,13 @@ pub(super) fn lower(word: u32) -> Option<Op> {
     use Kind::*;
     // VSEL, VMAXNM and friends are VFP; `scalar` tests them before NEON.
     if word & 0xff00_0e10 == 0xfe00_0a00 {
-        return None;
+        return Some(Op {
+            kind: Kind::Vfp,
+            cond: AL,
+            d: 0,
+            n: 0,
+            arg: word,
+        });
     }
     if word & 0xfe00_0000 != 0xf200_0000 && word >> 24 != 0xf4 {
         return None;
