@@ -65,6 +65,26 @@ and 98.5% of all words in NSMBU's `main` text no longer use the reference.
 | VFP compare | 2.9 | 2.2 |
 | main thread mix | 5.7 | 2.6 |
 
+## Host calls (measured, not changed)
+
+The NSMBU-RT-COURSE run ended with hundreds of millions of host calls, mostly
+NVN state setters, and the sample shows the main thread leaving the
+interpreter about every 57 guest instructions. One round trip through the run
+loop measured 28 ns on this Mac (single thread, no OS scheduler, an empty
+setter): a few per cent of a frame at that rate, so it was left alone. The
+NVN wrappers themselves and the scheduler's host section were not in the
+probe; a CPU profile on the iPad would size them.
+
+## Device plan (when the lead releases the iPad)
+
+1. Process list, backup and hash of `Documents/games`, `Library`, `tmp`.
+2. Install `build/dd/Build/Products/Debug-iphoneos/NxrsMobile.app` in place
+   (rebuild it first if the engine moved); the run log must print the linked
+   debug dylib's UUID.
+3. The NSMBU-RT-COURSE seeded route, Handheld then Docked, sheets read,
+   against the table above.
+4. If the deadline allows, a Time Profiler trace of the course run.
+
 ## Differential coverage
 
 `tests/forms.rs` runs generated words of every cached kind through the cached
