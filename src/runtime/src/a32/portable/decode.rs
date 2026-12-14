@@ -66,13 +66,37 @@ pub(super) enum Kind {
     VecNarrow,
 }
 
+/// Eight bytes with no padding: the shared cache holds it in one atomic word.
 #[derive(Clone, Copy)]
+#[repr(C, align(8))]
 pub(super) struct Op {
     pub kind: Kind,
     pub cond: u8,
     pub d: u8,
     pub n: u8,
     pub arg: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Op>() == 8);
+
+impl Op {
+    /// The cache word. Never zero: `Kind::Extended`, the only kind that is
+    /// zero, is built with the AL condition.
+    #[inline(always)]
+    pub(super) fn pack(self) -> u64 {
+        // SAFETY: eight initialised bytes, no padding (asserted above).
+        unsafe { std::mem::transmute::<Self, u64>(self) }
+    }
+
+    /// The op in a cache word, `None` for an empty slot.
+    ///
+    /// # Safety
+    /// `word` must be zero or a value `pack` returned.
+    #[inline(always)]
+    pub(super) unsafe fn unpack(word: u64) -> Option<Self> {
+        // SAFETY: the caller's contract; a nonzero word came from `pack`.
+        (word != 0).then(|| unsafe { std::mem::transmute::<u64, Self>(word) })
+    }
 }
 
 /// Additional forms for the hosted cache only. Keep the public Program decoder's
