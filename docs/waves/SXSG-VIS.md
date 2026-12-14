@@ -57,7 +57,7 @@ The fault hid more than characters: any vertex shader reading an unset attribute
 - Both references in `scripts/checkpoints.json` need re-capturing from a fixed run.
 - Release tests of `graphics`: all passed.
 
-## Final build (`cd633c9` engine, 14 Dec)
+## Final build (`6508eca` engine, 14 Dec)
 
 - Sonic Continue, `20261214-004825-vis-continue`: the W3 game-written save loads (slot 1, 15:27), Sonic stands in
   White Space, runs right and left and jumps, visible in every gameplay shot. 0 underruns.
