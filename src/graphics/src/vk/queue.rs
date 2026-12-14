@@ -2845,21 +2845,18 @@ fn run_stream_due(
         .remove(&qserial)
         .unwrap_or_else(|| QState::new(origin_ll));
     let segs0 = exec::seg_stats::SEGMENTS.load(Ordering::Relaxed);
-    // (`exec::kick_on`) the stream's first parts go to the GPU before the rest is translated
-    let cuts = if exec::kick_on() && receipts.is_empty() {
-        exec::kick_cuts(&stream, exec::kick_percents())
-    } else {
-        Vec::new()
-    };
+    // (`exec::kick_on`) the stream's first part goes to the GPU before the rest is translated
+    let cut = (exec::kick_on() && receipts.is_empty())
+        .then(|| exec::kick_cut(&stream, exec::kick_percent()))
+        .flatten();
     let rest = super::perf::timed(super::perf::C::ReplayNs, || {
         let mut from = 0;
-        for c in cuts {
-            let part = &stream[from..c];
-            let r = exec::run_segmented(g, &mut sub, &mut qs, part, &mut || new_sub(g, st))
-                .unwrap_or_else(|| exec::run(g, &mut sub, &mut qs, part));
-            if let Some(off) = r {
+        if let Some(c) = cut {
+            let r = exec::run_segmented(g, &mut sub, &mut qs, &stream[..c], &mut || new_sub(g, st))
+                .unwrap_or_else(|| exec::run(g, &mut sub, &mut qs, &stream[..c]));
+            if r.is_some() {
                 // (a part without waits does not park; if it does, the stream parks there as ever)
-                return Some(from + off);
+                return r;
             }
             exec::end_part(g, &mut sub, &mut qs);
             chain_trace::note("kick", c as u64, stream.len() as u64);

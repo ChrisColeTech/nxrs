@@ -11165,17 +11165,16 @@ pub fn run(g: &Gpu, sub: &mut Sub, qs: &mut QState, stream: &[u8]) -> Option<usi
     None
 }
 
-/// `NXGFX_KICK` (`1` on, `0` off; on by default on iOS, off elsewhere): a frame's stream is handed to the GPU in
-/// parts, each once the records up to its cut (`kick_cuts`) are translated, so the GPU works on the frame's first
+/// `NXGFX_KICK` (`1` on, `0` off; on by default on iOS, off elsewhere): a frame's stream is handed to the GPU in two
+/// submissions, the first once the records up to `kick_cut` are translated, so the GPU works on the frame's first
 /// part while the rest is translated and encoded. In one submission the GPU got nothing until all of it was ready:
 /// on an iPad (A14) 5 ms after the pool sync, of a frame whose length is that wait plus the GPU's 16 ms
-/// (docs/waves/IOS-IPA.md §8k). `NXGFX_KICK_AT=<percent>[,<percent>...]`: the shares of the stream's draws before
-/// each cut. A quarter leaves the rest enough draws to be translated in segments on the lanes (`translate_min`);
-/// with a third, New Super Mario Bros. U Deluxe's rest fell under it and was translated on the replay thread alone,
-/// which cost more than the early start gave in handheld mode (docs/waves/IOS-IPA.md §8k has the runs). A long
-/// stream (`KICK_TWICE_DRAWS`) is cut after a twentieth as well: in Super Mario Odyssey the quarter's record sat
-/// 69 % into the stream, so the GPU waited 10 ms for the first part, and with the early cut alone it ran out of work
-/// for 4 ms before the rest arrived (docs/waves/ODYSSEY-SPEED.md).
+/// (docs/waves/IOS-IPA.md §8k). `NXGFX_KICK_AT=<percent>`: the share of the stream's draws before the cut. A
+/// quarter leaves the rest enough draws to be translated in segments on the lanes (`translate_min`); with a third,
+/// New Super Mario Bros. U Deluxe's rest fell under it and was translated on the replay thread alone, which cost
+/// more than the early start gave in handheld mode (docs/waves/IOS-IPA.md §8k has the runs). A long stream
+/// (`KICK_LONG_DRAWS`) is cut after a twentieth: in Super Mario Odyssey the quarter's record sat 69 % into the
+/// stream, and the GPU waited 11 ms from the frame's hand-over for the first part (docs/waves/ODYSSEY-SPEED.md).
 pub fn kick_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("NXGFX_KICK").as_deref() {
@@ -11185,34 +11184,27 @@ pub fn kick_on() -> bool {
     })
 }
 
-/// `NXGFX_KICK_AT`'s shares, ascending; None when unset (`kick_cuts` then picks them by the stream's length).
-pub fn kick_percents() -> Option<&'static [usize]> {
-    static N: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
-    N.get_or_init(|| {
-        let mut v: Vec<usize> = std::env::var("NXGFX_KICK_AT")
-            .ok()?
-            .split(',')
-            .filter_map(|p| p.trim().parse::<usize>().ok())
-            .map(|p| p.clamp(1, 99))
-            .collect();
-        v.sort_unstable();
-        (!v.is_empty()).then_some(v)
+/// `NXGFX_KICK_AT`; None when unset (`kick_cut` then picks the share by the stream's length).
+pub fn kick_percent() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("NXGFX_KICK_AT").ok()?;
+        v.parse::<usize>().ok().map(|p| p.clamp(1, 99))
     })
-    .as_deref()
 }
 
-/// The fewest draws of a stream that is cut twice.
-const KICK_TWICE_DRAWS: usize = 256;
+/// The fewest draws of a long stream, cut after a twentieth instead of a quarter.
+const KICK_LONG_DRAWS: usize = 256;
 
 /// The fewest draws a stream has for a hand-over in two parts (a smaller one is translated in less time than a
 /// second submission costs).
 const KICK_MIN_DRAWS: usize = 64;
 
-/// Where a stream is cut for `kick_on`, ascending: for each share, the offset of the first SetRenderTargets record
-/// with at least that percent of the stream's draws before it and at least a quarter of them after it. No shares
-/// given: a quarter, and a twentieth too for a stream of `KICK_TWICE_DRAWS` draws. None: a stream with fewer than
-/// `KICK_MIN_DRAWS` draws, with no such record, with a wait in it (it may park: one piece, as before) or malformed.
-pub fn kick_cuts(stream: &[u8], percents: Option<&[usize]>) -> Vec<usize> {
+/// Where a stream is cut for `kick_on`: the offset of the first SetRenderTargets record with at least `percent` of
+/// the stream's draws before it and at least a quarter of them after it; with no share given, a quarter, or a
+/// twentieth for a stream of `KICK_LONG_DRAWS` draws. None: a stream with fewer than `KICK_MIN_DRAWS` draws, with
+/// no such record, with a wait in it (it may park: one piece, as before) or malformed.
+pub fn kick_cut(stream: &[u8], percent: Option<usize>) -> Option<usize> {
     let mut p = 0usize;
     let mut draws = 0usize;
     // (offset, draws before it) of every SetRenderTargets record
@@ -11221,10 +11213,10 @@ pub fn kick_cuts(stream: &[u8], percents: Option<&[usize]>) -> Vec<usize> {
         let h = unsafe { rd::<op_hdr>(stream.as_ptr().add(p)) };
         let sz = h.size as usize;
         if sz < 8 || p + sz > stream.len() {
-            return Vec::new();
+            return None;
         }
         match h.op {
-            op::WAIT_EVENT | op::WAIT_SYNC => return Vec::new(),
+            op::WAIT_EVENT | op::WAIT_SYNC => return None,
             op::SET_RT => sets.push((p, draws)),
             o if is_draw(o) => draws += 1,
             _ => {}
@@ -11232,22 +11224,14 @@ pub fn kick_cuts(stream: &[u8], percents: Option<&[usize]>) -> Vec<usize> {
         p += sz;
     }
     if draws < KICK_MIN_DRAWS {
-        return Vec::new();
+        return None;
     }
-    let shares = percents.unwrap_or(if draws >= KICK_TWICE_DRAWS { &[5, 25] } else { &[25] });
-    let mut cuts: Vec<usize> = shares
-        .iter()
-        .filter_map(|percent| {
-            let want = (draws * percent).div_ceil(100).max(1);
-            sets.iter()
-                .find(|(_, before)| *before >= want)
-                .filter(|(_, before)| draws - before >= draws / 4)
-                .map(|(at, _)| *at)
-        })
-        .collect();
-    // two shares that name one record are one cut
-    cuts.dedup();
-    cuts
+    let percent = percent.unwrap_or(if draws >= KICK_LONG_DRAWS { 5 } else { 25 });
+    let want = (draws * percent).div_ceil(100).max(1);
+    sets.iter()
+        .find(|(_, before)| *before >= want)
+        .filter(|(_, before)| draws - before >= draws / 4)
+        .map(|(at, _)| *at)
 }
 
 #[cfg(test)]
@@ -11278,48 +11262,36 @@ mod kick_tests {
     #[test]
     fn the_cut_is_at_a_target_change_after_the_asked_share() {
         let (s, at) = frame(10, 10);
-        assert_eq!(kick_cuts(&s, Some(&[33])), [at[4]], "34 of 100 draws wanted: 40 are before the fifth pass");
-        assert_eq!(kick_cuts(&s, Some(&[50])), [at[5]]);
-        assert_eq!(kick_cuts(&s, Some(&[1])), [at[1]], "never before the first draw");
-        assert_eq!(kick_cuts(&s, Some(&[21, 29])), [at[3]], "two shares at one record are one cut");
+        assert_eq!(kick_cut(&s, Some(33)), Some(at[4]), "34 of 100 draws wanted: 40 are before the fifth pass");
+        assert_eq!(kick_cut(&s, Some(50)), Some(at[5]));
+        assert_eq!(kick_cut(&s, Some(1)), Some(at[1]), "never before the first draw");
     }
 
-    /// A short stream is cut after a quarter; a long one after a twentieth as well.
+    /// With no share given a short stream is cut after a quarter, a long one after a twentieth.
     #[test]
-    fn a_long_stream_is_cut_twice() {
+    fn a_long_stream_is_cut_early() {
         let (s, at) = frame(10, 10);
-        assert_eq!(kick_cuts(&s, None), [at[3]]);
+        assert_eq!(kick_cut(&s, None), Some(at[3]), "100 draws: a quarter");
         let (s, at) = frame(40, 10);
-        assert_eq!(kick_cuts(&s, None), [at[2], at[10]]);
-        // one large pass holding the quarter: the early cut still hands the small passes over
-        let (mut s, _) = frame(3, 10);
-        let big = s.len();
-        s.extend(rec(op::SET_RT, 16));
-        for _ in 0..300 {
-            s.extend(rec(op::DRAW, 24));
-        }
-        let (tail, _) = frame(8, 20);
-        let rest = s.len();
-        s.extend(tail);
-        assert_eq!(kick_cuts(&s, None), [big, rest]);
+        assert_eq!(kick_cut(&s, None), Some(at[2]), "400 draws: a twentieth");
     }
 
     /// No cut: too few draws, too little left after it, a wait in the stream, or a record that does not fit.
     #[test]
     fn small_parking_and_broken_streams_stay_in_one_piece() {
         let (s, _) = frame(6, 10);
-        assert!(kick_cuts(&s, Some(&[33])).is_empty(), "60 draws");
+        assert_eq!(kick_cut(&s, Some(33)), None, "60 draws");
         let (s, _) = frame(10, 10);
-        assert!(kick_cuts(&s, Some(&[90])).is_empty(), "less than a quarter of the draws would be left");
+        assert_eq!(kick_cut(&s, Some(90)), None, "less than a quarter of the draws would be left");
         let (mut w, _) = frame(10, 10);
         w.extend(rec(op::WAIT_EVENT, 16));
-        assert!(kick_cuts(&w, Some(&[33])).is_empty());
+        assert_eq!(kick_cut(&w, Some(33)), None);
         let mut b = s.clone();
         b.extend_from_slice(&[1, 0, 0, 0, 0xff, 0xff, 0, 0]);
-        assert!(kick_cuts(&b, Some(&[33])).is_empty());
+        assert_eq!(kick_cut(&b, Some(33)), None);
         // one pass holding every draw has no target change to cut at
         let (s, _) = frame(1, 100);
-        assert!(kick_cuts(&s, Some(&[33])).is_empty());
+        assert_eq!(kick_cut(&s, Some(33)), None);
     }
 }
 
