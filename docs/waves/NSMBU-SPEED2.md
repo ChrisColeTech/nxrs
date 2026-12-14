@@ -60,3 +60,43 @@ device course route in both modes.
 Expected files: `src/runtime/src/a32/portable/{cache,decode,mod,mapped,memory,
 forms,scalar}.rs` and tests, `src/runtime/src/a32/run.rs`,
 `src/runtime/src/macos.rs`, this record.
+
+## Host results
+
+The Mac build compiles an acquire load as `ldapr`; the iOS build (CPU
+`apple-a7`) compiles it as `ldar`, which the device disassembly shows. Timings
+that matter for the device are therefore also run with
+`RUSTFLAGS=-Ctarget-cpu=apple-a7`. The Mac was shared with other builds (load
+7 to 11), so each figure is the minimum of six alternating rounds.
+
+Kept:
+
+* **One 8-byte slot per text word** (`cache.rs`, `decode.rs`): a hit is one
+  relaxed load of the whole op, not a `OnceLock` acquire load and four field
+  loads. With the device CPU setting all eleven loops are 2 to 15% faster; with
+  the default Mac setting nothing moves.
+* **Host calls** (`run.rs`): counted in an atomic beside the entry instead of
+  a mutexed hash map, and one hash probe fewer. An empty host call from guest
+  code: 34 to 28.5 ns (`a32_host_call_timing`).
+* **Cached forms naming PC** (`forms.rs`): a defect from before this wave. The
+  cached multiply, saturate, bit field, extend, SMLAxy and register-shift forms
+  read r15 from the register file, which holds the instruction address only on
+  a word's first run. The new cold-and-warm stream test found it. Only
+  UNPREDICTABLE encodings; they now stay in the reference.
+* **SMLAxy sets Q** when its accumulate overflows, in both paths. SMLAWy has
+  the same omission and was left.
+
+Candidate, decided on the device: **the access check in line** (`mapped.rs`,
+`macos.rs`). On the Mac it is mixed (loads and ALU loops better, the stack
+loop worse).
+
+Measured and taken out: a branch-free predicate table; an unrolled dispatch
+loop with two jump sites; asking the watch table only for special addresses.
+
+Predecoded blocks were not built. A block's only saving over a filled slot
+cache is the per-word empty test, and with the slot now one load and one
+predictable branch there is nothing left to remove there: what remains of the
+dispatch cost is the indirect jump per instruction and its mispredictions
+(the branching loops cost 5 to 7 ns an instruction against 1 to 2.5 in tight
+loops). Removing that needs generated code or a threaded dispatch that stable
+Rust does not express.
