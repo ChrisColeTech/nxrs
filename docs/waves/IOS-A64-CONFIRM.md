@@ -159,6 +159,57 @@ demonstrated block (known candidates: live shader writes into the signed
 bundle and the absent `dmsh_xlate`, samplers, stalls). Then save, exit,
 restore a copy to a second tmp root, Continue, move. Release by 19:59.
 
+### Device results (18:45 to 19:15, iPad released)
+
+Evidence: `build/play/ios-a64-confirm/device-phase/` (run1 to run5: console
+logs, captures, sheets, frame CSV, audio dump, pulled saves).
+
+- **Input needed no change** (run2): the guest read `0x0001` then `0x0000`,
+  Start faded to "In the skies above Peach's castle...".
+- run1 wrote nothing: a tmp folder made by `devicectl copy to` is not
+  writable by the app. Let the app make its own scratch folders.
+- **Blocker 1, address space** (run2, 44.2 s): `VK_ERROR_OUT_OF_DEVICE_MEMORY`
+  for 64 MiB and 8 MiB, panic in `queue.rs` `staging memory`, at 1.2 GB
+  footprint with 1.8 GB of room. The probe: 6 GiB held at once, then refused;
+  the guest window holds 4609 MiB of it. With
+  `com.apple.developer.kernel.extended-virtual-addressing` (Xcode automatic
+  signing registered it on the personal team's explicit app id; a new profile)
+  the same binary played the whole opening (run3, run4; footprint peak
+  2615 MB). `ec40d5b`: the CLI asks for it for 64-bit titles.
+- **A game-written save** (run4, 225 s: `fs: commit save ... first commit`).
+  Master `nxrs/build/saves/IOS-A64-CONFIRM/odyssey-v0-8440520.BtTDTckw/`
+  (`user1/`, `SHA256SUMS`, read-only). Title 1.0.0 (v0).
+- **Cold Continue** (run5): app exited, master copied into another scratch
+  folder, new process: the title offers "Resume"; A loads the scene after the
+  opening. Route: A is not needed before the menu; wait for "Resume" (about
+  40 s), A (at 75 s here), the scene is up about 25 s later.
+- **Movement** (run5 150 to 230 s): with the left stick Mario turns and the
+  ground and camera move. The scene is a top-down view over the hat-brim
+  ground that does not end by itself (run4: 170 s unchanged); after stick
+  input it goes to a blurred, then nearly black, picture that stayed for
+  200 s through A presses. Whether that is the game's own wake-up scene drawn
+  wrong or a wait is **not established**. No walking on foot has been shown.
+- A movie decoder (H.264, 480x272, `PlayGuideMovieRStick.mp4` by its packet
+  sizes) starts at that scene and failed: VideoToolbox not wired. Now wired
+  (`0e677bd`), host-verified only.
+- Not fixed, no visible effect found: the live shader translator still writes
+  into the bundle for single-program apps (no `programs.json`) and iOS cannot
+  run `dmsh_xlate`; 0 draws skipped in every run. Sampler IDs 4096 against 640.
+- Stalls: pipelines made at first use (one frame of 20.7 s making 200, one of
+  6.6 s making 124, run3).
+
+### Pending: one device run of the decoder
+
+Relinked from `0e677bd` and signed by `nxrs-build --sign` (19:24): executable
+UUID `0EB51995-530C-32BB-95A9-C98B83BDE35B`, the profile's extended-addressing
+and memory entitlements, team 68UXRFWBF2, deep strict verification passed, the
+`VTDecompressionSession` imports present. **Not installed and not run**: the
+iPad is another wave's. The run is a Resume from the master, then the `movie:`
+lines (pictures out, not black) and the scene's pictures.
+
+Release tests at `0e677bd`: `os` 272 and its integration tests passed; CLI 101
+(at `ec40d5b`, `--test-threads=1`); harness 33; iOS front cross-build passed.
+
 ## Reallocation check and native Mac fallback
 
 18:38 local, `recheck-{processes,apps,lock,details}.json`: the same unowned
