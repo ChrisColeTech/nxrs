@@ -65,7 +65,7 @@ fn max_lines() -> u32 {
 
 /// Who wrote: the host thread's name and, when it runs a guest thread, the guest link register and the return
 /// addresses of its frame chain (lock-free: read from the thread's own guest state).
-fn writer() -> String {
+pub(crate) fn writer() -> String {
     let name = std::thread::current()
         .name()
         .map(str::to_string)

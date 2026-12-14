@@ -272,7 +272,7 @@ oefn!(launch_param, |a| {
             if from_profile {
                 crate::log!("oe::TryPopLaunchParameter: {n} bytes from the profile ({spec})");
             } else {
-                crate::log!("oe: launch parameter of {} bytes from program {}", d.len(), previous_program());
+                crate::log!("oe: launch parameter of {} bytes from program {}: {}", d.len(), previous_program(), d.escape_ascii());
             }
             1
         }
@@ -466,6 +466,11 @@ fn successor(cur: i32, exe: &std::path::Path, param: Option<&std::path::Path>) -
             cmd.env_remove("NXRS_LAUNCH_PARAM").env_remove("NXRS_PREV_PROGRAM").env("NXRS_RELAUNCH", "1");
         }
     }
+    // the user channel goes to the program ExecuteProgram starts, never on from an earlier one
+    match crate::services::account::pushed_users().filter(|_| param.is_some()) {
+        Some(users) => cmd.env(crate::services::account::OPEN_USERS_ENV, users),
+        None => cmd.env_remove(crate::services::account::OPEN_USERS_ENV),
+    };
     cmd
 }
 

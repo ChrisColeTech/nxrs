@@ -90,6 +90,7 @@ pub fn find_running_games(games: &[Game]) -> BTreeMap<String, u32> {
     if games.is_empty() {
         return result;
     }
+    let mut candidates = Vec::new();
     for pid in pids() {
         let path = process_path(pid);
         if path.is_empty() {
@@ -100,9 +101,16 @@ pub fn find_running_games(games: &[Game]) -> BTreeMap<String, u32> {
             let runs = paths::same_path(&path, &g.executable())
                 || (g.nxrs() && successor(&path, &g.executable()))
                 || paths::same_path(&path, &g.flat_executable());
-            if runs && !result.contains_key(&g.id) {
-                result.insert(g.id.clone(), pid);
+            if runs {
+                candidates.push((&g.id, pid, path.clone()));
             }
+        }
+    }
+    // During fork/exec a helper can briefly report its parent's path. Keep
+    // the other matches until the scan ends and the chosen PID still matches.
+    for (id, pid, path) in candidates {
+        if !result.contains_key(id) && paths::same_path(&path, &process_path(pid)) {
+            result.insert(id.clone(), pid);
         }
     }
     result
@@ -118,6 +126,34 @@ pub fn request_close(pid: u32, executable: &str) -> bool {
     }
     // SAFETY: `kill` on a pid whose executable was just re-checked; SIGTERM asks it to end.
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
+}
+
+pub fn process_group(id: u32) -> Option<i32> {
+    if id == 0 || id > i32::MAX as u32 {
+        return None;
+    }
+    // SAFETY: getpgid takes only a numeric process identifier.
+    let group = unsafe { libc::getpgid(id as i32) };
+    (group > 0).then_some(group)
+}
+
+/// The primary and its ExecuteProgram child share a process group. Between
+/// polls the leader may already be gone, or both may still be present. Never
+/// signal the group: recheck each loader's full path immediately before Stop.
+pub fn close_programs(pid: u32, executable: &str, group: i32) -> bool {
+    if group <= 0 || process_group(pid).is_some_and(|current| current != group) {
+        return false;
+    }
+    let mut asked = request_close(pid, executable);
+    if !asked && !process_path(pid).is_empty() {
+        return false;
+    }
+    for candidate in pids() {
+        if candidate != pid && process_group(candidate) == Some(group) {
+            asked |= request_close(candidate, executable);
+        }
+    }
+    asked
 }
 
 pub fn detach(cmd: &mut Command) {

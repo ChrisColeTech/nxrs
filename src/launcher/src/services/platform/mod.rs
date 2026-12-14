@@ -118,6 +118,9 @@ pub fn request_close(pid: u32, executable: &str) -> bool {
     sys::request_close(pid, executable)
 }
 
+#[cfg(target_os = "macos")]
+pub use macos_process::{close_programs, process_group};
+
 /// Starts a game so it outlives the launcher, in its build folder. Its pid.
 pub fn launch_detached(
     executable: &str,

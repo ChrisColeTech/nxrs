@@ -6,6 +6,22 @@ use crate::services::platform;
 use std::time::{Duration, Instant};
 
 impl App {
+    /// Remember the group while the observed loader is alive. After a second
+    /// handoff the cached PID need not be the original group leader.
+    pub fn poll_games(&mut self) -> bool {
+        let detected = platform::find_running_games(&self.lib.games);
+        #[cfg(target_os = "macos")]
+        {
+            self.game_groups = detected
+                .values()
+                .filter_map(|&pid| Some((pid, platform::process_group(pid)?)))
+                .collect();
+        }
+        let changed = self.running != detected;
+        self.running = detected;
+        changed
+    }
+
     pub fn tick(&mut self) {
         if let Some(t) = self.tools_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             (self.tools, self.tools_checked, self.tools_rx) = (t, true, None);
@@ -41,9 +57,7 @@ impl App {
         self.drain_drive();
         if !self.demo && self.last_poll.elapsed() >= Duration::from_millis(timing::POLL_MS) {
             self.last_poll = Instant::now();
-            let detected = platform::find_running_games(&self.lib.games);
-            if detected != self.running {
-                self.running = detected;
+            if self.poll_games() {
                 self.fix_selection();
             }
             self.refresh_facts();

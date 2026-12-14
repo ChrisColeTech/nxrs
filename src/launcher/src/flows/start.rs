@@ -7,7 +7,7 @@ use crate::constants::{engine as e, words_contexts as c, words_library as w};
 use crate::model::facts::Facts;
 use crate::model::game::Game;
 use crate::services::library_file::{load, save};
-use crate::services::{build_facts, data_dir, files, platform};
+use crate::services::{build_facts, data_dir, files};
 
 impl App {
     /// Loads the library; finds the installed keys; the demo library instead with `--demo`.
@@ -21,7 +21,7 @@ impl App {
         if self.demo {
             self.seed_demo();
         } else {
-            self.running = platform::find_running_games(&self.lib.games);
+            self.poll_games();
         }
         if let Some(e) = error {
             self.message(c::LIBRARY, w::LOAD_FAILED, &e, true);

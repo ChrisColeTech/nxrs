@@ -64,6 +64,10 @@ impl App {
         match platform::launch_detached(&game.executable(), &game.build_dir, &env) {
             Err(err) => self.message(c::PLAY, w::NOT_LAUNCHED, &err, true),
             Ok(pid) => {
+                #[cfg(target_os = "macos")]
+                if let Some(group) = platform::process_group(pid) {
+                    self.game_groups.insert(pid, group);
+                }
                 self.running.insert(game.id.clone(), pid);
                 if let Some(g) = self.lib.find_mut(&game.id) {
                     g.last_played = Some(dates::now());
@@ -84,12 +88,17 @@ impl App {
         let Some(pid) = self.running.get(&id).copied() else {
             return;
         };
-        let exe = self
-            .lib
-            .find(&id)
-            .map(|g| g.executable())
-            .unwrap_or_default();
-        if platform::request_close(pid, &exe) {
+        let asked = self.lib.find(&id).is_some_and(|game| {
+            let exe = game.executable();
+            #[cfg(target_os = "macos")]
+            if game.programs.is_some()
+                && let Some(&group) = self.game_groups.get(&pid)
+            {
+                return platform::close_programs(pid, &exe, group);
+            }
+            platform::request_close(pid, &exe)
+        });
+        if asked {
             self.job_label = w::CLOSE_ASKED.into();
         } else {
             self.message(c::STOP, w::NO_CLOSE_TITLE, w::NO_CLOSE, false);
