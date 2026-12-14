@@ -43,3 +43,20 @@ each pipeline). run8, a later process (Metal's own shader cache warm): 14.0 s, 2
    p99 and stall times against the table above.
 
 Exclusions: no skipped draws, no early fence signal, no lowered resolution passed off as a fix.
+
+## Step 2 as built
+
+`vk/pipe.rs`: a graphics key with a static vertex input, blend state or clip range is written as record
+tag 2 (the key, both hashes, the range), preceded once a session by the layout (tag 3) and blend state
+(tag 4) records it names. Both hashes are FNV-1a over the state's fields, the same in every process.
+`read_key_file` records the states, and the prewarm builds every key whose states it holds
+(`key_buildable`). Old records, and every record on a driver with dynamic state, keep their bytes, and
+the crash list keeps its form. An iPad builds at most the latest 1,024 keys (no private-memory figure
+there). Shader variants come back through the existing recipes (`shader-variants.tsv`).
+
+This helps every launch after the one that recorded a pipeline. The first launch of a fresh install
+still makes each pipeline at its first draw.
+
+Host: `cargo test --release -p graphics` 424 passed, 9 ignored (GPU tests). Odyssey relinked from this
+branch and signed by `nxrs-build --sign` (team 68UXRFWBF2); the previous Payload is kept in
+`build/play/odyssey-speed/previous/`.
