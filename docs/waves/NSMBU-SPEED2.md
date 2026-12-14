@@ -78,9 +78,11 @@ the baseline sheet: same file, map, course, positions, coins and pipe. The
 cache slot and the host-call count are in both builds; the device runs do not
 separate them.
 
-Safari, LoadProbe and the native NSMBU and Odyssey processes appeared twice
-on the iPad (before the first run and after the first Docked run, not during
-a run); their data was backed up and they were closed. Afterwards the save
+Other apps appeared on the iPad: a native NSMBU process before the first run,
+and Safari, LoadProbe, native Odyssey and NSMBU in the process list taken after
+the first Docked run (none in the list taken during it). Native NSMBU's
+Documents and Library and Odyssey's Documents were copied, then all were
+closed; Safari and LoadProbe were closed without a copy. Afterwards the save
 tree, INI and staged seed matched the pre-run backup; `library.json` differs
 only in `lastPlayed` and `lastSessionSeconds`.
 
