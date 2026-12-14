@@ -94,9 +94,20 @@ is out of reach at docked 1600x900 without less GPU work.
 | 5 % as the default for long streams (final2) | **device lost**, GPU timeout at 11.7 s, frame 9, 0.7 s after the prewarm ended |
 | MoltenVK prefill (`MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1`) | black picture (its 53 fps is not a result) |
 
-The lost device is not explained. It was one launch of the three that ran with an early cut; the
-prewarmed runs with the quarter cut (fix2, final3) had none. The early cut is taken out; before it comes
-back (it is worth about 2 ms) the loss has to be understood.
+The lost device is not explained, and it holds the merge.
+
+- `final2/frames.csv` ends at frame 9 and the writer flushes every 250 ms, while the console runs on past
+  12 s: presents stopped at about 9.5 s. So the work that hung was submitted then, during the prewarm
+  (it ended at 11.07 s), not after it as first written here.
+- The frames up to 9 drew one draw each. A stream of under 64 draws is never cut, so the early cut most
+  likely played no part (streams between presents are not counted in the log).
+- The prewarm is therefore not excluded. Every prewarmed launch compiles during this stretch; fix2,
+  kick5, final1 and final3 did so without a loss.
+
+The early cut stays out. It is worth about 2 ms and can be looked at once the loss is understood.
+
+The pipeline key file of this build is in `Library/Caches/nxrs` (the launch has no Apple title paths),
+which iOS may purge; a purge costs one launch with the old stalls.
 
 At the end of the slot the iPad was given back the previous build (`0e677bd`): the corrected build could
 not be installed in the time left. The configured output is relinked from the branch's last commit.
