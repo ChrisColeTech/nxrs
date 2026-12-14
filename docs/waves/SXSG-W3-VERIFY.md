@@ -50,6 +50,40 @@ Relink has no managed layout yet (W4), so without touching the installed app:
    Full exit, fresh scratch restore, Continue, movement, for each.
 4. Launcher tests, clippy, release tests, then the report.
 
+## Second agent results (13 Dec, merged engine)
+
+Verified app: `build/w3/merged/`, an APFS clone of generation `...df599db8a0d0`
+with both code dylibs relinked from `e78dfb6`'s base engine (kept objects,
+loaders and data unchanged). The installed app was not touched.
+
+- `sonic-mac` `20261213-184827-w3m-sonic`: 43/43, 0 to 1, movies, Green Hill,
+  1 underrun (pre-merge baseline 15). One shot off route, FPS invalid.
+- `shadow-mac` `20261213-191521-w3m-shadow`: 37/37, 5/5 checks, 22.2 FPS
+  (pre-merge 21.1), 16 underruns (pre-merge 10).
+- `programs_mac::play_stop_and_reopen` passed (247.75 s), `w3/w3m-smoke.log`.
+- Sonic save: master under `nxrs/build/saves/SXSG-W3-VERIFY/...df599db8a0d0/sonic`
+  (`gene_NX` b13f7dc0..., written by the game after Green Hill act 1).
+  Fresh scratch restore, `20261213-185607-w3m-load-sonic`: slot 1 at 15:27,
+  White Space loads and the camera follows input. Sonic's model is not drawn
+  in the hub, only his shadow (also in the pre-merge runs).
+- Return to Game Select (1 to 0) does not work: the second program calls its
+  own `exit()` (main+0x1d72e48, beside its `ExecuteProgram(0)` call). The 64
+  byte parameter from program 0 is all zeros, but supplying
+  `--TL=1 --VL=1 --DLC0` by hand (French is applied) still exits, so the
+  parameter is not shown to be the cause. Same before the merge.
+- Launch Services (`open -n`, `w3/activate/check.log`): first program and
+  successor each took key focus at 0.2 s, one registration per PID, quit and
+  reopen clean. The owner was using the Mac and Chrome took focus back, so
+  steady foreground, Dock count and audible quality are still unconfirmed.
+- Shadow save: **not obtained.** A driven session
+  (`20261213-193523-w3m-shadow-progress`, 17 min) stayed in the ARK prologue
+  stage; the game writes only `system/systemdata` at New Game (hash equal to
+  the existing one) and the story menu offers no Continue from it. Shadow's
+  model is not visible, so jumps over the side-view gap could not be steered.
+  Next: a person with a controller finishes the prologue once on a copied home.
+- Scratch restore route for Sonic: title, A, A, Sonic title, A, Down to
+  Continue (preselected), A, slot 1, A; about 235 s from launch to the hub.
+
 ## Intake and fixture results
 
 Installed `000000000000000018f0df599db8a0d0`, no publication required.

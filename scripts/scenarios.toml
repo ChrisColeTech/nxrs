@@ -671,7 +671,7 @@ about = "run the _p1 loader: Sonic title, Return to Game Select, the successor's
 seconds = 420
 window = [61, 280]
 fps = 30
-steps = ["wait 61", "shot sonic title", "press B~2 ; 4", "shot return", "wait 170", "shot after return",
+steps = ["wait 74", "shot sonic title", "press B~2 ; 4", "shot return", "wait 170", "shot after return",
          "wait 20", "shot end"]
 
 [sxsg-sonic-continue]
