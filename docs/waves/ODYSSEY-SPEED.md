@@ -91,7 +91,7 @@ is out of reach at docked 1600x900 without less GPU work.
 |---|---|
 | Cut after 5 % of the draws, by env (kick5) | still view 28.3 / 30.6 ms; no fault in that run |
 | Cuts at 5 % and 25 % (final1) | 28.5 / 30.6, no better than one early cut; `MTLCounterSampleBuffer` allocation failed 7 times |
-| 5 % as the default for long streams (final2) | **device lost**, GPU timeout at 11.7 s, frame 9, 0.7 s after the prewarm ended |
+| 5 % as the default for long streams (final2) | **device lost**, GPU timeout, presents stopped at frame 9 (details below) |
 | MoltenVK prefill (`MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1`) | black picture (its 53 fps is not a result) |
 
 The lost device is not explained, and it holds the merge.
