@@ -44,5 +44,18 @@ Sonic standing in White Space and both Sonics back in the title emblem.
 
 Seen, not addressed here: the palm crowns and flowers in White Space have black triangles, unchanged by the fix.
 
+## Routes with the fix (lightly loaded machine, load average 3 to 6)
+
+The fault hid more than characters: any vertex shader reading an unset attribute drew nothing.
+
+- `shadow-mac` `20261213-233227-vis-shadow-mac`: 37/37, normal exit. The ARK road, station and Shadow are drawn;
+  earlier runs showed the rail and lights in empty space. 4 underruns, 1.1 s slowed (SXSG3: 10 before the W3
+  merge, 16 / 48 / 45 after). `09-ledge` reads off route (0.658) because its reference was captured with the
+  fault, so the 23.9 FPS is not comparable with earlier figures.
+- `sonic-mac` `20261213-232257-vis-sonic-mac`: 43/43, Sonic in the movies and Green Hill, the sky no longer
+  black. 30.3 FPS (5% low 27.0), 0 underruns. `16-run_2` reads off route (0.318 against 0.3), same reason.
+- Both references in `scripts/checkpoints.json` need re-capturing from a fixed run.
+- Release tests of `graphics`: all passed.
+
 Expected files: this record, `src/graphics/src/vk/*` (or `src/shaders/src/*`) at the cause, their tests, and
 scenario lines only if the Shadow route needs one.
