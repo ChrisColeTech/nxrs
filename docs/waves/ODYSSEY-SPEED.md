@@ -111,3 +111,35 @@ which iOS may purge; a purge costs one launch with the old stalls.
 
 At the end of the slot the iPad was given back the previous build (`0e677bd`): the corrected build could
 not be installed in the time left. The configured output is relinked from the branch's last commit.
+
+## The lost device, reproduced (second slot, 22:28 to 23:10)
+
+| Condition | Launches | Devices lost |
+|---|---|---|
+| Prewarm built beside the drawing frames (fix2, kick5, final1, final2, final3, rel-later1, trials 1 to 4) | 10 | 3 (final2, rel-later1, trial 4) |
+| Same binary (`A7471973`), nothing prewarmed (`NXGFX_PREWARM_MAX=0` trials 10 to 17, rel-first, handheld) | 10 | 0 |
+| Prewarm built before the first frame (`A932AEF5`: blk-later1 to 3, trials 18 to 30) | 16 | 0 |
+
+- All three losses are alike: `kIOGPUCommandBufferCallbackErrorTimeout` on the graphics queue, exit 72,
+  presents stopping just after the first one-second pause of the boot (frames 9, 10 and 29), while the
+  prewarm's four threads were still compiling.
+- No fault report exists on the device for it (`systemCrashLogs` has no GPU event), and MoltenVK's debug
+  mode (trial 4) adds no encoder status.
+- The correction: on MoltenVK the prewarm is built before the game's first frame (`os/src/nvn/mod.rs`).
+  Which part of the driver fails under concurrent compilation is not known.
+- Its cost: with a recorded key file the first frame comes about 9.5 s later (13.8 to 14.7 s against
+  4.5 s), and it grows with the file, up to the 1,024 cap.
+
+## Final build (`A932AEF5`, commit `58529a3`)
+
+| Launch | Frames over 0.5 s, total (largest) | Pipeline time at draws | Still view median / p95 / p99 ms | First frame |
+|---|---|---|---|---|
+| blk-first (empty key cache) | 23.8 s (16.3) | 20.2 s | 30.2 / 32.4 / 34.1 | 4.5 s |
+| blk-later1 | 5.3 s (2.3) | 0.05 s | 29.5 / 32.3 / 35.3 | 14.0 s |
+| blk-later2 | 4.8 s (2.5) | 0 | 29.2 / 32.3 / 50.0 | 13.8 s |
+| blk-later3 | 4.9 s (2.6) | 0 | 29.8 / 32.7 / 37.2 | 14.7 s |
+
+0 draws skipped, audio underruns 2 to 4, sheets read.
+
+Handheld (`NXOS_OPMODE=0`, measurement only, one run, still view 72 to 95 s): 29.2 / 31.7 / 32.5 ms,
+GPU 16.2 ms, against docked 30.1 / 32.2 / 33.6 and 18.0 ms. Handheld does not bring 60 near.
