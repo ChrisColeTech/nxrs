@@ -674,6 +674,14 @@ fps = 30
 steps = ["wait 74", "shot sonic title", "press B~2 ; 4", "shot return", "wait 170", "shot after return",
          "wait 20", "shot end"]
 
+[sxsg-session]
+title = "SONIC X SHADOW GENERATIONS"
+about = "an open session driven over the control socket (either loader)"
+seconds = 2400
+window = [0, 2400]
+fps = 30
+steps = ["wait 2300"]
+
 [sxsg-sonic-continue]
 title = "SONIC X SHADOW GENERATIONS"
 about = "Sonic: first Continue slot on an isolated managed P0 save"

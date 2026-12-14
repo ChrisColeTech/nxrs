@@ -466,6 +466,11 @@ fn successor(cur: i32, exe: &std::path::Path, param: Option<&std::path::Path>) -
             cmd.env_remove("NXRS_LAUNCH_PARAM").env_remove("NXRS_PREV_PROGRAM").env("NXRS_RELAUNCH", "1");
         }
     }
+    // the user channel goes to the program ExecuteProgram starts, never on from an earlier one
+    match crate::services::account::pushed_users().filter(|_| param.is_some()) {
+        Some(users) => cmd.env(crate::services::account::OPEN_USERS_ENV, users),
+        None => cmd.env_remove(crate::services::account::OPEN_USERS_ENV),
+    };
     cmd
 }
 

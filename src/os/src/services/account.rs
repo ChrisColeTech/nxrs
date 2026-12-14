@@ -8,6 +8,7 @@
 use crate::guest::{r64, w64, w8, Args};
 use crate::hle::{Registry, RES_FAIL, RES_OK};
 use nxrt::cpu::Cpu;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub const USERS: u64 = 8;
@@ -131,11 +132,54 @@ accfn!(user_exists, |a| {
     w8(a.x(0), user_of(a.x(1)).is_some() as u8);
     RES_OK
 });
+/// The user channel between the programs of one application: PushOpenUsers records who is open, the process
+/// ExecuteProgram starts gets the record (this variable, `oe::successor`) and its PopOpenUsers reopens them.
+/// A game reads an empty channel as "not started by my other program" (Sonic X Shadow Generations then ends
+/// itself on Return to Game Select instead of executing program 0).
+pub const OPEN_USERS_ENV: &str = "NXRS_OPEN_USERS";
+static PUSHED: Mutex<Option<String>> = Mutex::new(None);
+/// nn::account::UserHandle: the Uid and the session token.
+const HANDLE_BYTES: u64 = 24;
+
+/// What PushOpenUsers recorded in this process (None: it was not called).
+pub fn pushed_users() -> Option<String> {
+    PUSHED.lock().unwrap().clone()
+}
+
+fn push() {
+    let users = S.lock().unwrap().open.iter().map(|(_, u)| u.to_string()).collect::<Vec<_>>().join(",");
+    *PUSHED.lock().unwrap() = Some(users);
+}
+
+/// Reopens the registered users of a channel record into at most `max` handles at `handles`; how many.
+fn reopen(record: &str, handles: u64, max: u64) -> u32 {
+    let users = record.split(',').filter_map(|u| u.parse::<u64>().ok());
+    let mut n = 0;
+    for user in users.filter(|&u| u < USERS && registered() & (1 << u) != 0).take(max as usize) {
+        open_user(handles + HANDLE_BYTES * n, user);
+        n += 1;
+    }
+    n as u32
+}
+
 accfn!(pop_open, |a| {
-    crate::guest::w32(a.x(0), 0);
-    0
+    // the channel is popped: a second call finds nothing
+    static POPPED: AtomicBool = AtomicBool::new(false);
+    let record = match POPPED.swap(true, Ordering::Relaxed) {
+        false => std::env::var(OPEN_USERS_ENV).unwrap_or_default(),
+        true => String::new(),
+    };
+    let n = reopen(&record, a.x(1), a.i(2).max(0) as u64);
+    crate::guest::w32(a.x(0), n);
+    if n != 0 {
+        crate::log!("account: {n} open user(s) from the program that started this one");
+    }
+    RES_OK
 });
-accfn!(push_open, |a| { 0 });
+accfn!(push_open, |a| {
+    push();
+    RES_OK
+});
 accfn!(try_open_pre, |a| {
     (open_user(a.x(0), pc_user()) == RES_OK) as u64
 });
@@ -378,5 +422,23 @@ mod tests {
         assert_eq!(list(out.as_mut_ptr() as u64, 2, 0b11), 2);
         assert_eq!(out, [UID0, UID1, UID0 + 1, UID1]);
         assert_eq!(&PROFILE_JPEG[..2], b"\xff\xd8");
+    }
+
+    /// PushOpenUsers then, in the next program, PopOpenUsers: the same user, open again, with a usable handle.
+    #[test]
+    fn open_users_cross_to_the_next_program() {
+        let _g = PC_USER.lock().unwrap_or_else(|p| p.into_inner());
+        let mut h = [0u64; 3];
+        open_user(h.as_mut_ptr() as u64, 0);
+        push();
+        let record = pushed_users().unwrap();
+        assert!(record.split(',').any(|u| u == "0"), "{record}");
+        let mut out = [0u64; 12];
+        assert_eq!(reopen("0", out.as_mut_ptr() as u64, 4), 1);
+        assert_eq!((out[0], out[1]), (UID0, UID1));
+        assert_ne!(out[2], 0, "a session token");
+        assert_eq!(reopen("0,0", out.as_mut_ptr() as u64, 1), 1, "no more than the game asked for");
+        assert_eq!(reopen("", out.as_mut_ptr() as u64, 4), 0, "started by no program");
+        assert_eq!(reopen("1,9,x", out.as_mut_ptr() as u64, 4), 0, "only registered users");
     }
 }
