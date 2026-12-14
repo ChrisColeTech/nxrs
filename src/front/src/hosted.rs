@@ -408,6 +408,11 @@ mod entry {
             paths.data.display(),
             paths.code.display()
         );
+        #[cfg(target_os = "ios")]
+        crate::flog!(
+            "hosted: engine image UUID {}",
+            crate::identity::uuid().as_deref().unwrap_or("unknown")
+        );
         nxos::nvn::FRONT_WINDOW.store(true, Ordering::Release);
         let title = crate::game().title.clone();
         if !crate::window::hosted_window(h.view, &title) {
