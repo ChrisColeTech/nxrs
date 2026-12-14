@@ -58,6 +58,8 @@ loaders and data unchanged). The installed app was not touched.
 
 - `sonic-mac` `20261213-184827-w3m-sonic`: 43/43, 0 to 1, movies, Green Hill,
   1 underrun (pre-merge baseline 15). One shot off route, FPS invalid.
+  Rerun `20261213-195733-w3m-sonic2`: 43/43, 6/6 checks, 29.8 FPS (5% low
+  22.0; pre-merge 26.9 / 18.9), 2 underruns.
 - `shadow-mac` `20261213-191521-w3m-shadow`: 37/37, 5/5 checks, 22.2 FPS
   (pre-merge 21.1), 16 underruns (pre-merge 10).
 - `programs_mac::play_stop_and_reopen` passed (247.75 s), `w3/w3m-smoke.log`.
