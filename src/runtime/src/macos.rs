@@ -224,6 +224,7 @@ fn ps_set(addr: u64, n: u64, v: u8) {
     unsafe { core::ptr::write_bytes(pstate().add(a as usize), v | W_WRITTEN, (b - a) as usize) };
 }
 
+#[inline]
 fn ps_get(addr: u64) -> u8 {
     if addr >= PS_LIMIT {
         let h = HIGH.lock().unwrap_or_else(|p| p.into_inner());
@@ -242,6 +243,7 @@ fn ps_get(addr: u64) -> u8 {
 /// Guest-only check for stack and TLS accesses in the reserved backing. Unlike
 /// `readable`, no foreign mappings are possible here, so the runtime's 4K
 /// page state suffices without a Mach read for every interpreted stack word.
+#[inline]
 pub(crate) fn guest_pages(a: u64, n: u64, write: bool) -> bool {
     let first = backed(a);
     let need = if write { PS_RW } else { PS_NONE + 1 };
