@@ -114,7 +114,18 @@ ARK with rings and timer.
   slice does not read. Next step: capture `c3[16..23]`, `c3[56]` and the
   intermediate skinned position at a failing draw (compute or CPU evaluation).
 
+- At guest speed 0.05 the hub draw's `c3` view and projection are finite and
+  put the character in front of the camera (view about (0, -1.6, -10)), in the
+  same form as the title's. `NXRS_WRITE_WATCH=0 NXGFX_HOT_COPY=0` changes
+  nothing.
+
 **Shadow save, blocked** on the above.
+
+**Shadow underruns.** `shadow-mac` on the merged engine: 16 (19:15), 48
+(`20261213-212239-w3r-shadow`, 19.1 FPS), 45 (`20261213-213401-w3r-shadow2`,
+21.5 FPS); pre-merge 10 (17:40). All runs 37/37 on route. Load average was 9 to
+12 for the last two, with another wave compiling and building, so the increase
+cannot be assigned to the merge or to load.
 
 ## Intake and fixture results
 
