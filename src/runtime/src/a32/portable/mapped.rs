@@ -136,7 +136,7 @@ impl Mapped {
         self.active(a, n, write)
     }
 
-    #[inline(always)]
+    #[inline]
     fn active(&self, a: u64, n: u64, write: bool) -> bool {
         // The standard A32 tables cover the entire reservation. Restrict dynamic
         // regions to active mappings; the heap commits on demand via lazy_fault.
@@ -228,7 +228,6 @@ mod tests {
 }
 
 impl Memory for &Mapped {
-    #[inline(always)]
     fn read<const N: usize>(&self, a: u32) -> Option<[u8; N]> {
         let (p, shared) = self.span(a, N, false)?;
         // Aligned scalar accesses can share a location with an exclusive
@@ -253,7 +252,6 @@ impl Memory for &Mapped {
         Some(unsafe { (p as *const [u8; N]).read_unaligned() })
     }
 
-    #[inline(always)]
     fn write<const N: usize>(&mut self, a: u32, bytes: [u8; N]) -> Option<()> {
         let (p, _) = self.span(a, N, true)?;
         if p.is_multiple_of(N) {
