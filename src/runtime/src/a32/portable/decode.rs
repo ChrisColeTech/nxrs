@@ -43,6 +43,25 @@ pub(super) enum Kind {
     Mvn,
     LoadPcPre,
     StoreLsl,
+    // `forms`: `arg` is the word without its condition (`Vfp`: the whole word).
+    AluImm,
+    AluReg,
+    AluShifted,
+    Single,
+    Half,
+    Block,
+    Vfp,
+    FlagsFromFpscr,
+    Saturate,
+    BitField,
+    Extend,
+    MlaHalf,
+    // `neon`: `arg` is the whole word.
+    Neon,
+    VecMem,
+    VecAdd,
+    VecLong,
+    VecNarrow,
 }
 
 #[derive(Clone, Copy)]

@@ -140,8 +140,23 @@ fn backed_dispatch_observes_live_pages() {
         );
         assert_eq!(s.r[15], CODE_BASE as u32 + 8);
         assert_eq!(mem.read(a), Some((2048 * slices).to_le_bytes()));
+        // Bulk words see the same live permission: read-only refuses the copy.
+        let mut words = [0u32; 2];
+        assert_eq!(mem.read_words(a, &mut words), Some(()));
+        assert_eq!(words[0], 2048 * slices);
+        assert_eq!(mem.write_words(a, &[7, 7]), None);
+        assert_eq!(mem.read(a), Some((2048 * slices).to_le_bytes()));
+        assert_eq!(mem.read_words(a + 2, &mut words), None);
         portable_permission(base, 4096, Some(3), false);
+        assert_eq!(mem.write_words(a + 4088, &[1, 2, 3, 4]), Some(()));
+        assert_eq!(mem.read(a + 4096), Some(3u32.to_le_bytes()));
+        assert_eq!(mem.write_words(a + 4088, &[0; 4]), Some(()));
         portable_permission(base + 4096, 4096, None, true);
+        // A span into a lent page moves nothing.
+        assert_eq!(mem.write_words(a + 4092, &[9, 9]), None);
+        assert_eq!(mem.read(a + 4092), Some([0; 4]));
+        assert_eq!(mem.read_words(a + 4092, &mut words), None);
+        assert_eq!(mem.write_words(a + 4092, &[0]), Some(()));
         assert_eq!(mem.write(a + 4094, [1; 4]), None);
         assert_eq!(mem.read::<4>(a + 4094), None);
         assert_eq!(mem.read::<2>(a + 4094), Some([0; 2]));

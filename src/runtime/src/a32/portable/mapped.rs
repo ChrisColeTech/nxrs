@@ -276,6 +276,33 @@ impl Memory for &Mapped {
         Some(())
     }
 
+    fn read_words(&self, a: u32, out: &mut [u32]) -> Option<()> {
+        if a % 4 != 0 {
+            return None;
+        }
+        let (p, _) = self.span(a, out.len() * 4, false)?;
+        for (i, word) in out.iter_mut().enumerate() {
+            // SAFETY: span checked every page of the aligned range. Relaxed
+            // word loads, as `read` uses for a shared word.
+            let cell = unsafe { AtomicU32::from_ptr((p as *mut u32).add(i)) };
+            *word = u32::from_le(cell.load(Relaxed));
+        }
+        Some(())
+    }
+
+    fn write_words(&mut self, a: u32, words: &[u32]) -> Option<()> {
+        if a % 4 != 0 {
+            return None;
+        }
+        let (p, _) = self.span(a, words.len() * 4, true)?;
+        for (i, word) in words.iter().enumerate() {
+            // SAFETY: as `read_words`, with write access.
+            let cell = unsafe { AtomicU32::from_ptr((p as *mut u32).add(i)) };
+            cell.store(word.to_le(), Relaxed);
+        }
+        Some(())
+    }
+
     fn exchange<const N: usize>(&mut self, a: u32, old: [u8; N], new: [u8; N]) -> Option<bool> {
         let (p, _) = self.span(a, N, true)?;
         if !p.is_multiple_of(N) {
