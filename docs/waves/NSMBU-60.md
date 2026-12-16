@@ -70,3 +70,24 @@ the file system sandbox).
 * Device was reported locked (CoreDevice error 10003) at the start; waiting
   for it to be unlocked. Host builds (`nxrs-build`, `front` for
   `aarch64-apple-ios`) started in this worktree's own `target/`.
+* 11:30 EST: still locked (40 min of retries). Built meanwhile, host only:
+  `nxrs-build` and `libnxfront.a` (aarch64-apple-ios) at `685d710`'s engine
+  (base `3261bb0`), and the native per-game app from the original NSP with
+  `--sign 36ACEA57...` (personal team 68UXRFWBF2, profile found by the tool):
+  `build/native-ios/New Super Mario Bros U Deluxe 0100EA80032EA000v0/` (`.ipa`
+  2360 MB, `Payload/...app`). Not installed.
+* Device recipe once unlocked (from NSMBU-RT-COURSE): process list, backup of
+  Documents/Library/tmp, install in place, stage `nxrs-route-seed` into the
+  app's tmp, launch with `DEVICECTL_CHILD_NXRS_TEST_ROUTE=seed-user1,...` and
+  `NXRS_OPTIONS=docked=0|1`, copy the title folder, `play_device.py`.
+
+## Decisions so far
+
+* b (Mac): the interpreter is not slow on an M-series core (60 FPS capped,
+  GPU 5 ms); the A14 gap is per-core speed and GPU.
+* c (preliminary): no JIT. Candidates: (1) format 1 style signed per-game
+  libraries copied from the drive to app storage at start (a mmap from exFAT is
+  refused, a signed library in the container loads), which reaches the native
+  engine's 54-57 / 43-47; (2) a faster interpreter, which two waves found
+  near its floor. Native itself is under 60 (serial chain, GPU), so the graphics
+  work of d is needed for either route. To be decided with device numbers.
