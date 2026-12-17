@@ -160,7 +160,35 @@ impl Publication {
     }
 
     pub fn publish(&self, verify: impl Fn(&Path) -> Result<()>) -> Result<()> {
-        self.exchange(verify, |_| Ok(()))
+        self.exchange(verify, |_| Ok(()))?;
+        // The new app is verified and the journal retired: the previous app and every older generation are
+        // dead weight (a full copy of the game each). `NXRS_KEEP_ROLLBACK=1` keeps them for debugging.
+        if std::env::var_os("NXRS_KEEP_ROLLBACK").is_none() {
+            self.prune();
+        }
+        Ok(())
+    }
+
+    /// Best effort, after a successful publication: removes this generation's `rollback` and every other
+    /// generation directory. Never touches the journal, the active app or this generation's other files.
+    fn prune(&self) {
+        let store = match self.root.parent() {
+            Some(s) => s,
+            None => return,
+        };
+        if store.join("publishing").exists() {
+            return;
+        }
+        let _ = fs::remove_dir_all(self.root.join("rollback"));
+        let Ok(entries) = fs::read_dir(store) else { return };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(id) = name.to_str() else { continue };
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir && valid_id(id) && id != self.id {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
     }
 
     fn exchange(&self, verify: impl Fn(&Path) -> Result<()>, checkpoint: impl Fn(&str) -> Result<()>) -> Result<()> {
@@ -404,7 +432,7 @@ int nxrs_game_main(int argc, char **argv) {
         drop(next);
         let last = begin()?;
         stage(&last)?;
-        last.publish(|_| Ok(()))?;
+        last.exchange(|_| Ok(()), |_| Ok(()))?;
         assert_eq!(identity(&last.root.join("rollback"))?, before);
         let store = last.root.parent().unwrap();
         fs::hard_link(last.root.join("transition.json"), store.join("publishing"))?;
@@ -414,6 +442,28 @@ int nxrs_game_main(int argc, char **argv) {
         fs::write(store.join("publishing"), b"{}")?;
         assert!(recover(&last.active, store, |_| Ok(())).is_err());
         assert_eq!(identity(&last.root.join("rollback"))?, before);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_publication_prunes_the_rollback_and_older_generations() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("nxrs-prune-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let home = dir.join("home");
+        let mut roots = vec![];
+        for _ in 0..3 {
+            let p = Publication::begin(&dir, "Game", &home)?;
+            let resources = p.stage.join("Contents/Resources");
+            fs::create_dir_all(&resources)?;
+            fs::write(resources.join("programs.json"), serde_json::json!({"generation":p.id}).to_string())?;
+            p.publish(|_| Ok(()))?;
+            roots.push(p.root.clone());
+            assert!(!p.root.join("rollback").exists());
+            assert!(p.active.is_dir() && p.root.join("transition.json").is_file());
+        }
+        assert!(!roots[0].exists() && !roots[1].exists() && roots[2].is_dir());
+        assert!(!dir.join(".nxrs/publishing").exists());
         fs::remove_dir_all(dir)?;
         Ok(())
     }
