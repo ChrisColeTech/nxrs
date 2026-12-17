@@ -141,6 +141,8 @@ pub(super) fn build(programs: &[Program], out: &Out) -> Result<Built> {
             apple::Paths::new(&home, &caches, pid, owner, &build)?, build));
     }
     let tx = mac_publish::Publication::begin(&output, name, &identities[0].1.state)?;
+    // A build that fails before the exchange removes its own generation: it holds a staged copy of the game.
+    let result = (|| -> Result<Built> {
     let output = tx.active.parent().context("no output")?;
     let previous = tx.active.join("Contents/Resources/programs.json");
     let managed = previous.try_exists()?;
@@ -216,6 +218,11 @@ pub(super) fn build(programs: &[Program], out: &Out) -> Result<Built> {
     timings.push(("total", start.elapsed().as_secs_f64()));
     Ok(Built { exe: tx.active.join("Contents/MacOS").join(name),
         data: tx.active.join(format!("Contents/Resources/{name}_data")), timings })
+    })();
+    if result.is_err() {
+        tx.discard();
+    }
+    result
 }
 
 #[test]

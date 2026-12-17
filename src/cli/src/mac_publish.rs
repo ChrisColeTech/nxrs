@@ -169,6 +169,29 @@ impl Publication {
         Ok(())
     }
 
+    /// After a build that failed: removes this generation (a staged copy of the game, its objects and data), so a
+    /// failure leaves no full copy behind. Never when the exchange journal exists (recovery may need the
+    /// generation's apps), never the generation the active app was published from, and not with
+    /// `NXRS_KEEP_ROLLBACK=1`. Best effort.
+    pub fn discard(&self) {
+        if std::env::var_os("NXRS_KEEP_ROLLBACK").is_some() || !valid_id(&self.id) {
+            return;
+        }
+        let Some(store) = self.root.parent() else { return };
+        if store.join("publishing").exists() || store.file_name().is_none_or(|n| n != ".nxrs") {
+            return;
+        }
+        let manifest = self.active.join("Contents/Resources/programs.json");
+        let active_id = fs::read(manifest)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|m| m["generation"].as_str().map(str::to_owned));
+        if active_id.as_deref() == Some(self.id.as_str()) {
+            return;
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+
     /// Best effort, after a successful publication: removes this generation's `rollback` and every other
     /// generation directory. Never touches the journal, the active app or this generation's other files.
     fn prune(&self) {
@@ -464,6 +487,45 @@ int nxrs_game_main(int argc, char **argv) {
         }
         assert!(!roots[0].exists() && !roots[1].exists() && roots[2].is_dir());
         assert!(!dir.join(".nxrs/publishing").exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_build_removes_its_own_generation_and_nothing_else() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("nxrs-discard-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let home = dir.join("home");
+        let stage = |p: &Publication| -> Result<()> {
+            let resources = p.stage.join("Contents/Resources");
+            fs::create_dir_all(&resources)?;
+            fs::write(resources.join("programs.json"), serde_json::json!({"generation":p.id}).to_string())?;
+            Ok(())
+        };
+        let good = Publication::begin(&dir, "Game", &home)?;
+        stage(&good)?;
+        good.publish(|_| Ok(()))?;
+        // the active generation is never discarded
+        good.discard();
+        assert!(good.root.is_dir() && good.active.is_dir());
+        drop(good);
+        // a build that fails before the exchange: its generation (a staged copy) goes, the app stays
+        let failed = Publication::begin(&dir, "Game", &home)?;
+        stage(&failed)?;
+        fs::write(failed.root.join("staged-game-data"), "x")?;
+        let before = identity(&failed.active)?;
+        assert!(failed.publish(|_| anyhow::bail!("denied signing")).is_err());
+        failed.discard();
+        assert!(!failed.root.exists(), "the failed generation is removed");
+        assert_eq!(identity(&failed.active)?, before, "the previous app is intact");
+        drop(failed);
+        // with a journal present recovery may need the generation: kept
+        let held = Publication::begin(&dir, "Game", &home)?;
+        fs::write(held.root.parent().unwrap().join("publishing"), "j")?;
+        held.discard();
+        assert!(held.root.is_dir());
+        fs::remove_file(held.root.parent().unwrap().join("publishing"))?;
+        drop(held);
         fs::remove_dir_all(dir)?;
         Ok(())
     }
