@@ -62,7 +62,11 @@ pub fn host(t: Target, outdir: &Path, sign: Option<&str>) -> Result<Vec<PathBuf>
         .arg("-isysroot")
         .arg(&sdk)
         .args(compile_args(&source, &app.join(EXE)));
-    ios::run(&mut cmd, "the reference host's compile")?;
+    if let Err(e) = ios::run(&mut cmd, "the reference host's compile") {
+        // a failed compile leaves no half-made app behind
+        let _ = std::fs::remove_dir_all(if t == Target::Device { app.parent().unwrap_or(&app) } else { &app });
+        return Err(e);
+    }
     let from_env = std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok();
     let bundle_id =
         bundle_id_under(&ios::bundle_prefix(from_env.as_deref()).map_err(|e| anyhow::anyhow!(e))?);
@@ -79,8 +83,15 @@ pub fn host(t: Target, outdir: &Path, sign: Option<&str>) -> Result<Vec<PathBuf>
             ios::sign_app(&app, sha1, &bundle_id, &[], None)?;
         }
         let ipa = outdir.join("nxrs-host.ipa");
-        ios::write_ipa(&app, &ipa)?;
+        let bytes = ios::write_ipa(&app, &ipa)?;
+        if ios::drop_payload(&app, &ipa, bytes)? {
+            written.clear();
+        }
         written.push(ipa);
+    }
+    // the source it was compiled from is scratch (written again by every build)
+    if !ios::keep_payload() {
+        let _ = std::fs::remove_dir_all(&work);
     }
     Ok(written)
 }

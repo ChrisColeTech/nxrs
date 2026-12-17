@@ -607,7 +607,7 @@ enum Cmd {
     /// storage and calls the engine's entry (docs/LAUNCHER_CONTRACT.md, "iOS game folders"). It runs the folder
     /// named by `-folder <path>` on its command line, else by the first line of its Documents/host.txt.
     IosHost {
-        /// `ios`: <outdir>/Payload/NxrsHost.app and <outdir>/nxrs-host.ipa; `ios-sim`: <outdir>/NxrsHost.app
+        /// `ios`: <outdir>/nxrs-host.ipa (Payload/ is removed once it is whole; NXRS_KEEP_PAYLOAD=1 keeps it); `ios-sim`: <outdir>/NxrsHost.app
         #[arg(long, value_parser = ["ios", "ios-sim"])]
         target: String,
         /// where the app goes (default: nxrs-ios/host-<target> in the current folder)

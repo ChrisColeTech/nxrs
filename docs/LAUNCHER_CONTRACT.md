@@ -455,14 +455,26 @@ See `docs/waves/IOS-A64.md` for device verification status. Folder and portable 
 ```
 <iosDir>/<outputName>.ipa             the zip of Payload/ (unsigned, or signed with --sign <sha1>)
 <iosDir>/build.json                   what was built (below)
-<iosDir>/Payload/<outputName>.app/    <outputName> (the one executable), Info.plist, PkgInfo, the icon PNGs, legal/,
-                                      Frameworks/<module>.dylib (a 32-bit title's code), <outputName>_data/ (a32.tsv,
-                                      exefs, romfs, shaders, control.nacp)
 <iosDir>/<outputName>_build/          generated C and objects, kept for the next build
 ```
 
+The `.ipa` is the deliverable and the **only** copy of the app a device build leaves: `Payload/<outputName>.app/`
+(`<outputName>` the one executable, Info.plist, PkgInfo, the icon PNGs, legal/, `Frameworks/<module>.dylib` a 32-bit
+title's code, `<outputName>_data/` with a32.tsv, exefs, romfs, shaders, control.nacp) is built in `<iosDir>/Payload/`
+and removed once the `.ipa` is written and found whole (its length is the written length, a local header first, the
+end-of-central-directory record last) and `build.json` is final (BUILD-CLEANUP2, 2026-12-17). Nothing reads
+`Payload/`: the launcher looks for `<outputName>.ipa` only. To install or sign by hand, unzip the `.ipa`
+(`unzip -q <name>.ipa -d <scratch>`; it holds the signed app when `--sign <sha1>` was used) and delete the scratch
+folder afterwards. `NXRS_KEEP_PAYLOAD=1` keeps `Payload/` for debugging. A build that fails removes nothing of the
+previous `.ipa`; a failed zip removes its own `<name>.ipa.part`. The build's result line (`Done: <path>`, `@result`) is
+the `.ipa` for a device and the `.app` folder for `--target ios-sim`. The next build writes the app again, RomFS
+included: with `Payload/` gone nothing of the data folder is reused, so a rebuild repeats the RomFS extraction (the
+generated C and objects in `<outputName>_build/` are still reused).
+
 `build.json`: `{"contract", "target": "ios"|"ios-sim", "triple", "minimum_ios", "bundle_id":
-"com.nxrs.t<title id>", "name", "version", "app", "executable", "data", "code_libraries": ["Frameworks/…"],
+"com.nxrs.t<title id>", "name", "version", "app" (the path of the app on disk, or `Payload/<name>.app`, its path
+inside the `.ipa`, when `"app_kept"` is false: the default for a device build), "app_kept", "executable", "data",
+"code_libraries": ["Frameworks/…"],
 "signature": "ad-hoc (no identity)" | {"identity", "teamId", "teamName", "profile"}, "entitlements", "ipa",
 "ipa_bytes"}`. `--target ios-sim` writes `<base>/nxrs-ios-sim/<outputName>/<outputName>.app` (no `Payload`, no
 `.ipa`) for `xcrun simctl install`; `--sign` with an identity is refused there. The profile `--sign <sha1>` needs is
@@ -541,7 +553,9 @@ file (`src/front/adapter/ios_host.m`) that links nothing of the engine. It runs 
 on its command line, else by the first line of `Documents/host.txt` (further lines, and `-env "A=1;B=2"`, are
 switches); reads the folder's code into `tmp/code/<title id>/` (or `Documents/Games/` with `-code documents`),
 checking each file's size and SHA-256; loads `engine.dylib`; calls the entry; and writes each step to
-`Documents/host.log`. It is the proof of this section that does not depend on the mobile launcher.
+`Documents/host.log`. It is the proof of this section that does not depend on the mobile launcher. A device host
+(and `ios-probe`) leaves only the `.ipa` (printed as the written path): `Payload/` and the compile scratch are
+removed after the `.ipa` is whole, as for a title (`NXRS_KEEP_PAYLOAD=1` keeps them).
 
 **The entry** (`src/front/adapter/nxrs_mobile.h`, the original; a host keeps a copy). A host loads
 `code/engine.dylib` from its own storage, checks that `nxrs_mobile_interface()` is the folder's `interface`, fills

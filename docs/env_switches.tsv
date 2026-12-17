@@ -351,7 +351,8 @@ NXRS_INPUT_RECORD	switch	without HidHide), `NXRS_INPUT_RECORD=<file>` / `NXRS_IN
 NXRS_INPUT_REPLAY	switch	without HidHide), `NXRS_INPUT_RECORD=<file>` / `NXRS_INPUT_REPLAY=<file>` (record / replay),	src/os/src/input/mod.rs
 NXRS_INTERP_ONLY	switch	owner holds it (`dispatch::nxrt_dispatch_resolve`): before, a fatal miss. With `NXRS_INTERP_ONLY=1`, or a build	src/runtime/src/interp/mod.rs
 NXRS_KEEP_FOCUS	switch	prompt is open over it (it may pause, as a console game would). `NXRS_KEEP_FOCUS=1` (the harness) forces in focus.	src/cli/src/pipeline.rs, src/os/src/services/oe.rs
-NXRS_KEEP_ROLLBACK	switch	keep the previous app and older generations after a verified Mac publish (default: pruned)	src/cli/src/mac_publish.rs
+NXRS_KEEP_PAYLOAD	switch	keep a device build's unpacked `Payload/<name>.app` (and a host build's scratch) beside its `.ipa` (default: removed once the `.ipa` is written and checked)	src/cli/src/ios.rs, src/cli/src/pipeline.rs, src/cli/src/ios_host.rs
+NXRS_KEEP_ROLLBACK	switch	keep the previous app and older generations after a verified Mac publish (default: pruned); also keeps the generation of a build that failed	src/cli/src/mac_publish.rs
 NXRS_KEYS	switch	- `NXRS_KEYS=<steps>` (or `@<file>`): "seconds:key[+key][~hold][*count/interval],..." as nxnative's DM_KEYS; `on:<text>` starts the steps after it when the game opens a file whose path holds the text, `seconds:!command_with_arguments` runs a control command: keys	src/os/src/input/script.rs
 NXRS_LAUNCH_PARAM	switch	this one passed to ExecuteProgram (`NXRS_LAUNCH_PARAM`, a file), once	src/os/src/services/oe.rs
 NXRS_LINK_LIBS	switch	loader uses. `NXRS_LINK_LIBS` (space-separated) adds more when a runtime crate starts needing them.	src/cli/src/cc.rs

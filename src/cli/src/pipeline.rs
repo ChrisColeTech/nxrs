@@ -1653,7 +1653,7 @@ fn build_a32(
     // iOS: the app around the executable (plist, icon, notices, the ad-hoc signature), and a device build's `.ipa`
     if let (Some(target), Some(app)) = (a.ios, &ios_app) {
         let libraries = crate::ios::library_paths(layout.iter().map(|m| m.name.as_str()));
-        finish_ios(a, out, target, app, &data, &outdir, &name, &title, game.exefs.title_id, &libraries)?;
+        let exe = finish_ios(a, out, target, app, &data, &outdir, &name, &title, game.exefs.title_id, &libraries)?;
         return Ok(Built { exe, data, timings });
     }
     // macOS: the same `.app` bundle as a 64-bit build (the launcher and the player resolve it there)
@@ -1671,7 +1671,7 @@ fn build_a32(
 fn finish_ios(
     a: &BuildArgs, out: &Out, target: crate::ios::Target, app: &Path, data: &Path,
     outdir: &Path, name: &str, title: &str, title_id: Option<u64>, libraries: &[String],
-) -> Result<()> {
+) -> Result<PathBuf> {
     let version = control_version(data).unwrap_or_else(|| "1.0".into());
     let prefix = crate::ios::bundle_prefix(std::env::var("NXRS_IOS_BUNDLE_PREFIX").ok().as_deref())
         .map_err(|e| anyhow!(e))?;
@@ -1705,15 +1705,36 @@ fn finish_ios(
             bytes >> 20,
             if signed.is_some() { "signed" } else { "unsigned (ad-hoc signature)" }
         ));
-        Some(ipa)
+        if !crate::ios::ipa_is_whole(&ipa, bytes) {
+            bail!("{} is not a whole .ipa", ipa.display());
+        }
+        Some((ipa, bytes))
     } else {
         None
     };
-    std::fs::write(
-        outdir.join("build.json"),
-        crate::ios::build_json(target, &info, app, ipa.as_deref(), libraries, signed.as_ref()),
-    )?;
-    Ok(())
+    // The `.ipa` is the deliverable: once it is whole, `Payload/` (a second full copy of the game) goes, after
+    // `build.json` says so (docs/waves/BUILD-CLEANUP2.md; `NXRS_KEEP_PAYLOAD=1` keeps it).
+    let drop_app = ipa.is_some() && !crate::ios::keep_payload();
+    let json = |kept: bool| {
+        crate::ios::build_json_with(
+            target, &info, app, ipa.as_ref().map(|i| i.0.as_path()), libraries, signed.as_ref(), kept,
+        )
+    };
+    std::fs::write(outdir.join("build.json"), json(!drop_app))?;
+    if let (true, Some((ipa, bytes))) = (drop_app, &ipa) {
+        match crate::ios::drop_payload(app, ipa, *bytes) {
+            Ok(true) => out.say("  Payload/ removed (the .ipa holds the app); NXRS_KEEP_PAYLOAD=1 keeps it"),
+            Ok(false) => {}
+            Err(e) => {
+                out.say(&format!("  Payload/ could not be removed: {e:#}"));
+                std::fs::write(outdir.join("build.json"), json(true))?;
+            }
+        }
+    }
+    Ok(match ipa {
+        Some((ipa, _)) => ipa,
+        None => app.to_path_buf(),
+    })
 }
 
 /// the built-in 3DS retail key set. There is no key-file override: `--keys` stays the Switch
@@ -2754,7 +2775,7 @@ pub fn build(a: &BuildArgs, out: &Out, selected: Option<&package::Game>, product
     }
     timings.push(("total", t_all.elapsed().as_secs_f64()));
     if let (Some(target), Some(app)) = (a.ios, &ios_app) {
-        finish_ios(a, out, target, app, &data, &outdir, &name, &title, web_title_id, &[])?;
+        let exe = finish_ios(a, out, target, app, &data, &outdir, &name, &title, web_title_id, &[])?;
         return Ok(Built { exe, data, timings });
     }
     // NROs the game's NRRs register and no file holds: the game decodes them at run time. Boot it once to capture
@@ -2848,6 +2869,8 @@ fn package_macos(
         .status()
         .with_context(|| "running codesign")?;
     if !status.success() {
+        // the staged bundle holds the data folder, moved in: a failed build leaves no copy of the game behind
+        let _ = std::fs::remove_dir_all(&staging);
         bail!("codesign failed: {status}");
     }
     // the swap: the previous bundle goes only after the new one is whole and signed, and after the player's files

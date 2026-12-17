@@ -667,7 +667,61 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Res
 
 /// Writes `<ipa>`: `Payload/<app folder's name>/...`, every file deflated (or stored when that is not smaller, for
 /// files read whole), folders as entries, Unix modes kept, zip64 where a size or an offset needs it.
+///
+/// A write that fails removes its own `<ipa>.part` (a partial copy of the game); the previous `<ipa>` is untouched
+/// until the finished one replaces it.
 pub fn write_ipa(app: &Path, ipa: &Path) -> Result<u64> {
+    let r = write_ipa_part(app, ipa);
+    if r.is_err() {
+        let _ = std::fs::remove_file(ipa.with_extension("ipa.part"));
+    }
+    r
+}
+
+/// Whether `NXRS_KEEP_PAYLOAD` asks to keep a device build's `Payload/<name>.app` beside its `.ipa`.
+pub fn keep_payload() -> bool {
+    std::env::var_os("NXRS_KEEP_PAYLOAD").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The `.ipa` just written is the whole zip: its length is what `write_ipa` returned, it starts with a local
+/// header and ends with the end-of-central-directory record. A cheap check made before anything it replaces is
+/// deleted (a full `unzip -t` of a 5 GB file is the build's own verification step, not this one).
+pub fn ipa_is_whole(ipa: &Path, bytes: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(ipa) else { return false };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    if len != bytes || len < 22 {
+        return false;
+    }
+    let (mut head, mut tail) = ([0u8; 4], [0u8; 22]);
+    f.read_exact(&mut head).is_ok()
+        && head == [0x50, 0x4b, 0x03, 0x04]
+        && f.seek(SeekFrom::Start(len - 22)).is_ok()
+        && f.read_exact(&mut tail).is_ok()
+        && tail[..4] == [0x50, 0x4b, 0x05, 0x06]
+}
+
+/// After a device build's `.ipa` is written: removes `Payload/` (the app the `.ipa` zips: a second full copy of the
+/// game) unless `NXRS_KEEP_PAYLOAD` asks to keep it. Only when the `.ipa` is whole, and only a folder named
+/// `Payload`. Returns whether it was removed.
+pub fn drop_payload(app: &Path, ipa: &Path, bytes: u64) -> Result<bool> {
+    remove_payload(keep_payload(), app, ipa, bytes)
+}
+
+fn remove_payload(keep: bool, app: &Path, ipa: &Path, bytes: u64) -> Result<bool> {
+    if keep || !ipa_is_whole(ipa, bytes) {
+        return Ok(false);
+    }
+    match app.parent() {
+        Some(p) if p.file_name().is_some_and(|n| n == "Payload") => {
+            std::fs::remove_dir_all(p).with_context(|| format!("removing {}", p.display()))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn write_ipa_part(app: &Path, ipa: &Path) -> Result<u64> {
     // (an iOS app is packed on a Mac; the other hosts only compile this)
     #[cfg(unix)]
     let mode_of = |m: &std::fs::Metadata| {
@@ -858,7 +912,9 @@ pub fn library_paths<'a>(modules: impl IntoIterator<Item = &'a str>) -> Vec<Stri
         .collect()
 }
 
-/// `build.json` beside a title's app: what was built, for the launcher and for whoever signs it.
+/// `build.json` beside a title's app: what was built, for the launcher and for whoever signs it. The app is on
+/// disk (`app_kept`).
+#[cfg(test)]
 pub fn build_json(
     t: Target,
     info: &AppInfo,
@@ -867,6 +923,22 @@ pub fn build_json(
     libraries: &[String],
     signed: Option<&Signed>,
 ) -> String {
+    build_json_with(t, info, app, ipa, libraries, signed, true)
+}
+
+/// [`build_json`]; an app that is not kept (a device build's `Payload/`, removed once the `.ipa` is whole) is
+/// named by its path inside the `.ipa` and `"app_kept"` is false.
+pub fn build_json_with(
+    t: Target,
+    info: &AppInfo,
+    app: &Path,
+    ipa: Option<&Path>,
+    libraries: &[String],
+    signed: Option<&Signed>,
+    app_kept: bool,
+) -> String {
+    let app_name = app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let app_path = if app_kept { app.display().to_string() } else { format!("Payload/{app_name}") };
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let signature = match signed {
         Some(s) => {
@@ -883,7 +955,8 @@ pub fn build_json(
         "bundle_id": info.bundle_id,
         "name": info.display,
         "version": info.version,
-        "app": app.display().to_string(),
+        "app": app_path,
+        "app_kept": app_kept,
         "executable": info.exe,
         "data": format!("{}_data", info.exe),
         "code_libraries": libraries,
@@ -1186,18 +1259,20 @@ pub fn probe(t: Target, outdir: &Path) -> Result<Vec<PathBuf>> {
         display: "nxrs probe",
         version: env!("CARGO_PKG_VERSION"),
     };
-    link_exe(
-        t,
-        "nxfront_probe_main",
-        &[],
-        &outdir.join("obj"),
-        &app.join(info.exe),
-    )?;
-    finish_app(t, &app, &info, &[ENTITLEMENT_MEMORY])?;
+    // a failed link or finish leaves no half-made app behind
+    let made = link_exe(t, "nxfront_probe_main", &[], &outdir.join("obj"), &app.join(info.exe))
+        .and_then(|()| finish_app(t, &app, &info, &[ENTITLEMENT_MEMORY]));
+    if let Err(e) = made {
+        let _ = std::fs::remove_dir_all(if t == Target::Device { app.parent().unwrap_or(&app) } else { &app });
+        return Err(e);
+    }
     let mut written = vec![app.clone()];
     if t == Target::Device {
         let ipa = outdir.join("nxrs-probe.ipa");
-        write_ipa(&app, &ipa)?;
+        let bytes = write_ipa(&app, &ipa)?;
+        if drop_payload(&app, &ipa, bytes)? {
+            written.clear();
+        }
         written.push(ipa);
     }
     Ok(written)
@@ -1463,6 +1538,66 @@ mod tests {
         );
         assert!(!signed.contains(ENTITLEMENT_MEMORY));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUILD-CLEANUP2: a whole `.ipa` lets `Payload/` go (and only `Payload/`); a short or missing one, or the
+    /// keep switch, leaves it; a failed write removes its `.part` and leaves the previous `.ipa` as it was.
+    #[test]
+    fn a_whole_ipa_removes_payload_and_a_failed_write_leaves_the_previous_output() {
+        let dir = std::env::temp_dir().join(format!("nxrs-payload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = stand_in(&dir);
+        let ipa = dir.join("out.ipa");
+        let bytes = write_ipa(&app, &ipa).unwrap();
+        assert!(ipa_is_whole(&ipa, bytes) && !ipa_is_whole(&ipa, bytes + 1));
+        assert!(!dir.join("out.ipa.part").exists());
+        // kept: the switch, a wrong size, no .ipa at all
+        assert!(!remove_payload(true, &app, &ipa, bytes).unwrap());
+        assert!(!remove_payload(false, &app, &ipa, bytes + 1).unwrap());
+        assert!(!remove_payload(false, &app, &dir.join("none.ipa"), bytes).unwrap());
+        assert!(app.is_dir(), "Payload stays when the .ipa is not proven whole");
+        // an app folder that is not inside a `Payload` folder is never removed with its parent
+        let loose = dir.join("Loose.app");
+        std::fs::create_dir_all(&loose).unwrap();
+        assert!(!remove_payload(false, &loose, &ipa, bytes).unwrap() && loose.is_dir());
+        // whole: Payload goes, the .ipa unzips
+        assert!(remove_payload(false, &app, &ipa, bytes).unwrap());
+        assert!(!dir.join("Payload").exists() && ipa.is_file());
+        assert!(tool(Command::new("unzip").arg("-tq").arg(&ipa)).contains("No errors detected"));
+        // a failed write (an unreadable file in the app): the previous .ipa is intact, no .part is left
+        let app = stand_in(&dir);
+        let before = std::fs::read(&ipa).unwrap();
+        let secret = app.join("standin_data").join("secret.bin");
+        std::fs::write(&secret, b"x").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&secret).is_err() {
+            assert!(write_ipa(&app, &ipa).is_err());
+            assert_eq!(std::fs::read(&ipa).unwrap(), before, "the previous .ipa is untouched");
+            assert!(!dir.join("out.ipa.part").exists(), "no partial .ipa is left");
+            assert!(app.is_dir(), "Payload is untouched by a failed write");
+        }
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `build.json` names the app inside the `.ipa` once `Payload/` is gone.
+    #[test]
+    fn build_json_names_the_app_inside_the_ipa_when_payload_is_removed() {
+        let info = AppInfo { exe: "t", bundle_id: "com.nxrs.t0", display: "T", version: "1.0" };
+        let app = Path::new("/out/Payload/t.app");
+        let ipa = Path::new("/out/t.ipa");
+        let j = |kept| {
+            serde_json::from_str::<serde_json::Value>(&build_json_with(
+                Target::Device, &info, app, Some(ipa), &[], None, kept,
+            ))
+            .unwrap()
+        };
+        assert_eq!(j(true)["app"], "/out/Payload/t.app");
+        assert_eq!(j(true)["app_kept"], true);
+        assert_eq!(j(false)["app"], "Payload/t.app");
+        assert_eq!(j(false)["app_kept"], false);
+        assert!(j(false)["ipa"].as_str().unwrap().ends_with("t.ipa"));
     }
 
     #[test]
