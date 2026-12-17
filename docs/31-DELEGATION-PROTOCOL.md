@@ -206,3 +206,8 @@ items, for example COMMIT-RW, and lost track of what the owner had actually repo
 - The lead's own breaches (a misattributed instruction, an unmerged accepted wave, a question a source answered) are
   logged in the lead's memory when the owner points them out, never in the ledger or a plan (owner, 2026-12-01: keep
   them clean), and the rule that was missed is added here.
+
+## Build tools clean up what they create
+
+A build or publish step removes its own temporary copies (rollback apps, older generations, staging folders) once
+the result is verified, with an opt-out switch for debugging. Never leave a full copy of a game behind per build.
